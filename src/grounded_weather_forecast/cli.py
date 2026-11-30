@@ -91,6 +91,13 @@ def _add_backtest_arguments(
         default="expanding",
         help="training window mode",
     )
+    parser.add_argument(
+        "--skip-if-truth-unchanged",
+        action="store_true",
+        help="skip a live backtest whose truth, code, config, matrix shape and"
+        " request match the last run that evaluated and promoted (scheduled"
+        " maintenance passes this during station outages)",
+    )
     if include_source:
         parser.add_argument(
             "--source",
@@ -1047,7 +1054,7 @@ def _run_minutely_backtest(
         args.window,
     )
     print(f"minutely: {result.row_count} score rows -> {result.path}")
-    return _product_outcome("minutely", result.row_count, diagnostics)
+    return _product_outcome("minutely", result.row_count, diagnostics, result.path)
 
 
 def _has_finite_truth(frame: pl.DataFrame, columns: Sequence[str]) -> bool:
@@ -1058,9 +1065,14 @@ def _has_finite_truth(frame: pl.DataFrame, columns: Sequence[str]) -> bool:
 
 
 def _product_outcome(
-    product: str, rows: int, diagnostics: BacktestDiagnostics
+    product: str,
+    rows: int,
+    diagnostics: BacktestDiagnostics,
+    score_path: Path | None = None,
 ) -> ProductBacktestOutcome:
     outcome = ProductBacktestOutcome.from_scores(product, rows, diagnostics)
+    if outcome.status == "evaluated" and score_path is not None:
+        outcome = replace(outcome, score_path=str(score_path))
     if outcome.status == "pending":
         print(f"{product}: evaluation pending: {outcome.pending_reason}")
     elif outcome.status == "failed":
@@ -1201,7 +1213,7 @@ def _run_matrix_backtest(
     print(f"{product}: {result.row_count} score rows -> {result.path}")
     if not result.row_count and diagnostics.history_too_short:
         _explain_no_folds(config, matrix, product)
-    return _product_outcome(product, result.row_count, diagnostics)
+    return _product_outcome(product, result.row_count, diagnostics, result.path)
 
 
 def _cmd_backtest(config: Config, args: argparse.Namespace) -> CommandOutcome:
@@ -1302,39 +1314,18 @@ def _backtest_products(
     )
     result = result or BacktestResult()
     outcomes = result.products
+    skip_inputs = _skip_inputs(config, args, methods, products)
+    if skip_inputs is not None and _skipped_unchanged(config, skip_inputs):
+        outcomes.extend(ProductBacktestOutcome(p, "skipped") for p in products)
+        return result.command()
     for product in products:
         outcome = _evaluate_product(config, args, product, methods)
         outcomes.append(outcome)
     total = sum(outcome.row_count for outcome in outcomes)
     if total and args.source == "live":
-        from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
-            promote_methods,
-        )
-
-        promoted = promote_methods(
-            config,
-            config.dataset.dir / "scores",
-            semantics=promotion_semantics,
-            products=frozenset(
-                outcome.product for outcome in outcomes if outcome.status == "evaluated"
-            ),
-        )
-        for verdict in promoted.gate_verdicts:
-            print(
-                f"live gate {verdict.product}.{verdict.variable}.{verdict.lead_bucket}: {verdict.detail}"
-            )
-        if promoted.disposition == "first":
-            print(
-                f"approved model release: {promoted.release_id}"
-                if not promoted.created
-                else f"promoted model release: {promoted.release_id}"
-            )
-        elif promoted.disposition == "reapproval":
-            print(f"reapproved model release: {promoted.release_id}")
-        elif promoted.selections:
-            print("retained approved selections; no new model release")
-        else:
-            print("no eligible model release promoted")
+        _promote_evaluated(config, outcomes, promotion_semantics)
+    if skip_inputs is not None:
+        _remember_evaluated_run(config, skip_inputs, outcomes)
     if not total and not any(
         outcome.status in {"failed", "pending"} for outcome in outcomes
     ):
@@ -1343,6 +1334,105 @@ def _backtest_products(
             file=sys.stderr,
         )
     return result.command()
+
+
+def _skipped_unchanged(config: Config, inputs: dict[str, object]) -> bool:
+    """Skip when the last evaluated run saw these inputs; else forget that run."""
+    from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
+        clear_record,
+        unchanged_since_last_run,
+    )
+
+    if unchanged_since_last_run(config, inputs):
+        print(
+            "backtest skipped: truth, code, config, matrix shape and request"
+            " are unchanged since the last evaluated run"
+        )
+        return True
+    clear_record(config)
+    return False
+
+
+def _promote_evaluated(
+    config: Config,
+    outcomes: Sequence[ProductBacktestOutcome],
+    semantics: dict[str, TruthSemantics],
+) -> None:
+    from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
+        promote_methods,
+    )
+
+    promoted = promote_methods(
+        config,
+        config.dataset.dir / "scores",
+        semantics=semantics,
+        products=frozenset(
+            outcome.product for outcome in outcomes if outcome.status == "evaluated"
+        ),
+    )
+    for verdict in promoted.gate_verdicts:
+        print(
+            f"live gate {verdict.product}.{verdict.variable}.{verdict.lead_bucket}: {verdict.detail}"
+        )
+    if promoted.disposition == "first":
+        print(
+            f"approved model release: {promoted.release_id}"
+            if not promoted.created
+            else f"promoted model release: {promoted.release_id}"
+        )
+    elif promoted.disposition == "reapproval":
+        print(f"reapproved model release: {promoted.release_id}")
+    elif promoted.selections:
+        print("retained approved selections; no new model release")
+    else:
+        print("no eligible model release promoted")
+
+
+def _skip_inputs(
+    config: Config,
+    args: argparse.Namespace,
+    methods: tuple[str, ...],
+    products: Sequence[str],
+) -> dict[str, object] | None:
+    """The backtest's deciding inputs when ``--skip-if-truth-unchanged`` applies."""
+    if not getattr(args, "skip_if_truth_unchanged", False) or args.source != "live":
+        return None
+    from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
+        backtest_inputs,
+    )
+    from grounded_weather_forecast.evaluation import code_identity  # noqa: PLC0415
+
+    request = {
+        "methods": sorted(methods),
+        "products": sorted(products),
+        "window": args.window,
+        "semantics": args.semantics,
+        "source": args.source,
+        "hourly_variables": args.hourly_variables,
+        "daily_variables": args.daily_variables,
+    }
+    return backtest_inputs(config, request, code_identity())
+
+
+def _remember_evaluated_run(
+    config: Config,
+    inputs: dict[str, object],
+    outcomes: Sequence[ProductBacktestOutcome],
+) -> None:
+    """Record a fully evaluated, promoted run; anything less stays retryable."""
+    from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
+        record_evaluated_run,
+    )
+
+    evaluated = [o for o in outcomes if o.status == "evaluated"]
+    if (
+        evaluated
+        and all(o.status in {"evaluated", "not_applicable"} for o in outcomes)
+        and all(o.score_path for o in evaluated)
+    ):
+        record_evaluated_run(
+            config, inputs, [Path(o.score_path or "") for o in evaluated]
+        )
 
 
 def _evaluate_product(

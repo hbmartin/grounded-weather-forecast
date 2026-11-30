@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import polars as pl
 
+from grounded_weather_forecast.contracts import RAIN_VARIABLES
 from grounded_weather_forecast.leads import daily_bucket, hourly_bucket
 from grounded_weather_forecast.serve.schema import (
     DailyPoint,
@@ -19,9 +20,10 @@ from grounded_weather_forecast.serve.schema import (
 from grounded_weather_forecast.serve.selection import Selection
 from grounded_weather_forecast.timeutil import local_day_start_utc
 
+__all__ = ["RAIN_VARIABLES"]
+
 MIN_WET_DAYS = 5
 MAX_NATIVE_GAP = timedelta(minutes=15)
-RAIN_VARIABLES = frozenset({"pop", "precip_mm", "precip_sum_mm"})
 HOURLY_FALLBACK = "hourly_rainfall_fallback"
 MINUTELY_FLOOR = "minutely_rainfall_floor"
 HOURLY_SUM = "hourly_rainfall_sum"

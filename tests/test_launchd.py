@@ -603,7 +603,7 @@ def test_maintenance_stage_order_and_restore_scope(monkeypatch, sunday):
         ["ingest-ensembles"],
         ["build-dataset"],
         ["alignment"],
-        ["backtest", "--source", "live"],
+        ["backtest", "--source", "live", "--skip-if-truth-unchanged"],
         *([["backtest", "--source", "synthetic"]] if sunday else []),
         ["truth-qc"],
         ["report"],

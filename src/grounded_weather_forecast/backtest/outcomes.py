@@ -45,11 +45,13 @@ class BacktestDiagnostics:
 @dataclass(frozen=True, slots=True)
 class ProductBacktestOutcome:
     product: str
-    status: Literal["evaluated", "pending", "not_applicable", "failed"]
+    status: Literal["evaluated", "pending", "not_applicable", "failed", "skipped"]
     row_count: int = 0
     pending_reason: Literal["insufficient_history", "awaiting_truth"] | None = None
     error_detail: str | None = None
     exit_code: int = 1
+    # The published score file of an evaluated product (appended last).
+    score_path: str | None = None
 
     @classmethod
     def from_scores(
@@ -104,4 +106,5 @@ class BacktestResult:
             )
         if any(p.status == "pending" for p in self.products):
             return CommandOutcome(EXIT_NO_FOLDS, "no_folds")
-        return CommandOutcome(0 if self.row_count else 2)
+        skipped = any(p.status == "skipped" for p in self.products)
+        return CommandOutcome(0 if self.row_count or skipped else 2)

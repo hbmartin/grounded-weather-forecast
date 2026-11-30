@@ -379,8 +379,23 @@ A `ModelRelease` — an immutable record pinning method, product, variable, lead
 bucket, the evaluation that justified it, and the dataset/config/code
 fingerprints under which it was earned. Serving reads releases, not leaderboards;
 a release whose fingerprints no longer match the live system is not used, and
-`predict` reports `status="degraded"` with `equal_weight` as the fallback rather
-than serving evidence it cannot vouch for.
+`predict` reports `status="degraded"` rather than serving evidence it cannot vouch
+for.
+
+*Implemented in: `serve/selection.py::degraded_method_for`, `serve/selection.py::fallback_chain`, `serve/predict.py::_with_fallbacks`*
+
+| Situation | Served method | Release id |
+|---|---|---|
+| slice without compatible evidence (`DEGRADED_METHOD`) | `grounded_equal_weight` refit on the as-of training slice | none |
+| …for `pop`, `precip_mm`, `precip_sum_mm` | `equal_weight` under the wet-evidence guard | none |
+| …with no training truth at all | `equal_weight`, labelled cold start | none |
+| promoted method abstains (NaN) for a row | first finite method of `fallback_chain`: `grounded_equal_weight`, then `equal_weight` (precipitation: `equal_weight`) | none |
+
+Degraded rows stay in the station frame. The fit-free provider mean had served
+console offsets straight to readers: in October 2026, degraded rows averaged
++26.6 hPa pressure, +3.2 m/s wind and −11 %RH humidity bias against the station.
+A row served by `fallback_chain` is labelled `degraded fallback: <method> gave no
+value for this row`. An explicit `--method` is never replaced.
 ### Evidence consistency and memory
 
 *Implemented in: `serve/evidence.py`, `serve/score_scan.py`*

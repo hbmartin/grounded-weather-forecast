@@ -1,6 +1,8 @@
 """Quantile completion: point-only winners get residual bands, guarded by
 the same provenance rules the promotion path enforces."""
 
+import json
+
 import numpy as np
 import polars as pl
 import pytest
@@ -9,6 +11,8 @@ from conftest import write_config
 import grounded_weather_forecast.serve.score_pool as score_pool_module
 from grounded_weather_forecast.backtest.scores import SCORES_SCHEMA, write_scores
 from grounded_weather_forecast.contracts import TruthSemantics, hourly_variable
+from grounded_weather_forecast.dataset.matrix import matrix_path
+from grounded_weather_forecast.dataset.signatures import product_signatures
 from grounded_weather_forecast.serve.dressing import (
     DRESSING_LEVELS,
     ResidualDresser,
@@ -33,6 +37,9 @@ def make_scores(
     source_kind="live",
     variable="humidity_pct",
     config_fingerprint="cfg1",
+    dataset="ds1",
+    source_set_json="[]",
+    feature_set_json="[]",
 ):
     created = created if created is not None else utc(2026, 8, 1)
     y_true = np.linspace(40.0, 60.0, n)
@@ -48,9 +55,9 @@ def make_scores(
             "source_kind": constant(source_kind),
             "evaluation_id": constant(evaluation_id),
             "evaluation_created_at": constant(created),
-            "dataset_fingerprint": constant("ds1"),
-            "source_set_json": constant("[]"),
-            "feature_set_json": constant("[]"),
+            "dataset_fingerprint": constant(dataset),
+            "source_set_json": constant(source_set_json),
+            "feature_set_json": constant(feature_set_json),
             "semantics": constant("inst"),
             "code_version": constant("code1"),
             "config_fingerprint": constant(config_fingerprint),
@@ -77,6 +84,22 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(score_pool_module, "config_fingerprint", lambda _config: "cfg1")
     monkeypatch.setattr(score_pool_module, "code_identity", lambda: "code1")
     return config, scores_dir
+
+
+def write_live_matrix(config):
+    """A minimal live hourly matrix; returns its recorded-signature JSON pair."""
+    config.dataset.dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "issue_time": [utc(2026, 8, 1)],
+            "valid_time": [utc(2026, 8, 1)],
+            "fx__a__humidity_pct": [50.0],
+            "fx__b__humidity_pct": [52.0],
+            "obs__humidity_pct": [51.0],
+        }
+    ).write_parquet(matrix_path(config.dataset.dir, "hourly", "live"))
+    sources, features = product_signatures(config)["hourly"]
+    return json.dumps(sorted(sources)), json.dumps(list(features))
 
 
 def dress_one(
@@ -227,6 +250,61 @@ class TestResidualDressing:
         )
         quantiles, _source = dress_one(config, scores_dir)
         assert quantiles["0.9"] == pytest.approx(52.0)
+
+    def test_rebuilt_dataset_with_same_matrix_shape_still_pools(self, env):
+        """A daily rebuild rotates the dataset fingerprint; evidence scored on a
+        matrix with the same sources and features keeps dressing the rows."""
+        config, scores_dir = env
+        sources_json, features_json = write_live_matrix(config)
+        write_scores(
+            make_scores(
+                dataset="ds0",
+                source_set_json=sources_json,
+                feature_set_json=features_json,
+            ),
+            scores_dir / "scores_hourly_live_e1.parquet",
+        )
+        quantiles, source = dress_one(config, scores_dir)
+        assert source == "dressed_bucket"
+        assert quantiles
+
+    @pytest.mark.parametrize("change", ["sources", "features"])
+    def test_rebuilt_dataset_with_different_matrix_shape_never_pools(self, env, change):
+        config, scores_dir = env
+        sources_json, features_json = write_live_matrix(config)
+        if change == "sources":
+            sources_json = json.dumps(["a", "b", "c"])
+        else:
+            features_json = json.dumps(["issue_time"])
+        write_scores(
+            make_scores(
+                dataset="ds0",
+                source_set_json=sources_json,
+                feature_set_json=features_json,
+            ),
+            scores_dir / "scores_hourly_live_e1.parquet",
+        )
+        quantiles, source = dress_one(config, scores_dir)
+        assert quantiles == {}
+        assert source is None
+
+    def test_each_method_reads_its_own_newest_evaluation(self, env):
+        """A newer targeted run that omits a method does not hide that method's
+        older compatible evidence."""
+        config, scores_dir = env
+        write_scores(
+            make_scores(evaluation_id="old", created=utc(2026, 7, 1)),
+            scores_dir / "scores_hourly_live_old.parquet",
+        )
+        write_scores(
+            make_scores(
+                method_id="other", evaluation_id="new", created=utc(2026, 8, 1)
+            ),
+            scores_dir / "scores_hourly_live_new.parquet",
+        )
+        quantiles, source = dress_one(config, scores_dir)
+        assert source == "dressed_bucket"
+        assert quantiles
 
     def test_probability_band_clamped_to_unit_interval(self, env):
         config, scores_dir = env

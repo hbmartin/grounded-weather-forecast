@@ -110,7 +110,13 @@ def stamp_success(stamp: Path, started_at: float) -> None:
 
 def maintenance_steps(*, restore: bool) -> list[list[str]]:
     steps = [] if restore else [["ingest-ensembles"], ["build-dataset"], ["alignment"]]
-    steps.append(["backtest", "--source", "live"])
+    # A scheduled run re-scores nothing new while the station is down; a restore
+    # always evaluates, because it exists to re-establish evidence.
+    steps.append(
+        ["backtest", "--source", "live"]
+        if restore
+        else ["backtest", "--source", "live", "--skip-if-truth-unchanged"]
+    )
     if not restore and datetime.now(UTC).weekday() == 6:
         steps.append(["backtest", "--source", "synthetic"])
     steps.extend([["truth-qc"], ["report"], ["prune-scores"]])

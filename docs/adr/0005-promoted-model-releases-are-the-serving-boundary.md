@@ -84,8 +84,16 @@ Release fields are additive. Older single-dataset ledgers remain readable using
 their recorded provenance; missing evaluation context is not invented. The active
 release pointer continues to describe the locally served document.
 
-When no compatible release evidence exists, serving enters an explicit degraded mode
-and uses a fit-free equal-weight blend. Synthetic evaluations remain reportable but are
+When no compatible release evidence exists, serving enters an explicit degraded mode.
+It refits `grounded_equal_weight` (bias-only grounding) on the as-of training slice,
+so degraded rows stay in the station frame, and those rows carry no release id.
+Precipitation keeps the fit-free equal-weight blend under its wet-evidence guard.
+Without training truth, the degraded slice falls back to the fit-free equal-weight
+cold start, labelled as one. A row whose release-chosen method abstains (NaN), such
+as `persistence` while the station is down, is served by the first finite method in
+`fallback_chain`: `grounded_equal_weight`, then `equal_weight`, or `equal_weight`
+alone for precipitation. Such rows are labelled `degraded fallback` and carry no
+release id. Synthetic evaluations remain reportable but are
 never eligible for a live release. Every emitted document is archived atomically so a
 previously served issue time can be replayed byte-for-byte in meaning rather than
 reconstructed with future data.
@@ -96,6 +104,15 @@ reconstructed with future data.
   one another.
 - Historical prediction cannot learn from future truth or future promotion evidence.
 - Cold starts remain useful but cannot masquerade as fitted grounding.
+- *Amended 2026-11-30.* Degraded mode serves station-frame grounding rather than the
+  raw provider mean. The fit-free mean had carried provider-vs-station offsets (about
+  +26 hPa pressure and +3 m/s wind in October 2026) straight to readers. Abstaining
+  release choices fall back instead of serving null.
+- *Amended 2026-11-30.* Scheduled maintenance may skip a live backtest whose truth
+  tables, code, config, matrix shapes and request match the last evaluated run
+  (`backtest --skip-if-truth-unchanged`). No election runs on a skipped day, so the
+  live gate's wall-clock evidence window does not advance promotions or demotions
+  until truth changes. Serving keeps its approvals, as on any data-only rebuild.
 - Releases add small JSON artifacts and selection metadata to maintain.
 - Methods are still fitted from the compatible as-of training matrix when a new document
   is produced; exact reproducibility of an already served document comes from the served

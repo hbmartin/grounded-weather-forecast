@@ -14,7 +14,7 @@ because it is the only genuinely minute-resolution signal they publish.
 
 import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -103,8 +103,12 @@ from grounded_weather_forecast.serve.schema import (
     MinutelyPoint,
 )
 from grounded_weather_forecast.serve.selection import (
+    DEGRADED_METHOD,
+    FALLBACK_METHOD,
     Selection,
     SelectionMap,
+    degraded_method_for,
+    fallback_chain,
     method_for,
     no_evidence_reason,
 )
@@ -188,7 +192,7 @@ def build_snapshot(
         {"issue_time": [issue_time]},
         schema={"issue_time": pl.Datetime("us", "UTC")},
     )
-    hourly = build_hourly_matrix(
+    full_hourly = build_hourly_matrix(
         archive.hourly,
         snapshots,
         hourly_truth,
@@ -198,10 +202,14 @@ def build_snapshot(
         # to the configured models/variables, so serving must too or EMOS fits
         # its spread coefficient against one predictor and applies it to another.
         ensembles=active_ensembles(config),
-    ).filter(pl.col("lead_hours") <= HOURLY_HORIZON_HOURS)
+    )
+    # The daily aggregates (`ewagg__`, `path__`) see every hourly lead, as in the
+    # dataset build; capping first would leave D4+ days partial at serve time
+    # while training saw them complete.
     daily = build_daily_matrix(
-        archive.daily, snapshots, hourly, daily_truth, config
+        archive.daily, snapshots, full_hourly, daily_truth, config
     ).filter(pl.col("lead_days") < DAILY_HORIZON_DAYS)
+    hourly = full_hourly.filter(pl.col("lead_hours") <= HOURLY_HORIZON_HOURS)
     minutely = archive.minutely.filter(
         (pl.col("fetched_at") <= issue_time)
         & (
@@ -380,7 +388,7 @@ def _validated_selection(
         if explicit:
             raise UnsupportedMethodError(str(exc.args[0])) from exc
         return Selection(
-            "equal_weight",
+            degraded_method_for(variable.name),
             reason=f"degraded stale selection: unknown method {selection.method_id}",
             degraded=True,
         )
@@ -393,7 +401,7 @@ def _validated_selection(
         )
         raise UnsupportedMethodError(msg)
     return Selection(
-        "equal_weight",
+        degraded_method_for(variable.name),
         reason=(
             f"degraded stale selection: {selection.method_id} does not "
             f"support {product.value}.{variable.name}"
@@ -510,6 +518,102 @@ def _record_unavailable_fit(
     )
 
 
+def _cold_start_allowed(chosen: Sequence[Selection]) -> bool:
+    """Without training truth, may this variable serve the fit-free mean?
+
+    ``equal_weight`` needs no fit, promoted or not. The degraded station-frame
+    method may also fall back to it, but only where no release chose it:
+    grounding cannot be fitted, so it must not be claimed (ADR 0005). A
+    *promoted* fitted method without truth stays unavailable.
+    """
+    return all(
+        selection.method_id == FALLBACK_METHOD
+        or (selection.method_id == DEGRADED_METHOD and selection.release_id is None)
+        for selection in chosen
+    )
+
+
+def _fit_fallback(
+    train: pl.DataFrame,
+    predict_frame: pl.DataFrame,
+    variable: VariableSpec,
+    method_id: str,
+    *,
+    daily: bool,
+    semantics: TruthSemantics,
+    config: Config,
+    issue_time: datetime | None,
+) -> dict[str, BlendResult]:
+    """Fit one fallback method; an unavailable or failing fit offers nothing.
+
+    No diagnostics are passed: the selected methods' fit already recorded the
+    variable's availability, and a second ``start_fit`` would reset it.
+    """
+    try:
+        fitted = _fit_methods(
+            train,
+            predict_frame,
+            variable,
+            {method_id},
+            daily=daily,
+            semantics=semantics,
+            config=config,
+            issue_time=issue_time,
+        )
+    except (ValueError, ArithmeticError):
+        return {}
+    return {} if fitted is None else dict(fitted[0])
+
+
+def _finite_point(results: dict[str, BlendResult], method_id: str, row: int) -> bool:
+    result = results.get(method_id)
+    return result is not None and math.isfinite(float(result.point[row]))
+
+
+def _with_fallbacks(
+    results: dict[str, BlendResult],
+    chosen: list[Selection],
+    chain: tuple[str, ...],
+    fit: Callable[[str], dict[str, BlendResult]],
+) -> list[Selection]:
+    """Replace each abstaining row's method with the first finite fallback.
+
+    A promoted ``persistence`` slice returns NaN while the station is down;
+    serving that as null is never better than a labelled station-frame
+    fallback. Fallbacks are fitted lazily, only when some row needs them, and
+    added to ``results`` so the caller gathers their points.
+    """
+    resolved = list(chosen)
+    attempted = set(results)
+    for row, selection in enumerate(chosen):
+        if _finite_point(results, selection.method_id, row):
+            continue
+        for fallback in chain:
+            if fallback not in attempted:
+                attempted.add(fallback)
+                if (fitted := fit(fallback).get(fallback)) is not None:
+                    results[fallback] = fitted
+            if fallback != selection.method_id and _finite_point(
+                results, fallback, row
+            ):
+                resolved[row] = _fallback_selection(selection, fallback)
+                break
+    return resolved
+
+
+def _fallback_selection(selection: Selection, fallback: str) -> Selection:
+    pinned = " (pinned)" if selection.pinned else ""
+    return Selection(
+        fallback,
+        reason=(
+            f"degraded fallback: {selection.method_id}{pinned} gave no value "
+            f"for this row; served {fallback}"
+        ),
+        degraded=True,
+        truth_semantics=selection.truth_semantics,
+    )
+
+
 def _blend_variable(
     train: pl.DataFrame,
     predict_frame: pl.DataFrame,
@@ -538,6 +642,7 @@ def _blend_variable(
         _selection_for_semantics(
             selection,
             semantics,
+            variable,
             explicit=force_method is not None or selection.pinned,
         )
         for selection in chosen
@@ -568,7 +673,7 @@ def _blend_variable(
             _record_unavailable_fit(
                 fit_diagnostics, validated_selections, variable, semantics, daily=daily
             )
-        if {selection.method_id for selection in chosen} != {"equal_weight"}:
+        if not _cold_start_allowed(chosen):
             return None
         point = _cold_start_equal_weight(predict_frame, variable, daily=daily)
         return VariableBlend(
@@ -585,6 +690,22 @@ def _blend_variable(
             truth_semantics=semantics.value,
         )
     results, _ = fitted
+    if force_method is None:
+        chosen = _with_fallbacks(
+            results,
+            chosen,
+            fallback_chain(variable.name),
+            lambda method_id: _fit_fallback(
+                train,
+                predict_frame,
+                variable,
+                method_id,
+                daily=daily,
+                semantics=semantics,
+                config=config,
+                issue_time=issue_time,
+            ),
+        )
     point, quantiles = _blended_rows(results, chosen, predict_frame.height)
     lead_buckets = _lead_buckets(predict_frame, daily=daily)
     eligible_rows = tuple(
@@ -644,6 +765,7 @@ def _blend_variable(
 def _selection_for_semantics(
     selection: Selection,
     semantics: TruthSemantics,
+    variable: VariableSpec,
     *,
     explicit: bool,
 ) -> Selection:
@@ -661,7 +783,7 @@ def _selection_for_semantics(
             truth_semantics=semantics.value,
         )
     return Selection(
-        "equal_weight",
+        degraded_method_for(variable.name),
         reason=(
             "degraded stale selection: release was evaluated with "
             f"{selection.truth_semantics} truth, requested {semantics.value}"

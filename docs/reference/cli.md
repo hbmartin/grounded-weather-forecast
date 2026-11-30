@@ -571,6 +571,7 @@ neither claims restoration completed.
 | `--window` | `expanding` \| `rolling` | `expanding` | training window mode |
 | `--source` | `live` \| `synthetic` | `live` | which provenance the matrices must carry |
 | `--semantics` | `auto` \| `inst` \| `mean` | `auto` | hourly truth semantics |
+| `--skip-if-truth-unchanged` | flag | off | skip a live backtest whose deciding inputs match the last evaluated run |
 
 Notes that matter:
 
@@ -586,6 +587,21 @@ Notes that matter:
 - **`--window`** — `expanding` asks *what do you know?*, `rolling` (180 days)
   asks *what have you learned lately?* Both are reported; they answer different
   questions.
+- **`--skip-if-truth-unchanged`** (live only) compares these inputs with
+  `artifacts/backtest_skip.json`, written by the last run that evaluated every
+  applicable product and promoted without error:
+    - the dataset manifest's `truth_minute` / `truth_hourly` / `truth_daily` content hashes;
+    - the code and config identities;
+    - each product's source and feature signature;
+    - the request: methods, products, variables, window, semantics and source.
+
+    When all match and that run's score files still exist, it prints `backtest
+    skipped: …`, scores nothing, elects nothing and exits 0. A pending, failed
+    or differently requested run clears the record, so the next scheduled run
+    evaluates. Scheduled maintenance passes this flag; `recover` never does.
+    During a station outage this saves the daily re-score of identical truth.
+    Serving keeps its approvals, and residual pools stay available across
+    rebuilds.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
 On live sources it promotes only completed products. Compatible approved choices
@@ -770,6 +786,7 @@ current sequence-based serving, but does not rewrite historical visibility.
 | `--products` | CSV of `hourly`,`daily`,`minutely` | `hourly,daily,minutely` | products passed to the live backtest |
 | `--window` | `expanding` \| `rolling` | `expanding` | training window passed to the live backtest |
 | `--semantics` | `auto` \| `inst` \| `mean` | `auto` | hourly truth semantics passed to the live backtest |
+| `--skip-if-truth-unchanged` | flag | off | passed to the live backtest (see `backtest`) |
 | `--truth-qc-days` | int > 0 | `30` | neighbour history passed to truth-QC before report |
 
 The source is always `live`. The command waits for `pipeline.lock`, then runs
