@@ -82,6 +82,7 @@ nav = [
       { "Empirical truth-semantics calibration" = "adr/0003-empirical-truth-semantics-calibration.md" },
       { "Grounding defaults to bias-only" = "adr/0004-grounding-defaults-to-bias-only.md" },
       { "Promoted releases are the serving boundary" = "adr/0005-promoted-model-releases-are-the-serving-boundary.md" },
+      { "Neighbour observations are features, not truth" = "adr/0006-neighbour-observations-are-features-not-truth.md" },
     ] },
   ] },
 ]

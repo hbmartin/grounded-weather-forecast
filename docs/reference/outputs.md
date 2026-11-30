@@ -32,6 +32,7 @@ Written by `build-dataset` unless noted.
 | `hourly_matrix_synthetic.parquet` | the supervised hourly matrix, **backfilled** |
 | `daily_matrix_live.parquet` / `_synthetic.parquet` | supervised daily matrices |
 | `ensembles.parquet` | written by `ingest-ensembles`; ensemble spread features |
+| `neighbor_obs.parquet` | written by `ingest-neighbors`; neighbour reports with their first-fetch instant, joined as-of into `nbr__*` features ([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)) |
 | `manifest.json` | per-file SHA-256 plus the **dataset fingerprint** |
 | `predict_history.parquet` | written by `predict` and `publish`; every accepted served forecast |
 | `runs.parquet` | parsed command invocations and maintenance/recovery child stages (`record_kind`, `parent_run_id`, `failure_kind`, nullable `failure_details_json` component diagnostics); older ledgers remain readable; pruned to 90 days / 50k rows |

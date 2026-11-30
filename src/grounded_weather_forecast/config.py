@@ -240,6 +240,22 @@ class TruthQcConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class NeighborsConfig:
+    """Nearby stations whose reports become ``nbr__`` features (ADR 0006).
+
+    ``max_age_minutes`` bounds how old a report may be at the issue instant:
+    reports land in the NWS API 10-25 minutes after observation and are polled
+    every 30 minutes, so a typical age is 15-70 minutes. ``serve_surrogate``
+    lets serving stand a calibrated neighbour in for a missing station
+    observation; it ships off until an evaluation shows short-lead gains.
+    """
+
+    stations: tuple[str, ...] = ()
+    max_age_minutes: float = 90.0
+    serve_surrogate: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class PromotionConfig:
     """How slice winners are promoted to serving releases."""
 
@@ -291,6 +307,7 @@ class Config:
     truth_qc: TruthQcConfig
     reports_dir: Path
     artifacts_dir: Path
+    neighbors: NeighborsConfig = NeighborsConfig()
 
 
 def _section(raw: Mapping[str, Any], name: str) -> Mapping[str, Any]:
@@ -745,6 +762,32 @@ def _truth_qc(raw: Mapping[str, Any]) -> TruthQcConfig:
     )
 
 
+def _strict_bool(value: Any, key: str, context: str) -> bool:
+    match value:
+        case bool():
+            return value
+        case _:
+            msg = f"[{context}].{key} must be true or false"
+            raise ConfigError(msg)
+
+
+def _neighbors(raw: Mapping[str, Any]) -> NeighborsConfig:
+    section = _section(raw, "neighbors") if "neighbors" in raw else {}
+    stations = _string_tuple(section.get("stations", []), "stations", "neighbors")
+    if len(set(stations)) != len(stations):
+        msg = "[neighbors].stations must not repeat a station"
+        raise ConfigError(msg)
+    return NeighborsConfig(
+        stations=stations,
+        max_age_minutes=_positive_number(
+            section.get("max_age_minutes", 90.0), "max_age_minutes", "neighbors"
+        ),
+        serve_surrogate=_strict_bool(
+            section.get("serve_surrogate", False), "serve_surrogate", "neighbors"
+        ),
+    )
+
+
 def _promotion_references(
     value: Any,
 ) -> Mapping[str, tuple[str, ...]]:
@@ -834,4 +877,5 @@ def load_config(path: Path) -> Config:
         truth_qc=_truth_qc(raw),
         reports_dir=Path(str(_section(raw, "reports").get("dir", "reports"))),
         artifacts_dir=Path(str(_section(raw, "artifacts").get("dir", "artifacts"))),
+        neighbors=_neighbors(raw),
     )

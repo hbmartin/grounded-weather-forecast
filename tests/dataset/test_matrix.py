@@ -440,6 +440,43 @@ class TestWriteDataset:
         assert matrix.height == 2
         assert manifest.files["forecasts_long"].rows == 3
 
+    def test_configured_neighbors_become_as_of_features(self, tmp_path):
+        from dataclasses import replace
+
+        from grounded_weather_forecast.config import NeighborsConfig
+        from grounded_weather_forecast.dataset.neighbor_obs import (
+            append_neighbor_obs,
+            neighbor_store_path,
+            parse_observations,
+        )
+
+        config = build_fixture(tmp_path)
+        config = replace(config, neighbors=NeighborsConfig(stations=("E9934", "HHPC1")))
+        make_station_db(
+            tmp_path / "station.db",
+            [("2026-03-22 17:56:00", {"outTemp": 48.0})],
+        )
+        report = {
+            "properties": {
+                "timestamp": "2026-03-22T11:40:00+00:00",
+                "temperature": {"value": 8.5, "unitCode": "wmoUnit:degC"},
+            }
+        }
+        path = neighbor_store_path(config)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        append_neighbor_obs(
+            path,
+            parse_observations(
+                {"features": [report]}, "E9934", utc(2026, 3, 22, 11, 50)
+            ),
+        )
+        write_dataset(config)
+        matrix = pl.read_parquet(matrix_path(config.dataset.dir, "hourly", "live"))
+        assert matrix["nbr__E9934__temp_c"].to_list() == [8.5, 8.5]
+        assert matrix["nbr__HHPC1__temp_c"].null_count() == matrix.height
+        contract = to_forecast_matrix(matrix, hourly_variable("temp_c"))
+        assert "nbr__E9934__age_min" in contract.features.columns
+
     def test_fingerprint_stable_across_rebuilds(self, tmp_path):
         config = build_fixture(tmp_path)
         make_station_db(

@@ -43,7 +43,8 @@ everything it needs.
 | `timezone` | IANA name | defines `date_local` in the daily block |
 | `dataset_fingerprint` | str | identity of the matrices this forecast was fitted on |
 | `sources` | list of str | the provider/model slugs available at this snapshot |
-| `observation_at` | ISO 8601 or `null` | timestamp of the station reading used for anchoring; `null` means no usable observation |
+| `observation_at` | ISO 8601 or `null` | timestamp of the station reading used for anchoring; `null` means no usable station observation |
+| `observation_source` | str, optional | present only when `[neighbors].serve_surrogate` stood calibrated neighbour reports in for a silent station: `"neighbor:<station,...>"`. Absent otherwise, so station-anchored documents are unchanged. Such documents never count as live-gate evidence ([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)) |
 | `status` | `"ready"` \| `"degraded"` | see below |
 | `status_reason` | str or `null` | why, when degraded |
 | `release_ids` | list of str | every promoted release that contributed |
@@ -292,7 +293,8 @@ provenance remain unattributed; schema 6 does not reconstruct their release.
 ## Compatibility
 
 `Forecast.from_json` accepts documents that omit optional blocks (`minutely`,
-`hourly`, `daily`, `timezone`, `status`, `status_reason`, `release_ids`), which is
+`hourly`, `daily`, `timezone`, `status`, `status_reason`, `release_ids`,
+`observation_source`), which is
 what lets schema-1 documents still load. Required in every version:
 `schema_version`, `issued_at`, `latitude`, `longitude`, `dataset_fingerprint`,
 `sources`.

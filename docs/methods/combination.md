@@ -389,6 +389,35 @@ Anchoring is the useful core of a Kalman filter's "correct toward the
 observation" step, extracted without the state-space machinery, the covariance
 tuning, or the loss of ability to A/B test the pieces.
 
+### Neighbour stand-in for a silent station
+
+*Implemented in: `dataset/neighbor_obs.py::neighbor_features`,
+`serve/surrogate.py::calibrate`, `serve/surrogate.py::fill_with_offsets`*
+
+Anchoring needs $\text{obs}(t_0)$; while the station is down there is none and
+every anchored method collapses to its base. Configured neighbours
+(`[neighbors].stations`) reach the hourly matrix as features
+$n_{s,v}(t_0)$ (`nbr__{s}__{v}`), as of the instant each report was first
+fetched and nulled beyond `max_age_minutes` (default 90). With
+`serve_surrogate` on and no station reading at all, serving fills the predict
+rows' observation from a neighbour, never the matrix
+([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)):
+
+$$\widehat{\text{obs}}_v(t_0) = n_{s^\ast,v}(t_0) + \operatorname{median}_{t \in W}
+\bigl(\text{obs}_v(t) - n_{s^\ast,v}(t)\bigr)$$
+
+per 3-hour local bin of $t_0$ (`HOURS_PER_BIN = 3`), where $W$ is the latest
+`CALIBRATION_DAYS = 30` days of station/neighbour *overlap* (not of calendar
+time, which a long outage would empty) and at least
+`MIN_CALIBRATION_ISSUES = 48` distinct issues. $s^\ast$ is the reporting
+neighbour with the smallest median absolute deviation of that offset, the
+freshest breaking ties. The document labels the fill in `observation_source`,
+and those history rows are excluded from live-gate evidence. Peduto et al.
+(2026) found the latest nearby observation-minus-forecast pairs cut 1 h error
+by a third even from a simple linear correction; whether a single calibrated
+neighbour helps here is measured by `scripts/evaluate_surrogate.py` before the
+flag is turned on.
+
 ---
 
 ## 8. Minutely path constructions

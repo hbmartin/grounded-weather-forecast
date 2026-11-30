@@ -44,6 +44,10 @@ from grounded_weather_forecast.dataset.ensembles import (
     ensembles_path,
     load_ensembles,
 )
+from grounded_weather_forecast.dataset.neighbor_obs import (
+    active_neighbor_obs,
+    neighbor_features,
+)
 from grounded_weather_forecast.dataset.provider_qc import apply_provider_qc
 from grounded_weather_forecast.dataset.providers import (
     DAILY_COLUMN_MAP,
@@ -273,12 +277,16 @@ def build_hourly_matrix(
     truth_minute_frame: pl.DataFrame,
     config: Config,
     ensembles: pl.DataFrame | None = None,
+    neighbors: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """One row per (issue snapshot, valid hour), sources wide, truth joined.
 
     ``ensembles`` is the long statistics store from
     :mod:`grounded_weather_forecast.dataset.ensembles`; its as-of view joins in
     as ``ens__*`` feature columns (spread information, never a source).
+    ``neighbors`` is the neighbour-report store from
+    :mod:`grounded_weather_forecast.dataset.neighbor_obs`; with stations
+    configured, every one gets ``nbr__`` columns as of the issue instant.
     """
     kind = assert_single_kind(hourly_long)
     # Synthetic archives keep provider-native interval-end labels on disk.
@@ -361,6 +369,17 @@ def build_hourly_matrix(
         )
         if not spread.is_empty():
             joined = joined.join(spread, on=["issue_time", "valid_time"], how="left")
+    if neighbors is not None and config.neighbors.stations:
+        joined = joined.join(
+            neighbor_features(
+                neighbors,
+                joined["issue_time"],
+                config.neighbors.stations,
+                config.neighbors.max_age_minutes,
+            ),
+            on="issue_time",
+            how="left",
+        )
     matrix = (
         joined.join(
             truth_hourly_frame.rename({"valid_hour": "valid_time"}),
@@ -841,6 +860,7 @@ def write_dataset(config: Config) -> DatasetManifest:
         causal_minute,
         config,
         ensembles=ensembles,
+        neighbors=active_neighbor_obs(config),
     )
     daily_matrix = build_daily_matrix(
         daily_long_frame, snapshots, hourly_matrix, daily_truth, config
@@ -1020,7 +1040,8 @@ def matrix_feature_columns(frame: pl.DataFrame) -> tuple[str, ...]:
         if column in named_features
         # `path__` is daily-only: the per-source hourly-path extremes the daily
         # heads read. Without it they fell back to source values in production.
-        or column.startswith(("age__", "obs__", "ewagg__", "ens__", "path__"))
+        # `nbr__` carries neighbour-station reports as of the issue (ADR 0006).
+        or column.startswith(("age__", "obs__", "ewagg__", "ens__", "path__", "nbr__"))
     )
 
 

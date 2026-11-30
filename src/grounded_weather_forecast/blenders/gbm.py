@@ -82,7 +82,7 @@ def _numeric_feature_columns(x: ForecastMatrix) -> list[str]:
         c
         for c in x.features.columns
         if c in ("valid_hour_local", "valid_month", *CONTEXT_FEATURE_COLUMNS)
-        or c.startswith(("age__", "obs__", "ewagg__", "ens__"))
+        or c.startswith(("age__", "obs__", "ewagg__", "ens__", "nbr__"))
     )
 
 

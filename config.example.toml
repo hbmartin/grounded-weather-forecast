@@ -117,6 +117,16 @@ models = [
 ]
 # variables = ["temp_c", "dew_point_c", "wind_speed_ms", "wind_gust_ms", "pressure_sea_hpa", "precip_mm"]
 
+# Neighbour stations (`ingest-neighbors`, every 30 min). Their reports become
+# nbr__{station}__* FEATURE columns as of the instant each was first fetched —
+# never truth, never obs__ in a matrix (ADR 0006). serve_surrogate lets serving
+# stand a calibrated neighbour in for a silent station; leave it off until
+# scripts/evaluate_surrogate.py shows a 0-6 h gain.
+# [neighbors]
+# stations = ["E9934", "F0025", "HHPC1"]
+# max_age_minutes = 90
+# serve_surrogate = false
+
 # Promotion gate: "mcs" (Model Confidence Set, the default — a challenger
 # ships only when the reference is statistically excluded from the set of
 # best methods) or "legacy" (single Diebold-Mariano test). live_gap_factor

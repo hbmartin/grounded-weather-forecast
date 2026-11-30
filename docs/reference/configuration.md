@@ -236,6 +236,33 @@ serving.
 
 ---
 
+## `[neighbors]` — neighbour-station features
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `stations` | list of str | `[]` | api.weather.gov station ids whose reports become `nbr__{station}__*` features; empty disables ingestion and the features |
+| `max_age_minutes` | float > 0 | `90.0` | a report older than this at the issue instant is nulled, age included |
+| `serve_surrogate` | bool | `false` | let serving stand a calibrated neighbour in for a silent station ([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)) |
+
+```toml
+[neighbors]
+stations = ["E9934", "F0025", "HHPC1"]
+```
+
+Reports reach the API 10–25 minutes after observation and `ingest-neighbors`
+polls every 30 minutes, so typical ages run 15–70 minutes; 90 keeps one
+missed poll usable. Every configured station gets its columns even without
+data, so adding or removing a station changes the feature signature (and
+invalidates releases) but a quiet neighbour does not.
+
+!!! warning "`serve_surrogate` is off by default, deliberately"
+    The stand-in fills the station's issue-time reading, which anchoring and
+    persistence trust. Enable it only after `scripts/evaluate_surrogate.py`
+    shows a 0–6 h gain over two to three weeks of overlap. Changing it changes
+    the config fingerprint, so time it with another deploy.
+
+---
+
 ## `[backtest]`
 
 | Key | Type | Default | Meaning |

@@ -63,6 +63,7 @@ from grounded_weather_forecast.dataset.matrix import (
     to_supervised_slice,
     truth_column_for,
 )
+from grounded_weather_forecast.dataset.neighbor_obs import active_neighbor_obs
 from grounded_weather_forecast.dataset.providers import read_forecast_archive
 from grounded_weather_forecast.dataset.station import read_observations
 from grounded_weather_forecast.dataset.truth import observed_rainfall
@@ -115,6 +116,7 @@ from grounded_weather_forecast.serve.selection import (
     no_evidence_reason,
 )
 from grounded_weather_forecast.serve.shadow_capture import capture_issue
+from grounded_weather_forecast.serve.surrogate import fill_from_neighbors
 
 MINUTELY_HORIZON_MINUTES = 60
 HOURLY_HORIZON_HOURS = 96
@@ -204,6 +206,7 @@ def build_snapshot(
         # to the configured models/variables, so serving must too or EMOS fits
         # its spread coefficient against one predictor and applies it to another.
         ensembles=active_ensembles(config),
+        neighbors=active_neighbor_obs(config),
     )
     # The daily aggregates (`ewagg__`, `path__`) see every hourly lead, as in the
     # dataset build; capping first would leave D4+ days partial at serve time
@@ -247,6 +250,28 @@ def build_snapshot(
         truth_hourly=hourly_truth if capture else pl.DataFrame(),
         completions=archive.completions if capture else pl.DataFrame(),
     )
+
+
+def _served_snapshot(
+    snapshot: Snapshot, train: pl.DataFrame, config: Config
+) -> tuple[Snapshot, str | None]:
+    """The snapshot the products see, with a labelled neighbour stand-in.
+
+    Only when ``[neighbors].serve_surrogate`` is on and the station has no
+    usable reading at all (ADR 0006). The caller keeps the original snapshot
+    for the shadow capture, so captured inputs stay the station's own.
+    """
+    if not config.neighbors.serve_surrogate or snapshot.observation_at is not None:
+        return snapshot, None
+    fill = fill_from_neighbors(snapshot.hourly, train, config, snapshot.issue_time)
+    if fill is None:
+        return snapshot, None
+    served = replace(
+        snapshot,
+        hourly=fill.hourly,
+        observation={**snapshot.observation, **fill.observation},
+    )
+    return served, fill.source
 
 
 _STATEFUL_METHODS = frozenset({"ewa", "boa"})
@@ -1720,8 +1745,9 @@ def predict(
     hourly_train = _training_matrix(
         config, "hourly", issue_time, frame=raw_hourly, fit_diagnostics=fit_diagnostics
     )
+    served, observation_source = _served_snapshot(snapshot, hourly_train, config)
     hourly, hourly_blend = hourly_product(
-        snapshot,
+        served,
         hourly_train,
         selections,
         config,
@@ -1774,7 +1800,7 @@ def predict(
     fit_diagnostics.resolve_training("daily", raw_daily, issue_time)
     del raw_daily
     minutely = minutely_product(
-        snapshot,
+        served,
         hourly_blend,
         config,
         plans=_minutely_plans(
@@ -1835,6 +1861,7 @@ def predict(
         status="degraded" if degraded else "ready",
         status_reason=status_reason,
         release_ids=release_ids,
+        observation_source=observation_source,
     )
     if shadow_capture is not None:
         try:

@@ -35,6 +35,9 @@ HISTORY_SCHEMA: pl.Schema = pl.Schema(
         "selection_reason": pl.String(),
         "truth_semantics": pl.String(),
         "quantiles_json": pl.String(),
+        # null: the station's own reading (or none); "neighbor:..." when a
+        # calibrated neighbour stood in (ADR 0006), never live-gate evidence.
+        "observation_source": pl.String(),
     }
 )
 
@@ -150,7 +153,11 @@ def forecast_to_rows(forecast: Forecast) -> pl.DataFrame:
             pl.col("issued_at").str.to_datetime(time_unit="us", time_zone="UTC"),
             pl.col("valid_time").str.to_datetime(time_unit="us", time_zone="UTC"),
             pl.col("valid_date").str.to_date(strict=False),
+            pl.lit(forecast.observation_source, dtype=pl.String()).alias(
+                "observation_source"
+            ),
         )
+        .select(HISTORY_SCHEMA.names())
         .cast(HISTORY_SCHEMA)
     )
 

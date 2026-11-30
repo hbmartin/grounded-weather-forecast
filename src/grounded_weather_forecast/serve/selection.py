@@ -1053,6 +1053,7 @@ def _live_verification(config: Config, now: datetime) -> pl.DataFrame:
         daily,
         issued_after=now - _LIVE_EVIDENCE_WINDOW,
         issued_before=now,
+        station_anchored_only=True,
     )
 
 

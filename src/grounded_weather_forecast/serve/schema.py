@@ -71,9 +71,16 @@ class Forecast:
     status: str = "ready"
     status_reason: str | None = None
     release_ids: list[str] = field(default_factory=list)
+    # "neighbor:<station,...>" when a calibrated neighbour stood in for a
+    # silent station (ADR 0006). Omitted from the JSON when None, so a
+    # station-anchored document is byte-identical to schema 6 before it.
+    observation_source: str | None = None
 
     def to_json(self, indent: int | None = 2) -> str:
-        return json.dumps(asdict(self), indent=indent, default=_encode, allow_nan=False)
+        payload = asdict(self)
+        if payload["observation_source"] is None:
+            del payload["observation_source"]
+        return json.dumps(payload, indent=indent, default=_encode, allow_nan=False)
 
     @classmethod
     def from_json(cls, payload: str) -> "Forecast":
@@ -94,6 +101,11 @@ class Forecast:
             status=str(raw.get("status", "ready")),
             status_reason=raw.get("status_reason"),
             release_ids=[str(value) for value in raw.get("release_ids", [])],
+            observation_source=(
+                str(source)
+                if (source := raw.get("observation_source")) is not None
+                else None
+            ),
         )
 
 
