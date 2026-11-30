@@ -3,12 +3,15 @@ import math
 from dataclasses import replace
 from datetime import timedelta
 
+import numpy as np
+import polars as pl
 import pytest
 from conftest import make_forecast_db, make_station_db, minute_series, utc, write_config
 
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.contracts import TruthSemantics
 from grounded_weather_forecast.dataset.matrix import write_dataset
+from grounded_weather_forecast.leads import hourly_bucket
 from grounded_weather_forecast.serve.predict import (
     NoForecastDataError,
     UnsupportedMethodError,
@@ -1298,7 +1301,7 @@ def test_document_reason_requires_reconciliation_attribution_loss(
         assert "cold start" in document.status_reason
 
 
-def build_fixture(tmp_path, *, obs_temp_f=68.0, extra_toml=""):
+def build_fixture(tmp_path, *, obs_temp_f=68.0, extra_toml="", hourly_leads=49):
     """A station with recent obs plus two providers with 48h of hourly data.
 
     The temperature wobbles: a dead-flat series would (correctly) be caught by
@@ -1330,7 +1333,7 @@ def build_fixture(tmp_path, *, obs_temp_f=68.0, extra_toml=""):
                     "precipitation_probability": 2.0,
                 },
             )
-            for lead in range(49)
+            for lead in range(hourly_leads)
         ]
         daily = [
             (
@@ -1390,6 +1393,19 @@ def config_no_provider_qc(tmp_path):
 
 
 class TestSnapshot:
+    def test_daily_aggregates_see_hourly_leads_beyond_the_hourly_horizon(
+        self, tmp_path
+    ):
+        """Training builds D4+ daily aggregates from every hourly lead; serving
+        must too, not from the 96 h hourly product."""
+        config = build_fixture(tmp_path, hourly_leads=241)
+        daily = build_snapshot(config, NOW).daily.sort("lead_days")
+        late = daily.filter(pl.col("lead_days").is_between(5, 8))
+        assert late.height > 0
+        assert late["ewagg__coverage_frac"].min() == pytest.approx(1.0)
+        assert late["path__nws__max"].drop_nulls().len() == late.height
+        assert build_snapshot(config, NOW).hourly["lead_hours"].max() <= 96
+
     def test_as_of_view(self, config):
         snapshot = build_snapshot(config, NOW)
         assert snapshot.issue_time == NOW
@@ -2673,3 +2689,153 @@ def test_prediction_truth_and_features_share_one_observation_read(
     build_snapshot(config, NOW)
     assert len(reads) == 1 and len(seen) == 2
     assert seen[0] is reads[0] and seen[1] is reads[0]
+
+
+def grounded_temperature_training(*, offset=5.0, days=20):
+    """Live training rows whose two providers both run ``offset`` warm."""
+    from grounded_weather_forecast.contracts import hourly_variable
+
+    temp = hourly_variable("temp_c")
+    rows = []
+    for day in range(1, days + 1):
+        for lead in (0.5, 2.0, 5.0, 10.0, 20.0, 30.0):
+            valid = NOW - timedelta(days=day) + timedelta(hours=lead)
+            truth = 10.0 + (day % 4)
+            row = {
+                "issue_time": valid - timedelta(hours=lead),
+                "valid_time": valid,
+                "source_kind": "live",
+                "lead_hours": lead,
+                "lead_bucket": hourly_bucket(lead),
+                "fx__nws__temp_c": truth + offset - 1.0,
+                "fx__open_meteo__temp_c": truth + offset + 1.0,
+            }
+            for meaning in ("inst", "mean") if temp.has_dual_semantics else (None,):
+                suffix = f"__{meaning}" if meaning else ""
+                row[f"t__temp_c{suffix}"] = truth
+            rows.append(row)
+    return pl.DataFrame(rows)
+
+
+def _temperature_blend(config, selections, *, null_obs, force_method=None):
+    import grounded_weather_forecast.serve.predict as module
+    from grounded_weather_forecast.contracts import hourly_variable
+
+    train = module._training_matrix(
+        config, "hourly", NOW, frame=grounded_temperature_training()
+    )
+    future = build_snapshot(config, NOW).hourly
+    if null_obs:
+        future = future.with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("obs__temp_c")
+        )
+    return module._blend_variable(
+        train,
+        future,
+        hourly_variable("temp_c"),
+        selections,
+        config,
+        daily=False,
+        semantics=TruthSemantics.INSTANTANEOUS,
+        force_method=force_method,
+    ), future
+
+
+class TestStationFrameDegradation:
+    def test_no_evidence_serves_grounding_fitted_on_history(self, config):
+        """Without release evidence the provider offset is still removed: the
+        fit-free mean would serve the providers' +5 °C straight through."""
+        blend, future = _temperature_blend(config, {}, null_obs=False)
+        assert blend is not None
+        assert set(blend.methods) == {"grounded_equal_weight"}
+        assert not any(blend.release_ids)
+        raw = future.select(
+            pl.mean_horizontal("fx__nws__temp_c", "fx__open_meteo__temp_c")
+        ).to_series()
+        assert np.nanmean(raw.to_numpy() - blend.point) == pytest.approx(5.0, abs=0.5)
+
+    def test_without_training_truth_the_degraded_slice_cold_starts(self, config):
+        import grounded_weather_forecast.serve.predict as module
+        from grounded_weather_forecast.contracts import hourly_variable
+
+        blend = module._blend_variable(
+            pl.DataFrame(),
+            build_snapshot(config, NOW).hourly,
+            hourly_variable("temp_c"),
+            {},
+            config,
+            daily=False,
+            semantics=TruthSemantics.INSTANTANEOUS,
+        )
+        assert blend is not None
+        assert set(blend.methods) == {"equal_weight"}
+        assert all("cold start" in reason for reason in blend.reasons)
+
+    def test_promoted_fitted_method_without_truth_stays_unavailable(self, config):
+        import grounded_weather_forecast.serve.predict as module
+        from grounded_weather_forecast.contracts import hourly_variable
+
+        selections = compatible_promotion(
+            config, "hourly", "temp_c", "grounded_equal_weight"
+        )
+        blend = module._blend_variable(
+            pl.DataFrame(),
+            build_snapshot(config, NOW).hourly,
+            hourly_variable("temp_c"),
+            selections,
+            config,
+            daily=False,
+            semantics=TruthSemantics.INSTANTANEOUS,
+        )
+        assert blend is None
+
+
+class TestAbstentionFallback:
+    def test_abstaining_persistence_falls_back_with_a_label(self, config):
+        selections = compatible_promotion(config, "hourly", "temp_c", "persistence")
+        blend, future = _temperature_blend(config, selections, null_obs=True)
+        assert blend is not None
+        first = int(np.argmin(future["lead_hours"].to_numpy()))
+        assert future["lead_hours"][first] <= 1
+        assert np.isfinite(blend.point).all()
+        assert blend.methods[first] == "grounded_equal_weight"
+        assert blend.release_ids[first] is None
+        assert blend.reasons[first].startswith("degraded fallback: persistence")
+
+    def test_finite_persistence_keeps_its_release(self, config):
+        selections = compatible_promotion(config, "hourly", "temp_c", "persistence")
+        blend, future = _temperature_blend(config, selections, null_obs=False)
+        assert blend is not None
+        first = int(np.argmin(future["lead_hours"].to_numpy()))
+        assert blend.methods[first] == "persistence"
+        assert blend.release_ids[first] is not None
+
+    def test_forced_method_is_never_replaced(self, config):
+        blend, _future = _temperature_blend(
+            config, {}, null_obs=True, force_method="persistence"
+        )
+        assert blend is not None
+        assert set(blend.methods) == {"persistence"}
+        assert np.isnan(blend.point).all()
+
+    def test_chain_skips_failing_fallbacks(self):
+        import grounded_weather_forecast.serve.predict as module
+        from grounded_weather_forecast.contracts import BlendResult
+
+        results = {"persistence": BlendResult(np.array([np.nan, 3.0]))}
+        fits = []
+
+        def fit(method_id):
+            fits.append(method_id)
+            if method_id == "grounded_equal_weight":
+                return {}
+            return {method_id: BlendResult(np.array([7.0, 7.0]))}
+
+        chosen = [Selection("persistence", "promoted", release_id="r")] * 2
+        resolved = module._with_fallbacks(
+            results, chosen, ("grounded_equal_weight", "equal_weight"), fit
+        )
+        assert fits == ["grounded_equal_weight", "equal_weight"]
+        assert resolved[0].method_id == "equal_weight"
+        assert resolved[0].release_id is None
+        assert resolved[1] is chosen[1]

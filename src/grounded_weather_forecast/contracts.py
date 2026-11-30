@@ -19,6 +19,10 @@ type BoolArray = npt.NDArray[np.bool_]
 
 COLUMN_SEPARATOR = "__"
 
+# Precipitation variables: the wet-evidence guard (serve/rainfall.py) owns their
+# fallback policy, so serving-side degradation must never bypass it.
+RAIN_VARIABLES: frozenset[str] = frozenset({"pop", "precip_mm", "precip_sum_mm"})
+
 # Deterministic context features (functions of the valid instant and the fixed
 # site only — leakage-safe by construction). One shared tuple so the matrix
 # builder and feature-consuming blenders can never drift apart.

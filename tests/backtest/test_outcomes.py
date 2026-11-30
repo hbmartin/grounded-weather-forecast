@@ -215,3 +215,51 @@ def test_schedule_setting_does_not_change_scientific_identity(tmp_path):
     assert config_fingerprint(
         load_config(tmp_path / "config.toml")
     ) == config_fingerprint(config)
+
+
+def test_skipped_products_succeed_without_rows():
+    from grounded_weather_forecast.backtest.outcomes import (
+        BacktestResult,
+        ProductBacktestOutcome,
+    )
+
+    result = BacktestResult(
+        products=[
+            ProductBacktestOutcome("hourly", "skipped"),
+            ProductBacktestOutcome("daily", "skipped"),
+        ]
+    )
+    assert result.command().exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("statuses", "recorded"),
+    [
+        (("evaluated", "evaluated"), True),
+        (("evaluated", "not_applicable"), True),
+        (("evaluated", "pending"), False),
+        (("evaluated", "failed"), False),
+        (("not_applicable",), False),
+    ],
+)
+def test_only_fully_evaluated_runs_are_remembered(tmp_path, statuses, recorded):
+    from conftest import write_config
+
+    from grounded_weather_forecast.backtest.outcomes import ProductBacktestOutcome
+    from grounded_weather_forecast.backtest.skip import skip_record_path
+    from grounded_weather_forecast.cli import _remember_evaluated_run
+
+    config = write_config(tmp_path)
+    score = tmp_path / "scores.parquet"
+    score.write_bytes(b"")
+    outcomes = [
+        ProductBacktestOutcome(
+            f"p{index}",
+            status,
+            row_count=1 if status == "evaluated" else 0,
+            score_path=str(score) if status == "evaluated" else None,
+        )
+        for index, status in enumerate(statuses)
+    ]
+    _remember_evaluated_run(config, {"truth": {}}, outcomes)
+    assert skip_record_path(config).exists() == recorded

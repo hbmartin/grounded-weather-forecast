@@ -147,7 +147,9 @@ With automatic selection, `status: "degraded"` means no finite hourly or daily
 value retains a compatible promoted release. Matching dataset, config, and code
 fingerprints is necessary, but the method must also produce a finite attributed
 value. Zero is finite; null, NaN, and infinite outputs cannot justify readiness.
-Serving may use `equal_weight` or native rainfall containment instead.
+Serving uses station-frame `grounded_equal_weight` instead (or `equal_weight`
+for precipitation and when no training truth exists), or native rainfall
+containment.
 Explicit `--method` runs keep their existing ready status without requiring
 release attribution. `status_reason` explains automatic degradation. Common ones:
 

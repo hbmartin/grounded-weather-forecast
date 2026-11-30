@@ -66,10 +66,15 @@ a finite value and retains valid attribution.
 Explicit `--method` runs keep their existing `"ready"` status and can have
 empty release attribution.
 
-`"degraded"` means no hourly or daily value retains a promoted release. The
-system may use `equal_weight` or rainfall reconciled from its child forecasts. The
-forecast is still usable — an ungrounded equal-weight blend is a reasonable
-forecast — but it is **not** the evidence-backed one. Typical reasons:
+`"degraded"` means no hourly or daily value retains a promoted release. Degraded
+slices serve `grounded_equal_weight`, bias-only grounding refit on the training
+history, so values stay in the station frame. Precipitation, and any variable
+with no training truth yet, serve `equal_weight`; rainfall may also be reconciled
+from its child forecasts. The forecast is still usable, but it is **not** the
+evidence-backed one. A value whose promoted method produced nothing (for example
+`persistence` while the station is offline) is filled by a labelled
+`degraded fallback` with no release id, rather than served as null. Typical
+reasons:
 
 ```json
 "status": "degraded",

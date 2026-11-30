@@ -16,7 +16,10 @@ from typing import cast
 import polars as pl
 
 from grounded_weather_forecast.config import Config
-from grounded_weather_forecast.contracts import TruthSemantics
+from grounded_weather_forecast.contracts import RAIN_VARIABLES, TruthSemantics
+from grounded_weather_forecast.dataset.signatures import (
+    product_signatures as _product_signatures,
+)
 from grounded_weather_forecast.evaluation import (
     ModelRelease,
     code_identity,
@@ -90,6 +93,12 @@ from grounded_weather_forecast.serve.score_scan import (  # isort: skip
 )
 
 FALLBACK_METHOD = "equal_weight"
+# What a slice without release evidence serves (ADR 0005, degraded mode). The
+# fit-free provider mean is not in the station frame — the console offsets
+# (about +26 hPa pressure, +3 m/s wind) went straight to readers — so degraded
+# rows refit bias-only grounding on the as-of training slice instead.
+# Precipitation keeps the fit-free mean: its wet-evidence guard owns that policy.
+DEGRADED_METHOD = "grounded_equal_weight"
 _LIVE_KEY = ("product", "variable", "lead_bucket", "method_id")
 # How long a served row may still testify. A module constant rather than a
 # config field on purpose: a new field changes `repr(config)`, hence
@@ -176,36 +185,6 @@ def load_approved_selections(
             config, semantics, dataset_id, matrices
         ).items()
     }
-
-
-def _product_signatures(
-    config: Config, matrices: Mapping[str, pl.DataFrame] | None
-) -> dict[str, tuple[frozenset[str], tuple[str, ...]]]:
-    from grounded_weather_forecast.dataset.matrix import (  # noqa: PLC0415
-        matrix_feature_columns,
-        matrix_path,
-        matrix_sources,
-    )
-
-    signatures = {}
-    for product in ("hourly", "daily"):
-        frame = (matrices or {}).get(product)
-        if frame is None:
-            path = matrix_path(config.dataset.dir, product, "live")
-            if path.exists():
-                try:
-                    frame = pl.DataFrame(schema=pl.read_parquet_schema(path))
-                except (OSError, pl.exceptions.PolarsError):
-                    signatures[product] = (frozenset(), ())
-                    continue
-        if frame is not None:
-            signatures[product] = (
-                frozenset(matrix_sources(frame)),
-                matrix_feature_columns(frame),
-            )
-    if "hourly" in signatures:
-        signatures["minutely"] = signatures["hourly"]
-    return signatures
 
 
 def _approved_choice_compatible(
@@ -1348,6 +1327,16 @@ def no_evidence_reason(
     )
 
 
+def degraded_method_for(variable: str) -> str:
+    """The method a slice serves when no release evidence covers it."""
+    return FALLBACK_METHOD if variable in RAIN_VARIABLES else DEGRADED_METHOD
+
+
+def fallback_chain(variable: str) -> tuple[str, ...]:
+    """Methods tried, in order, for a row whose selected method abstained."""
+    return tuple(dict.fromkeys((degraded_method_for(variable), FALLBACK_METHOD)))
+
+
 def method_for(
     selections: SelectionMap,
     product: str,
@@ -1373,7 +1362,9 @@ def method_for(
         found = selections.get((product, variable, lead_bucket))
         if found is not None:
             return found
-    return Selection(FALLBACK_METHOD, reason="no backtest evidence for this slice")
+    return Selection(
+        degraded_method_for(variable), reason="no backtest evidence for this slice"
+    )
 
 
 def selection_report(selections: SelectionMap) -> pl.DataFrame:

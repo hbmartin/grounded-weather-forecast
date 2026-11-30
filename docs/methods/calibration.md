@@ -321,10 +321,18 @@ overlapping cases and pooling them would count the same case repeatedly.
 At serve time `QuantileRecalibrator` applies the configured mode, routed **per
 product** — this deployment runs `hourly="none"`, `daily="cqr"`,
 `minutely="none"`. Dressed rows are skipped: they are already split-conformal, and
-correcting twice double-counts the residual archive. Provenance guards restrict
-the fit to `source_kind="live"` rows matching the current `dataset_fingerprint`,
-`config_fingerprint`, and `code_version`; the first IO or schema failure disables
-the transform for the whole run rather than applying it to some rows.
+correcting twice double-counts the residual archive. Provenance guards
+(`serve/score_pool.py::collect_live_pool`) restrict the fit to
+`source_kind="live"` rows matching the current `config_fingerprint` and
+`code_version`. Those rows must come from an evaluation scored either on the
+current `dataset_fingerprint` or on a matrix with the same source set and
+feature columns. That is the data-only-rebuild rule approvals follow
+([ADR 0005](../adr/0005-promoted-model-releases-are-the-serving-boundary.md)).
+Each method's rows come from the newest such evaluation that scored it. Every
+daily rebuild rotates the dataset fingerprint, so an exact match would leave
+serving without pools until the next backtest finished. The first IO or schema
+failure disables the transform for the whole run rather than applying it to
+some rows.
 
 `reports/evidence.py::recalibration_verdicts` scores the three-way A/B: per cell
 the winner minimizes $|\text{coverage}_{80} - 0.8|$ with pinball loss as

@@ -22,9 +22,12 @@ from grounded_weather_forecast.serve.evidence import (
     evaluation_contexts as _evaluation_contexts,
 )
 from grounded_weather_forecast.serve.selection import (
+    DEGRADED_METHOD,
     FALLBACK_METHOD,
     Selection,
     _eligible_release_ids,
+    degraded_method_for,
+    fallback_chain,
     method_for,
     select_methods,
     selection_report,
@@ -178,6 +181,7 @@ class TestEvaluationContexts:
 
     def test_context_order_survives_release_serialization(self, tmp_path):
         from dataclasses import asdict
+
         from grounded_weather_forecast.serve.evidence import evaluation_contexts
 
         scores = near_tie_scores(utc(2026, 8, 1), "eval", "inverse_mse")
@@ -418,8 +422,24 @@ class TestMethodFor:
     def test_falls_back_explicitly(self, tmp_path):
         config = write_config(tmp_path)
         chosen = method_for({}, "hourly", "temp_c", "0-1h", config)
-        assert chosen.method_id == FALLBACK_METHOD
+        assert chosen.method_id == DEGRADED_METHOD == "grounded_equal_weight"
         assert "no backtest evidence" in chosen.reason
+        assert chosen.release_id is None
+
+    @pytest.mark.parametrize(
+        ("product", "variable"),
+        [("hourly", "pop"), ("hourly", "precip_mm"), ("daily", "precip_sum_mm")],
+    )
+    def test_rain_keeps_the_fit_free_fallback(self, tmp_path, product, variable):
+        """The wet-evidence guard owns rain's degraded policy."""
+        config = write_config(tmp_path)
+        chosen = method_for({}, product, variable, "0-1h", config)
+        assert chosen.method_id == FALLBACK_METHOD == "equal_weight"
+
+    def test_fallback_chain_ends_at_the_fit_free_mean(self):
+        assert fallback_chain("pressure_sea_hpa") == (DEGRADED_METHOD, FALLBACK_METHOD)
+        assert fallback_chain("precip_mm") == (FALLBACK_METHOD,)
+        assert degraded_method_for("temp_max_c") == DEGRADED_METHOD
 
     def test_pin_wins_over_scores(self, tmp_path):
         config = write_config(
@@ -465,7 +485,7 @@ class TestMethodFor:
         config = write_config(tmp_path)
         assert (
             method_for({}, "hourly", "temp_c", None, config).method_id
-            == FALLBACK_METHOD
+            == DEGRADED_METHOD
         )
 
 

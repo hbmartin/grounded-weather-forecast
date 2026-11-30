@@ -1,7 +1,9 @@
 """End-to-end CLI flow on synthesized fixture databases:
 build-dataset -> backtest -> report."""
 
+import json
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from conftest import make_forecast_db, make_station_db, utc, write_config
@@ -120,3 +122,79 @@ class TestEndToEnd:
         dashboard = (tmp_path / "reports" / "dashboard.html").read_text()
         assert 'id="zone-A"' in dashboard
         assert "no backtest scores yet" in dashboard
+
+
+class TestBacktestSkip:
+    """Scheduled maintenance must not re-score identical truth every day."""
+
+    REQUEST = [
+        "backtest",
+        "--methods",
+        "equal_weight,best_provider",
+        "--hourly-variables",
+        "temp_c",
+        "--products",
+        "hourly",
+    ]
+
+    def run(self, root, *extra):
+        return main(
+            [
+                "--config",
+                str(root / "config.toml"),
+                *self.REQUEST,
+                *extra,
+                "--skip-if-truth-unchanged",
+            ]
+        )
+
+    def test_identical_inputs_skip_and_any_change_reruns(self, e2e_config, capsys):
+        from grounded_weather_forecast.backtest.skip import skip_record_path
+        from grounded_weather_forecast.config import load_config
+
+        config = load_config(e2e_config / "config.toml")
+        assert main(["--config", str(e2e_config / "config.toml"), "build-dataset"]) == 0
+        capsys.readouterr()
+
+        assert self.run(e2e_config) == 0
+        assert "score rows" in capsys.readouterr().out
+        assert skip_record_path(config).exists()
+
+        assert self.run(e2e_config) == 0
+        assert "backtest skipped" in capsys.readouterr().out
+
+        # Another request is never satisfied by this record.
+        assert self.run(e2e_config, "--window", "rolling") == 0
+        assert "score rows" in capsys.readouterr().out
+
+        # Truth that changes content (a quarantine flip, a backfill) re-runs.
+        manifest_path = config.dataset.dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["files"]["truth_hourly"]["sha256_16"] = "changed"
+        manifest_path.write_text(json.dumps(manifest))
+        assert self.run(e2e_config) == 0
+        assert "score rows" in capsys.readouterr().out
+        assert self.run(e2e_config) == 0
+        assert "backtest skipped" in capsys.readouterr().out
+
+    def test_missing_score_file_forces_a_run(self, e2e_config, capsys):
+        from grounded_weather_forecast.backtest.skip import skip_record_path
+        from grounded_weather_forecast.config import load_config
+
+        config = load_config(e2e_config / "config.toml")
+        assert main(["--config", str(e2e_config / "config.toml"), "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        record = json.loads(skip_record_path(config).read_text())
+        for path in record["score_files"]:
+            Path(path).unlink()
+        capsys.readouterr()
+        assert self.run(e2e_config) == 0
+        assert "score rows" in capsys.readouterr().out
+
+    def test_without_the_flag_the_backtest_always_runs(self, e2e_config, capsys):
+        config_arg = ["--config", str(e2e_config / "config.toml")]
+        assert main([*config_arg, "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        capsys.readouterr()
+        assert main([*config_arg, *self.REQUEST]) == 0
+        assert "score rows" in capsys.readouterr().out
