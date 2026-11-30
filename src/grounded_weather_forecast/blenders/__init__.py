@@ -14,6 +14,9 @@ from grounded_weather_forecast.blenders import (  # noqa: F401
 from grounded_weather_forecast.blenders import damped as _damped  # noqa: F401
 from grounded_weather_forecast.blenders import emos as _emos  # noqa: F401
 from grounded_weather_forecast.blenders import (  # noqa: F401
+    ensemble_sources as _ensemble_sources,
+)
+from grounded_weather_forecast.blenders import (  # noqa: F401
     ewma_grounding as _ewma_grounding,
 )
 from grounded_weather_forecast.blenders import experts as _experts  # noqa: F401

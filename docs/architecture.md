@@ -255,16 +255,16 @@ Modules self-register on import; `blenders/__init__.py` imports them all.
 | `grounding.py` | (not a method — the `AffineGrounding` stage others compose) |
 | `combine.py` | `grounded_equal_weight`, `grounded_median_equal_weight`, `affine_equal_weight`, `inverse_mse`, `inverse_mae` |
 | `trimmed.py` | `trimmed_mean`, `grounded_trimmed_mean` |
-| `ewma_grounding.py` | `ewma_grounded_equal_weight`, `ewma_inverse_mae` |
+| `ewma_grounding.py` | `ewma_grounded_equal_weight`, `ewma_inverse_mae`, `ewma_daily10_equal_weight`, `ewma_daily40_equal_weight` |
 | `harmonic_grounding.py` | `harmonic_grounded_equal_weight` |
-| `anchoring.py` | `anchored_grounded_equal_weight`, `anchored_inverse_mse`, `anchored_fitted_grounded`, `anchored_fitted_ewma`, `anchored_trend_grounded` |
+| `anchoring.py` | `anchored_grounded_equal_weight`, `anchored_inverse_mse`, `anchored_fitted_grounded`, `anchored_fitted_ewma`, `anchored_fitted_ewma_daily10`, `anchored_fitted_ewma_daily40`, `anchored_trend_grounded` |
 | `raft.py` | `raft_grounded` |
 | `seamless.py` | `seamless_regression` |
 | `invcov.py` | `inverse_covariance` |
 | `damped.py` | `damped_grounded_equal_weight` |
 | `analog.py` | `analog_ensemble` |
 | `cluster.py` | `cluster_equal_weight` |
-| `gbm.py` | `gbm` |
+| `gbm.py` | `gbm`, `gbm_quantile`, `gbm_residual` (continuous-scoped) |
 | `experts.py` | `ewa`, `boa` |
 | `emos.py` | `emos` |
 | `csgd.py` | `csgd_emos` (precip-scoped) |
@@ -273,6 +273,7 @@ Modules self-register on import; `blenders/__init__.py` imports them all.
 | `pop_calibration.py` | `pop_platt`, `pop_beta` (pop-scoped) |
 | `sparse_shrink.py` | `precip_sparse_shrink` (daily-precip-scoped) |
 | `daily_heads.py` | `daily_marginal_emos`, `daily_path_extreme` (daily-temp-scoped) |
+| `ensemble_sources.py` | `ens_grounded_equal_weight` (daily-temp-scoped) |
 
 `available_methods()` on the registry is the authority; the table is a map,
 not a contract. Methods marked *-scoped* register with an explicit variable

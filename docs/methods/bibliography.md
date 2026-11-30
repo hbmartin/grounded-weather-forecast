@@ -26,12 +26,16 @@ Three sections, kept deliberately separate:
 | Stock, J. H. & Watson, M. W. (2004). Combination forecasts of output growth in a seven-country data set. *Journal of Forecasting* 23(6), 405–430. | Framing — the combination puzzle; `equal_weight` as benchmark |
 | Timmermann, A. (2006). Forecast combinations. *Handbook of Economic Forecasting* 1, 135–196. | Motivation for `inverse_*`; `invcov` is registered as its counterfactual |
 | Ledoit, O. & Wolf, M. (2004). A well-conditioned estimator for large-dimensional covariance matrices. *Journal of Multivariate Analysis* 88(2), 365–411. | `blenders/invcov.py::ledoit_wolf_covariance` |
+| Ke, G., Meng, Q., Finley, T., Wang, T., Chen, W., Ma, W., Ye, Q. & Liu, T.-Y. (2017). LightGBM: a highly efficient gradient boosting decision tree. *Advances in Neural Information Processing Systems* 30. | `blenders/gbm.py` — `gbm`, `gbm_quantile`, `gbm_residual` |
+| Sop Nkuiate, H., Evans, G., Ferro, C. A. T., Kwasniok, F., Bain, C. & Siegert, S. (2026). Value of adding AI weather model ensembles to a multi-model probabilistic blend. arXiv:2610.42130. | `blenders/ensemble_sources.py::EnsembleAugmentedGrounded` |
 
 ### Statistical post-processing
 
 | Reference | Implemented in |
 |---|---|
 | Vannitsem, S. et al. (2021). Statistical postprocessing for weather forecasts: review, challenges, and avenues. *BAMS* 102(3), E681–E699. | Framing for the grounding stage |
+| Cui, B., Toth, Z., Zhu, Y. & Hou, D. (2012). Bias correction for global ensemble forecast. *Weather and Forecasting* 27(2), 396–410. | `blenders/ewma_grounding.py` — the decaying-average update |
+| Lang, M. N., Lerch, S., Mayr, G. J., Simon, T., Stauffer, R. & Zeileis, A. (2020). Remember the past: a comparison of time-adaptive training schemes for non-homogeneous regression. *Nonlinear Processes in Geophysics* 27, 23–34. | `blenders/ewma_grounding.py` — the 10- and 40-day daily-update memories |
 | Gneiting, T., Raftery, A. E., Westveld, A. H. & Goldman, T. (2005). Calibrated probabilistic forecasting using ensemble model output statistics and minimum CRPS estimation. *MWR* 133(5), 1098–1118. | `blenders/emos.py::Emos` |
 | Scheuerer, M. & Hamill, T. M. (2015). Statistical postprocessing of ensemble precipitation forecasts by fitting censored, shifted gamma distributions. *MWR* 143(11), 4578–4596. | `blenders/csgd.py::CsgdEmos` |
 | Henzi, A., Ziegel, J. F. & Gneiting, T. (2021). Isotonic distributional regression. *JRSS-B* 83(5), 963–993. | `blenders/idr.py` (incl. the subagging scheme) |

@@ -196,6 +196,32 @@ restriction). Its safeguards are the shared `min_fit_rows` floor, per-row
 sorting of the level grid, and board arbitration. Boosters at adjacent levels
 can cross in finite samples; `finalize_quantiles` sorts each row.
 
+### Residual target
+
+*Implemented in: `blenders/gbm.py::GbmResidual` — `gbm_residual`*
+
+A regression tree's output is a training-label average, so the level model
+cannot leave the range of $y$ it was fitted on: a November after a summer-only
+archive is clipped toward the nearest warm month. `gbm_residual` learns the
+correction instead,
+
+$$\hat y_t = \bar{x}_t + f(\text{features}_t), \qquad
+f \text{ fitted to } y_t - \bar{x}_t,$$
+
+so the season arrives through the providers and the booster only learns the
+station-specific error, which transfers across seasons. It differs from `gbm`
+in three constants:
+
+| Parameter | Value | Why |
+|---|---|---|
+| target | $y - \bar{x}$ on rows with a finite consensus | trees cannot extrapolate a level |
+| `objective` | `regression_l1` | the loss promotion is decided on; no monotone constraint is needed or allowed |
+| `_RESIDUAL_EXCLUDED_FEATURES` | `("valid_month",)` | with under a year of archive an unseen month lands on an arbitrary split |
+
+Rows without any source have no consensus and stay `NaN`. It is registered for
+continuous variables only (`_RESIDUAL_VARIABLES`): the L1 residual of a 0/1
+outcome has a median of 0 or 1, not a probability.
+
 ---
 
 ## 5. Online expert aggregation
@@ -410,3 +436,33 @@ EB-shrunk), then `nanmedian` for the point and `nanquantile` for the spread.
 Schefzik's ensemble copula coupling collapsed to the scalar extreme.
 
 **`daily_marginal_emos`** — see [calibration](calibration.md#4-daily-marginal-emos).
+
+Both heads read the `path__{source}__{max,min}` columns, which reach the blender
+contract through `dataset/matrix.py::matrix_feature_columns` (before
+2026-11-30 the allowlist omitted `path__`, so production fits fell back to the
+source values).
+
+### Ensemble means as long-lead sources
+
+*Implemented in: `dataset/matrix.py::_ensemble_daily_extremes`,
+`blenders/ensemble_sources.py::EnsembleAugmentedGrounded` —
+`ens_grounded_equal_weight`*
+
+Past about four days a single deterministic run's error is mostly unpredictable
+synoptic detail, which an ensemble mean averages away. The daily matrix carries
+each ensemble model's local-day max and min of its hourly mean temperature as
+`ens__{model}__temp_{max,min}_c__mean`, kept only where at least
+`_MIN_PATH_COVERAGE = 0.8` of the local day's hours are present (the same gate
+as the `path__` extremes). The max of a mean path is not the mean of the
+members' maxima — it runs cold on highs and warm on lows — so the columns are
+never served raw.
+
+`ens_grounded_equal_weight` (daily `temp_max_c` and `temp_min_c`) appends them as
+extra sources on rows with `lead_hours >= ENSEMBLE_MIN_LEAD_HOURS = 96` and
+delegates to `grounded_equal_weight`, so each gets its own per-bucket offset.
+A model is appended only with at least `ENSEMBLE_MIN_TRAINING_ROWS = 30`
+long-lead training rows, and only fitted models are read at predict time, so
+an ungrounded ensemble never passes through. Sop Nkuiate et al. (2026) found
+AI-model ensembles add skill to a multi-model blend; here the leaderboard
+decides whether they do at this station.
+

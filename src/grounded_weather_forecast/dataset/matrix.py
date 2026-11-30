@@ -10,7 +10,7 @@ aggregates (``ewagg__*``).
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -404,6 +404,70 @@ def _empty_hourly_matrix() -> pl.DataFrame:
     )
 
 
+# A partial-day path silently underestimates the true extreme, so a daily path
+# extreme is kept only when this fraction of the local day's hours is present.
+_MIN_PATH_COVERAGE = 0.8
+
+
+def _ensemble_temp_models(columns: Sequence[str]) -> list[str]:
+    """Ensemble models whose hourly mean temperature is in the matrix."""
+    return sorted(
+        column.split("__")[1]
+        for column in columns
+        if column.startswith("ens__") and column.endswith("__temp_c__mean")
+    )
+
+
+def _ensemble_daily_extremes(
+    ew: pl.DataFrame, models: Sequence[str], day_lengths: pl.DataFrame
+) -> pl.DataFrame:
+    """Local-day max/min of each ensemble model's hourly mean temperature.
+
+    Emitted as ``ens__{model}__temp_{max,min}_c__mean`` so the daily product
+    sees the ensemble means at the long leads where single deterministic runs
+    lose skill. The max of the mean path is not the mean of member maxima (it
+    runs cold on highs, warm on lows); grounding removes that offset.
+    """
+    keys = ["issue_time", "forecast_date"]
+    return (
+        ew.group_by(keys)
+        .agg(
+            *(
+                pl.col(f"ens_temp__{model}")
+                .max()
+                .alias(f"ens__{model}__temp_max_c__mean")
+                for model in models
+            ),
+            *(
+                pl.col(f"ens_temp__{model}")
+                .min()
+                .alias(f"ens__{model}__temp_min_c__mean")
+                for model in models
+            ),
+            *(
+                pl.col(f"ens_temp__{model}")
+                .is_not_null()
+                .sum()
+                .alias(f"ens_covered__{model}")
+                for model in models
+            ),
+        )
+        .join(day_lengths, on="forecast_date", how="left")
+        .with_columns(
+            pl.when(
+                pl.col(f"ens_covered__{model}")
+                >= _MIN_PATH_COVERAGE * pl.col("expected_hours")
+            )
+            .then(pl.col(f"ens__{model}__temp_{bound}_c__mean"))
+            .otherwise(None)
+            .alias(f"ens__{model}__temp_{bound}_c__mean")
+            for model in models
+            for bound in ("max", "min")
+        )
+        .drop("expected_hours", *(f"ens_covered__{model}" for model in models))
+    )
+
+
 def _equal_weight_daily_aggregates(
     hourly_matrix: pl.DataFrame, config: Config
 ) -> pl.DataFrame:
@@ -432,6 +496,7 @@ def _equal_weight_daily_aggregates(
     pop_cols = fx_cols("pop")
     precip_cols = fx_cols("precip_mm")
     temp_sources = sorted({c.split("__")[1] for c in temp_cols})
+    ens_models = _ensemble_temp_models(hourly_matrix.columns)
     ew = hourly_matrix.select(
         "issue_time",
         local_date_expr(pl.col("valid_time"), timezone_name).alias("forecast_date"),
@@ -441,6 +506,10 @@ def _equal_weight_daily_aggregates(
         *(
             pl.col(fx_col(source, "temp_c")).alias(f"src_temp__{source}")
             for source in temp_sources
+        ),
+        *(
+            pl.col(f"ens__{model}__temp_c__mean").alias(f"ens_temp__{model}")
+            for model in ens_models
         ),
     )
     dates = ew["forecast_date"].unique().sort()
@@ -452,7 +521,7 @@ def _equal_weight_daily_aggregates(
             ],
         }
     )
-    return (
+    aggregates = (
         ew.group_by("issue_time", "forecast_date")
         .agg(
             pl.col("ew_temp").max().alias("ewagg__temp_max_c"),
@@ -487,7 +556,8 @@ def _equal_weight_daily_aggregates(
             ),
             *(
                 pl.when(
-                    pl.col(f"path_covered__{source}") >= 0.8 * pl.col("expected_hours")
+                    pl.col(f"path_covered__{source}")
+                    >= _MIN_PATH_COVERAGE * pl.col("expected_hours")
                 )
                 .then(pl.col(f"path__{source}__{bound}"))
                 .otherwise(None)
@@ -501,8 +571,14 @@ def _equal_weight_daily_aggregates(
             "expected_hours",
             *(f"path_covered__{source}" for source in temp_sources),
         )
-        .sort("issue_time", "forecast_date")
     )
+    if ens_models:
+        aggregates = aggregates.join(
+            _ensemble_daily_extremes(ew, ens_models, day_lengths),
+            on=["issue_time", "forecast_date"],
+            how="left",
+        )
+    return aggregates.sort("issue_time", "forecast_date")
 
 
 def _finalize_daily_matrix(
@@ -942,7 +1018,9 @@ def matrix_feature_columns(frame: pl.DataFrame) -> tuple[str, ...]:
         column
         for column in frame.columns
         if column in named_features
-        or column.startswith(("age__", "obs__", "ewagg__", "ens__"))
+        # `path__` is daily-only: the per-source hourly-path extremes the daily
+        # heads read. Without it they fell back to source values in production.
+        or column.startswith(("age__", "obs__", "ewagg__", "ens__", "path__"))
     )
 
 

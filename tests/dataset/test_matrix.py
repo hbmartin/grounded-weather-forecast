@@ -322,6 +322,11 @@ class TestBuildDailyMatrix:
         assert contract.lead_hours[0] == 24.0
         assert contract.features["forecast_date"][0].isoformat() == "2026-03-23"
         assert contract.features["truth_known_at"][0] == utc(2026, 3, 24, 8)
+        # ...and reach the blender contract, not just the matrix
+        assert any(
+            column.startswith("path__") and column.endswith("__max")
+            for column in contract.features.columns
+        )
 
     def test_ewagg_from_hourly(self, fixture_config):
         config = fixture_config
@@ -366,6 +371,38 @@ class TestBuildDailyMatrix:
         )
         row = _equal_weight_daily_aggregates(hourly, config).row(0, named=True)
         assert row["ewagg__coverage_frac"] == pytest.approx(1.0)
+
+    def test_ensemble_mean_extremes_need_most_of_the_day(self, tmp_path):
+        config = write_config(tmp_path)
+        start = utc(2026, 3, 10, 7)  # local midnight PDT
+        hours = 24
+        full = [5.0 + hour * 0.5 for hour in range(hours)]
+        sparse = [7.0] * 12 + [None] * 12
+        hourly = pl.DataFrame(
+            {
+                "issue_time": [utc(2026, 3, 9)] * hours,
+                "valid_time": [start + timedelta(hours=hour) for hour in range(hours)],
+                "fx__nws__temp_c": [10.0] * hours,
+                "fx__nws__pop": [0.0] * hours,
+                "fx__nws__precip_mm": [0.0] * hours,
+                "ens__gefs__temp_c__mean": full,
+                "ens__gefs__temp_c__sd": [1.0] * hours,
+                "ens__aifs__temp_c__mean": sparse,
+            },
+            schema_overrides={
+                "issue_time": pl.Datetime("us", "UTC"),
+                "valid_time": pl.Datetime("us", "UTC"),
+                "ens__aifs__temp_c__mean": pl.Float64,
+            },
+        )
+        row = _equal_weight_daily_aggregates(hourly, config).row(0, named=True)
+        assert row["ens__gefs__temp_max_c__mean"] == pytest.approx(16.5)
+        assert row["ens__gefs__temp_min_c__mean"] == pytest.approx(5.0)
+        # half a day of members cannot see the real extreme
+        assert row["ens__aifs__temp_max_c__mean"] is None
+        assert row["ens__aifs__temp_min_c__mean"] is None
+        # only the mean path becomes a daily source; spread stays hourly
+        assert not any("temp_max_c__sd" in column for column in row)
 
 
 class TestWriteDataset:
