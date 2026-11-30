@@ -274,6 +274,8 @@ Modules self-register on import; `blenders/__init__.py` imports them all.
 | `sparse_shrink.py` | `precip_sparse_shrink` (daily-precip-scoped) |
 | `daily_heads.py` | `daily_marginal_emos`, `daily_path_extreme` (daily-temp-scoped) |
 | `ensemble_sources.py` | `ens_grounded_equal_weight` (daily-temp-scoped) |
+| `exceedance.py` | `ens_exceedance_pop`, `ens_exceedance_platt` (pop-scoped) |
+| `orographic.py` | `orographic_equal_weight` (precip-amount-scoped) |
 
 `available_methods()` on the registry is the authority; the table is a map,
 not a contract. Methods marked *-scoped* register with an explicit variable

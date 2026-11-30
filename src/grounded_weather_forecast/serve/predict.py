@@ -52,6 +52,7 @@ from grounded_weather_forecast.contracts import (
 )
 from grounded_weather_forecast.dataset.matrix import (
     active_ensembles,
+    active_ensembles_daily,
     build_daily_matrix,
     build_hourly_matrix,
     build_observation_features,
@@ -106,7 +107,7 @@ from grounded_weather_forecast.serve.schema import (
 )
 from grounded_weather_forecast.serve.score_pool import PoolContext
 from grounded_weather_forecast.serve.selection import (
-    DEGRADED_METHOD,
+    DEGRADED_METHODS,
     FALLBACK_METHOD,
     Selection,
     SelectionMap,
@@ -212,7 +213,12 @@ def build_snapshot(
     # dataset build; capping first would leave D4+ days partial at serve time
     # while training saw them complete.
     daily = build_daily_matrix(
-        archive.daily, snapshots, full_hourly, daily_truth, config
+        archive.daily,
+        snapshots,
+        full_hourly,
+        daily_truth,
+        config,
+        ensembles_daily=active_ensembles_daily(config),
     ).filter(pl.col("lead_days") < DAILY_HORIZON_DAYS)
     hourly = full_hourly.filter(pl.col("lead_hours") <= HOURLY_HORIZON_HOURS)
     minutely = archive.minutely.filter(
@@ -524,6 +530,7 @@ def _rainfall_choices(
         _lead_buckets(predict_frame, daily=daily),
         daily=daily,
         timezone=config.station.timezone,
+        variable=variable.name,
     )
     removed = tuple(
         before.release_id if after.release_id is None else None
@@ -553,15 +560,17 @@ def _cold_start_allowed(chosen: Sequence[Selection], *, automatic: bool) -> bool
     """Without training truth, may this variable serve the fit-free mean?
 
     ``equal_weight`` needs no fit. With no release and no explicit ``--method``,
-    an automatic degraded selection or a config pin to
-    ``grounded_equal_weight`` may also serve the fit-free mean (ADR 0005).
-    A promoted fitted method or explicitly forced grounding stays unavailable.
+    an automatic degraded selection or a config pin to one of the degraded
+    methods (station-frame grounding, orographic rain scaling) may also serve
+    the fit-free mean: they cannot be fitted, so they must not be claimed
+    (ADR 0005). A promoted fitted method or an explicitly forced degraded
+    method stays unavailable.
     """
     return all(
         selection.method_id == FALLBACK_METHOD
         or (
             automatic
-            and selection.method_id == DEGRADED_METHOD
+            and selection.method_id in DEGRADED_METHODS
             and selection.release_id is None
         )
         for selection in chosen
@@ -569,7 +578,7 @@ def _cold_start_allowed(chosen: Sequence[Selection], *, automatic: bool) -> bool
 
 
 def _cold_start_reason(selection: Selection) -> str:
-    if selection.pinned and selection.method_id == DEGRADED_METHOD:
+    if selection.pinned and selection.method_id in DEGRADED_METHODS:
         return (
             f"degraded cold start: {selection.method_id} (pinned) "
             "has no scoreable training truth"

@@ -31,7 +31,8 @@ Written by `build-dataset` unless noted.
 | `hourly_matrix_live.parquet` | the supervised hourly matrix, **live** provenance |
 | `hourly_matrix_synthetic.parquet` | the supervised hourly matrix, **backfilled** |
 | `daily_matrix_live.parquet` / `_synthetic.parquet` | supervised daily matrices |
-| `ensembles.parquet` | written by `ingest-ensembles`; ensemble spread features |
+| `ensembles.parquet` | written by `ingest-ensembles`; ensemble spread features, with member exceedance `pexc` for precipitation |
+| `ensembles_daily.parquet` | written by `ingest-ensembles` when `precip_mm` is ingested; member local-day precipitation totals reduced to mean and `pexc` per (model, date) |
 | `neighbor_obs.parquet` | written by `ingest-neighbors`; neighbour reports with their first-fetch instant, joined as-of into `nbr__*` features ([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)) |
 | `manifest.json` | per-file SHA-256 plus the **dataset fingerprint** |
 | `predict_history.parquet` | written by `predict` and `publish`; every accepted served forecast |

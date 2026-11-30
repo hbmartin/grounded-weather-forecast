@@ -138,7 +138,9 @@ ewa  boa                                                     <- online experts
 emos  csgd_emos  idr  idr_bucket  idr_bucket_dcp
 conformal_gew  conformal_ewma                                <- distributional heads
 pop_platt  pop_beta                                          <- PoP recalibration (pop only)
+ens_exceedance_pop  ens_exceedance_platt                     <- member exceedance PoP
 precip_sparse_shrink                                         <- sparse daily precip
+orographic_equal_weight                                      <- orographic amount scale
 daily_marginal_emos  daily_path_extreme                      <- daily temp heads
 ens_grounded_equal_weight                                    <- + ensemble means at D4+
 damped_grounded_equal_weight                                 <- climatology-damped long leads
@@ -148,8 +150,9 @@ cluster_equal_weight                                         <- de-duplicated pr
 
 `available_methods()` is the authority; this list is a reading aid, not a
 contract. Some methods register with a variable scope
-(`register(..., variables=...)`) — `csgd_emos` and `precip_sparse_shrink` for
-precipitation, `pop_platt`/`pop_beta` for PoP, the daily heads for daily
+(`register(..., variables=...)`) — `csgd_emos`, `precip_sparse_shrink` and
+`orographic_equal_weight` for precipitation, `pop_platt`/`pop_beta` and the
+`ens_exceedance_*` pair for PoP, the daily heads for daily
 temperature — and never appear off-scope.
 
 `--methods all` runs everything (recommended — the baselines are the point). Or

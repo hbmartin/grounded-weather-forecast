@@ -2,7 +2,7 @@
 
 import io
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
 import pytest
@@ -34,7 +34,7 @@ def legacy_frame():
     )
 
 
-def test_ingest_cli_preserves_exceedance_written_by_newer_runtime(
+def test_ingest_cli_preserves_statistics_written_by_newer_runtime(
     tmp_path, monkeypatch, capsys
 ):
     config = write_config(
@@ -43,9 +43,13 @@ def test_ingest_cli_preserves_exceedance_written_by_newer_runtime(
     )
     path = config.dataset.dir / "ensembles.parquet"
     path.parent.mkdir(parents=True)
-    # A newer writer computed the fraction from members. The older CLI has
-    # no exceedance contract and must not synthesize one from mean/spread.
-    existing = legacy_frame().with_columns(pl.lit(0.5).alias("pexc"))
+    # A newer writer archived its own exceedance value and a statistic this
+    # client has no contract for. Ingest must keep both on the old row, compute
+    # pexc for the new row from its members (1 of 2 at or above 0.254 mm), and
+    # leave the unknown statistic null rather than synthesize it.
+    existing = legacy_frame().with_columns(
+        pl.lit(0.25).alias("pexc"), pl.lit(0.125).alias("p05")
+    )
     existing.write_parquet(path)
     requests = []
 
@@ -59,7 +63,8 @@ def test_ingest_cli_preserves_exceedance_written_by_newer_runtime(
     assert len(requests) == 1
     assert saved.height == 2
     assert_frame_equal(saved.head(1), existing)
-    assert saved["pexc"].to_list() == [0.5, None]
+    assert saved["pexc"].to_list() == [0.25, 0.5]
+    assert saved["p05"].to_list() == [0.125, None]
     assert saved.schema["pexc"] == pl.Float64
     assert saved["n_members"].to_list() == [2, 2]
     assert "ensembles store: +1 new rows, 2 total" in capsys.readouterr().out
@@ -124,7 +129,38 @@ def test_cli_reports_shared_column_type_conflict(
             ]
         )
     else:
-        monkeypatch.setattr(ensembles, "ingest_ensembles", lambda _config: fresh)
+        polled = ensembles.EnsembleIngest(hourly=fresh, daily=daily_frame().clear())
+        monkeypatch.setattr(ensembles, "ingest_ensembles", lambda _config: polled)
     assert main(args) == 1
     assert f"incompatible ensemble store schema at {store}" in capsys.readouterr().out
     assert store.read_bytes() == before
+
+
+def daily_frame():
+    return pl.DataFrame(
+        {
+            "model": ["gefs"],
+            "fetched_at": [datetime(2026, 12, 1, tzinfo=UTC)],
+            "forecast_date": [date(2026, 12, 2)],
+            "variable": ["precip_sum_mm"],
+            "mean": [1.0],
+            "pexc": [0.5],
+            "n_members": [2],
+        },
+        schema_overrides={"n_members": pl.Int32},
+    )
+
+
+def test_ingest_cli_reports_daily_store_type_conflict(tmp_path, monkeypatch, capsys):
+    config = write_config(tmp_path)
+    daily_store = ensembles.ensembles_daily_path(config)
+    daily_store.parent.mkdir(parents=True)
+    daily = daily_frame()
+    daily.with_columns(pl.col("mean").cast(pl.String)).write_parquet(daily_store)
+    before = daily_store.read_bytes()
+    polled = ensembles.EnsembleIngest(hourly=legacy_frame(), daily=daily)
+    monkeypatch.setattr(ensembles, "ingest_ensembles", lambda _config: polled)
+    assert main(["--config", str(tmp_path / "config.toml"), "ingest-ensembles"]) == 1
+    output = capsys.readouterr().out
+    assert f"incompatible ensemble store schema at {daily_store}" in output
+    assert daily_store.read_bytes() == before

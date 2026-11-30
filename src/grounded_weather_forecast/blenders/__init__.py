@@ -19,6 +19,9 @@ from grounded_weather_forecast.blenders import (  # noqa: F401
 from grounded_weather_forecast.blenders import (  # noqa: F401
     ewma_grounding as _ewma_grounding,
 )
+from grounded_weather_forecast.blenders import (  # noqa: F401
+    exceedance as _exceedance,
+)
 from grounded_weather_forecast.blenders import experts as _experts  # noqa: F401
 from grounded_weather_forecast.blenders import gbm as _gbm  # noqa: F401
 from grounded_weather_forecast.blenders import (  # noqa: F401
@@ -26,6 +29,9 @@ from grounded_weather_forecast.blenders import (  # noqa: F401
 )
 from grounded_weather_forecast.blenders import idr as _idr  # noqa: F401
 from grounded_weather_forecast.blenders import invcov as _invcov  # noqa: F401
+from grounded_weather_forecast.blenders import (  # noqa: F401
+    orographic as _orographic,
+)
 from grounded_weather_forecast.blenders import (  # noqa: F401
     pop_calibration as _pop_calibration,
 )

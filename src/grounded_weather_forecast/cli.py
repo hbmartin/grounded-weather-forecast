@@ -777,6 +777,8 @@ def _cmd_ingest_ensembles(config: Config, args: argparse.Namespace) -> int:
     from grounded_weather_forecast.dataset.ensembles import (  # noqa: PLC0415
         EnsembleError,
         append_ensembles,
+        append_ensembles_daily,
+        ensembles_daily_path,
         ensembles_path,
         ingest_ensembles,
     )
@@ -787,13 +789,19 @@ def _cmd_ingest_ensembles(config: Config, args: argparse.Namespace) -> int:
     try:
         fresh = ingest_ensembles(config)
         path = ensembles_path(config)
-        new_rows, total_rows = append_ensembles(path, fresh)
+        new_rows, total_rows = append_ensembles(path, fresh.hourly)
+        daily_path = ensembles_daily_path(config)
+        daily_new, daily_total = append_ensembles_daily(daily_path, fresh.daily)
     except (EnsembleError, OSError, ValueError, pl.exceptions.PolarsError) as exc:
         print(f"ensemble ingest failed: {exc}")
         return 1
-    models_seen = ", ".join(sorted(fresh["model"].unique().to_list()))
-    print(f"ingested {fresh.height} statistic rows from {models_seen}")
+    models_seen = ", ".join(sorted(fresh.hourly["model"].unique().to_list()))
+    print(f"ingested {fresh.hourly.height} statistic rows from {models_seen}")
     print(f"ensembles store: +{new_rows} new rows, {total_rows} total -> {path}")
+    print(
+        f"daily ensembles store: +{daily_new} new rows, {daily_total} total "
+        f"-> {daily_path}"
+    )
     return 0
 
 

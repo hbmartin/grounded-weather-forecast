@@ -96,6 +96,38 @@ critical `_MIN_EACH_CLASS = 5` guard that returns the **identity map** when a
 window contains only one class. See
 [calibration §5](calibration.md#5-probability-calibration-for-pop).
 
+### Member exceedance
+
+*Implemented in: `dataset/ensembles.py::parse_ensemble`,
+`dataset/ensembles.py::parse_ensemble_daily`,
+`blenders/exceedance.py::EnsembleExceedancePop` — `ens_exceedance_pop`,
+`blenders/exceedance.py::EnsembleExceedancePlatt` — `ens_exceedance_platt`*
+
+Vendor PoP is a probability-shaped score. The fraction of an ensemble's members
+reaching the threshold is a probability by construction, and for exactly the
+event scored here. For model $m$ with $M$ members $x_{m,j}$:
+
+$$\text{pexc}_m = \frac{1}{M}\sum_{j=1}^{M} \mathbb{1}\{x_{m,j} \ge \tau\},
+\qquad \tau = \texttt{pop\_threshold\_mm} = 0.254\text{ mm}$$
+
+Hourly, $x_{m,j}$ is the member's hourly precipitation, stored as
+`ens__{m}__precip_mm__pexc`. Daily, it is the member's **local-day total**,
+summed at ingest from the hours whose interval starts on that day (23, 24 or 25
+of them). A day missing any hour is dropped, and so is any member missing an
+hour of it. These totals are stored as `ens__{m}__precip_sum_mm__pexc` and
+`__mean` in `ensembles_daily.parquet`. Daily exceedance cannot be rebuilt from
+hourly statistics, and Open-Meteo keeps only the latest run's members, so both
+stores fill forward from the first ingest.
+
+`ens_exceedance_pop` serves the mean of $\text{pexc}_m$ over the reporting
+models. `ens_exceedance_platt` passes that mean through the per-bucket Platt
+map above, which stays the identity until a bucket holds five wet and five dry
+labels. Members are under-dispersed, and a 0.254 mm threshold at a mountain
+gauge is sensitive to the orographic under-forecast in §5. Both abstain where
+no model reports, so the coverage bar excludes them until the stores fill.
+Hamill & Scheuerer (2018) post-process exceedance probabilities from ensembles
+in the same way.
+
 ---
 
 ## 4. Cross-source QC guards
@@ -193,13 +225,53 @@ which makes the method well-defined on slices with almost no evidence — the ex
 regime it exists for. The A/B against `damped_grounded_equal_weight` is arbitrated
 by the leaderboard, not by this argument.
 
+### Orographic scaling
+
+*Implemented in: `blenders/orographic.py::OrographicEqualWeight` —
+`orographic_equal_weight`, scoped to `precip_mm` / `precip_sum_mm`;
+`scripts/orographic_prior.py`*
+
+Gridded models smooth the San Bernardino Mountains' south face, so less of a
+storm's water reaches the model's grid point than reaches the gauge. The
+equal-weight provider mean $\overline{x}$ is multiplied by one scale per fit:
+
+$$\hat{y} = s\,\overline{x},\qquad
+s = \operatorname{clip}\!\left(\frac{\sum_t y_t + s_0 F_0}{\sum_t \overline{x}_t + F_0},
+\ 0.5,\ 2.5\right),\qquad s_0 = 1.24,\quad F_0 = 100\text{ mm}$$
+
+The sums run over distinct targets (valid hours, or local days), each averaged
+over the issues that forecast it. The prior is therefore worth the same 100 mm
+of forecast rain in both products, however many overlapping issues the training
+slice holds. A dry window serves $s_0$, and a wet season moves $s$ toward the
+station's own ratio. A ratio of totals weights storms by their size, which is
+what an amount bias is.
+
+The prior $s_0$ comes from `scripts/orographic_prior.py`, run on 2026-11-30. It
+compared the Crestline 1.4 ESE CoCoRaHS gauge (US1CASR0084, 1395 m) with
+Open-Meteo Historical Forecast `best_match` precipitation at the gauge,
+summed over the same 07:00-to-07:00 local windows.
+
+| Statistic | Value |
+|---|---|
+| Ratio of totals, 190 wet days (either side ≥ 2.5 mm) | 1.241 |
+| 90% bootstrap interval | 1.159–1.343 |
+| Median per-day ratio, 132 days both sides wet | 1.281 |
+| Full water years 2023–2026 | 1.09, 1.31, 1.27, 1.23 |
+
+The [research memo](../research/orographic-prior-2026-11-30.md) has the run.
+`orographic_equal_weight` is also the rain-amount fallback: when a lead bucket
+has fewer than `MIN_WET_DAYS = 5` wet training days, or no release evidence,
+amounts are served from it (labelled degraded), and PoP from `equal_weight`.
+
 ### Method scoping
 
 *Implemented in: `blenders/registry.py::supports_product`, and per-method `variables`*
 
 Precipitation heads are registered with an explicit variable scope —
 `csgd_emos` to `precip_mm` / `precip_sum_mm`, `precip_sparse_shrink` to
-`precip_sum_mm`, `pop_platt` / `pop_beta` to `pop`. A method whose assumptions
+`precip_sum_mm`, `orographic_equal_weight` to `precip_mm` / `precip_sum_mm`,
+`pop_platt` / `pop_beta` / `ens_exceedance_pop` / `ens_exceedance_platt` to
+`pop`. A method whose assumptions
 only hold for one variable is not offered the others, so the leaderboard never
 has to discover by measurement that a gamma likelihood is a bad model for
 temperature.

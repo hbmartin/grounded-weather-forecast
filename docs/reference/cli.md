@@ -1104,10 +1104,20 @@ checks. Nothing here ever corrects truth — see
 | `--models` | CSV | `[ensembles] models` | ensemble models to poll |
 
 **Writes** `data/ensembles.parquet` — mean, sd, and percentiles per (model, valid
-time, variable), joined as-of into `ens__*` **feature** columns by the next
-`build-dataset`. Run it *before* building matrices.
-Incompatible shared column types return exit 1 with an error identifying the
-ensemble store. The existing parquet is preserved.
+time, variable), plus `pexc` for `precip_mm` (the fraction of members at or above
+`[dataset].pop_threshold_mm`), joined as-of into `ens__*` **feature** columns by
+the next `build-dataset`. Run it *before* building matrices. A store written
+before `pexc` existed loads with that column null.
+
+When `precip_mm` is among `[ensembles].variables` it also **writes**
+`data/ensembles_daily.parquet`: each member's local-day precipitation total,
+reduced to its mean and `pexc` per (model, local date). Only days the payload
+covers completely are kept. These become the daily matrix's
+`ens__{model}__precip_sum_mm__{mean,pexc}` columns. Both stores fill forward
+only, because Open-Meteo keeps members for the latest run alone.
+
+Incompatible shared column types in either store return exit 1 with an error
+naming that store. That store's existing parquet is preserved.
 
 These are features, not sources: adding 51 members as 51 sources would inflate
 apparent diversity without adding information.
@@ -1189,8 +1199,9 @@ release only when its selected method actually produced the value.
 Hourly and daily release IDs are emitted only for finite normalized values;
 null or nonfinite predictions cannot make an automatic forecast ready.
 
-Automatic rainfall uses the uncalibrated provider mean when its lead bucket has
-fewer than five distinct wet training days. Minute coverage is filled from the
+Automatic rainfall falls back when its lead bucket has fewer than five distinct
+wet training days: amounts to `orographic_equal_weight` (the provider mean scaled
+toward a measured orographic prior), PoP to the uncalibrated provider mean. Minute coverage is filled from the
 hourly path where necessary; hourly and daily amounts and probabilities receive
 containment checks, including station-measured rain today. Adjusted fields carry
 their own provenance and discard inherited model quantiles and release IDs.

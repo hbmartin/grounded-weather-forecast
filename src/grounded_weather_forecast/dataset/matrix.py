@@ -40,9 +40,12 @@ from grounded_weather_forecast.contracts import (
     truth_col,
 )
 from grounded_weather_forecast.dataset.ensembles import (
+    ensemble_daily_features,
     ensemble_features,
+    ensembles_daily_path,
     ensembles_path,
     load_ensembles,
+    load_ensembles_daily,
 )
 from grounded_weather_forecast.dataset.neighbor_obs import (
     active_neighbor_obs,
@@ -643,12 +646,30 @@ def _finalize_daily_matrix(
     )
 
 
+def _join_daily_ensembles(
+    wide: pl.DataFrame,
+    ensembles_daily: pl.DataFrame | None,
+    snapshots: pl.DataFrame,
+    config: Config,
+) -> pl.DataFrame:
+    if ensembles_daily is None or ensembles_daily.is_empty():
+        return wide
+    features = ensemble_daily_features(
+        ensembles_daily, snapshots, config.forecasts.max_forecast_age_hours
+    )
+    if features.width <= len(("issue_time", "forecast_date")):
+        return wide
+    return wide.join(features, on=["issue_time", "forecast_date"], how="left")
+
+
 def build_daily_matrix(
     daily_long: pl.DataFrame,
     snapshots: pl.DataFrame,
     hourly_matrix: pl.DataFrame,
     truth_daily_frame: pl.DataFrame,
     config: Config,
+    *,
+    ensembles_daily: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """One row per (issue snapshot, target local date)."""
     kind = assert_single_kind(daily_long)
@@ -686,6 +707,7 @@ def build_daily_matrix(
     wide = snap.select(index).unique(maintain_order=True).sort(index)
     for variable in DAILY_MATRIX_VARIABLES:
         wide = wide.join(_pivot(snap, index, variable, fxd_col), on=index, how="left")
+    wide = _join_daily_ensembles(wide, ensembles_daily, snapshots, config)
     matrix = _finalize_daily_matrix(
         wide, kind, hourly_matrix, truth_daily_frame, config
     )
@@ -823,6 +845,16 @@ def active_ensembles(config: Config) -> pl.DataFrame | None:
     )
 
 
+def active_ensembles_daily(config: Config) -> pl.DataFrame | None:
+    """Persisted member day-sum rows, only while precipitation is ingested."""
+    if not config.ensembles.enabled or "precip_mm" not in config.ensembles.variables:
+        return None
+    stored = load_ensembles_daily(ensembles_daily_path(config))
+    if stored.is_empty():
+        return stored
+    return stored.filter(pl.col("model").is_in(config.ensembles.models))
+
+
 def write_dataset(config: Config) -> DatasetManifest:
     """Run the full dataset build and persist parquet artifacts + manifest."""
     paths = DatasetPaths.in_dir(config.dataset.dir)
@@ -863,7 +895,12 @@ def write_dataset(config: Config) -> DatasetManifest:
         neighbors=active_neighbor_obs(config),
     )
     daily_matrix = build_daily_matrix(
-        daily_long_frame, snapshots, hourly_matrix, daily_truth, config
+        daily_long_frame,
+        snapshots,
+        hourly_matrix,
+        daily_truth,
+        config,
+        ensembles_daily=active_ensembles_daily(config),
     )
 
     frames: dict[str, tuple[Path, pl.DataFrame]] = {

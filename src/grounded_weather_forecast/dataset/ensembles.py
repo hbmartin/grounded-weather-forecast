@@ -17,11 +17,20 @@ Open-Meteo retains only the latest run's individual members, so the ingest
 cron must run every model cycle; only reduced statistics are stored, never
 raw members. The stored ``fetched_at`` is the retrieval instant — the same
 as-of eligibility semantics as the provider archive.
+
+Precipitation also keeps ``pexc``, the fraction of members at or above
+``[dataset].pop_threshold_mm``, and a second store (``ensembles_daily``) keeps
+each member's local-day precipitation total reduced to its mean and ``pexc``.
+Daily exceedance cannot be rebuilt from hourly statistics, and the members are
+gone after the next cycle, so both are forward-only.
 """
 
 import urllib.parse
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import polars as pl
@@ -37,6 +46,7 @@ from grounded_weather_forecast.dataset.backfill import (
 )
 from grounded_weather_forecast.dataset.snapshots import snapshot_long
 from grounded_weather_forecast.storage import atomic_write_parquet, locked_path
+from grounded_weather_forecast.timeutil import local_day_minutes
 
 ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 # Open-Meteo archives per-run ensemble mean and spread (std dev of members)
@@ -47,10 +57,17 @@ ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 ENSEMBLE_MEAN_SUFFIX = "_ensemble_mean"
 FEATURE_PREFIX = "ens__"
 STAT_COLUMNS: tuple[str, ...] = ("mean", "sd", "p10", "p25", "p50", "p75", "p90")
+EXCEEDANCE_STAT = "pexc"
+# Member exceedance is kept only where the matrix scores it as a probability.
+EXCEEDANCE_VARIABLES: frozenset[str] = frozenset({"precip_mm"})
+DAILY_PRECIP_VARIABLE = "precip_sum_mm"
+DAILY_STAT_COLUMNS: tuple[str, ...] = ("mean", EXCEEDANCE_STAT)
 _QUANTILES: tuple[float, ...] = (0.1, 0.25, 0.5, 0.75, 0.9)
 _OPEN_METEO_NAME = {canonical: name for name, canonical in BACKFILL_VARIABLES.items()}
 _FORECAST_DAYS = 16
 _KEY = ("model", "fetched_at", "valid_time", "variable")
+_DAILY_KEY = ("model", "fetched_at", "forecast_date", "variable")
+_MINUTES_PER_HOUR = 60
 
 _SCHEMA: dict[str, pl.DataType] = {
     "model": pl.String(),
@@ -59,6 +76,15 @@ _SCHEMA: dict[str, pl.DataType] = {
     "variable": pl.String(),
     **{stat: pl.Float64() for stat in STAT_COLUMNS},
     "n_members": pl.Int32(),
+    EXCEEDANCE_STAT: pl.Float64(),
+}
+_DAILY_SCHEMA: dict[str, pl.DataType] = {
+    "model": pl.String(),
+    "fetched_at": pl.Datetime("us", "UTC"),
+    "forecast_date": pl.Date(),
+    "variable": pl.String(),
+    **{stat: pl.Float64() for stat in DAILY_STAT_COLUMNS},
+    "n_members": pl.Int32(),
 }
 
 
@@ -66,8 +92,20 @@ class EnsembleError(RuntimeError):
     """The Ensemble API response was missing or malformed."""
 
 
+@dataclass(frozen=True, slots=True)
+class EnsembleIngest:
+    """One poll: hourly statistics and member local-day precipitation."""
+
+    hourly: pl.DataFrame
+    daily: pl.DataFrame
+
+
 def ensembles_path(config: Config) -> Path:
     return config.dataset.dir / "ensembles.parquet"
+
+
+def ensembles_daily_path(config: Config) -> Path:
+    return config.dataset.dir / "ensembles_daily.parquet"
 
 
 def build_ensemble_url(config: Config, model: str) -> str:
@@ -109,10 +147,23 @@ def _member_matrix(
     ).T
 
 
-def _stat_row(members: np.ndarray) -> dict[str, float | int | None]:
+def _exceedance(values: np.ndarray, threshold: float | None) -> float | None:
+    """Fraction of finite member values at or above ``threshold``."""
+    if threshold is None or values.size == 0:
+        return None
+    return float(np.mean(values >= threshold))
+
+
+def _stat_row(
+    members: np.ndarray, threshold: float | None = None
+) -> dict[str, float | int | None]:
     finite = members[np.isfinite(members)]
     if finite.size == 0:
-        return {**dict.fromkeys(STAT_COLUMNS), "n_members": 0}
+        return {
+            **dict.fromkeys(STAT_COLUMNS),
+            "n_members": 0,
+            EXCEEDANCE_STAT: None,
+        }
     quantiles = np.quantile(finite, _QUANTILES)
     return {
         "mean": float(finite.mean()),
@@ -122,7 +173,24 @@ def _stat_row(members: np.ndarray) -> dict[str, float | int | None]:
             for level, q in zip(_QUANTILES, quantiles, strict=True)
         },
         "n_members": int(finite.size),
+        EXCEEDANCE_STAT: _exceedance(finite, threshold),
     }
+
+
+def _hourly_block(
+    payload: dict[str, object], model: str
+) -> tuple[list[datetime], dict[str, object]]:
+    raw_hourly = payload.get("hourly")
+    raw_times = raw_hourly.get("time") if isinstance(raw_hourly, dict) else None
+    if not isinstance(raw_hourly, dict) or not isinstance(raw_times, list):
+        msg = f"ensemble payload for {model!r} has no hourly.time block"
+        raise EnsembleError(msg)
+    times = [
+        datetime.fromisoformat(t).replace(tzinfo=UTC)
+        for t in raw_times
+        if isinstance(t, str)
+    ]
+    return times, {str(key): value for key, value in raw_hourly.items()}
 
 
 def parse_ensemble(
@@ -130,31 +198,28 @@ def parse_ensemble(
     model: str,
     fetched_at: datetime,
     variables: tuple[str, ...],
+    *,
+    pop_threshold_mm: float | None = None,
 ) -> pl.DataFrame:
-    """Payload -> long statistics frame, one row per (valid_time, variable)."""
-    raw_hourly = payload.get("hourly")
-    raw_times = raw_hourly.get("time") if isinstance(raw_hourly, dict) else None
-    if not isinstance(raw_hourly, dict) or not isinstance(raw_times, list):
-        msg = f"ensemble payload for {model!r} has no hourly.time block"
-        raise EnsembleError(msg)
-    hourly: dict[str, object] = {str(key): value for key, value in raw_hourly.items()}
-    times = [
-        datetime.fromisoformat(t).replace(tzinfo=UTC)
-        for t in raw_times
-        if isinstance(t, str)
-    ]
+    """Payload -> long statistics frame, one row per (valid_time, variable).
+
+    ``pop_threshold_mm`` adds ``pexc`` for the exceedance variables; without
+    it, or for any other variable, ``pexc`` stays null.
+    """
+    times, hourly = _hourly_block(payload, model)
     rows: list[dict[str, object]] = []
     for canonical in variables:
         matrix = _member_matrix(hourly, _OPEN_METEO_NAME[canonical], len(times))
         if matrix is None:
             continue
+        threshold = pop_threshold_mm if canonical in EXCEEDANCE_VARIABLES else None
         rows.extend(
             {
                 "model": model,
                 "fetched_at": fetched_at,
                 "valid_time": valid,
                 "variable": canonical,
-                **_stat_row(matrix[i]),
+                **_stat_row(matrix[i], threshold),
             }
             for i, valid in enumerate(times)
         )
@@ -164,28 +229,105 @@ def parse_ensemble(
     return pl.DataFrame(rows, schema=_SCHEMA).sort(list(_KEY))
 
 
+def _local_day_hours(
+    times: Sequence[datetime], timezone_name: str
+) -> dict[date, list[int]]:
+    """Row indices of each local day's hourly accumulations.
+
+    Open-Meteo's ``precipitation`` at ``t`` accumulates over the hour ending at
+    ``t``, so a row belongs to the local day its interval starts in.
+    """
+    zone = ZoneInfo(timezone_name)
+    days: dict[date, list[int]] = {}
+    for index, valid in enumerate(times):
+        day = (valid - timedelta(hours=1)).astimezone(zone).date()
+        days.setdefault(day, []).append(index)
+    return days
+
+
+def _member_day_sums(block: np.ndarray) -> np.ndarray:
+    """Each member's total over the rows; members missing any hour drop out."""
+    complete = np.isfinite(block).all(axis=0)
+    return block[:, complete].sum(axis=0)
+
+
+def parse_ensemble_daily(
+    payload: dict[str, object],
+    model: str,
+    fetched_at: datetime,
+    *,
+    timezone_name: str,
+    pop_threshold_mm: float,
+) -> pl.DataFrame:
+    """Member local-day precipitation totals -> mean and ``pexc`` per day.
+
+    A day is kept only when the payload holds every one of its hours (23, 24
+    or 25 across DST), so the first and last partial days never appear as
+    understated totals.
+    """
+    times, hourly = _hourly_block(payload, model)
+    matrix = _member_matrix(hourly, _OPEN_METEO_NAME["precip_mm"], len(times))
+    rows: list[dict[str, object]] = []
+    if matrix is not None:
+        for day, indices in sorted(_local_day_hours(times, timezone_name).items()):
+            expected = local_day_minutes(day, timezone_name) // _MINUTES_PER_HOUR
+            if len(indices) != expected:
+                continue
+            if (sums := _member_day_sums(matrix[indices])).size == 0:
+                continue
+            rows.append(
+                {
+                    "model": model,
+                    "fetched_at": fetched_at,
+                    "forecast_date": day,
+                    "variable": DAILY_PRECIP_VARIABLE,
+                    "mean": float(sums.mean()),
+                    EXCEEDANCE_STAT: _exceedance(sums, pop_threshold_mm),
+                    "n_members": int(sums.size),
+                }
+            )
+    return pl.DataFrame(rows, schema=_DAILY_SCHEMA).sort(list(_DAILY_KEY))
+
+
 def ingest_ensembles(
     config: Config,
     fetcher: Fetcher = http_fetcher,
     now: datetime | None = None,
-) -> pl.DataFrame:
-    """Fetch every configured model once; returns the combined long frame."""
+) -> EnsembleIngest:
+    """Fetch every configured model once; hourly and daily statistics."""
     if not config.ensembles.models:
         msg = "set [ensembles].models to ingest ensemble statistics"
         raise EnsembleError(msg)
-    frames: list[pl.DataFrame] = []
+    threshold = config.dataset.pop_threshold_mm
+    with_daily = "precip_mm" in config.ensembles.variables
+    hourly: list[pl.DataFrame] = []
+    daily: list[pl.DataFrame] = [pl.DataFrame(schema=_DAILY_SCHEMA)]
     for model in config.ensembles.models:
         payload = dict(fetcher(build_ensemble_url(config, model)))
         fetched_at = (now or datetime.now(tz=UTC)).replace(microsecond=0)
-        frames.append(
+        hourly.append(
             parse_ensemble(
                 payload,
                 model,
                 fetched_at,
                 config.ensembles.variables,
+                pop_threshold_mm=threshold,
             )
         )
-    return pl.concat(frames).sort(list(_KEY))
+        if with_daily:
+            daily.append(
+                parse_ensemble_daily(
+                    payload,
+                    model,
+                    fetched_at,
+                    timezone_name=config.station.timezone,
+                    pop_threshold_mm=threshold,
+                )
+            )
+    return EnsembleIngest(
+        hourly=pl.concat(hourly).sort(list(_KEY)),
+        daily=pl.concat(daily).sort(list(_DAILY_KEY)),
+    )
 
 
 def ensemble_mean_model(model: str) -> str:
@@ -271,6 +413,7 @@ def parse_ensemble_mean_runs(
                     "mean": float(mean) if isinstance(mean, (int, float)) else None,
                     "sd": float(spread) if isinstance(spread, (int, float)) else None,
                     "n_members": None,
+                    EXCEEDANCE_STAT: None,
                 }
                 for valid, mean, spread in zip(times, means, spreads, strict=True)
                 if isinstance(mean, (int, float))
@@ -336,13 +479,37 @@ def trim_backfill_to_live(frame: pl.DataFrame, existing: pl.DataFrame) -> pl.Dat
     )
 
 
-def load_ensembles(path: Path) -> pl.DataFrame:
+def _read_store(path: Path, schema: dict[str, pl.DataType]) -> pl.DataFrame:
+    """The store exactly as written, or an empty frame in ``schema``."""
     if not path.exists():
-        return pl.DataFrame(schema=_SCHEMA)
+        return pl.DataFrame(schema=schema)
     return pl.read_parquet(path)
 
 
-def append_ensembles(path: Path, fresh: pl.DataFrame) -> tuple[int, int]:
+def _load_store(path: Path, schema: dict[str, pl.DataType]) -> pl.DataFrame:
+    """The store in the current schema; columns added since are null."""
+    stored = _read_store(path, schema)
+    return stored.with_columns(
+        pl.lit(None, dtype=dtype).alias(name)
+        for name, dtype in schema.items()
+        if name not in stored.columns
+    ).select(list(schema))
+
+
+def load_ensembles(path: Path) -> pl.DataFrame:
+    return _load_store(path, _SCHEMA)
+
+
+def load_ensembles_daily(path: Path) -> pl.DataFrame:
+    return _load_store(path, _DAILY_SCHEMA)
+
+
+def _append_store(
+    path: Path,
+    fresh: pl.DataFrame,
+    key: tuple[str, ...],
+    schema: dict[str, pl.DataType],
+) -> tuple[int, int]:
     """Append-dedupe, preserving additive columns from other runtime versions.
 
     A writer that cannot produce an archived statistic (for example member
@@ -350,16 +517,26 @@ def append_ensembles(path: Path, fresh: pl.DataFrame) -> tuple[int, int]:
     drop it from older rows, or coerce conflicting shared-column types.
     """
     with locked_path(path):
-        existing = load_ensembles(path)
+        existing = _read_store(path, schema)
         try:
             combined = pl.concat([existing, fresh], how="diagonal")
         except (pl.exceptions.SchemaError,) as exc:  # noqa: B013 -- reject type conflicts
             raise EnsembleError(
                 f"incompatible ensemble store schema at {path}: {exc}"
             ) from exc
-        combined = combined.unique(subset=list(_KEY), keep="first").sort(list(_KEY))
+        combined = combined.unique(subset=list(key), keep="first").sort(list(key))
         atomic_write_parquet(combined, path)
         return combined.height - existing.height, combined.height
+
+
+def append_ensembles(path: Path, fresh: pl.DataFrame) -> tuple[int, int]:
+    """Append-dedupe onto the parquet store; returns (new_rows, total_rows)."""
+    return _append_store(path, fresh, _KEY, _SCHEMA)
+
+
+def append_ensembles_daily(path: Path, fresh: pl.DataFrame) -> tuple[int, int]:
+    """Append-dedupe onto the daily store; returns (new_rows, total_rows)."""
+    return _append_store(path, fresh, _DAILY_KEY, _DAILY_SCHEMA)
 
 
 def ensemble_features(
@@ -396,25 +573,56 @@ def ensemble_features(
         )
     long = snap.unpivot(
         index=["issue_time", "valid_time", "source", "variable"],
-        on=list(STAT_COLUMNS),
+        on=[*STAT_COLUMNS, EXCEEDANCE_STAT],
         variable_name="stat",
-    ).with_columns(
+    ).filter(
+        (pl.col("stat") != EXCEEDANCE_STAT)
+        | pl.col("variable").is_in(EXCEEDANCE_VARIABLES)
+    )
+    return _wide_features(long, ["issue_time", "valid_time"])
+
+
+def _wide_features(long: pl.DataFrame, index: list[str]) -> pl.DataFrame:
+    """``ens__{source}__{variable}__{stat}`` columns, one row per ``index``."""
+    wide = long.with_columns(
         pl.format(
             f"{FEATURE_PREFIX}{{}}__{{}}__{{}}",
             pl.col("source"),
             pl.col("variable"),
             pl.col("stat"),
         ).alias("feature")
-    )
-    wide = long.pivot(
+    ).pivot(
         on="feature",
-        index=["issue_time", "valid_time"],
+        index=index,
         values="value",
         aggregate_function="last",
     )
     # Sorted columns keep parquet bytes and the dataset fingerprint
     # deterministic across rebuilds, mirroring the fx pivot's stable sort.
     ordered = sorted(c for c in wide.columns if c.startswith(FEATURE_PREFIX))
-    return wide.sort("issue_time", "valid_time").select(
-        "issue_time", "valid_time", *ordered
+    return wide.sort(index).select(*index, *ordered)
+
+
+def ensemble_daily_features(
+    daily: pl.DataFrame,
+    snapshots: pl.DataFrame,
+    max_age_hours: float,
+) -> pl.DataFrame:
+    """As-of daily ensemble statistics: ``ens__{model}__precip_sum_mm__{stat}``."""
+    empty = pl.DataFrame(
+        schema={
+            "issue_time": pl.Datetime("us", "UTC"),
+            "forecast_date": pl.Date(),
+        }
     )
+    if daily.is_empty() or snapshots.is_empty():
+        return empty
+    snap = snapshot_long(daily.rename({"model": "source"}), snapshots, max_age_hours)
+    if snap.is_empty():
+        return empty
+    long = snap.unpivot(
+        index=["issue_time", "forecast_date", "source", "variable"],
+        on=list(DAILY_STAT_COLUMNS),
+        variable_name="stat",
+    )
+    return _wide_features(long, ["issue_time", "forecast_date"])
