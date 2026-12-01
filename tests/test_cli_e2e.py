@@ -17,6 +17,15 @@ from grounded_weather_forecast.cli import main
 
 DAYS = 15
 START = utc(2026, 2, 1)
+SCORE_FIXTURES = Path(__file__).with_name("backtest") / "fixtures"
+
+
+def invalid_footer_text(path):
+    data = bytearray(path.read_bytes())
+    footer_start = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+    name = data.index(b"evaluation_id", footer_start)
+    data[name] = 0xFF
+    return data
 
 
 def write_changed_truth(config):
@@ -269,6 +278,28 @@ class TestBacktestSkip:
         assert record is not None
         return config, config.dataset.dir / "scores" / record.scores[0].filename
 
+    def maintain(self, root, monkeypatch):
+        from grounded_weather_forecast.dataset import neighbors
+
+        stations_url = "https://fixture.invalid/stations"
+
+        def no_neighbors(url):
+            if url == stations_url:
+                return {"features": []}
+            return {"properties": {"observationStations": stations_url}}
+
+        monkeypatch.setattr(neighbors, "resolve_token", lambda _value: None)
+        monkeypatch.setattr(neighbors, "nws_http_fetcher", no_neighbors)
+        return main(
+            [
+                "--config",
+                str(root / "config.toml"),
+                "maintain",
+                *self.REQUEST[1:],
+                "--skip-if-truth-unchanged",
+            ]
+        )
+
     @pytest.mark.parametrize("damage", ["none", "footer", "page", "footer_utf8"])
     def test_replaced_scores_force_a_run(self, e2e_config, capsys, monkeypatch, damage):
         from pyarrow.parquet import ParquetFile, read_metadata
@@ -282,10 +313,7 @@ class TestBacktestSkip:
             damaged = bytearray(original.read_bytes())
             damaged[offset : offset + 32] = b"\xff" * 32
         if damage == "footer_utf8":
-            damaged = bytearray(original.read_bytes())
-            footer_start = len(damaged) - 8 - int.from_bytes(damaged[-8:-4], "little")
-            name = damaged.index(b"evaluation_id", footer_start)
-            damaged[name] = 0xFF
+            damaged = invalid_footer_text(original)
         if damage != "none":
             original.write_bytes(damaged)
         else:
@@ -294,17 +322,6 @@ class TestBacktestSkip:
             ).write_parquet(original)
         capsys.readouterr()
         if damage in ("page", "footer_utf8"):
-            from grounded_weather_forecast.dataset import neighbors
-
-            stations_url = "https://fixture.invalid/stations"
-
-            def no_neighbors(url):
-                if url == stations_url:
-                    return {"features": []}
-                return {"properties": {"observationStations": stations_url}}
-
-            monkeypatch.setattr(neighbors, "resolve_token", lambda _value: None)
-            monkeypatch.setattr(neighbors, "nws_http_fetcher", no_neighbors)
             if damage == "page":
                 with (
                     ParquetFile(original, page_checksum_verification=True) as parquet,
@@ -315,17 +332,7 @@ class TestBacktestSkip:
                 with pytest.raises(UnicodeDecodeError):
                     with ParquetFile(original) as parquet:
                         _ = parquet.schema_arrow.names
-            assert (
-                main(
-                    [
-                        *command,
-                        "maintain",
-                        *self.REQUEST[1:],
-                        "--skip-if-truth-unchanged",
-                    ]
-                )
-                == 0
-            )
+            assert self.maintain(e2e_config, monkeypatch) == 0
         else:
             assert self.run(e2e_config) == 0
         output = capsys.readouterr().out
@@ -342,6 +349,94 @@ class TestBacktestSkip:
         else:
             assert original.is_file()
         assert main([*command, "report"]) == 0
+
+    @pytest.mark.parametrize(
+        ("fixture", "archive", "decoder"),
+        [
+            ("malformed-schema", "corrupt", "Malformed schema"),
+            (
+                "ambiguous-footer",
+                "unreadable-legacy",
+                "Parquet schema had multiple nodes but root had no children",
+            ),
+        ],
+    )
+    def test_legacy_score_archived_before_maintenance_rescores(
+        self, e2e_config, capsys, monkeypatch, fixture, archive, decoder
+    ):
+        from pyarrow.parquet import ParquetFile
+
+        from grounded_weather_forecast.backtest.score_receipt import receipt_path
+        from grounded_weather_forecast.backtest.skip import (
+            read_record,
+            skip_record_path,
+        )
+
+        config, path = self.seed_retained_score(e2e_config)
+        receipt = receipt_path(path)
+        receipt_bytes = receipt.read_bytes()
+        damaged = (SCORE_FIXTURES / f"retained-score-{fixture}.parquet").read_bytes()
+        path.write_bytes(damaged)
+        with pytest.raises(OSError, match=decoder):
+            with ParquetFile(path) as parquet:
+                _ = parquet.schema_arrow.names
+                list(parquet.iter_batches())
+        skip_record_path(config).write_text(json.dumps({"score_files": [str(path)]}))
+        capsys.readouterr()
+
+        assert self.maintain(e2e_config, monkeypatch) == 0
+        output = capsys.readouterr().out
+        for message in (
+            decoder,
+            "score rows",
+            "pipeline step: truth-qc",
+            "pipeline step: report",
+        ):
+            assert message in output
+        assert not path.exists()
+        assert not receipt.exists()
+        archived = next((path.parent / "quarantine").glob(f"{archive}-*/{path.name}"))
+        assert archived.read_bytes() == damaged
+        assert receipt_path(archived).read_bytes() == receipt_bytes
+        refreshed = read_record(config)
+        assert refreshed is not None
+        assert refreshed.scores[0].filename != path.name
+        assert self.run(e2e_config) == 0
+        assert "backtest skipped" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("damage", ["arrow_invalid", "utf8", "known_message"])
+    def test_decoder_failure_with_matching_checksum_preserves_evidence(
+        self, e2e_config, capsys, damage
+    ):
+        from grounded_weather_forecast.backtest.score_receipt import receipt_path
+        from grounded_weather_forecast.backtest.skip import skip_record_path
+
+        config, path = self.seed_retained_score(e2e_config)
+        damaged = b"not parquet"
+        if damage == "utf8":
+            damaged = invalid_footer_text(path)
+        if damage == "known_message":
+            damaged = (
+                SCORE_FIXTURES / "retained-score-malformed-schema.parquet"
+            ).read_bytes()
+        path.write_bytes(damaged)
+        receipt = receipt_path(path)
+        original_receipt = receipt.read_bytes()
+        record = skip_record_path(config)
+        payload = json.loads(record.read_text())
+        payload["score_files"][0]["sha256"] = hashlib.sha256(damaged).hexdigest()
+        original_record = json.dumps(payload)
+        record.write_text(original_record)
+        capsys.readouterr()
+
+        assert self.run(e2e_config) == 1
+        captured = capsys.readouterr()
+        assert f"could not decode {path.name} with matching SHA-256" in captured.err
+        assert "score rows" not in captured.out
+        assert record.read_text() == original_record
+        assert receipt.read_bytes() == original_receipt
+        assert path.read_bytes() == damaged
+        assert not (path.parent / "quarantine").exists()
 
     def test_retained_score_permission_failure_keeps_the_record(
         self, e2e_config, monkeypatch, capsys
@@ -373,6 +468,7 @@ class TestBacktestSkip:
         replacement = original.with_suffix(".replacement")
         original_bytes = original.read_bytes()
         replacement.write_bytes(original_bytes)
+        original.write_bytes(b"unreadable bytes with a different digest")
         inode = replacement.stat().st_ino
 
         def replaced(*_args, **_kwargs):

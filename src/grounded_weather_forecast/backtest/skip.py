@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import mkdtemp
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 import polars as pl
 
@@ -41,8 +41,11 @@ _PARQUET_DECODER_ERRORS = (
     "decompression failed",
     "failed to decompress",
     "invalid column metadata",
+    "invalid flatbuffers message",
     "negative size (corrupt file?)",
     "malformed schema:",
+    "malformed parquet schema:",
+    "dictionary page must be before data page",
 )
 
 type BacktestInputs = dict[str, object]
@@ -60,6 +63,12 @@ class RetainedScore:
 class SkipRecord:
     inputs: BacktestInputs | None
     scores: tuple[RetainedScore, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ScoreArchive:
+    kind: Literal["corrupt", "unreadable-legacy"]
+    detail: str
 
 
 def skip_record_path(config: Config) -> Path:
@@ -260,7 +269,19 @@ def _regular_signature(path: Path) -> tuple[int, ...] | None:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _quarantine(path: Path, signature: tuple[int, ...]) -> None:
+def _move_if_present(path: Path, destination: Path) -> bool:
+    try:
+        path.replace(destination)
+    except (FileNotFoundError,):  # noqa: B013 -- distinguish source from destination
+        try:
+            path.lstat()
+        except (FileNotFoundError,):  # noqa: B013 -- source disappeared
+            return False
+        raise
+    return True
+
+
+def _quarantine(path: Path, signature: tuple[int, ...], archive: _ScoreArchive) -> None:
     with score_write_lock(path.parent):
         try:
             if _regular_signature(path) != signature:
@@ -269,12 +290,24 @@ def _quarantine(path: Path, signature: tuple[int, ...]) -> None:
             return
         quarantine = path.parent / "quarantine"
         quarantine.mkdir(exist_ok=True)
-        directory = Path(mkdtemp(prefix="corrupt-", dir=quarantine))
-        destination = path.replace(directory / path.name)
+        directory = Path(mkdtemp(prefix=f"{archive.kind}-", dir=quarantine))
+        destination = directory / path.name
+        if not _move_if_present(path, destination):
+            return
         receipt = receipt_path(path)
-        if receipt.is_file():
-            receipt.replace(directory / receipt.name)
-        print(f"quarantined corrupt score file: {path.name} -> {destination}")
+        try:
+            receipt_info = receipt.stat()
+        except (FileNotFoundError,):  # noqa: B013 -- optional companion
+            pass
+        else:
+            if stat.S_ISREG(receipt_info.st_mode):
+                _move_if_present(receipt, directory / receipt.name)
+        action = (
+            "quarantined corrupt score file"
+            if archive.kind == "corrupt"
+            else "archived unreadable legacy score file"
+        )
+        print(f"{action}: {path.name} -> {destination} ({archive.detail})")
 
 
 def _validate_score(
@@ -308,37 +341,44 @@ def _validate_score(
 
 def _inspect_score(
     stream: BinaryIO, score: RetainedScore, *, same_digest: bool
-) -> tuple[bool, bytes | None] | None:
-    """Return None for proven corruption, keeping operational failures visible."""
+) -> tuple[bool, bytes | None] | _ScoreArchive:
+    """Classify decoder failures separately from local filesystem errors."""
     from pyarrow import (  # noqa: PLC0415
         ArrowInvalid,
         ArrowNotImplementedError,
         ArrowTypeError,
     )
 
-    digest_changed = score.sha256 is not None and not same_digest
     try:
         return _validate_score(stream, score, read_all=not same_digest)
-    except (ArrowInvalid, UnicodeDecodeError):
-        return None
-    except (ArrowNotImplementedError, ArrowTypeError) as error:
-        if digest_changed:
-            return None
-        raise OSError(f"could not decode {score.filename}: {error}") from error
-    except (OSError,) as error:  # noqa: B013 -- project exception style
+    except (
+        ArrowInvalid,
+        ArrowNotImplementedError,
+        ArrowTypeError,
+        OSError,
+        UnicodeDecodeError,
+    ) as error:
         # The Python-backed stream preserves errno on local filesystem failures.
-        if (
-            type(error) is OSError
-            and error.errno is None
-            and (
-                digest_changed
-                or any(
-                    marker in str(error).lower() for marker in _PARQUET_DECODER_ERRORS
-                )
-            )
+        if isinstance(error, OSError) and (
+            type(error) is not OSError or error.errno is not None
         ):
-            return None
-        raise
+            raise
+        if same_digest:
+            raise OSError(
+                f"could not decode {score.filename} with matching SHA-256: {error}"
+            ) from error
+        detail = str(error)
+        proven_damage = (
+            score.sha256 is not None
+            or isinstance(error, (ArrowInvalid, UnicodeDecodeError))
+            or (
+                isinstance(error, OSError)
+                and any(marker in detail.lower() for marker in _PARQUET_DECODER_ERRORS)
+            )
+        )
+        return _ScoreArchive(
+            "corrupt" if proven_damage else "unreadable-legacy", detail
+        )
 
 
 def _verify_score(directory: Path, score: RetainedScore) -> bool:
@@ -355,7 +395,7 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
                 )
                 stream.seek(0)
             inspection = _inspect_score(stream, score, same_digest=same_digest)
-        if inspection is not None:
+        if not isinstance(inspection, _ScoreArchive):
             valid, token = inspection
             if not valid or not same_digest:
                 return False
@@ -366,7 +406,7 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
             return _regular_signature(path) == signature
     except (FileNotFoundError,):  # noqa: B013 -- project exception style
         return False
-    _quarantine(path, signature)
+    _quarantine(path, signature, inspection)
     return False
 
 

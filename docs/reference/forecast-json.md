@@ -72,8 +72,8 @@ history where it supports a correction. A grounding fit can use identity
 coefficients for a source when its training values provide too little variation.
 Automatic degraded cold starts, unreleased config pins to
 `grounded_equal_weight` without usable training truth, and precipitation can
-serve `equal_weight`. For a pinned cold start, the selection reason names the
-pin and the served method is `equal_weight`.
+serve `equal_weight`. When a `grounded_equal_weight` pin falls back to
+`equal_weight` on a cold start, the selection reason names the pin.
 Rainfall may also be reconciled from its child forecasts. A promoted fitted
 method without usable training truth can remain unavailable. When a selected
 method abstains on a row, the first finite fallback carries a
