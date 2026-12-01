@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import mkdtemp
+from typing import BinaryIO
 
 import polars as pl
 
@@ -15,7 +16,11 @@ from grounded_weather_forecast.backtest.minutely import (
     _PATH_MAX_LEAD_HOURS,
     MINUTELY_SCORE_VARIABLES,
 )
-from grounded_weather_forecast.backtest.score_receipt import read_receipt, receipt_path
+from grounded_weather_forecast.backtest.score_receipt import (
+    PUBLICATION_KEY,
+    read_receipt,
+    receipt_path,
+)
 from grounded_weather_forecast.backtest.score_storage import score_write_lock
 from grounded_weather_forecast.backtest.scores import SCORES_SCHEMA
 from grounded_weather_forecast.config import Config, config_fingerprint
@@ -35,6 +40,9 @@ _PARQUET_DECODER_ERRORS = (
     "corrupt snappy compressed data",
     "decompression failed",
     "failed to decompress",
+    "invalid column metadata",
+    "negative size (corrupt file?)",
+    "malformed schema:",
 )
 
 type BacktestInputs = dict[str, object]
@@ -269,63 +277,108 @@ def _quarantine(path: Path, signature: tuple[int, ...]) -> None:
         print(f"quarantined corrupt score file: {path.name} -> {destination}")
 
 
-def _validate_score(path: Path, expected: RetainedScore, *, read_all: bool) -> bool:
+def _validate_score(
+    stream: BinaryIO, expected: RetainedScore, *, read_all: bool
+) -> tuple[bool, bytes | None]:
     import pyarrow.parquet as pq  # noqa: PLC0415
 
-    with pq.ParquetFile(path, page_checksum_verification=True) as parquet:
+    with pq.ParquetFile(stream, page_checksum_verification=True) as parquet:
         has_schema = set(SCORES_SCHEMA) <= set(parquet.schema_arrow.names)
         if read_all:
             for _ in parquet.iter_batches():
                 pass
         if not has_schema:
-            return False
+            return False, None
         columns = ["evaluation_id", "product", "source_kind"]
         first = next(parquet.iter_batches(batch_size=1, columns=columns), None)
-        return first is not None and first.to_pylist() == [
+        valid = first is not None and first.to_pylist() == [
             {
                 "evaluation_id": expected.evaluation_id,
                 "product": expected.product,
                 "source_kind": "live",
             }
         ]
+        token = (
+            (parquet.metadata.metadata or {}).get(PUBLICATION_KEY.encode())
+            if valid and expected.product in ("hourly", "daily")
+            else None
+        )
+        return valid, token
+
+
+def _inspect_score(
+    stream: BinaryIO, score: RetainedScore, *, same_digest: bool
+) -> tuple[bool, bytes | None] | None:
+    """Return None for proven corruption, keeping operational failures visible."""
+    from pyarrow import (  # noqa: PLC0415
+        ArrowInvalid,
+        ArrowNotImplementedError,
+        ArrowTypeError,
+    )
+
+    digest_changed = score.sha256 is not None and not same_digest
+    try:
+        return _validate_score(stream, score, read_all=not same_digest)
+    except (ArrowInvalid, UnicodeDecodeError):
+        return None
+    except (ArrowNotImplementedError, ArrowTypeError) as error:
+        if digest_changed:
+            return None
+        raise OSError(f"could not decode {score.filename}: {error}") from error
+    except (OSError,) as error:  # noqa: B013 -- project exception style
+        # The Python-backed stream preserves errno on local filesystem failures.
+        if (
+            type(error) is OSError
+            and error.errno is None
+            and (
+                digest_changed
+                or any(
+                    marker in str(error).lower() for marker in _PARQUET_DECODER_ERRORS
+                )
+            )
+        ):
+            return None
+        raise
 
 
 def _verify_score(directory: Path, score: RetainedScore) -> bool:
-    from pyarrow import ArrowInvalid  # noqa: PLC0415
-
     path = directory / score.filename
-    signature = None
     try:
         signature = _regular_signature(path)
         if signature is None:
             return False
-        same_digest = score.sha256 is not None and _file_hash(path) == score.sha256
-        try:
-            valid = _validate_score(path, score, read_all=not same_digest)
-        except (ArrowInvalid, OSError) as error:
-            if isinstance(error, OSError) and (
-                type(error) is not OSError
-                or error.errno is not None
-                or not any(
-                    marker in str(error).lower() for marker in _PARQUET_DECODER_ERRORS
+        with path.open("rb") as stream:
+            same_digest = False
+            if score.sha256 is not None:
+                same_digest = (
+                    hashlib.file_digest(stream, "sha256").hexdigest() == score.sha256
                 )
-            ):
-                raise
-            _quarantine(path, signature)
-            return False
-        if not valid or not same_digest:
-            return False
-        if score.product in {"hourly", "daily"}:
-            receipt = read_receipt(path)
-            if (
-                receipt is None
-                or receipt.product != score.product
-                or receipt.evaluation_id != score.evaluation_id
+                stream.seek(0)
+            inspection = _inspect_score(stream, score, same_digest=same_digest)
+        if inspection is not None:
+            valid, token = inspection
+            if not valid or not same_digest:
+                return False
+            if score.product in ("hourly", "daily") and not _verified_receipt(
+                path, score, token
             ):
                 return False
-        return _regular_signature(path) == signature
+            return _regular_signature(path) == signature
     except (FileNotFoundError,):  # noqa: B013 -- project exception style
         return False
+    _quarantine(path, signature)
+    return False
+
+
+def _verified_receipt(path: Path, score: RetainedScore, token: bytes | None) -> bool:
+    if token is None:
+        return False
+    receipt = read_receipt(path, parquet_token=token, strict_io=True)
+    return (
+        receipt is not None
+        and receipt.product == score.product
+        and receipt.evaluation_id == score.evaluation_id
+    )
 
 
 def verify_retained_scores(config: Config, record: SkipRecord) -> bool:

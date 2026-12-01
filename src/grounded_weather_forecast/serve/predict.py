@@ -527,10 +527,10 @@ def _record_unavailable_fit(
 def _cold_start_allowed(chosen: Sequence[Selection], *, automatic: bool) -> bool:
     """Without training truth, may this variable serve the fit-free mean?
 
-    ``equal_weight`` needs no fit, promoted or not. The degraded station-frame
-    method may also fall back to it, but only where no release chose it:
-    grounding cannot be fitted, so it must not be claimed (ADR 0005). A
-    *promoted* fitted method without truth stays unavailable.
+    ``equal_weight`` needs no fit. With no release and no explicit ``--method``,
+    an automatic degraded selection or a config pin to
+    ``grounded_equal_weight`` may also serve the fit-free mean (ADR 0005).
+    A promoted fitted method or explicitly forced grounding stays unavailable.
     """
     return all(
         selection.method_id == FALLBACK_METHOD
@@ -541,6 +541,17 @@ def _cold_start_allowed(chosen: Sequence[Selection], *, automatic: bool) -> bool
         )
         for selection in chosen
     )
+
+
+def _cold_start_reason(selection: Selection) -> str:
+    if selection.pinned and selection.method_id == DEGRADED_METHOD:
+        return (
+            f"degraded cold start: {selection.method_id} (pinned) "
+            "has no scoreable training truth"
+        )
+    if selection.degraded:
+        return selection.reason
+    return "degraded cold start: no scoreable training truth"
 
 
 def _fit_fallback(
@@ -689,12 +700,7 @@ def _blend_variable(
         return VariableBlend(
             point=point,
             methods=["equal_weight"] * predict_frame.height,
-            reasons=[
-                selection.reason
-                if selection.degraded
-                else "degraded cold start: no scoreable training truth"
-                for selection in chosen
-            ],
+            reasons=[_cold_start_reason(selection) for selection in chosen],
             release_ids=[None] * predict_frame.height,
             quantiles=[{} for _ in range(predict_frame.height)],
             truth_semantics=semantics.value,
