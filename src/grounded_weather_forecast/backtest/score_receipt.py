@@ -46,7 +46,7 @@ def truth_prefix(
         cutoff = (
             date.fromisoformat(through) if daily else datetime.fromisoformat(through)
         )
-    except ValueError:
+    except (ValueError,):  # noqa: B013 -- project exception style
         return None
     if isinstance(cutoff, datetime) and cutoff.utcoffset() is None:
         return None

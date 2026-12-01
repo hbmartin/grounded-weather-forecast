@@ -1,7 +1,7 @@
 """Select one provenance-compatible live evaluation per calibration method."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import cast
@@ -10,6 +10,7 @@ import polars as pl
 
 from grounded_weather_forecast.backtest.score_receipt import (
     ScoreReceipt,
+    TruthPrefix,
     read_receipt,
     truth_prefix,
 )
@@ -42,6 +43,19 @@ class PoolContext:
     truth: pl.DataFrame
     issuance: datetime
     historical: bool
+    _prefixes: dict[tuple[str, str, bool], TruthPrefix | None] = field(
+        default_factory=dict, init=False, compare=False, repr=False
+    )
+
+    def cached_truth_prefix(
+        self, *, daily: bool, column: str, through: str
+    ) -> TruthPrefix | None:
+        key = (column, through, daily)
+        if key not in self._prefixes:
+            self._prefixes[key] = truth_prefix(
+                self.truth, daily=daily, column=column, through=through
+            )
+        return self._prefixes[key]
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,7 +140,7 @@ def _collect_fragment(
             .collect()
         )
         return frame if _file_stat(fragment.path) == fragment.stat else None
-    except FileNotFoundError:
+    except (FileNotFoundError,):  # noqa: B013 -- project exception style
         return None
 
 
@@ -204,7 +218,7 @@ def _compatible_file(
             )
         ]
         return found if _file_stat(path) == stat else []
-    except FileNotFoundError:
+    except (FileNotFoundError,):  # noqa: B013 -- project exception style
         return []
 
 
@@ -220,8 +234,7 @@ def _compatible_truth(
     return (
         prefix is not None
         and _recorded_signature(row) == context.signature
-        and truth_prefix(
-            context.truth,
+        and context.cached_truth_prefix(
             daily=receipt.product == "daily",
             column=column,
             through=prefix.through,

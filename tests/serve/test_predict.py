@@ -2826,6 +2826,35 @@ class TestStationFrameDegradation:
         assert set(blend.methods) == {"equal_weight"}
         assert all("cold start" in reason for reason in blend.reasons)
 
+    def test_unreleased_config_pin_cold_starts_as_the_provider_mean(self, config):
+        from grounded_weather_forecast.contracts import hourly_variable
+        from grounded_weather_forecast.serve.predict import _blend_variable
+
+        config = replace(
+            config,
+            predict=replace(
+                config.predict, methods={"hourly.temp_c": "grounded_equal_weight"}
+            ),
+        )
+        frame = build_snapshot(config, NOW).hourly
+        blend = _blend_variable(
+            pl.DataFrame(),
+            frame,
+            hourly_variable("temp_c"),
+            {},
+            config,
+            daily=False,
+            semantics=TruthSemantics.INSTANTANEOUS,
+        )
+        assert blend is not None
+        mean = frame.select(
+            pl.mean_horizontal("fx__nws__temp_c", "fx__open_meteo__temp_c")
+        ).to_series()
+        np.testing.assert_allclose(blend.point, mean.to_numpy())
+        assert set(blend.methods) == {"equal_weight"}
+        assert all("cold start" in reason for reason in blend.reasons)
+        assert not any(blend.release_ids)
+
     def test_promoted_fitted_method_without_truth_stays_unavailable(self, config):
         import grounded_weather_forecast.serve.predict as module
         from grounded_weather_forecast.contracts import hourly_variable

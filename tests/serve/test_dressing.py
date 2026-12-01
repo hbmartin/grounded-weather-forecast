@@ -370,7 +370,7 @@ class TestResidualDressing:
         bands, _ = dress_one(config, scores_dir, context=later)
         assert bool(bands) is not missing_receipt
 
-    def test_recalibration_uses_the_same_publication_and_pinned_truth_checks(self, env):
+    def test_calibration_consumers_share_pinned_truth_hashes(self, env, monkeypatch):
         config, scores_dir = env
         sources, features = write_live_matrix(config)
         truth = pl.DataFrame({"valid_hour": [SCORE_DAY], HUMIDITY_TRUTH: [45.0]})
@@ -383,6 +383,13 @@ class TestResidualDressing:
         context, _ = write_dated_scores(
             config, scores_dir, scores, truth, HUMIDITY_TRUTH
         )
+        hashes = []
+
+        def count_hash(frame, **kwargs):
+            hashes.append(kwargs)
+            return truth_prefix(frame, **kwargs)
+
+        monkeypatch.setattr(score_pool_module, "truth_prefix", count_hash)
 
         def fitted(pool):
             recalibrator = QuantileRecalibrator(
@@ -396,13 +403,20 @@ class TestResidualDressing:
                 "168-240h",
             )
 
-        assert fitted(replace(context, historical=True)) is not None
+        historical = replace(context, historical=True)
+        assert dress_one(config, scores_dir, context=historical)[1] == "dressed_bucket"
+        assert fitted(historical) is not None
+        assert hashes == [
+            {"daily": False, "column": HUMIDITY_TRUTH, "through": SCORE_DAY.isoformat()}
+        ]
         assert (
             fitted(replace(context, historical=True, issuance=utc(2026, 8, 1, 12)))
             is None
         )
+        assert len(hashes) == 1
         corrected = truth.with_columns((pl.col(HUMIDITY_TRUTH) + 1))
         assert fitted(replace(context, truth=corrected)) is None
+        assert len(hashes) == 2
 
     def test_each_method_reads_its_own_newest_evaluation(self, env):
         """A newer targeted run that omits a method does not hide that method's

@@ -536,7 +536,6 @@ def _cold_start_allowed(chosen: Sequence[Selection], *, automatic: bool) -> bool
         selection.method_id == FALLBACK_METHOD
         or (
             automatic
-            and not selection.pinned
             and selection.method_id == DEGRADED_METHOD
             and selection.release_id is None
         )

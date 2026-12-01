@@ -309,6 +309,7 @@ def score_parquet_destination(
     Other payloads can be written in parallel, even to the same destination.
     Publication keeps atomic last-replacement-wins semantics. Only allocation,
     replacement and removal use the short directory guard.
+    A required publication callback must succeed before reporting completion.
     """
     temporary: Path | None = None
     lease: FileLock | None = None
@@ -321,9 +322,9 @@ def score_parquet_destination(
         yield temporary
         with score_write_lock(path.parent):
             publish_parquet(temporary, path)
-            committed = True
             if after_publish is not None:
                 after_publish(path)
+            committed = True
     except (BaseException,) as error:  # noqa: B013
         if temporary is not None and lease is not None:
             try:

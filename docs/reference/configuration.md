@@ -292,6 +292,8 @@ minutely = "none"
 A pin overrides the leaderboard. Useful for reproducing an old serving decision
 or isolating a method in production; it bypasses the promotion gate, so it is a
 deliberate override of the system's own evidence rather than a tuning knob.
+Without training truth or a release, a pin to `grounded_equal_weight` can
+serve the provider mean labelled `equal_weight` as a cold start.
 
 ---
 
