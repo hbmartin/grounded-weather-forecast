@@ -4,12 +4,14 @@ import errno
 import hashlib
 from dataclasses import replace
 from io import BytesIO
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from grounded_weather_forecast.backtest import skip
+from grounded_weather_forecast.backtest.score_receipt import receipt_path
 
 
 @pytest.fixture
@@ -33,17 +35,20 @@ def retained_score(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("offset", "message"),
-    [(87, "Malformed schema"), (135, "Invalid column metadata")],
+    ("fixture", "message"),
+    [
+        ("malformed-schema", "Malformed schema"),
+        ("invalid-column-metadata", "Invalid column metadata"),
+    ],
 )
 def test_proven_footer_damage_is_quarantined_without_a_digest(
-    retained_score, offset, message
+    retained_score, fixture, message
 ):
     path, score = retained_score
-    damaged = bytearray(path.read_bytes())
-    footer_start = len(damaged) - 8 - int.from_bytes(damaged[-8:-4], "little")
-    # These offsets change structural fields of the small, fixed-schema footer.
-    damaged[footer_start + offset] ^= 1
+    # The fixtures preserve the malformed footer bytes across writer versions.
+    damaged = (
+        Path(__file__).with_name("fixtures") / f"retained-score-{fixture}.parquet"
+    ).read_bytes()
     path.write_bytes(damaged)
     with pytest.raises(OSError, match=message):
         with pq.ParquetFile(path) as parquet:
@@ -52,7 +57,7 @@ def test_proven_footer_damage_is_quarantined_without_a_digest(
 
     assert not skip._verify_score(path.parent, score)
     assert not path.exists()
-    quarantined = next((path.parent / "quarantine").glob(f"*/{path.name}"))
+    quarantined = next((path.parent / "quarantine").glob(f"corrupt-*/{path.name}"))
     assert quarantined.read_bytes() == damaged
 
 
@@ -60,7 +65,7 @@ def test_proven_footer_damage_is_quarantined_without_a_digest(
 @pytest.mark.parametrize(
     "decoder_error", [OSError, pa.ArrowTypeError, pa.ArrowNotImplementedError]
 )
-def test_ambiguous_decoder_error_requires_changed_bytes(
+def test_ambiguous_decoder_error_uses_digest_evidence(
     retained_score, monkeypatch, digest, decoder_error
 ):
     path, score = retained_score
@@ -73,10 +78,13 @@ def test_ambiguous_decoder_error_requires_changed_bytes(
         raise decoder_error("reader rejected the file")
 
     monkeypatch.setattr(skip, "_validate_score", unavailable)
-    if digest == "changed":
+    if digest != "matching":
         assert not skip._verify_score(path.parent, score)
         assert not path.exists()
-        assert next((path.parent / "quarantine").glob(f"*/{path.name}")).is_file()
+        label = "corrupt" if digest == "changed" else "unreadable-legacy"
+        assert next(
+            (path.parent / "quarantine").glob(f"{label}-*/{path.name}")
+        ).is_file()
     else:
         with pytest.raises(OSError, match="reader rejected the file"):
             skip._verify_score(path.parent, score)
@@ -84,9 +92,13 @@ def test_ambiguous_decoder_error_requires_changed_bytes(
         assert not (path.parent / "quarantine").exists()
 
 
-def test_parquet_stream_retains_errno_when_digest_differs(retained_score):
+@pytest.mark.parametrize("digest", [None, "changed"])
+def test_parquet_stream_retains_errno_when_checksum_cannot_verify(
+    retained_score, digest
+):
     path, score = retained_score
-    score = replace(score, sha256=hashlib.sha256(b"old bytes").hexdigest())
+    if digest == "changed":
+        score = replace(score, sha256=hashlib.sha256(b"old bytes").hexdigest())
 
     class UnreadableStream(BytesIO):
         def read(self, size=-1):
@@ -98,3 +110,43 @@ def test_parquet_stream_retains_errno_when_digest_differs(retained_score):
     ):
         skip._inspect_score(stream, score, same_digest=False)
     assert failure.value.errno == errno.EIO
+
+
+@pytest.mark.parametrize("missing", ["score", "receipt", "destination"])
+def test_quarantine_distinguishes_missing_sources_from_a_missing_destination(
+    retained_score, monkeypatch, missing
+):
+    path, score = retained_score
+    damaged = b"not parquet"
+    path.write_bytes(damaged)
+    receipt = receipt_path(path)
+    receipt.write_text("{}")
+    replace_path = Path.replace
+
+    def disappear(source, destination):
+        if (missing == "score" and source == path) or (
+            missing == "receipt" and source == receipt
+        ):
+            source.unlink()
+        if missing == "destination" and source == path:
+            destination.parent.rmdir()
+        return replace_path(source, destination)
+
+    monkeypatch.setattr(Path, "replace", disappear)
+    if missing == "destination":
+        with pytest.raises(FileNotFoundError):
+            skip._verify_score(path.parent, score)
+        assert path.read_bytes() == damaged
+        assert receipt.read_text() == "{}"
+        return
+
+    assert not skip._verify_score(path.parent, score)
+    assert not path.exists()
+    archived = list((path.parent / "quarantine").glob(f"corrupt-*/{path.name}"))
+    if missing == "score":
+        assert not archived
+        assert receipt.read_text() == "{}"
+    else:
+        assert len(archived) == 1
+        assert archived[0].read_bytes() == damaged
+        assert not receipt.exists()

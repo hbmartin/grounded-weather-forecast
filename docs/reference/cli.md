@@ -600,8 +600,14 @@ Notes that matter:
       0. A miss clears the record and evaluates. Legacy records also trigger
       evaluation, as do missing or invalid receipts. An I/O error reading the
       score or receipt returns a failure and retains the skip record for retry.
+      Persistent permission errors or invalid receipt paths require operator
+      repair. Correct access to the receipt or repair its path before retrying.
     - Proven corrupt retained files and their receipts move into
-      `data/scores/quarantine/`. The backtest then rescores. If quarantine cannot
+      `data/scores/quarantine/corrupt-*/`. A legacy score with no saved checksum
+      and an ambiguous decoder failure moves with its receipt into
+      `data/scores/quarantine/unreadable-legacy-*/`. The backtest then rescores.
+      If the saved checksum matches but decoding fails, verification returns a
+      failure and keeps the score, receipt, and skip record. If quarantine cannot
       acquire the score-directory lock, the backtest returns exit 75 and retains
       the skip record. The daily wrapper passes this flag. Unflagged backtests
       and `recover` always evaluate.
