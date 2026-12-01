@@ -68,13 +68,14 @@ empty release attribution.
 
 `"degraded"` means no hourly or daily value retains a promoted release. Degraded
 slices serve `grounded_equal_weight`, bias-only grounding refit on the training
-history, so values stay in the station frame. Precipitation, and any variable
-with no training truth yet, serve `equal_weight`; rainfall may also be reconciled
-from its child forecasts. The forecast is still usable, but it is **not** the
-evidence-backed one. A value whose promoted method produced nothing (for example
-`persistence` while the station is offline) is filled by a labelled
-`degraded fallback` with no release id, rather than served as null. Typical
-reasons:
+history where it supports a correction. A grounding fit can use identity
+coefficients for a source when its training values provide too little variation.
+Automatic degraded cold starts and precipitation can serve `equal_weight`.
+Rainfall may also be reconciled from its child forecasts. A promoted fitted
+method without usable training truth can remain unavailable. When a selected
+method abstains on a row, the first finite fallback carries a
+`degraded fallback` label and no release ID. The value remains null if every
+fallback abstains. Typical reasons:
 
 ```json
 "status": "degraded",

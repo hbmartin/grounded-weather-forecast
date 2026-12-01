@@ -237,9 +237,12 @@ Pending embedded stages are visible in the current report and deduplicated again
 completed parents. Failed stages are counted provisionally before parent recording;
 pending metadata cannot hide a real failure or exception.
 
-The daily wrapper runs its live backtest with `--skip-if-truth-unchanged`. When
-the station is down, truth stops changing, so the scheduled backtest exits 0
-without re-scoring, and report and prune still run. Restores always evaluate.
+The daily wrapper runs its live backtest with `--skip-if-truth-unchanged`. A
+station outage can leave all scoring inputs unchanged even while forecasts keep
+arriving. When retained scores verify and each evaluated product has a compatible
+approval, the backtest exits 0 and report and pruning still run. The backtest
+moves proven corrupt retained scores into `data/scores/quarantine/` and rescores.
+Restores always evaluate.
 See [`backtest`](reference/cli.md#backtest).
 
 The daily wrapper treats only backtest exit 3 as expected pending evaluation.

@@ -9,11 +9,9 @@ being hidden by a symmetric band. A finite-sample split-conformal rank rule
 keeps thin cells honest; a bucket below the floor borrows the
 variable-global pool, and when even that is thin the row stays undressed.
 
-Provenance guards mirror ``serve.score_scan.compatible_slices``: only live
-rows whose dataset/config fingerprints and code identity match the running
-process may contribute, and only the newest evaluation is pooled — the
-expanding backtest re-scores overlapping folds, so pooling across
-evaluations would double-count cases. Dressing never raises out of
+The shared score pool verifies evaluation compatibility with the pinned
+forecast dataset and selects one evaluation per method, preventing
+overlapping backtests from double-counting cases. Dressing never raises out of
 ``predict``: the first IO or schema failure disables it for the run.
 """
 
@@ -34,7 +32,7 @@ from grounded_weather_forecast.contracts import (
     VariableSpec,
 )
 from grounded_weather_forecast.serve.row_mask import normalize_eligible_rows
-from grounded_weather_forecast.serve.score_pool import collect_live_pool
+from grounded_weather_forecast.serve.score_pool import PoolContext, collect_live_pool
 
 if TYPE_CHECKING:
     from grounded_weather_forecast.serve.selection import Selection
@@ -64,8 +62,6 @@ _REQUIRED_COLUMNS = frozenset(
 _POOL_COLUMNS = (
     "method_id",
     "lead_bucket",
-    "evaluation_id",
-    "evaluation_created_at",
     "y_pred",
     "y_true",
 )
@@ -99,6 +95,7 @@ class ResidualDresser:
     scores_dir: Path
     product: str
     config: Config
+    context: PoolContext | None = None
     _cache: dict[tuple[str, str, frozenset[str]], pl.DataFrame | None] = field(
         default_factory=dict
     )
@@ -121,8 +118,9 @@ class ResidualDresser:
         subset = frame.filter(pl.col("method_id") == method_id)
         if lead_bucket is not None:
             subset = subset.filter(pl.col("lead_bucket") == lead_bucket)
-        errors = _newest_evaluation_errors(subset)
-        if errors is None or errors.shape[0] < MIN_POOL_ROWS:
+        errors = (subset["y_true"] - subset["y_pred"]).to_numpy().astype(np.float64)
+        errors = errors[np.isfinite(errors)]
+        if errors.shape[0] < MIN_POOL_ROWS:
             return None
         return errors
 
@@ -156,20 +154,9 @@ class ResidualDresser:
             method_ids,
             required_columns=_REQUIRED_COLUMNS,
             pool_columns=_POOL_COLUMNS,
-            value_predicate=pl.col("y_pred").is_not_null()
-            & pl.col("y_true").is_not_null(),
+            value_predicate=pl.col("y_pred").is_finite() & pl.col("y_true").is_finite(),
+            context=self.context,
         )
-
-
-def _newest_evaluation_errors(subset: pl.DataFrame) -> FloatArray | None:
-    if subset.is_empty():
-        return None
-    newest = subset.select(
-        pl.col("evaluation_id").sort_by("evaluation_created_at").last()
-    ).item()
-    rows = subset.filter(pl.col("evaluation_id") == newest)
-    errors = (rows["y_true"] - rows["y_pred"]).to_numpy().astype(np.float64)
-    return errors[np.isfinite(errors)]
 
 
 def dress_variable(

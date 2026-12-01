@@ -1,17 +1,4 @@
-"""Provenance-guarded live score pooling shared by dressing and recalibration.
-
-Only live rows whose config fingerprint and code identity match the running
-process may contribute, and hourly pools are additionally scoped to a single
-truth semantics — the provenance rules both consumers document.
-
-The dataset need not be byte-identical. Every daily rebuild appends forecasts
-and rotates the dataset fingerprint, so requiring an exact match left serving
-without residual or recalibration pools from each rebuild until the next
-backtest finished. An evaluation scored on a matrix with the same source set
-and feature columns is accepted instead — the rule approvals already follow
-for data-only rebuilds. Each method's rows come from the newest compatible
-evaluation that scored it; evaluations are never mixed for one method.
-"""
+"""Select one provenance-compatible live evaluation per calibration method."""
 
 import json
 from dataclasses import dataclass
@@ -21,12 +8,16 @@ from typing import cast
 
 import polars as pl
 
+from grounded_weather_forecast.backtest.score_receipt import (
+    ScoreReceipt,
+    read_receipt,
+    truth_prefix,
+)
+from grounded_weather_forecast.backtest.splits import score_truth_known_at
 from grounded_weather_forecast.config import Config
 from grounded_weather_forecast.contracts import TruthSemantics, VariableSpec
-from grounded_weather_forecast.dataset.signatures import (
-    ProductSignature,
-    product_signatures,
-)
+from grounded_weather_forecast.dataset.matrix import truth_column_for
+from grounded_weather_forecast.dataset.signatures import ProductSignature
 from grounded_weather_forecast.evaluation import (
     code_identity,
     config_fingerprint,
@@ -45,18 +36,26 @@ _SIGNATURE_COLUMNS = ("source_set_json", "feature_set_json")
 
 
 @dataclass(frozen=True, slots=True)
-class _PoolIdentity:
+class PoolContext:
     dataset: str
-    configuration: str
-    code: str
     signature: ProductSignature | None
+    truth: pl.DataFrame
+    issuance: datetime
+    historical: bool
 
 
 @dataclass(frozen=True, slots=True)
-class _Evaluation:
+class _EvaluationFile:
+    path: Path
     evaluation_id: str
-    created_at: datetime | None
-    paths: tuple[Path, ...]
+    dataset: str
+    created_at: datetime
+    stat: tuple[int, ...]
+
+
+def _file_stat(path: Path) -> tuple[int, ...]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
 def collect_live_pool(
@@ -70,130 +69,165 @@ def collect_live_pool(
     required_columns: frozenset[str],
     pool_columns: tuple[str, ...],
     value_predicate: pl.Expr,
+    context: PoolContext | None = None,
 ) -> pl.DataFrame | None:
-    """Provenance-compatible live rows for one variable, or ``None`` if empty.
-
-    ``value_predicate`` is the consumer's row guard — e.g. non-null point
-    predictions for residual dressing, non-null quantile grids for
-    recalibration.
-    """
-    identity = _PoolIdentity(
-        dataset=dataset_fingerprint(config),
-        configuration=config_fingerprint(config),
-        code=code_identity(),
-        signature=product_signatures(config).get(product),
+    """Collect the newest usable evaluation for each method, across all buckets."""
+    dataset = context.dataset if context is not None else dataset_fingerprint(config)
+    predicates = (
+        (pl.col("source_kind") == "live")
+        & (pl.col("config_fingerprint") == config_fingerprint(config))
+        & (pl.col("code_version") == code_identity())
     )
+    if context is not None:
+        predicates &= pl.col("evaluation_created_at") <= context.issuance
+    effective = semantics if product == "hourly" else TruthSemantics.INSTANTANEOUS
+    column = truth_column_for(variable, effective)
+    evaluations = _compatible_evaluations(
+        scores_dir, product, dataset, predicates, required_columns, context, column
+    )
+    cases = predicates & (pl.col("variable") == variable.name) & value_predicate
+    if product == "hourly":
+        cases &= pl.col("semantics") == effective.value
+    if context is not None and context.historical:
+        cases &= (pl.col("issue_time") <= context.issuance) & (
+            score_truth_known_at(product, config.station.timezone) <= context.issuance
+        )
     remaining = set(method_ids)
     frames: list[pl.DataFrame] = []
-    for evaluation in _compatible_evaluations(
-        scores_dir, product, identity, required_columns
-    ):
+    for fragments in evaluations:
         if not remaining:
             break
+        wanted = cases & pl.col("method_id").is_in(sorted(remaining))
         found = [
-            frame
-            for path in evaluation.paths
-            if not (
-                frame := _scan_pool(
-                    path,
-                    identity,
-                    evaluation.evaluation_id,
-                    variable,
-                    semantics if product == "hourly" else None,
-                    frozenset(remaining),
-                    value_predicate,
-                    pool_columns,
-                )
-            ).is_empty()
+            _collect_fragment(fragment, wanted, pool_columns) for fragment in fragments
         ]
         for frame in found:
-            frames.append(frame.select(pool_columns))
-        remaining -= {
-            m for frame in found for m in frame["method_id"].unique().to_list()
-        }
-    if not frames:
-        return None
-    return pl.concat(frames)
+            if frame is not None and not frame.is_empty():
+                remaining.difference_update(frame["method_id"].to_list())
+                frames.append(frame.select(pool_columns))
+    return pl.concat(frames) if frames else None
 
 
-def _scan_pool(
-    path: Path,
-    identity: _PoolIdentity,
-    evaluation_id: str,
-    variable: VariableSpec,
-    semantics: TruthSemantics | None,
-    method_ids: frozenset[str],
-    value_predicate: pl.Expr,
-    pool_columns: tuple[str, ...],
-) -> pl.DataFrame:
-    lazy = pl.scan_parquet(path).filter(
-        (pl.col("source_kind") == "live")
-        & (pl.col("config_fingerprint") == identity.configuration)
-        & (pl.col("code_version") == identity.code)
-        # Legacy files may mix evaluations; only the probed (compatible) one or
-        # rows scored on the identical dataset may pass.
-        & (
-            (pl.col("evaluation_id") == evaluation_id)
-            | (pl.col("dataset_fingerprint") == identity.dataset)
+def _collect_fragment(
+    fragment: _EvaluationFile, predicate: pl.Expr, columns: tuple[str, ...]
+) -> pl.DataFrame | None:
+    try:
+        if _file_stat(fragment.path) != fragment.stat:
+            return None
+        frame = (
+            pl.scan_parquet(fragment.path)
+            .filter(
+                predicate
+                & (pl.col("evaluation_id") == fragment.evaluation_id)
+                & (pl.col("dataset_fingerprint") == fragment.dataset)
+                & (pl.col("evaluation_created_at") == fragment.created_at)
+            )
+            .select(list(dict.fromkeys((*columns, "method_id"))))
+            .collect()
         )
-        & (pl.col("variable") == variable.name)
-        & pl.col("method_id").is_in(sorted(method_ids))
-        & value_predicate
-    )
-    if semantics is not None:
-        lazy = lazy.filter(pl.col("semantics") == semantics.value)
-    return lazy.select(list(dict.fromkeys((*pool_columns, "method_id")))).collect()
+        return frame if _file_stat(fragment.path) == fragment.stat else None
+    except FileNotFoundError:
+        return None
 
 
 def _compatible_evaluations(
     scores_dir: Path,
     product: str,
-    identity: _PoolIdentity,
+    dataset: str,
+    predicate: pl.Expr,
     required_columns: frozenset[str],
-) -> list[_Evaluation]:
-    """Compatible evaluations with their score files, newest first.
-
-    A score file holds exactly one evaluation (the writer refuses mixed
-    batches), so its first row carries the whole file's identity.
-    """
-    paths: dict[str, list[Path]] = {}
-    created: dict[str, datetime | None] = {}
+    context: PoolContext | None,
+    truth_column: str,
+) -> list[list[_EvaluationFile]]:
+    groups: dict[tuple[str, str, datetime], list[_EvaluationFile]] = {}
     for path in sorted(scores_dir.glob(f"scores_{product}_live*.parquet")):
-        names = set(pl.read_parquet_schema(path))
-        if not names >= required_columns | set(_IDENTITY_COLUMNS):
-            continue
-        columns = [*_IDENTITY_COLUMNS, *(c for c in _SIGNATURE_COLUMNS if c in names)]
-        head = pl.scan_parquet(path).select(columns).head(1).collect()
-        if head.is_empty() or not _row_compatible(
-            row := head.row(0, named=True), identity
+        for item in _compatible_file(
+            path, product, dataset, predicate, required_columns, context, truth_column
         ):
-            continue
-        evaluation = str(row["evaluation_id"])
-        paths.setdefault(evaluation, []).append(path)
-        created[evaluation] = row["evaluation_created_at"]
-    evaluations = [
-        _Evaluation(evaluation, created[evaluation], tuple(found))
-        for evaluation, found in paths.items()
+            groups.setdefault(
+                (item.evaluation_id, item.dataset, item.created_at), []
+            ).append(item)
+    return [
+        groups[key]
+        for key in sorted(
+            groups, key=lambda key: (key[2], key[0], key[1]), reverse=True
+        )
     ]
-    return sorted(evaluations, key=_newest_first)
 
 
-def _newest_first(evaluation: _Evaluation) -> tuple[bool, float]:
-    created = evaluation.created_at
-    return (created is None, -created.timestamp() if created is not None else 0.0)
+def _compatible_file(
+    path: Path,
+    product: str,
+    dataset: str,
+    predicate: pl.Expr,
+    required_columns: frozenset[str],
+    context: PoolContext | None,
+    truth_column: str,
+) -> list[_EvaluationFile]:
+    try:
+        stat = _file_stat(path)
+        lazy = pl.scan_parquet(path)
+        names = set(lazy.collect_schema().names())
+        required = required_columns | set(_IDENTITY_COLUMNS)
+        if context is not None and context.historical:
+            required |= {"issue_time", "valid_time"}
+        if not names >= required:
+            return []
+        receipt = read_receipt(path) if context is not None else None
+        if context is not None and context.historical and receipt is None:
+            return []
+        if receipt is not None and (
+            receipt.product != product
+            or (context is not None and receipt.published_at > context.issuance)
+        ):
+            return []
+        columns = [
+            *_IDENTITY_COLUMNS,
+            *(name for name in _SIGNATURE_COLUMNS if name in names),
+        ]
+        rows = lazy.filter(predicate).select(columns)
+        if receipt is not None:
+            # The token belongs to the atomic, single-evaluation writer.
+            rows = rows.filter(pl.col("evaluation_id") == receipt.evaluation_id).head(1)
+        else:
+            rows = rows.filter(pl.col("dataset_fingerprint") == dataset).unique()
+        found = [
+            _EvaluationFile(path, evaluation_id, fingerprint, created, stat)
+            for row in rows.collect(engine="streaming").iter_rows(named=True)
+            if isinstance(evaluation_id := row["evaluation_id"], str)
+            and isinstance(created := row["evaluation_created_at"], datetime)
+            and isinstance(fingerprint := row["dataset_fingerprint"], str)
+            and (receipt is None or created <= receipt.published_at)
+            and (
+                fingerprint == dataset
+                or _compatible_truth(row, context, receipt, truth_column)
+            )
+        ]
+        return found if _file_stat(path) == stat else []
+    except FileNotFoundError:
+        return []
 
 
-def _row_compatible(row: dict[str, object], identity: _PoolIdentity) -> bool:
-    if (
-        row["source_kind"] != "live"
-        or row["config_fingerprint"] != identity.configuration
-        or row["code_version"] != identity.code
-    ):
+def _compatible_truth(
+    row: dict[str, object],
+    context: PoolContext | None,
+    receipt: ScoreReceipt | None,
+    column: str,
+) -> bool:
+    if context is None or receipt is None or context.signature is None:
         return False
-    if row["dataset_fingerprint"] == identity.dataset:
-        return True
-    recorded = _recorded_signature(row)
-    return identity.signature is not None and recorded == identity.signature
+    prefix = receipt.prefixes.get(column)
+    return (
+        prefix is not None
+        and _recorded_signature(row) == context.signature
+        and truth_prefix(
+            context.truth,
+            daily=receipt.product == "daily",
+            column=column,
+            through=prefix.through,
+        )
+        == prefix
+    )
 
 
 def _recorded_signature(row: dict[str, object]) -> ProductSignature | None:
@@ -205,12 +239,11 @@ def _recorded_signature(row: dict[str, object]) -> ProductSignature | None:
     if (
         not isinstance(sources, list)
         or not sources
-        or not all(isinstance(s, str) and s for s in sources)
+        or not all(isinstance(source, str) and source for source in sources)
         or not isinstance(features, list)
-        or not all(isinstance(f, str) and f for f in features)
+        or not all(isinstance(feature, str) and feature for feature in features)
     ):
         return None
-    return (
-        frozenset(cast(str, s) for s in sources),
-        tuple(cast(str, f) for f in features),
+    return frozenset(cast(str, source) for source in sources), tuple(
+        cast(str, feature) for feature in features
     )

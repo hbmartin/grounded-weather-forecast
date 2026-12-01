@@ -94,9 +94,8 @@ def _add_backtest_arguments(
     parser.add_argument(
         "--skip-if-truth-unchanged",
         action="store_true",
-        help="skip a live backtest whose truth, code, config, matrix shape and"
-        " request match the last run that evaluated and promoted (scheduled"
-        " maintenance passes this during station outages)",
+        help="skip a live backtest with unchanged scoring inputs, intact prior"
+        " scores and compatible approvals",
     )
     if include_source:
         parser.add_argument(
@@ -401,25 +400,6 @@ def _alignment_artifact_path(config: Config) -> Path:
     return config.artifacts_dir / "alignment.json"
 
 
-def _resolve_semantics(
-    config: Config, flag: str, variable: str | None = None
-) -> TruthSemantics:
-    from grounded_weather_forecast.dataset.alignment import (  # noqa: PLC0415
-        load_recommended,
-    )
-
-    match flag:
-        case "inst":
-            return TruthSemantics.INSTANTANEOUS
-        case "mean":
-            return TruthSemantics.INTERVAL_MEAN
-        case _:
-            recommended = load_recommended(_alignment_artifact_path(config))
-            if variable is None or variable not in recommended:
-                return TruthSemantics.INSTANTANEOUS
-            return TruthSemantics(recommended[variable])
-
-
 def _semantics_by_variable(
     config: Config, flag: str, variables: Sequence[VariableSpec]
 ) -> dict[str, TruthSemantics]:
@@ -430,9 +410,19 @@ def _semantics_by_variable(
     way. Binding it to an explicit ``--semantics mean`` would demand evidence
     that cannot exist, stranding the variable on the no-evidence fallback.
     """
+    from grounded_weather_forecast.dataset.alignment import (  # noqa: PLC0415
+        load_recommended,
+    )
+
+    default = (
+        TruthSemantics.INTERVAL_MEAN if flag == "mean" else TruthSemantics.INSTANTANEOUS
+    )
+    recommended = (
+        load_recommended(_alignment_artifact_path(config)) if flag == "auto" else {}
+    )
     return {
         variable.name: (
-            _resolve_semantics(config, flag, variable.name)
+            TruthSemantics(recommended.get(variable.name, default.value))
             if variable.has_dual_semantics
             else TruthSemantics.INSTANTANEOUS
         )
@@ -1159,6 +1149,10 @@ def _run_matrix_backtest(
         BacktestRequest,
         iter_backtest_scores,
     )
+    from grounded_weather_forecast.backtest.score_receipt import (  # noqa: PLC0415
+        evaluation_truth_prefixes,
+        read_published_truth,
+    )
     from grounded_weather_forecast.backtest.scores import (  # noqa: PLC0415
         write_score_batches,
     )
@@ -1185,7 +1179,14 @@ def _run_matrix_backtest(
     if kinds != [args.source]:
         print(f"{product}: matrix carries {kinds}, expected [{args.source}]")
         return ProductBacktestOutcome(product, "failed")
-    semantics = _semantics_by_variable(config, args.semantics, variables)
+    semantics = (
+        dict.fromkeys(
+            (variable.name for variable in variables), TruthSemantics.INSTANTANEOUS
+        )
+        if daily
+        else getattr(args, "_resolved_semantics", None)
+        or _semantics_by_variable(config, args.semantics, variables)
+    )
     truth_columns = tuple(
         truth_column_for(variable, semantics[variable.name]) for variable in variables
     )
@@ -1203,12 +1204,24 @@ def _run_matrix_backtest(
         semantics=semantics,
     )
     diagnostics = _backtest_diagnostics(config, product, args.source)
+    prefixes = (
+        evaluation_truth_prefixes(
+            matrix,
+            read_published_truth(config.dataset.dir, product),
+            variables,
+            semantics,
+            daily=daily,
+        )
+        if args.source == "live"
+        else None
+    )
     result = write_score_batches(
         iter_backtest_scores(matrix, request, config, diagnostics=diagnostics),
         config.dataset.dir / "scores",
         product,
         args.source,
         args.window,
+        truth_prefixes=prefixes,
     )
     print(f"{product}: {result.row_count} score rows -> {result.path}")
     if not result.row_count and diagnostics.history_too_short:
@@ -1303,21 +1316,40 @@ def _backtest_products(
         print("invalid backtest methods or products", file=sys.stderr)
         return CommandOutcome(2)
     try:
-        for product in products:
-            if product != "minutely":
-                _applicable_variables(args, product, methods)
+        variables = {
+            product: _applicable_variables(args, product, methods)
+            for product in products
+            if product != "minutely"
+        }
     except ValueError as exc:
         print(f"invalid backtest selection: {exc}", file=sys.stderr)
         return CommandOutcome(2, error_detail=str(exc))
     promotion_semantics = _semantics_by_variable(
         config, args.semantics, HOURLY_VARIABLES
     )
+    args = argparse.Namespace(
+        **(vars(args) | {"_resolved_semantics": promotion_semantics})
+    )
     result = result or BacktestResult()
     outcomes = result.products
-    skip_inputs = _skip_inputs(config, args, methods, products)
-    if skip_inputs is not None and _skipped_unchanged(config, skip_inputs):
-        outcomes.extend(ProductBacktestOutcome(p, "skipped") for p in products)
-        return result.command()
+    skip_inputs = None
+    scope: dict[str, frozenset[str]] = {}
+    if getattr(args, "skip_if_truth_unchanged", False) and args.source == "live":
+        scope, skip_inputs = _skip_inputs(
+            config, args, methods, products, variables, promotion_semantics
+        )
+        try:
+            skipped = _skipped_unchanged(
+                config, skip_inputs, scope, promotion_semantics
+            )
+        except (OSError,) as error:  # noqa: B013 -- project exception style
+            print(
+                f"could not verify retained backtest scores: {error}", file=sys.stderr
+            )
+            return CommandOutcome(1, "retained_scores_unreadable", str(error))
+        if skipped:
+            outcomes.extend(ProductBacktestOutcome(p, "skipped") for p in products)
+            return result.command()
     for product in products:
         outcome = _evaluate_product(config, args, product, methods)
         outcomes.append(outcome)
@@ -1325,7 +1357,9 @@ def _backtest_products(
     if total and args.source == "live":
         _promote_evaluated(config, outcomes, promotion_semantics)
     if skip_inputs is not None:
-        _remember_evaluated_run(config, skip_inputs, outcomes)
+        _remember_evaluated_run(
+            config, skip_inputs, outcomes, scope, promotion_semantics
+        )
     if not total and not any(
         outcome.status in {"failed", "pending"} for outcome in outcomes
     ):
@@ -1336,21 +1370,53 @@ def _backtest_products(
     return result.command()
 
 
-def _skipped_unchanged(config: Config, inputs: dict[str, object]) -> bool:
-    """Skip when the last evaluated run saw these inputs; else forget that run."""
+def _skipped_unchanged(
+    config: Config,
+    inputs: dict[str, object] | None,
+    scope: Mapping[str, frozenset[str]],
+    semantics: Mapping[str, TruthSemantics],
+) -> bool:
+    """Check the prior scores even when this run's scoring inputs changed."""
     from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
         clear_record,
-        unchanged_since_last_run,
+        read_record,
+        verify_retained_scores,
     )
 
-    if unchanged_since_last_run(config, inputs):
+    record = read_record(config)
+    if (
+        record is not None
+        and verify_retained_scores(config, record)
+        and inputs is not None
+        and record.inputs == inputs
+        and {score.product for score in record.scores} == scope.keys()
+        and _compatible_approvals(config, scope, semantics)
+    ):
         print(
-            "backtest skipped: truth, code, config, matrix shape and request"
-            " are unchanged since the last evaluated run"
+            "backtest skipped: scoring inputs are unchanged and prior scores"
+            " and approvals are compatible"
         )
         return True
     clear_record(config)
     return False
+
+
+def _compatible_approvals(
+    config: Config,
+    scope: Mapping[str, frozenset[str]],
+    semantics: Mapping[str, TruthSemantics],
+) -> bool:
+    from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
+        load_approved_selections,
+    )
+
+    approved = load_approved_selections(config, semantics=semantics)
+    covered = {
+        product
+        for product, variable, _ in approved
+        if variable in scope.get(product, ())
+    }
+    return covered == scope.keys()
 
 
 def _promote_evaluated(
@@ -1393,46 +1459,81 @@ def _skip_inputs(
     args: argparse.Namespace,
     methods: tuple[str, ...],
     products: Sequence[str],
-) -> dict[str, object] | None:
+    variables: Mapping[str, Sequence[VariableSpec]],
+    semantics: Mapping[str, TruthSemantics],
+) -> tuple[dict[str, frozenset[str]], dict[str, object] | None]:
     """The backtest's deciding inputs when ``--skip-if-truth-unchanged`` applies."""
-    if not getattr(args, "skip_if_truth_unchanged", False) or args.source != "live":
-        return None
+    from grounded_weather_forecast.backtest.minutely import (  # noqa: PLC0415
+        MINUTELY_SCORE_VARIABLES,
+    )
     from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
         backtest_inputs,
     )
+    from grounded_weather_forecast.dataset.matrix import (  # noqa: PLC0415
+        truth_column_for,
+    )
     from grounded_weather_forecast.evaluation import code_identity  # noqa: PLC0415
 
+    scope = {
+        product: frozenset(variable.name for variable in selected)
+        for product, selected in variables.items()
+        if selected
+    }
+    targets = {
+        product: tuple(
+            truth_column_for(
+                variable,
+                semantics[variable.name]
+                if product == "hourly"
+                else TruthSemantics.INSTANTANEOUS,
+            )
+            for variable in variables[product]
+        )
+        for product in scope
+    }
+    if "minutely" in products:
+        scope["minutely"] = frozenset(MINUTELY_SCORE_VARIABLES)
+        targets["minutely"] = ()
     request = {
         "methods": sorted(methods),
-        "products": sorted(products),
+        "products": list(products),
         "window": args.window,
-        "semantics": args.semantics,
-        "source": args.source,
-        "hourly_variables": args.hourly_variables,
-        "daily_variables": args.daily_variables,
+        "semantics": {
+            variable: semantics[variable].value for variable in scope.get("hourly", ())
+        },
+        "hourly_variables": list(_split_csv(args.hourly_variables)),
+        "daily_variables": list(_split_csv(args.daily_variables)),
     }
-    return backtest_inputs(config, request, code_identity())
+    return scope, backtest_inputs(config, request, code_identity(), targets)
 
 
 def _remember_evaluated_run(
     config: Config,
     inputs: dict[str, object],
     outcomes: Sequence[ProductBacktestOutcome],
+    scope: Mapping[str, frozenset[str]],
+    semantics: Mapping[str, TruthSemantics],
 ) -> None:
     """Record a fully evaluated, promoted run; anything less stays retryable."""
     from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
         record_evaluated_run,
     )
 
-    evaluated = [o for o in outcomes if o.status == "evaluated"]
+    evaluated = {
+        outcome.product: Path(outcome.score_path)
+        for outcome in outcomes
+        if outcome.status == "evaluated" and outcome.score_path is not None
+    }
     if (
         evaluated
+        and evaluated.keys() == scope.keys()
         and all(o.status in {"evaluated", "not_applicable"} for o in outcomes)
-        and all(o.score_path for o in evaluated)
+        and _compatible_approvals(config, scope, semantics)
     ):
-        record_evaluated_run(
-            config, inputs, [Path(o.score_path or "") for o in evaluated]
-        )
+        try:
+            record_evaluated_run(config, inputs, evaluated)
+        except (OSError,) as error:  # noqa: B013 -- evaluation and promotion already completed
+            print(f"could not record backtest for reuse: {error}", file=sys.stderr)
 
 
 def _evaluate_product(

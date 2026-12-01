@@ -388,14 +388,15 @@ for.
 |---|---|---|
 | slice without compatible evidence (`DEGRADED_METHOD`) | `grounded_equal_weight` refit on the as-of training slice | none |
 | …for `pop`, `precip_mm`, `precip_sum_mm` | `equal_weight` under the wet-evidence guard | none |
-| …with no training truth at all | `equal_weight`, labelled cold start | none |
+| automatic degraded selection with no training truth | `equal_weight`, labelled cold start | none |
 | promoted method abstains (NaN) for a row | first finite method of `fallback_chain`: `grounded_equal_weight`, then `equal_weight` (precipitation: `equal_weight`) | none |
 
-Degraded rows stay in the station frame. The fit-free provider mean had served
+Degraded rows use the station bias correction where the training data support it. The fit-free provider mean had served
 console offsets straight to readers: in October 2026, degraded rows averaged
 +26.6 hPa pressure, +3.2 m/s wind and −11 %RH humidity bias against the station.
 A row served by `fallback_chain` is labelled `degraded fallback: <method> gave no
-value for this row`. An explicit `--method` is never replaced.
+value for this row`. Rows with no finite fallback can remain null. An explicit
+`--method` keeps its selected method even during cold start.
 ### Evidence consistency and memory
 
 *Implemented in: `serve/evidence.py`, `serve/score_scan.py`*

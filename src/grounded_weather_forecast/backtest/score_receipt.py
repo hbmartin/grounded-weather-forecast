@@ -1,0 +1,167 @@
+"""Publication and truth provenance for live calibration scores."""
+
+import hashlib
+import io
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import polars as pl
+
+from grounded_weather_forecast.contracts import TruthSemantics, VariableSpec
+from grounded_weather_forecast.dataset.matrix import truth_column_for
+from grounded_weather_forecast.storage import atomic_write_text
+
+PUBLICATION_KEY = "grounded_score_publication_token"
+
+
+@dataclass(frozen=True, slots=True)
+class TruthPrefix:
+    through: str
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class ScoreReceipt:
+    evaluation_id: str
+    product: str
+    published_at: datetime
+    prefixes: Mapping[str, TruthPrefix]
+
+
+def receipt_path(path: Path) -> Path:
+    return path.with_suffix(".receipt.json")
+
+
+def truth_prefix(
+    truth: pl.DataFrame, *, daily: bool, column: str, through: str
+) -> TruthPrefix | None:
+    key = "date_local" if daily else "valid_hour"
+    if not {key, column} <= set(truth.columns):
+        return None
+    try:
+        cutoff = (
+            date.fromisoformat(through) if daily else datetime.fromisoformat(through)
+        )
+    except ValueError:
+        return None
+    if isinstance(cutoff, datetime) and cutoff.utcoffset() is None:
+        return None
+    prefix = truth.filter(pl.col(key) <= cutoff).select(key, column).sort(key)
+    if prefix.is_empty() or prefix[key].n_unique() != prefix.height:
+        return None
+    digest = hashlib.sha256()
+    for moment, value in prefix.iter_rows():
+        numeric = float(value) if value is not None else math.nan
+        label = float(numeric).hex() if math.isfinite(numeric) else "null"
+        digest.update(f"{moment.isoformat()} {label}\n".encode())
+    return TruthPrefix(through, digest.hexdigest())
+
+
+def evaluation_truth_prefixes(
+    matrix: pl.DataFrame,
+    truth: pl.DataFrame,
+    variables: Sequence[VariableSpec],
+    semantics: Mapping[str, TruthSemantics],
+    *,
+    daily: bool,
+) -> dict[str, TruthPrefix]:
+    key = "forecast_date" if daily else "valid_time"
+    columns = [
+        truth_column_for(variable, semantics[variable.name]) for variable in variables
+    ]
+    ends = matrix.select(
+        pl.col(key).filter(pl.col(column).is_finite()).max().alias(column)
+        for column in columns
+    )
+    prefixes = {}
+    for column, end in ends.row(0, named=True).items():
+        if (
+            end is not None
+            and (
+                prefix := truth_prefix(
+                    truth, daily=daily, column=column, through=end.isoformat()
+                )
+            )
+            is not None
+        ):
+            prefixes[column] = prefix
+    return prefixes
+
+
+def read_published_truth(directory: Path, product: str) -> pl.DataFrame:
+    """Unverified truth cannot certify a score file's dataset compatibility."""
+    name = f"truth_{product}"
+    try:
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        expected = manifest["files"][name]["sha256_16"]
+        data = (directory / f"{name}.parquet").read_bytes()
+        if hashlib.sha256(data).hexdigest()[:16] == expected:
+            return pl.read_parquet(io.BytesIO(data))
+    except (OSError, KeyError, TypeError, ValueError, pl.exceptions.PolarsError):
+        pass
+    return pl.DataFrame()
+
+
+def write_receipt(
+    path: Path,
+    token: str,
+    evaluation_id: str,
+    product: str,
+    prefixes: Mapping[str, TruthPrefix],
+) -> None:
+    payload = {
+        "version": 1,
+        "token": token,
+        "evaluation_id": evaluation_id,
+        "product": product,
+        "published_at": datetime.now(UTC).isoformat(),
+        "truth": {
+            column: {"through": prefix.through, "sha256": prefix.sha256}
+            for column, prefix in prefixes.items()
+        },
+    }
+    atomic_write_text(json.dumps(payload, sort_keys=True), receipt_path(path))
+
+
+def read_receipt(path: Path) -> ScoreReceipt | None:
+    from pyarrow.parquet import read_metadata  # noqa: PLC0415
+
+    try:
+        raw = json.loads(receipt_path(path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            return None
+        token = raw["token"]
+        if not isinstance(token, str) or not token:
+            return None
+        metadata = read_metadata(path).metadata or {}
+        if metadata.get(PUBLICATION_KEY.encode()) != token.encode():
+            return None
+        when = datetime.fromisoformat(raw["published_at"])
+        if when.utcoffset() is None:
+            return None
+        prefixes = _read_prefixes(raw["truth"])
+        evaluation_id, product = raw["evaluation_id"], raw["product"]
+        if not isinstance(evaluation_id, str) or product not in ("hourly", "daily"):
+            return None
+        return ScoreReceipt(evaluation_id, product, when, prefixes)
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _read_prefixes(raw: object) -> dict[str, TruthPrefix]:
+    if not isinstance(raw, dict):
+        raise ValueError("invalid truth prefix map")
+    prefixes = {}
+    for column, value in raw.items():
+        if not isinstance(column, str):
+            raise ValueError("invalid truth prefix")
+        match value:
+            case {"through": str(through), "sha256": str(digest)}:
+                prefixes[column] = TruthPrefix(through, digest)
+            case _:
+                raise ValueError("invalid truth prefix")
+    return prefixes

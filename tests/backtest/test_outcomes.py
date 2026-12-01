@@ -242,12 +242,14 @@ def test_skipped_products_succeed_without_rows():
         (("not_applicable",), False),
     ],
 )
-def test_only_fully_evaluated_runs_are_remembered(tmp_path, statuses, recorded):
+def test_only_fully_evaluated_runs_are_remembered(
+    tmp_path, statuses, recorded, monkeypatch
+):
     from conftest import write_config
 
     from grounded_weather_forecast.backtest.outcomes import ProductBacktestOutcome
     from grounded_weather_forecast.backtest.skip import skip_record_path
-    from grounded_weather_forecast.cli import _remember_evaluated_run
+    from grounded_weather_forecast import cli
 
     config = write_config(tmp_path)
     score = tmp_path / "scores.parquet"
@@ -261,5 +263,11 @@ def test_only_fully_evaluated_runs_are_remembered(tmp_path, statuses, recorded):
         )
         for index, status in enumerate(statuses)
     ]
-    _remember_evaluated_run(config, {"truth": {}}, outcomes)
+    monkeypatch.setattr(cli, "_compatible_approvals", lambda *_: True)
+    scope = {
+        outcome.product: frozenset({"temp_c"})
+        for outcome in outcomes
+        if outcome.status == "evaluated"
+    }
+    cli._remember_evaluated_run(config, {"truth": {}}, outcomes, scope, {})
     assert skip_record_path(config).exists() == recorded

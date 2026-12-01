@@ -40,7 +40,7 @@ from grounded_weather_forecast.reports.recalibration import (
     fit_pit_levels,
 )
 from grounded_weather_forecast.serve.row_mask import normalize_eligible_rows
-from grounded_weather_forecast.serve.score_pool import collect_live_pool
+from grounded_weather_forecast.serve.score_pool import PoolContext, collect_live_pool
 from grounded_weather_forecast.serve.selection import Selection
 
 MODES = ("none", "pit", "cqr")
@@ -65,8 +65,6 @@ _REQUIRED_COLUMNS = frozenset(
 _POOL_COLUMNS = (
     "method_id",
     "lead_bucket",
-    "evaluation_id",
-    "evaluation_created_at",
     "y_true",
     "quantiles_json",
     "quantile_levels_json",
@@ -84,6 +82,7 @@ class QuantileRecalibrator:
     product: str
     config: Config
     mode: str
+    context: PoolContext | None = None
     _pools: dict[tuple[str, str, frozenset[str]], pl.DataFrame | None] = field(
         default_factory=dict
     )
@@ -127,10 +126,10 @@ class QuantileRecalibrator:
             if lead_bucket is not None
             else subset
         )
-        cases = _newest_evaluation_cases(rows)
+        cases = _calibration_cases(rows)
         if cases is None or cases[0].shape[0] < MIN_FIT_ROWS:
             scope = "variable"
-            cases = _newest_evaluation_cases(subset)
+            cases = _calibration_cases(subset)
         if cases is None or cases[0].shape[0] < MIN_FIT_ROWS:
             return None
         y, grids, levels = cases
@@ -171,20 +170,18 @@ class QuantileRecalibrator:
             method_ids,
             required_columns=_REQUIRED_COLUMNS,
             pool_columns=_POOL_COLUMNS,
-            value_predicate=pl.col("y_true").is_not_null()
-            & pl.col("quantiles_json").is_not_null(),
+            value_predicate=pl.col("y_true").is_finite()
+            & ~pl.col("quantiles_json").str.contains("null", literal=True)
+            & (pl.col("quantile_levels_json") != "[]"),
+            context=self.context,
         )
 
 
-def _newest_evaluation_cases(
-    subset: pl.DataFrame,
+def _calibration_cases(
+    rows: pl.DataFrame,
 ) -> tuple[FloatArray, FloatArray, tuple[float, ...]] | None:
-    if subset.is_empty():
+    if rows.is_empty():
         return None
-    newest = subset.select(
-        pl.col("evaluation_id").sort_by("evaluation_created_at").last()
-    ).item()
-    rows = subset.filter(pl.col("evaluation_id") == newest)
     levels = tuple(json.loads(rows["quantile_levels_json"][0]))
     if not levels:
         return None

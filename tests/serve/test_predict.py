@@ -2742,6 +2742,61 @@ def _temperature_blend(config, selections, *, null_obs, force_method=None):
 
 
 class TestStationFrameDegradation:
+    def test_future_scores_cannot_move_a_reconstructed_point(self, config):
+        import json
+
+        from test_dressing import make_scores
+
+        from grounded_weather_forecast.backtest.score_receipt import receipt_path
+        from grounded_weather_forecast.backtest.scores import (
+            COMPACT_SCORES_SCHEMA,
+            write_score_batches,
+        )
+        from grounded_weather_forecast.contracts import HOURLY_VARIABLES
+        from grounded_weather_forecast.dataset.matrix import truth_column_for
+        from grounded_weather_forecast.evaluation import (
+            code_identity,
+            config_fingerprint,
+        )
+        from grounded_weather_forecast.serve.dataset_snapshot import LiveDatasetSnapshot
+
+        matrix = grounded_temperature_training().with_columns(
+            pl.lit(None, dtype=pl.Float64).alias(
+                truth_column_for(variable, TruthSemantics.INSTANTANEOUS)
+            )
+            for variable in HOURLY_VARIABLES
+            if variable.name != "temp_c"
+        )
+        pinned = LiveDatasetSnapshot("pinned", matrix, pl.DataFrame(), pl.DataFrame())
+        scores = make_scores(
+            method_id="grounded_equal_weight",
+            variable="temp_c",
+            bias=5.0,
+            dataset=pinned.fingerprint,
+            config_fingerprint=config_fingerprint(config),
+            created=NOW - timedelta(days=1),
+        ).with_columns(pl.lit(code_identity()).alias("code_version"))
+        baseline = predict(config, {}, now=NOW, dataset_snapshot=pinned).hourly[0]
+        result = write_score_batches(
+            [scores.cast(COMPACT_SCORES_SCHEMA)],
+            config.dataset.dir / "scores",
+            "hourly",
+            "live",
+            "expanding",
+            truth_prefixes={},
+        )
+        receipt = receipt_path(result.path)
+        payload = json.loads(receipt.read_text())
+        payload["published_at"] = (NOW + timedelta(days=1)).isoformat()
+        receipt.write_text(json.dumps(payload))
+        future_only = predict(config, {}, now=NOW, dataset_snapshot=pinned).hourly[0]
+        assert future_only.values["temp_c"] == baseline.values["temp_c"]
+        assert "temp_c" not in future_only.quantiles
+        payload["published_at"] = (NOW - timedelta(hours=1)).isoformat()
+        receipt.write_text(json.dumps(payload))
+        eligible = predict(config, {}, now=NOW, dataset_snapshot=pinned).hourly[0]
+        assert eligible.values["temp_c"] == pytest.approx(baseline.values["temp_c"] + 5)
+
     def test_no_evidence_serves_grounding_fitted_on_history(self, config):
         """Without release evidence the provider offset is still removed: the
         fit-free mean would serve the providers' +5 °C straight through."""
@@ -2791,6 +2846,28 @@ class TestStationFrameDegradation:
 
 
 class TestAbstentionFallback:
+    def test_forced_grounding_with_no_truth_stays_unavailable(self, config):
+        from grounded_weather_forecast.contracts import hourly_variable
+        from grounded_weather_forecast.serve.predict import _blend_variable
+
+        predict_frame = build_snapshot(config, NOW).hourly
+        for method in ("grounded_equal_weight", "equal_weight"):
+            blend = _blend_variable(
+                pl.DataFrame(),
+                predict_frame,
+                hourly_variable("temp_c"),
+                {},
+                config,
+                daily=False,
+                semantics=TruthSemantics.INSTANTANEOUS,
+                force_method=method,
+            )
+            if method == "equal_weight":
+                assert blend is not None
+                assert set(blend.methods) == {"equal_weight"}
+            else:
+                assert blend is None
+
     def test_abstaining_persistence_falls_back_with_a_label(self, config):
         selections = compatible_promotion(config, "hourly", "temp_c", "persistence")
         blend, future = _temperature_blend(config, selections, null_obs=True)
