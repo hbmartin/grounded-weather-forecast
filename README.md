@@ -257,9 +257,10 @@ All six methods still restrict the common cohort, including descriptive
 persistence/climatology. The November 2 proposal has started and remains inactive; a
 future window needs explicit approval. Existing artifacts are preserved.
 
-The daily wrapper passes `--skip-if-truth-unchanged` to its live backtest, so a
-station outage does not re-score identical truth every morning; report and
-pruning still run. It treats backtest exit 3 as pending and continues diagnostics;
+The daily wrapper passes `--skip-if-truth-unchanged` to its live backtest.
+It skips scoring when the scoring inputs are unchanged, prior score files verify,
+and each evaluated product has a compatible approval. Report and pruning still
+run. It treats backtest exit 3 as pending and continues diagnostics;
 it returns 0 if the remaining required work passes, but preserves its success
 stamp until every requested, applicable evaluation completes. All other nonzero
 stage exits fail maintenance. Sunday synthetic evaluation follows the wrapper-only

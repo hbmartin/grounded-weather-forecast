@@ -571,7 +571,7 @@ neither claims restoration completed.
 | `--window` | `expanding` \| `rolling` | `expanding` | training window mode |
 | `--source` | `live` \| `synthetic` | `live` | which provenance the matrices must carry |
 | `--semantics` | `auto` \| `inst` \| `mean` | `auto` | hourly truth semantics |
-| `--skip-if-truth-unchanged` | flag | off | skip a live backtest whose deciding inputs match the last evaluated run |
+| `--skip-if-truth-unchanged` | flag | off | skip a live backtest with unchanged scoring inputs, verified scores and compatible approvals |
 
 Notes that matter:
 
@@ -587,21 +587,19 @@ Notes that matter:
 - **`--window`** — `expanding` asks *what do you know?*, `rolling` (180 days)
   asks *what have you learned lately?* Both are reported; they answer different
   questions.
-- **`--skip-if-truth-unchanged`** (live only) compares these inputs with
-  `artifacts/backtest_skip.json`, written by the last run that evaluated every
-  applicable product and promoted without error:
-    - the dataset manifest's `truth_minute` / `truth_hourly` / `truth_daily` content hashes;
-    - the code and config identities;
-    - each product's source and feature signature;
-    - the request: methods, products, variables, window, semantics and source.
-
-    When all match and that run's score files still exist, it prints `backtest
-    skipped: …`, scores nothing, elects nothing and exits 0. A pending, failed
-    or differently requested run clears the record, so the next scheduled run
-    evaluates. Scheduled maintenance passes this flag; `recover` never does.
-    During a station outage this saves the daily re-score of identical truth.
-    Serving keeps its approvals, and residual pools stay available across
-    rebuilds.
+- **`--skip-if-truth-unchanged`** (live only) compares the request, resolved
+  truth semantics, code, config, verified truth files, and the historical
+  predictors, features and fold anchors that can affect scores. Forecast
+  arrivals beyond available truth can leave these inputs unchanged.
+    - `artifacts/backtest_skip.json` records a completed flagged run when every
+      evaluated product has a compatible approval in scope. Its score files
+      are identified by evaluation ID and SHA-256.
+    - A verified match prints `backtest skipped: …`, pauses election and exits
+      0. A miss clears the record and evaluates. Legacy records also trigger
+      evaluation. A transient error verifying retained scores returns a failure.
+    - Proven corrupt retained files and their receipts move into
+      `data/scores/quarantine/`. The backtest then rescores. The daily wrapper
+      passes this flag. Unflagged backtests and `recover` always evaluate.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
 On live sources it promotes only completed products. Compatible approved choices
@@ -1027,7 +1025,9 @@ controlled experiments; native minute interpolation and coverage fallback still
 apply. See [Rainfall coherence](../methods/precipitation.md#6-coherence).
 
 **`--now` is the reproducibility flag.** It reissues a forecast from an archived
-snapshot, which is how you reproduce something the system served last Tuesday.
+document when one exists. A reconstruction can use residual dressing or
+recalibration only from a verified score publication by the requested issuance,
+with truth that was already available by that cutoff.
 
 **`--no-history`** suppresses the append to `predict_history.parquet`. Use it for
 ad-hoc or experimental runs, because self-verification scores whatever is in that

@@ -85,8 +85,8 @@ their recorded provenance; missing evaluation context is not invented. The activ
 release pointer continues to describe the locally served document.
 
 When no compatible release evidence exists, serving enters an explicit degraded mode.
-It refits `grounded_equal_weight` (bias-only grounding) on the as-of training slice,
-so degraded rows stay in the station frame, and those rows carry no release id.
+It refits `grounded_equal_weight` (bias-only grounding) on the as-of training slice.
+The fit applies available station bias corrections, and those rows carry no release ID.
 Precipitation keeps the fit-free equal-weight blend under its wet-evidence guard.
 Without training truth, the degraded slice falls back to the fit-free equal-weight
 cold start, labelled as one. A row whose release-chosen method abstains (NaN), such
@@ -108,11 +108,12 @@ reconstructed with future data.
   raw provider mean. The fit-free mean had carried provider-vs-station offsets (about
   +26 hPa pressure and +3 m/s wind in October 2026) straight to readers. Abstaining
   release choices fall back instead of serving null.
-- *Amended 2026-11-30.* Scheduled maintenance may skip a live backtest whose truth
-  tables, code, config, matrix shapes and request match the last evaluated run
-  (`backtest --skip-if-truth-unchanged`). No election runs on a skipped day, so the
-  live gate's wall-clock evidence window does not advance promotions or demotions
-  until truth changes. Serving keeps its approvals, as on any data-only rebuild.
+- *Amended 2026-11-30.* Scheduled maintenance may skip a live backtest whose
+  scoring inputs match the last evaluated run when its score files verify
+  and each evaluated product still has compatible approval in scope
+  (`backtest --skip-if-truth-unchanged`). The live gate and election pause on
+  skipped days. Reconstructed historical forecasts use score-derived intervals
+  only from evaluations with a matching publication receipt by issuance.
 - Releases add small JSON artifacts and selection metadata to maintain.
 - Methods are still fitted from the compatible as-of training matrix when a new document
   is produced; exact reproducibility of an already served document comes from the served
