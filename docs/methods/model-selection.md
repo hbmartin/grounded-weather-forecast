@@ -382,7 +382,7 @@ a release whose fingerprints no longer match the live system is not used, and
 `predict` reports `status="degraded"` rather than serving evidence it cannot vouch
 for.
 
-*Implemented in: `serve/selection.py::degraded_method_for`, `serve/selection.py::fallback_chain`, `serve/predict.py::_with_fallbacks`*
+*Implemented in: `serve/selection.py::degraded_method_for`, `serve/selection.py::fallback_chain`, `serve/predict.py::_with_fallbacks`, `serve/predict.py::_cold_start_allowed`*
 
 | Situation | Served method | Release id |
 |---|---|---|

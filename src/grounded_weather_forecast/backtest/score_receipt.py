@@ -127,7 +127,10 @@ def write_receipt(
     atomic_write_text(json.dumps(payload, sort_keys=True), receipt_path(path))
 
 
-def read_receipt(path: Path) -> ScoreReceipt | None:
+def read_receipt(
+    path: Path, *, parquet_token: bytes | None = None, strict_io: bool = False
+) -> ScoreReceipt | None:
+    """Read matching evidence, reusing an already verified token when supplied."""
     from pyarrow.parquet import read_metadata  # noqa: PLC0415
 
     try:
@@ -137,8 +140,11 @@ def read_receipt(path: Path) -> ScoreReceipt | None:
         token = raw["token"]
         if not isinstance(token, str) or not token:
             return None
-        metadata = read_metadata(path).metadata or {}
-        if metadata.get(PUBLICATION_KEY.encode()) != token.encode():
+        if parquet_token is None:
+            parquet_token = (read_metadata(path).metadata or {}).get(
+                PUBLICATION_KEY.encode()
+            )
+        if parquet_token != token.encode():
             return None
         when = datetime.fromisoformat(raw["published_at"])
         if when.utcoffset() is None:
@@ -148,7 +154,11 @@ def read_receipt(path: Path) -> ScoreReceipt | None:
         if not isinstance(evaluation_id, str) or product not in ("hourly", "daily"):
             return None
         return ScoreReceipt(evaluation_id, product, when, prefixes)
-    except (OSError, KeyError, TypeError, ValueError):
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
+        return None
+    except (OSError,):  # noqa: B013 -- project exception style
+        if strict_io:
+            raise
         return None
 
 

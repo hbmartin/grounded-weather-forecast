@@ -598,11 +598,13 @@ Notes that matter:
       and evaluation ID. Minutely scores have no receipt.
     - A verified match prints `backtest skipped: …`, pauses election and exits
       0. A miss clears the record and evaluates. Legacy records also trigger
-      evaluation, as do missing or invalid receipts. An I/O error that does not
-      establish score corruption returns a failure.
+      evaluation, as do missing or invalid receipts. An I/O error reading the
+      score or receipt returns a failure and retains the skip record for retry.
     - Proven corrupt retained files and their receipts move into
-      `data/scores/quarantine/`. The backtest then rescores. The daily wrapper
-      passes this flag. Unflagged backtests and `recover` always evaluate.
+      `data/scores/quarantine/`. The backtest then rescores. If quarantine cannot
+      acquire the score-directory lock, the backtest returns exit 75 and retains
+      the skip record. The daily wrapper passes this flag. Unflagged backtests
+      and `recover` always evaluate.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
 An unsuccessful live hourly or daily receipt write fails that product and

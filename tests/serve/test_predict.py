@@ -2852,7 +2852,10 @@ class TestStationFrameDegradation:
         ).to_series()
         np.testing.assert_allclose(blend.point, mean.to_numpy())
         assert set(blend.methods) == {"equal_weight"}
-        assert all("cold start" in reason for reason in blend.reasons)
+        assert all(
+            "cold start" in reason and "grounded_equal_weight (pinned)" in reason
+            for reason in blend.reasons
+        )
         assert not any(blend.release_ids)
 
     def test_promoted_fitted_method_without_truth_stays_unavailable(self, config):

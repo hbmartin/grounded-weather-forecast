@@ -1297,6 +1297,7 @@ def _backtest_products(
     config: Config, args: argparse.Namespace, *, result: BacktestResult | None = None
 ) -> CommandOutcome:
     from grounded_weather_forecast.backtest.score_storage import (  # noqa: PLC0415
+        ScoreCoordinationTimeout,
         cleanup_score_temporaries,
     )
     from grounded_weather_forecast.blenders import available_methods  # noqa: PLC0415
@@ -1342,6 +1343,8 @@ def _backtest_products(
             skipped = _skipped_unchanged(
                 config, skip_inputs, scope, promotion_semantics
             )
+        except (ScoreCoordinationTimeout,):  # noqa: B013 -- preserve contention status
+            raise
         except (OSError,) as error:  # noqa: B013 -- project exception style
             print(
                 f"could not verify retained backtest scores: {error}", file=sys.stderr
