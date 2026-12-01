@@ -1380,12 +1380,16 @@ def _skipped_unchanged(
     semantics: Mapping[str, TruthSemantics],
 ) -> bool:
     """Check the prior scores even when this run's scoring inputs changed."""
+    from grounded_weather_forecast.backtest.score_quarantine import (  # noqa: PLC0415
+        recover_score_quarantine,
+    )
     from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
         clear_record,
         read_record,
         verify_retained_scores,
     )
 
+    recover_score_quarantine(config.dataset.dir / "scores")
     record = read_record(config)
     if (
         record is not None

@@ -2,12 +2,10 @@
 
 import hashlib
 import json
-import stat
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import mkdtemp
 from typing import BinaryIO, Literal
 
 import polars as pl
@@ -16,12 +14,15 @@ from grounded_weather_forecast.backtest.minutely import (
     _PATH_MAX_LEAD_HOURS,
     MINUTELY_SCORE_VARIABLES,
 )
+from grounded_weather_forecast.backtest.score_quarantine import (
+    quarantine_score,
+    regular_signature,
+    score_identity,
+)
 from grounded_weather_forecast.backtest.score_receipt import (
     PUBLICATION_KEY,
     read_receipt,
-    receipt_path,
 )
-from grounded_weather_forecast.backtest.score_storage import score_write_lock
 from grounded_weather_forecast.backtest.scores import SCORES_SCHEMA
 from grounded_weather_forecast.config import Config, config_fingerprint
 from grounded_weather_forecast.dataset.matrix import matrix_path
@@ -226,88 +227,24 @@ def _legacy_record(paths: object) -> SkipRecord | None:
     for entry in paths:
         if not isinstance(entry, str):
             continue
-        path = Path(entry)
-        parts = path.stem.split("_")
-        if len(parts) == 5:
-            score = RetainedScore(parts[1], path.name, parts[-1], None)
-            if _valid_reference(score):
-                scores.append(score)
+        filename = Path(entry).name
+        if (identity := score_identity(filename)) is not None:
+            product, evaluation_id = identity
+            scores.append(RetainedScore(product, filename, evaluation_id, None))
     return SkipRecord(None, tuple(scores)) if scores else None
 
 
 def _valid_reference(score: RetainedScore) -> bool:
-    if (
-        score.product not in ("hourly", "daily", "minutely")
-        or not isinstance(score.filename, str)
-        or not isinstance(score.evaluation_id, str)
-    ):
+    if not isinstance(score.filename, str):
         return False
-    return (
-        Path(score.filename).name == score.filename
-        and len(score.evaluation_id) == 16
-        and all(ch in "0123456789abcdef" for ch in score.evaluation_id)
-        and (
-            score.sha256 is None
-            or (
-                isinstance(score.sha256, str)
-                and len(score.sha256) == 64
-                and all(ch in "0123456789abcdef" for ch in score.sha256)
-            )
+    return score_identity(score.filename) == (score.product, score.evaluation_id) and (
+        score.sha256 is None
+        or (
+            isinstance(score.sha256, str)
+            and len(score.sha256) == 64
+            and all(ch in "0123456789abcdef" for ch in score.sha256)
         )
-        and score.filename
-        in {
-            f"scores_{score.product}_live_{window}_{score.evaluation_id}.parquet"
-            for window in ("expanding", "rolling")
-        }
     )
-
-
-def _regular_signature(path: Path) -> tuple[int, ...] | None:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode):
-        return None
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
-def _move_if_present(path: Path, destination: Path) -> bool:
-    try:
-        path.replace(destination)
-    except (FileNotFoundError,):  # noqa: B013 -- distinguish source from destination
-        try:
-            path.lstat()
-        except (FileNotFoundError,):  # noqa: B013 -- source disappeared
-            return False
-        raise
-    return True
-
-
-def _quarantine(path: Path, signature: tuple[int, ...], archive: _ScoreArchive) -> None:
-    with score_write_lock(path.parent):
-        try:
-            if _regular_signature(path) != signature:
-                return
-        except (FileNotFoundError,):  # noqa: B013 -- project exception style
-            return
-        quarantine = path.parent / "quarantine"
-        quarantine.mkdir(exist_ok=True)
-        directory = Path(mkdtemp(prefix=f"{archive.kind}-", dir=quarantine))
-        destination = directory / path.name
-        if not _move_if_present(path, destination):
-            return
-        receipt = receipt_path(path)
-        try:
-            receipt_info = receipt.stat()
-        except (FileNotFoundError,):  # noqa: B013 -- optional companion
-            pass
-        else:
-            if stat.S_ISREG(receipt_info.st_mode):
-                _move_if_present(receipt, directory / receipt.name)
-        action = (
-            "quarantined corrupt score file"
-            if archive.kind == "corrupt"
-            else "archived unreadable legacy score file"
-        )
-        print(f"{action}: {path.name} -> {destination} ({archive.detail})")
 
 
 def _validate_score(
@@ -384,7 +321,7 @@ def _inspect_score(
 def _verify_score(directory: Path, score: RetainedScore) -> bool:
     path = directory / score.filename
     try:
-        signature = _regular_signature(path)
+        signature = regular_signature(path)
         if signature is None:
             return False
         with path.open("rb") as stream:
@@ -403,10 +340,10 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
                 path, score, token
             ):
                 return False
-            return _regular_signature(path) == signature
+            return regular_signature(path) == signature
     except (FileNotFoundError,):  # noqa: B013 -- project exception style
         return False
-    _quarantine(path, signature, inspection)
+    quarantine_score(path, signature, kind=inspection.kind, detail=inspection.detail)
     return False
 
 
