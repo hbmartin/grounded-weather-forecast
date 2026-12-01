@@ -1159,6 +1159,10 @@ def _run_matrix_backtest(
         BacktestRequest,
         iter_backtest_scores,
     )
+    from grounded_weather_forecast.backtest.score_receipt import (  # noqa: PLC0415
+        evaluation_truth_prefixes,
+        read_published_truth,
+    )
     from grounded_weather_forecast.backtest.scores import (  # noqa: PLC0415
         write_score_batches,
     )
@@ -1203,12 +1207,24 @@ def _run_matrix_backtest(
         semantics=semantics,
     )
     diagnostics = _backtest_diagnostics(config, product, args.source)
+    prefixes = (
+        evaluation_truth_prefixes(
+            matrix,
+            read_published_truth(config.dataset.dir, product),
+            variables,
+            semantics,
+            daily=daily,
+        )
+        if args.source == "live"
+        else None
+    )
     result = write_score_batches(
         iter_backtest_scores(matrix, request, config, diagnostics=diagnostics),
         config.dataset.dir / "scores",
         product,
         args.source,
         args.window,
+        truth_prefixes=prefixes,
     )
     print(f"{product}: {result.row_count} score rows -> {result.path}")
     if not result.row_count and diagnostics.history_too_short:

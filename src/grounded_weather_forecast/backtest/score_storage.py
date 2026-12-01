@@ -301,7 +301,9 @@ def _dispose_stage(temporary: Path, lease: FileLock) -> None:
 
 
 @contextmanager
-def score_parquet_destination(path: Path) -> Iterator[Path]:
+def score_parquet_destination(
+    path: Path, *, after_publish: Callable[[Path], None] | None = None
+) -> Iterator[Path]:
     """Own one payload through encoding, producer closure and atomic publication.
 
     Other payloads can be written in parallel, even to the same destination.
@@ -320,6 +322,8 @@ def score_parquet_destination(path: Path) -> Iterator[Path]:
         with score_write_lock(path.parent):
             publish_parquet(temporary, path)
             committed = True
+            if after_publish is not None:
+                after_publish(path)
     except (BaseException,) as error:  # noqa: B013
         if temporary is not None and lease is not None:
             try:

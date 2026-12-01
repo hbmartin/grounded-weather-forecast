@@ -56,6 +56,7 @@ from grounded_weather_forecast.dataset.matrix import (
     build_hourly_matrix,
     build_observation_features,
     build_truth,
+    matrix_feature_columns,
     matrix_path,
     matrix_sources,
     to_forecast_matrix,
@@ -102,6 +103,7 @@ from grounded_weather_forecast.serve.schema import (
     HourlyPoint,
     MinutelyPoint,
 )
+from grounded_weather_forecast.serve.score_pool import PoolContext
 from grounded_weather_forecast.serve.selection import (
     DEGRADED_METHOD,
     FALLBACK_METHOD,
@@ -446,11 +448,15 @@ def _lead_buckets(predict_frame: pl.DataFrame, *, daily: bool) -> list[str | Non
     return [daily_bucket(lead) if daily else hourly_bucket(lead) for lead in leads]
 
 
-def _recalibrator(config: Config, product: str) -> QuantileRecalibrator | None:
+def _recalibrator(
+    config: Config, product: str, context: PoolContext | None
+) -> QuantileRecalibrator | None:
     mode = config.predict.quantile_recalibration.get(product, "none")
     if mode == "none":
         return None
-    return QuantileRecalibrator(config.dataset.dir / "scores", product, config, mode)
+    return QuantileRecalibrator(
+        config.dataset.dir / "scores", product, config, mode, context
+    )
 
 
 def _blended_rows(
@@ -518,7 +524,7 @@ def _record_unavailable_fit(
     )
 
 
-def _cold_start_allowed(chosen: Sequence[Selection]) -> bool:
+def _cold_start_allowed(chosen: Sequence[Selection], *, automatic: bool) -> bool:
     """Without training truth, may this variable serve the fit-free mean?
 
     ``equal_weight`` needs no fit, promoted or not. The degraded station-frame
@@ -528,7 +534,12 @@ def _cold_start_allowed(chosen: Sequence[Selection]) -> bool:
     """
     return all(
         selection.method_id == FALLBACK_METHOD
-        or (selection.method_id == DEGRADED_METHOD and selection.release_id is None)
+        or (
+            automatic
+            and not selection.pinned
+            and selection.method_id == DEGRADED_METHOD
+            and selection.release_id is None
+        )
         for selection in chosen
     )
 
@@ -673,7 +684,7 @@ def _blend_variable(
             _record_unavailable_fit(
                 fit_diagnostics, validated_selections, variable, semantics, daily=daily
             )
-        if not _cold_start_allowed(chosen):
+        if not _cold_start_allowed(chosen, automatic=force_method is None):
             return None
         point = _cold_start_equal_weight(predict_frame, variable, daily=daily)
         return VariableBlend(
@@ -1083,12 +1094,15 @@ def hourly_product(
     *,
     effects: RainfallEffects | None = None,
     fit_diagnostics: FitDiagnostics | None = None,
+    calibration: PoolContext | None = None,
 ) -> tuple[list[HourlyPoint], dict[str, VariableBlend]]:
     """Blended hourly path, plus the per-variable blends for the minutely product."""
     frame = snapshot.hourly.sort("valid_time")
     blended: dict[str, VariableBlend] = {}
-    dresser = ResidualDresser(config.dataset.dir / "scores", "hourly", config)
-    recalibrator = _recalibrator(config, "hourly")
+    dresser = ResidualDresser(
+        config.dataset.dir / "scores", "hourly", config, calibration
+    )
+    recalibrator = _recalibrator(config, "hourly", calibration)
     for variable in HOURLY_VARIABLES:
         variable_semantics = (
             semantics.get(variable.name, TruthSemantics.INSTANTANEOUS)
@@ -1136,6 +1150,7 @@ def daily_product(
     *,
     effects: RainfallEffects | None = None,
     fit_diagnostics: FitDiagnostics | None = None,
+    calibration: PoolContext | None = None,
 ) -> list[DailyPoint]:
     """Daily hi/lo and PoP as their own supervised targets (decision 8).
 
@@ -1147,8 +1162,10 @@ def daily_product(
     if frame.is_empty():
         return []
     blended: dict[str, VariableBlend] = {}
-    dresser = ResidualDresser(config.dataset.dir / "scores", "daily", config)
-    recalibrator = _recalibrator(config, "daily")
+    dresser = ResidualDresser(
+        config.dataset.dir / "scores", "daily", config, calibration
+    )
+    recalibrator = _recalibrator(config, "daily", calibration)
     for variable in DAILY_VARIABLES:
         result = _blend_variable(
             train,
@@ -1645,6 +1662,18 @@ def _served_release_ids(
     )
 
 
+def _calibration_context(
+    fingerprint: str,
+    matrix: pl.DataFrame,
+    truth: pl.DataFrame,
+    issue_time: datetime,
+    *,
+    historical: bool,
+) -> PoolContext:
+    signature = (frozenset(matrix_sources(matrix)), matrix_feature_columns(matrix))
+    return PoolContext(fingerprint, signature, truth, issue_time, historical)
+
+
 def predict(
     config: Config,
     selections: SelectionMap,
@@ -1673,6 +1702,11 @@ def predict(
     snapshot = build_snapshot(config, issue_time, capture=shadow_capture is not None)
     fit_diagnostics = FitDiagnostics()
     rainfall_effects = RainfallEffects()
+    fingerprint = (
+        dataset_snapshot.fingerprint
+        if dataset_snapshot is not None
+        else dataset_fingerprint(config)
+    )
     raw_hourly = _raw_training_matrix(
         config,
         "hourly",
@@ -1690,6 +1724,15 @@ def predict(
         force_method,
         effects=rainfall_effects,
         fit_diagnostics=fit_diagnostics,
+        calibration=_calibration_context(
+            fingerprint,
+            raw_hourly,
+            dataset_snapshot.truth_hourly
+            if dataset_snapshot is not None
+            else pl.DataFrame(),
+            issue_time,
+            historical=now is not None,
+        ),
     )
     fit_diagnostics.resolve_training("hourly", raw_hourly, issue_time)
     del raw_hourly
@@ -1710,6 +1753,15 @@ def predict(
             force_method,
             effects=rainfall_effects,
             fit_diagnostics=fit_diagnostics,
+            calibration=_calibration_context(
+                fingerprint,
+                raw_daily,
+                dataset_snapshot.truth_daily
+                if dataset_snapshot is not None
+                else pl.DataFrame(),
+                issue_time,
+                historical=now is not None,
+            ),
         )
         if not snapshot.daily.is_empty()
         else []
@@ -1751,9 +1803,7 @@ def predict(
         or no_evidence_reason(
             config,
             config.dataset.dir / "scores",
-            dataset_id=dataset_snapshot.fingerprint
-            if dataset_snapshot is not None
-            else None,
+            dataset_id=fingerprint,
             fit_failures=fit_diagnostics.failures,
             approved_selections=approved_release_loaded and has_product_approvals,
             missing_product_approvals=approved_release_loaded
@@ -1768,11 +1818,7 @@ def predict(
         issued_at=issue_time.isoformat(),
         latitude=config.station.latitude,
         longitude=config.station.longitude,
-        dataset_fingerprint=(
-            dataset_snapshot.fingerprint
-            if dataset_snapshot is not None
-            else dataset_fingerprint(config)
-        ),
+        dataset_fingerprint=fingerprint,
         sources=list(matrix_sources(snapshot.hourly)),
         observation_at=snapshot.observation_at.isoformat()
         if snapshot.observation_at

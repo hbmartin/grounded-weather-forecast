@@ -324,15 +324,18 @@ product** — this deployment runs `hourly="none"`, `daily="cqr"`,
 correcting twice double-counts the residual archive. Provenance guards
 (`serve/score_pool.py::collect_live_pool`) restrict the fit to
 `source_kind="live"` rows matching the current `config_fingerprint` and
-`code_version`. Those rows must come from an evaluation scored either on the
-current `dataset_fingerprint` or on a matrix with the same source set and
-feature columns. That is the data-only-rebuild rule approvals follow
-([ADR 0005](../adr/0005-promoted-model-releases-are-the-serving-boundary.md)).
-Each method's rows come from the newest such evaluation that scored it. Every
-daily rebuild rotates the dataset fingerprint, so an exact match would leave
-serving without pools until the next backtest finished. The first IO or schema
-failure disables the transform for the whole run rather than applying it to
-some rows.
+`code_version`. Both calibration paths use the pinned forecast dataset. An
+evaluation from another dataset fingerprint needs matching sources, feature
+columns, and a verified digest of the variable's truth through the last finite
+label in its evaluated matrix. Forecast-only rebuilds and truth appended beyond
+that prefix can preserve calibration. Corrections or quarantine within the
+prefix invalidate it.
+
+Each method uses one evaluation for both bucket and variable-wide pools.
+Historical reconstruction also requires a matching publication receipt by
+issuance and applies the existing label-availability cutoff. Legacy score files
+without receipts can contribute to current forecasts on an exact dataset match.
+An IO or schema failure disables the affected calibration path for that forecast.
 
 `reports/evidence.py::recalibration_verdicts` scores the three-way A/B: per cell
 the winner minimizes $|\text{coverage}_{80} - 0.8|$ with pinball loss as

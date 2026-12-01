@@ -9,16 +9,23 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from itertools import chain, pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import polars as pl
 
+from grounded_weather_forecast.backtest.score_receipt import (
+    PUBLICATION_KEY,
+    TruthPrefix,
+    write_receipt,
+)
 from grounded_weather_forecast.backtest.score_storage import score_parquet_destination
 from grounded_weather_forecast.contracts import FloatArray, MixedProvenanceError
 
@@ -302,6 +309,8 @@ def write_score_batches(
     product: str,
     source_kind: str,
     window: str,
+    *,
+    truth_prefixes: Mapping[str, TruthPrefix] | None = None,
 ) -> ScoreWriteResult:
     """Consume compact batches, close their producer, and atomically publish.
 
@@ -316,7 +325,27 @@ def write_score_batches(
         first = next(validated, None)
         evaluation_id = str(first["evaluation_id"][0]) if first is not None else None
         path = scores_path(directory, product, source_kind, window, evaluation_id)
-        temporary = publication.enter_context(score_parquet_destination(path))
+        token = None
+        receipt = None
+        if (
+            source_kind == "live"
+            and truth_prefixes is not None
+            and evaluation_id is not None
+        ):
+            token = uuid4().hex
+            receipt = partial(
+                write_receipt,
+                token=token,
+                evaluation_id=evaluation_id,
+                product=product,
+                prefixes=truth_prefixes,
+            )
+        destination = (
+            score_parquet_destination(path)
+            if receipt is None
+            else score_parquet_destination(path, after_publish=receipt)
+        )
+        temporary = publication.enter_context(destination)
         schema = pl.DataFrame(schema=COMPACT_SCORES_SCHEMA).to_arrow().schema
         writer = pq.ParquetWriter(
             temporary,
@@ -325,8 +354,11 @@ def write_score_batches(
             compression_level=3,
             use_dictionary=list(CATEGORICAL_SCORE_COLUMNS),
             store_schema=False,
+            write_page_checksum=source_kind == "live",
         )
         with _close_callback(writer.close):
+            if token is not None:
+                writer.add_key_value_metadata({PUBLICATION_KEY: token})
             pending = chain((first,), validated) if first is not None else validated
             del first
             row_count = _write_batches(writer, pending)

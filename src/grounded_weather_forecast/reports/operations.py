@@ -40,6 +40,7 @@ from typing import cast
 import polars as pl
 from filelock import Timeout
 
+from grounded_weather_forecast.backtest.score_receipt import receipt_path
 from grounded_weather_forecast.backtest.score_storage import (
     ScoreCoordinationFailure,
     ScoreCoordinationReleaseError,
@@ -1375,6 +1376,7 @@ def prune_scores_files(
         deleted.append(path)
         if not dry_run:
             path.unlink()
+            receipt_path(path).unlink(missing_ok=True)
     return PruneResult(
         deleted=tuple(deleted),
         kept=tuple(sorted(set(files) - set(deleted))),

@@ -42,6 +42,15 @@ def hourly_truth_known_at(frame: pl.DataFrame) -> pl.Series:
     )["truth_known_at"]
 
 
+def score_truth_known_at(product: str, timezone: str) -> pl.Expr:
+    """Availability cutoff for the canonical timestamps stored in score files."""
+    valid = pl.col("valid_time")
+    if product == "daily":
+        local = valid.dt.convert_time_zone(timezone).dt.offset_by("1d")
+        return (local + _DAILY_TRUTH_DELAY).dt.convert_time_zone("UTC")
+    return valid + _HOURLY_TRUTH_DELAY
+
+
 def minutely_truth_known_at(frame: pl.DataFrame) -> pl.Series:
     """Per-minute truth is realized almost immediately (+5 min ingest lag)."""
     return frame.select(

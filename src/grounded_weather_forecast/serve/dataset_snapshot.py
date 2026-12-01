@@ -3,7 +3,7 @@
 import hashlib
 import io
 import json
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 
 import polars as pl
 
@@ -22,6 +22,8 @@ class LiveDatasetSnapshot:
     hourly: pl.DataFrame
     daily: pl.DataFrame
     truth_minute: pl.DataFrame
+    truth_hourly: pl.DataFrame = field(default_factory=pl.DataFrame)
+    truth_daily: pl.DataFrame = field(default_factory=pl.DataFrame)
 
 
 def load_live_snapshot(
@@ -88,6 +90,8 @@ def load_live_snapshot(
             hourly=pl.read_parquet(io.BytesIO(file_bytes["hourly_matrix"])),
             daily=pl.read_parquet(io.BytesIO(file_bytes["daily_matrix"])),
             truth_minute=pl.read_parquet(io.BytesIO(file_bytes["truth_minute"])),
+            truth_hourly=pl.read_parquet(io.BytesIO(file_bytes["truth_hourly"])),
+            truth_daily=pl.read_parquet(io.BytesIO(file_bytes["truth_daily"])),
         )
     except pl.exceptions.PolarsError as exc:
         raise DatasetIntegrityError(f"corrupt live dataset Parquet: {exc}") from exc

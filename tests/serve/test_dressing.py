@@ -2,6 +2,7 @@
 the same provenance rules the promotion path enforces."""
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import polars as pl
@@ -9,7 +10,13 @@ import pytest
 from conftest import write_config
 
 import grounded_weather_forecast.serve.score_pool as score_pool_module
-from grounded_weather_forecast.backtest.scores import SCORES_SCHEMA, write_scores
+from grounded_weather_forecast.backtest.score_receipt import receipt_path, truth_prefix
+from grounded_weather_forecast.backtest.scores import (
+    COMPACT_SCORES_SCHEMA,
+    SCORES_SCHEMA,
+    write_score_batches,
+    write_scores,
+)
 from grounded_weather_forecast.contracts import TruthSemantics, hourly_variable
 from grounded_weather_forecast.dataset.matrix import matrix_path
 from grounded_weather_forecast.dataset.signatures import product_signatures
@@ -19,12 +26,38 @@ from grounded_weather_forecast.serve.dressing import (
     corrected_error_quantiles,
     dress_variable,
 )
+from grounded_weather_forecast.serve.recalibration import QuantileRecalibrator
 from grounded_weather_forecast.serve.schema import Forecast, HourlyPoint
+from grounded_weather_forecast.serve.score_pool import PoolContext
 from grounded_weather_forecast.serve.selection import Selection
 from grounded_weather_forecast.timeutil import utc
 
 HUMIDITY = hourly_variable("humidity_pct")
 POP = hourly_variable("pop")
+HUMIDITY_TRUTH = "t__humidity_pct__inst"
+SCORE_DAY = utc(2026, 8, 1)
+
+
+def write_dated_scores(config, scores_dir, scores, truth, column):
+    prefix = truth_prefix(
+        truth, daily=False, column=column, through=SCORE_DAY.isoformat()
+    )
+    assert prefix is not None
+    result = write_score_batches(
+        [scores.cast(COMPACT_SCORES_SCHEMA)],
+        scores_dir,
+        "hourly",
+        "live",
+        "expanding",
+        truth_prefixes={column: prefix},
+    )
+    receipt = receipt_path(result.path)
+    payload = json.loads(receipt.read_text())
+    payload["published_at"] = utc(2026, 8, 2).isoformat()
+    receipt.write_text(json.dumps(payload))
+    return PoolContext(
+        "ds1", product_signatures(config).get("hourly"), truth, utc(2026, 8, 3), False
+    ), result.path
 
 
 def make_scores(
@@ -110,8 +143,9 @@ def dress_one(
     bucket="168-240h",
     point_value=50.0,
     native=None,
+    context=None,
 ):
-    dresser = ResidualDresser(scores_dir, "hourly", config)
+    dresser = ResidualDresser(scores_dir, "hourly", config, context)
     point = np.array([point_value])
     quantiles = [dict(native) if native else {}]
     sources = dress_variable(
@@ -256,19 +290,29 @@ class TestResidualDressing:
         matrix with the same sources and features keeps dressing the rows."""
         config, scores_dir = env
         sources_json, features_json = write_live_matrix(config)
-        write_scores(
+        truth = pl.DataFrame({"valid_hour": [SCORE_DAY], HUMIDITY_TRUTH: [45.0]})
+        context, _ = write_dated_scores(
+            config,
+            scores_dir,
             make_scores(
                 dataset="ds0",
                 source_set_json=sources_json,
                 feature_set_json=features_json,
             ),
-            scores_dir / "scores_hourly_live_e1.parquet",
+            truth,
+            HUMIDITY_TRUTH,
         )
-        quantiles, source = dress_one(config, scores_dir)
+        appended = pl.DataFrame(
+            {"valid_hour": [utc(2026, 8, 2)], HUMIDITY_TRUTH: [52.0]}
+        )
+        context = replace(context, truth=pl.concat([truth, appended]))
+        quantiles, source = dress_one(config, scores_dir, context=context)
         assert source == "dressed_bucket"
         assert quantiles
 
-    @pytest.mark.parametrize("change", ["sources", "features"])
+    @pytest.mark.parametrize(
+        "change", ["sources", "features", "corrected", "quarantined"]
+    )
     def test_rebuilt_dataset_with_different_matrix_shape_never_pools(self, env, change):
         config, scores_dir = env
         sources_json, features_json = write_live_matrix(config)
@@ -276,17 +320,89 @@ class TestResidualDressing:
             sources_json = json.dumps(["a", "b", "c"])
         else:
             features_json = json.dumps(["issue_time"])
-        write_scores(
+        truth = pl.DataFrame({"valid_hour": [SCORE_DAY], HUMIDITY_TRUTH: [45.0]})
+        context, _ = write_dated_scores(
+            config,
+            scores_dir,
             make_scores(
                 dataset="ds0",
                 source_set_json=sources_json,
                 feature_set_json=features_json,
             ),
-            scores_dir / "scores_hourly_live_e1.parquet",
+            truth,
+            HUMIDITY_TRUTH,
         )
-        quantiles, source = dress_one(config, scores_dir)
+        if change in {"corrected", "quarantined"}:
+            val = 45.5 if change == "corrected" else None
+            context = replace(
+                context,
+                truth=truth.with_columns(
+                    pl.lit(val, dtype=pl.Float64).alias(HUMIDITY_TRUTH)
+                ),
+            )
+        quantiles, source = dress_one(config, scores_dir, context=context)
         assert quantiles == {}
         assert source is None
+
+    def test_mixed_legacy_file_uses_one_evaluation_across_lead_buckets(self, env):
+        config, scores_dir = env
+        old = make_scores(evaluation_id="old", bias=-5.0, created=utc(2026, 7, 1))
+        new = make_scores(evaluation_id="new", bias=2.0, bucket="1-3h")
+        write_scores(
+            pl.concat([old, new]), scores_dir / "scores_hourly_live_mixed.parquet"
+        )
+        quantiles, source = dress_one(config, scores_dir)
+        assert source == "dressed_variable"
+        assert quantiles["0.9"] == pytest.approx(52.0)
+
+    @pytest.mark.parametrize("missing_receipt", [True, False])
+    def test_historical_scores_require_receipt_at_issuance(self, env, missing_receipt):
+        config, scores_dir = env
+        truth = pl.DataFrame({"valid_hour": [SCORE_DAY], HUMIDITY_TRUTH: [45.0]})
+        context, path = write_dated_scores(
+            config, scores_dir, make_scores(), truth, HUMIDITY_TRUTH
+        )
+        if missing_receipt:
+            receipt_path(path).unlink()
+        cutoff = replace(context, historical=True, issuance=utc(2026, 8, 1, 12))
+        assert dress_one(config, scores_dir, context=cutoff) == ({}, None)
+        later = replace(context, historical=True)
+        bands, _ = dress_one(config, scores_dir, context=later)
+        assert bool(bands) is not missing_receipt
+
+    def test_recalibration_uses_the_same_publication_and_pinned_truth_checks(self, env):
+        config, scores_dir = env
+        sources, features = write_live_matrix(config)
+        truth = pl.DataFrame({"valid_hour": [SCORE_DAY], HUMIDITY_TRUTH: [45.0]})
+        scores = make_scores(
+            n=60, dataset="ds0", source_set_json=sources, feature_set_json=features
+        ).with_columns(
+            pl.lit("[0.1, 0.9]").alias("quantile_levels_json"),
+            pl.lit("[40.0, 45.0]").alias("quantiles_json"),
+        )
+        context, _ = write_dated_scores(
+            config, scores_dir, scores, truth, HUMIDITY_TRUTH
+        )
+
+        def fitted(pool):
+            recalibrator = QuantileRecalibrator(
+                scores_dir, "hourly", config, "cqr", pool
+            )
+            return recalibrator.fitted_for(
+                HUMIDITY,
+                TruthSemantics.INSTANTANEOUS,
+                frozenset({"equal_weight"}),
+                "equal_weight",
+                "168-240h",
+            )
+
+        assert fitted(replace(context, historical=True)) is not None
+        assert (
+            fitted(replace(context, historical=True, issuance=utc(2026, 8, 1, 12)))
+            is None
+        )
+        corrected = truth.with_columns((pl.col(HUMIDITY_TRUTH) + 1))
+        assert fitted(replace(context, truth=corrected)) is None
 
     def test_each_method_reads_its_own_newest_evaluation(self, env):
         """A newer targeted run that omits a method does not hide that method's
