@@ -1,6 +1,7 @@
 """End-to-end CLI flow on synthesized fixture databases:
 build-dataset -> backtest -> report."""
 
+import errno
 import hashlib
 import json
 import sqlite3
@@ -257,38 +258,201 @@ class TestBacktestSkip:
         assert self.run(e2e_config) == 0
         assert "score rows" in capsys.readouterr().out
 
-    @pytest.mark.parametrize("corrupt", [False, True])
-    def test_replaced_scores_force_a_run(self, e2e_config, capsys, corrupt):
+    def seed_retained_score(self, root):
         from grounded_weather_forecast.backtest.skip import read_record
         from grounded_weather_forecast.config import load_config
 
-        command = ["--config", str(e2e_config / "config.toml")]
-        config = load_config(e2e_config / "config.toml")
-        assert main([*command, "build-dataset"]) == 0
-        assert self.run(e2e_config) == 0
+        config = load_config(root / "config.toml")
+        assert main(["--config", str(root / "config.toml"), "build-dataset"]) == 0
+        assert self.run(root) == 0
         record = read_record(config)
         assert record is not None
-        scores_dir = config.dataset.dir / "scores"
-        original = scores_dir / record.scores[0].filename
-        if corrupt:
-            original.write_bytes(b"not parquet")
+        return config, config.dataset.dir / "scores" / record.scores[0].filename
+
+    @pytest.mark.parametrize("damage", ["none", "footer", "page"])
+    def test_replaced_scores_force_a_run(self, e2e_config, capsys, monkeypatch, damage):
+        from pyarrow.parquet import ParquetFile, read_metadata
+
+        _, original = self.seed_retained_score(e2e_config)
+        command = ["--config", str(e2e_config / "config.toml")]
+        damaged = b"not parquet"
+        if damage == "page":
+            column = read_metadata(original).row_group(0).column(0)
+            offset = column.dictionary_page_offset or column.data_page_offset
+            damaged = bytearray(original.read_bytes())
+            damaged[offset : offset + 32] = b"\xff" * 32
+        if damage != "none":
+            original.write_bytes(damaged)
         else:
             pl.read_parquet(original).with_columns(
                 (pl.col("y_pred") + 1).alias("y_pred")
             ).write_parquet(original)
         capsys.readouterr()
-        assert self.run(e2e_config) == 0
+        if damage == "page":
+            from grounded_weather_forecast.dataset import neighbors
+
+            stations_url = "https://fixture.invalid/stations"
+
+            def no_neighbors(url):
+                if url == stations_url:
+                    return {"features": []}
+                return {"properties": {"observationStations": stations_url}}
+
+            monkeypatch.setattr(neighbors, "resolve_token", lambda _value: None)
+            monkeypatch.setattr(neighbors, "nws_http_fetcher", no_neighbors)
+            with (
+                ParquetFile(original, page_checksum_verification=True) as parquet,
+                pytest.raises(OSError, match="deserialize thrift"),
+            ):
+                list(parquet.iter_batches())
+            assert (
+                main(
+                    [
+                        *command,
+                        "maintain",
+                        *self.REQUEST[1:],
+                        "--skip-if-truth-unchanged",
+                    ]
+                )
+                == 0
+            )
+        else:
+            assert self.run(e2e_config) == 0
         output = capsys.readouterr().out
         assert "score rows" in output
-        if corrupt:
+        if damage == "page":
+            assert "pipeline step: truth-qc" in output
+            assert "pipeline step: report" in output
+        if damage != "none":
             assert "quarantined corrupt score file" in output
             assert not original.exists()
-            archived = next((scores_dir / "quarantine").glob(f"*/{original.name}"))
-            assert archived.read_bytes() == b"not parquet"
+            archived = next((original.parent / "quarantine").glob(f"*/{original.name}"))
+            assert archived.read_bytes() == damaged
             assert archived.with_suffix(".receipt.json").exists()
         else:
             assert original.is_file()
         assert main([*command, "report"]) == 0
+
+    def test_retained_score_permission_failure_keeps_the_record(
+        self, e2e_config, monkeypatch, capsys
+    ):
+        from grounded_weather_forecast.backtest import skip
+
+        config, original = self.seed_retained_score(e2e_config)
+        record = skip.read_record(config)
+        capsys.readouterr()
+
+        def denied(*_args, **_kwargs):
+            raise PermissionError(errno.EACCES, "cannot read score", original)
+
+        monkeypatch.setattr(skip, "_validate_score", denied)
+        assert self.run(e2e_config) == 1
+        assert "could not verify retained backtest scores" in capsys.readouterr().err
+        assert skip.read_record(config) == record
+        assert original.is_file()
+        assert not (original.parent / "quarantine").exists()
+
+    def test_quarantine_does_not_move_a_concurrent_replacement(
+        self, e2e_config, monkeypatch
+    ):
+        from grounded_weather_forecast.backtest import skip
+
+        config, original = self.seed_retained_score(e2e_config)
+        record = skip.read_record(config)
+        assert record is not None
+        replacement = original.with_suffix(".replacement")
+        original_bytes = original.read_bytes()
+        replacement.write_bytes(original_bytes)
+        inode = replacement.stat().st_ino
+
+        def replaced(*_args, **_kwargs):
+            replacement.replace(original)
+            raise OSError("Couldn't deserialize thrift: damaged page header")
+
+        monkeypatch.setattr(skip, "_validate_score", replaced)
+        assert not skip.verify_retained_scores(config, record)
+        assert original.stat().st_ino == inode
+        assert original.read_bytes() == original_bytes
+        assert not (original.parent / "quarantine").exists()
+
+    @pytest.mark.parametrize("files", [[], None, "truth"])
+    def test_bad_manifest_shape_falls_through_to_evaluation(
+        self, e2e_config, capsys, files
+    ):
+        from grounded_weather_forecast.backtest.skip import read_record
+
+        config, _ = self.seed_retained_score(e2e_config)
+        path = config.dataset.dir / "manifest.json"
+        original = path.read_text()
+        manifest = json.loads(original)
+        manifest["files"] = files
+        path.write_text(json.dumps(manifest))
+        capsys.readouterr()
+        assert self.run(e2e_config) == 1
+        assert "hourly: evaluation failed" in capsys.readouterr().err
+        assert read_record(config) is None
+        path.write_text(original)
+        assert self.run(e2e_config) == 0
+        assert "score rows" in capsys.readouterr().out
+
+    def test_receipt_write_failure_prevents_reuse_and_other_products_finish(
+        self, e2e_config, monkeypatch, capsys
+    ):
+        from grounded_weather_forecast.backtest import score_receipt, skip
+        from grounded_weather_forecast.config import load_config
+
+        command = ["--config", str(e2e_config / "config.toml")]
+        config = load_config(e2e_config / "config.toml")
+        assert main([*command, "build-dataset"]) == 0
+        capsys.readouterr()
+
+        def full(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "receipt disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(score_receipt, "atomic_write_text", full)
+            assert self.run(e2e_config, "--products", "hourly,minutely") == 1
+        output = capsys.readouterr()
+        assert "hourly: evaluation failed" in output.err
+        assert "receipt disk full" in output.err
+        assert "minutely: " in output.out
+        scores_dir = config.dataset.dir / "scores"
+        hourly = next(scores_dir.glob("scores_hourly_live_*.parquet"))
+        assert pl.read_parquet(hourly).height > 0
+        assert not score_receipt.receipt_path(hourly).exists()
+        assert skip.read_record(config) is None
+
+        assert self.run(e2e_config) == 0
+        assert skip.read_record(config) is not None
+        capsys.readouterr()
+        assert self.run(e2e_config) == 0
+        assert "backtest skipped" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("damage", ["missing", "token", "product", "evaluation_id"])
+    def test_incomplete_receipt_invalidates_an_existing_skip_record(
+        self, e2e_config, capsys, damage
+    ):
+        from grounded_weather_forecast.backtest.score_receipt import receipt_path
+        from grounded_weather_forecast.backtest.skip import read_record
+
+        config, score = self.seed_retained_score(e2e_config)
+        receipt = receipt_path(score)
+        if damage == "missing":
+            receipt.unlink()
+        else:
+            payload = json.loads(receipt.read_text())
+            payload[damage] = "daily" if damage == "product" else "different"
+            receipt.write_text(json.dumps(payload))
+        capsys.readouterr()
+        assert self.run(e2e_config) == 0
+        assert "score rows" in capsys.readouterr().out
+        record = read_record(config)
+        assert record is not None
+        refreshed = score.parent / record.scores[0].filename
+        assert refreshed != score
+        assert receipt_path(refreshed).is_file()
+        assert self.run(e2e_config) == 0
+        assert "backtest skipped" in capsys.readouterr().out
 
     def test_missing_approval_forces_a_run(self, e2e_config, capsys):
         from grounded_weather_forecast.backtest.skip import read_record

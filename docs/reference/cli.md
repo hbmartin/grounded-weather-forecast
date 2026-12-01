@@ -571,7 +571,7 @@ neither claims restoration completed.
 | `--window` | `expanding` \| `rolling` | `expanding` | training window mode |
 | `--source` | `live` \| `synthetic` | `live` | which provenance the matrices must carry |
 | `--semantics` | `auto` \| `inst` \| `mean` | `auto` | hourly truth semantics |
-| `--skip-if-truth-unchanged` | flag | off | skip a live backtest with unchanged scoring inputs, verified scores and compatible approvals |
+| `--skip-if-truth-unchanged` | flag | off | skip a live backtest with unchanged scoring inputs, verified scores and required receipts, and compatible approvals |
 
 Notes that matter:
 
@@ -593,15 +593,21 @@ Notes that matter:
   arrivals beyond available truth can leave these inputs unchanged.
     - `artifacts/backtest_skip.json` records a completed flagged run when every
       evaluated product has a compatible approval in scope. Its score files
-      are identified by evaluation ID and SHA-256.
+      are identified by evaluation ID and SHA-256. Live hourly and daily scores
+      also require a publication receipt that matches the score's token, product,
+      and evaluation ID. Minutely scores have no receipt.
     - A verified match prints `backtest skipped: …`, pauses election and exits
       0. A miss clears the record and evaluates. Legacy records also trigger
-      evaluation. A transient error verifying retained scores returns a failure.
+      evaluation, as do missing or invalid receipts. An I/O error that does not
+      establish score corruption returns a failure.
     - Proven corrupt retained files and their receipts move into
       `data/scores/quarantine/`. The backtest then rescores. The daily wrapper
       passes this flag. Unflagged backtests and `recover` always evaluate.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
+An unsuccessful live hourly or daily receipt write fails that product and
+prevents reuse of the run. The already published Parquet remains available to
+readers that can use scores on an exact dataset match.
 On live sources it promotes only completed products. Compatible approved choices
 survive pending, failed, unrequested, or completed slices without a qualifying
 replacement. The CLI prints a promoted release ID only when it creates that

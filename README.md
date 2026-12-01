@@ -78,7 +78,7 @@ That works on day one. Everything else needs an archive with some history — se
 | `qc` | summarize station truth quality control | — |
 | `read-daily-report` | read schema-1 daily JSON with write-free SQLite snapshots, fail-closed WAL fallback, deterministic attributed quality using scored-issue recency (unresolved ties stay unknown), and independent component retries; missing realized recency is explicitly null; see [caller contract](https://hbmartin.github.io/grounded-weather-forecast/reference/cli/#read-daily-report) | `--start` `--as-of` `--hours` `--forecast` `--published-station` |
 | `build-dataset` | materialize truth tables and supervised matrices as parquet | — |
-| `backtest` | recover abandoned leased score stages, then run a rolling-origin backtest; allocation and publication each wait at most 60 seconds; a startup-recovery or uncommitted writer guard-release failure returns 1 and suppresses promotion | `--methods` `--hourly-variables` `--daily-variables` `--products` `--window` `--source` `--semantics` `--skip-if-truth-unchanged` |
+| `backtest` | recover abandoned leased score stages, then run a rolling-origin backtest; allocation and publication each wait at most 60 seconds; a startup-recovery or uncommitted writer guard-release failure returns 1 and suppresses promotion; skipping requires valid live hourly and daily receipts for the evaluated products | `--methods` `--hourly-variables` `--daily-variables` `--products` `--window` `--source` `--semantics` `--skip-if-truth-unchanged` |
 | `maintain` | run one locked live build → backtest → truth-QC → report transaction; finish report after a handled truth-QC failure, then return failure | `--methods` `--hourly-variables` `--daily-variables` `--products` `--window` `--semantics` `--skip-if-truth-unchanged` `--truth-qc-days` |
 | `report` | leaderboards, evidence ledgers, and dashboard; skip missing scores, show read faults and return nonzero after partial output; one load per file with `mcs`/`legacy` | — |
 | `alignment` | study truth semantics per provider; write the alignment artifact | — |
@@ -258,9 +258,9 @@ persistence/climatology. The November 2 proposal has started and remains inactiv
 future window needs explicit approval. Existing artifacts are preserved.
 
 The daily wrapper passes `--skip-if-truth-unchanged` to its live backtest.
-It skips scoring when the scoring inputs are unchanged, prior score files verify,
-and each evaluated product has a compatible approval. Report and pruning still
-run. It treats backtest exit 3 as pending and continues diagnostics;
+It skips scoring when the scoring inputs are unchanged, prior score files and
+required receipts verify, and each evaluated product has a compatible approval.
+Report and pruning still run. It treats backtest exit 3 as pending and continues diagnostics;
 it returns 0 if the remaining required work passes, but preserves its success
 stamp until every requested, applicable evaluation completes. All other nonzero
 stage exits fail maintenance. Sunday synthetic evaluation follows the wrapper-only

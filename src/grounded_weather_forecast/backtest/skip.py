@@ -15,7 +15,7 @@ from grounded_weather_forecast.backtest.minutely import (
     _PATH_MAX_LEAD_HOURS,
     MINUTELY_SCORE_VARIABLES,
 )
-from grounded_weather_forecast.backtest.score_receipt import receipt_path
+from grounded_weather_forecast.backtest.score_receipt import read_receipt, receipt_path
 from grounded_weather_forecast.backtest.score_storage import score_write_lock
 from grounded_weather_forecast.backtest.scores import SCORES_SCHEMA
 from grounded_weather_forecast.config import Config, config_fingerprint
@@ -27,6 +27,15 @@ SKIP_RECORD = "backtest_skip.json"
 _RECORD_VERSION = 2
 _TRUTH_FILES = ("truth_minute", "truth_hourly", "truth_daily")
 _HASH_BATCH_ROWS = 8192
+# PyArrow reports these decoder failures as OSError without a filesystem errno.
+_PARQUET_DECODER_ERRORS = (
+    "couldn't deserialize thrift",
+    "crc checksum verification failed",
+    "unexpected end of stream",
+    "corrupt snappy compressed data",
+    "decompression failed",
+    "failed to decompress",
+)
 
 type BacktestInputs = dict[str, object]
 
@@ -143,7 +152,9 @@ def backtest_inputs(
         manifest = json.loads(
             (config.dataset.dir / "manifest.json").read_text(encoding="utf-8")
         )
-        files = manifest["files"]
+        files = manifest.get("files") if isinstance(manifest, dict) else None
+        if not isinstance(files, dict):
+            return None
         truth = {name: _manifest_digest(files, name) for name in _TRUTH_FILES}
         for name, expected in truth.items():
             if _file_hash(config.dataset.dir / f"{name}.parquet")[:16] != expected:
@@ -246,7 +257,7 @@ def _quarantine(path: Path, signature: tuple[int, ...]) -> None:
         try:
             if _regular_signature(path) != signature:
                 return
-        except FileNotFoundError:
+        except (FileNotFoundError,):  # noqa: B013 -- project exception style
             return
         quarantine = path.parent / "quarantine"
         quarantine.mkdir(exist_ok=True)
@@ -289,17 +300,31 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
         if signature is None:
             return False
         same_digest = score.sha256 is not None and _file_hash(path) == score.sha256
-        valid = _validate_score(path, score, read_all=not same_digest)
-        return valid and same_digest and _regular_signature(path) == signature
-    except FileNotFoundError:
-        return False
-    except (ArrowInvalid, OSError) as error:
-        if not isinstance(
-            error, ArrowInvalid
-        ) and "CRC checksum verification failed" not in str(error):
-            raise
-        if signature is not None:
+        try:
+            valid = _validate_score(path, score, read_all=not same_digest)
+        except (ArrowInvalid, OSError) as error:
+            if isinstance(error, OSError) and (
+                type(error) is not OSError
+                or error.errno is not None
+                or not any(
+                    marker in str(error).lower() for marker in _PARQUET_DECODER_ERRORS
+                )
+            ):
+                raise
             _quarantine(path, signature)
+            return False
+        if not valid or not same_digest:
+            return False
+        if score.product in {"hourly", "daily"}:
+            receipt = read_receipt(path)
+            if (
+                receipt is None
+                or receipt.product != score.product
+                or receipt.evaluation_id != score.evaluation_id
+            ):
+                return False
+        return _regular_signature(path) == signature
+    except (FileNotFoundError,):  # noqa: B013 -- project exception style
         return False
 
 

@@ -388,7 +388,7 @@ for.
 |---|---|---|
 | slice without compatible evidence (`DEGRADED_METHOD`) | `grounded_equal_weight` refit on the as-of training slice | none |
 | …for `pop`, `precip_mm`, `precip_sum_mm` | `equal_weight` under the wet-evidence guard | none |
-| automatic degraded selection with no training truth | `equal_weight`, labelled cold start | none |
+| automatic degraded selection or unreleased config pin to `grounded_equal_weight` with no training truth | `equal_weight`, labelled cold start | none |
 | promoted method abstains (NaN) for a row | first finite method of `fallback_chain`: `grounded_equal_weight`, then `equal_weight` (precipitation: `equal_weight`) | none |
 
 Degraded rows use the station bias correction where the training data support it. The fit-free provider mean had served
