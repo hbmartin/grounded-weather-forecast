@@ -534,18 +534,25 @@ class TestBacktestSkip:
         def verify(*_args):
             raise next(errors)
 
-        outcomes = []
         monkeypatch.setattr(skip, "_verify_score", verify)
-        monkeypatch.setattr(
-            runs, "append_run", lambda outcome, _path: outcomes.append(outcome)
-        )
         capsys.readouterr()
         assert self.run(e2e_config) == (1 if terminal == "io" else EXIT_CONTENTION)
         output = capsys.readouterr()
         assert "earlier decoder failure" in output.err
         assert "terminal fixture" in output.err
-        assert "earlier decoder failure" in outcomes[-1].error_detail
-        assert "terminal fixture" in outcomes[-1].error_detail
+        row = (
+            runs.read_runs(runs.runs_path(config))
+            .filter(pl.col("command") == "backtest")
+            .sort("started_at")
+            .row(-1, named=True)
+        )
+        detail = row["error_detail"]
+        assert f" | earlier decoder failure for {score.name}" in detail
+        assert "terminal fixture" in detail
+        if terminal == "contention":
+            (diagnostic,) = json.loads(row["failure_details_json"])
+            assert diagnostic["stage"] == "coordination"
+            assert diagnostic["detail"] == detail
         assert marker.exists()
 
     @pytest.mark.parametrize("location", ["symlink", "dangling-symlink", "file"])

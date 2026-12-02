@@ -15,6 +15,7 @@ from grounded_weather_forecast.backtest.minutely import (
     MINUTELY_SCORE_VARIABLES,
 )
 from grounded_weather_forecast.backtest.score_quarantine import (
+    open_file_signature,
     quarantine_score,
     regular_signature,
     score_identity,
@@ -344,13 +345,17 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
         if signature is None:
             return False
         with path.open("rb") as stream:
+            if open_file_signature(stream) != signature:
+                return False
+            digest = None
             same_digest = False
             if score.sha256 is not None:
-                same_digest = (
-                    hashlib.file_digest(stream, "sha256").hexdigest() == score.sha256
-                )
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                same_digest = digest == score.sha256
                 stream.seek(0)
             inspection = _inspect_score(stream, score, same_digest=same_digest)
+            if open_file_signature(stream) != signature:
+                return False
         if not isinstance(inspection, _ScoreArchive):
             valid, token = inspection
             if not valid or not same_digest:
@@ -362,7 +367,13 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
             return regular_signature(path) == signature
     except (FileNotFoundError,):  # noqa: B013 -- project exception style
         return False
-    quarantine_score(path, signature, kind=inspection.kind, detail=inspection.detail)
+    quarantine_score(
+        path,
+        signature,
+        kind=inspection.kind,
+        detail=inspection.detail,
+        verified_digest=digest,
+    )
     return False
 
 
@@ -396,7 +407,7 @@ def verify_retained_scores(config: Config, record: SkipRecord) -> bool:
                 error.add_note(detail)
             raise
     if failures:
-        raise OSError("\n".join(failures))
+        raise OSError(" | ".join(failures))
     return verified
 
 

@@ -1230,7 +1230,7 @@ def _run_matrix_backtest(
 
 
 def _backtest_error_detail(error: BaseException) -> str:
-    return "\n".join((str(error), *getattr(error, "__notes__", ())))
+    return " | ".join((str(error), *getattr(error, "__notes__", ())))
 
 
 def _cmd_backtest(config: Config, args: argparse.Namespace) -> CommandOutcome:

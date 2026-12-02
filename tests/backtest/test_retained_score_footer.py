@@ -2,6 +2,7 @@
 
 import errno
 import hashlib
+from contextlib import contextmanager
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -11,7 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from grounded_weather_forecast.backtest import skip
+from grounded_weather_forecast.backtest import score_quarantine, skip
 from grounded_weather_forecast.backtest.score_receipt import receipt_path
 
 
@@ -147,8 +148,42 @@ def test_decoder_failure_scope(retained_score, monkeypatch, failure, file_local)
     assert calls == (2 if file_local else 1)
     if file_local:
         assert str(caught.value).count(path.name) == 2
+        assert " | " in str(caught.value)
     assert path.is_file()
     assert not (scores / "quarantine").exists()
+
+
+def test_quarantine_reuses_digest_of_the_verified_score(retained_score, monkeypatch):
+    path, score = retained_score
+    changed = b"not parquet"
+    path.write_bytes(changed)
+    score = replace(score, sha256=hashlib.sha256(b"original score").hexdigest())
+    real_digest, real_lock = hashlib.file_digest, score_quarantine.score_write_lock
+    locked = False
+    hashes = []
+
+    @contextmanager
+    def lock(directory):
+        nonlocal locked
+        with real_lock(directory):
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+    def digest(stream, method):
+        if Path(stream.name) == path:
+            hashes.append(locked)
+        return real_digest(stream, method)
+
+    monkeypatch.setattr(score_quarantine, "score_write_lock", lock)
+    monkeypatch.setattr(hashlib, "file_digest", digest)
+
+    assert not skip._verify_score(path.parent, score)
+    assert hashes == [False]
+    (archived,) = path.parent.glob(f"quarantine/corrupt-*/{path.name}")
+    assert archived.read_bytes() == changed
 
 
 @pytest.mark.parametrize("failure", [pa.ArrowKeyError, ValueError, IndexError])
