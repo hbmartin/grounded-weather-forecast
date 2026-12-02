@@ -23,6 +23,10 @@ from grounded_weather_forecast.backtest.score_receipt import (
     PUBLICATION_KEY,
     read_receipt,
 )
+from grounded_weather_forecast.backtest.score_storage import (
+    ScoreCoordinationProbeError,
+    ScoreCoordinationReleaseError,
+)
 from grounded_weather_forecast.backtest.scores import SCORES_SCHEMA
 from grounded_weather_forecast.config import Config, config_fingerprint
 from grounded_weather_forecast.dataset.matrix import matrix_path
@@ -326,6 +330,8 @@ def _inspect_score(
             "corrupt" if proven_damage else "unreadable-legacy", detail
         )
     except (ArrowException, IndexError, ValueError) as error:
+        if score.sha256 is not None and not same_digest:
+            return _ScoreArchive("corrupt", str(error))
         raise _RetainedScoreDecodeError(
             f"could not decode {score.filename}: {error}"
         ) from error
@@ -381,6 +387,14 @@ def verify_retained_scores(config: Config, record: SkipRecord) -> bool:
                 verified = False
         except (_RetainedScoreDecodeError,) as error:  # noqa: B013 -- check the remaining scores
             failures.append(str(error))
+        except (
+            OSError,
+            ScoreCoordinationProbeError,
+            ScoreCoordinationReleaseError,
+        ) as error:
+            for detail in failures:
+                error.add_note(detail)
+            raise
     if failures:
         raise OSError("\n".join(failures))
     return verified

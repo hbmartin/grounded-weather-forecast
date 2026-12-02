@@ -1,20 +1,28 @@
 """Quarantine score pairs with enough state to resume interrupted moves."""
 
 import errno
+import hashlib
 import json
 import os
 import re
 import stat
 import sys
+import warnings
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from os import stat_result
 from pathlib import Path
 from tempfile import mkdtemp
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 
-from grounded_weather_forecast.backtest.score_receipt import receipt_path
-from grounded_weather_forecast.backtest.score_storage import score_write_lock
+from grounded_weather_forecast.backtest.score_receipt import (
+    PUBLICATION_KEY,
+    receipt_path,
+)
+from grounded_weather_forecast.backtest.score_storage import (
+    ScoreCoordinationTimeout,
+    score_write_lock,
+)
 from grounded_weather_forecast.storage import stage_text
 
 _SCORE_NAME = re.compile(
@@ -23,17 +31,39 @@ _SCORE_NAME = re.compile(
 _ARCHIVE_NAME = re.compile(r"(?:corrupt|unreadable-legacy)-[a-zA-Z0-9_-]+")
 _RECEIPT_SUFFIX = ".receipt.json"
 _PENDING = ".pending"
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_UNSUPPORTED_DIR_SYNC = {errno.EINVAL, errno.EBADF, errno.ENOTSUP, errno.EOPNOTSUPP}
 
-type FileSignature = tuple[int, int, int, int, int]
+
+class FileSignature(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @property
+    def stable_identity(self) -> tuple[int, int, int, int]:
+        return self.device, self.inode, self.size, self.mtime_ns
+
+
+@dataclass(frozen=True, slots=True)
+class _TrackedFile:
+    signature: FileSignature
+    sha256: str | None
 
 
 @dataclass(frozen=True, slots=True)
 class _Attempt:
     filename: str
     archive: str
-    score: FileSignature
-    receipt: FileSignature | None
+    score: _TrackedFile
+    receipt: _TrackedFile | None
     detail: str
+
+
+class _QuarantineSyncError(OSError):
+    """A failed durability barrier that must stop recovery."""
 
 
 def score_identity(filename: str) -> tuple[str, str] | None:
@@ -49,7 +79,9 @@ def _entry(path: Path) -> stat_result | None:
 
 
 def _signature(info: stat_result) -> FileSignature:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return FileSignature(
+        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    )
 
 
 def regular_signature(path: Path) -> FileSignature | None:
@@ -73,7 +105,12 @@ def _sync_fd(fd: int) -> None:
         try:
             fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
         except (OSError,) as error:  # noqa: B013 -- preserve storage failures
-            if error.errno not in (errno.EINVAL, errno.ENOTSUP):
+            if error.errno not in (
+                errno.EINVAL,
+                errno.ENOTSUP,
+                errno.EOPNOTSUPP,
+                errno.ENOTTY,
+            ):
                 raise
         else:
             return
@@ -81,39 +118,69 @@ def _sync_fd(fd: int) -> None:
 
 
 def _sync_file(path: Path) -> None:
-    with path.open("rb" if os.name == "posix" else "r+b") as stream:
-        _sync_fd(stream.fileno())
+    try:
+        with path.open("rb" if os.name == "posix" else "r+b") as stream:
+            _sync_fd(stream.fileno())
+    except (OSError,) as error:  # noqa: B013 -- mark a failed durability barrier
+        raise _QuarantineSyncError(
+            error.errno,
+            f"could not sync quarantine marker: {error.strerror or error}",
+            path,
+        ) from error
 
 
 def _sync_directory(path: Path) -> None:
     if os.name != "posix":
         return
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        _sync_fd(fd)
-    finally:
-        os.close(fd)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            _sync_fd(fd)
+        except (OSError,) as error:  # noqa: B013 -- only an opened directory can downgrade
+            if error.errno not in _UNSUPPORTED_DIR_SYNC:
+                raise
+            warnings.warn(
+                "quarantine directory sync is unsupported; only process interruption "
+                "recovery is available",
+                RuntimeWarning,
+                stacklevel=1,
+            )
+        finally:
+            os.close(fd)
+    except (OSError,) as error:  # noqa: B013 -- mark a failed durability barrier
+        raise _QuarantineSyncError(
+            error.errno,
+            f"could not sync quarantine directory: {error.strerror or error}",
+            path,
+        ) from error
 
 
-def _read_signature(value: object) -> FileSignature:
+def _read_tracked_file(value: object, digest: object, *, version: int) -> _TrackedFile:
     if (
-        isinstance(value, list)
-        and len(value) == 5
-        and all(type(item) is int for item in value)
+        not isinstance(value, list)
+        or len(value) != 5
+        or not all(type(item) is int for item in value)
     ):
-        return cast("FileSignature", tuple(value))
-    raise ValueError("invalid file identity")
+        raise ValueError("invalid file identity")
+    signature = FileSignature(*cast("list[int]", value))
+    if version == 1:
+        return _TrackedFile(signature, None)
+    if not isinstance(digest, str) or _SHA256.fullmatch(digest) is None:
+        raise ValueError("invalid file SHA-256")
+    return _TrackedFile(signature, digest)
 
 
 def _read_attempt(marker: Path) -> _Attempt:
     if regular_signature(marker) is None:
-        raise OSError(f"expected a regular quarantine record at {marker}")
+        raise OSError("expected a regular quarantine record")
     try:
         raw = json.loads(marker.read_text(encoding="utf-8"))
         filename = marker.name.removesuffix(".json")
         archive = raw["archive"]
+        version = raw["version"]
         if (
-            raw["version"] != 1
+            type(version) is not int
+            or version not in (1, 2)
             or raw["filename"] != filename
             or score_identity(filename) is None
             or not isinstance(archive, str)
@@ -122,15 +189,20 @@ def _read_attempt(marker: Path) -> _Attempt:
         ):
             raise ValueError("invalid quarantine record")
         receipt = raw["receipt"]
+        receipt_digest = raw.get("receipt_sha256")
+        if version == 2 and receipt is None and receipt_digest is not None:
+            raise ValueError("SHA-256 without a tracked receipt")
         return _Attempt(
             filename,
             archive,
-            _read_signature(raw["score"]),
-            _read_signature(receipt) if receipt is not None else None,
+            _read_tracked_file(raw["score"], raw.get("score_sha256"), version=version),
+            _read_tracked_file(receipt, receipt_digest, version=version)
+            if receipt is not None
+            else None,
             raw["detail"],
         )
     except (KeyError, TypeError, ValueError) as error:
-        raise OSError(f"could not read quarantine record {marker}: {error}") from error
+        raise OSError(f"could not read quarantine record: {error}") from error
 
 
 def _move_if_present(source: Path, destination: Path) -> bool:
@@ -143,23 +215,45 @@ def _move_if_present(source: Path, destination: Path) -> bool:
     return True
 
 
+def _file_digest(path: Path, signature: FileSignature) -> str:
+    with path.open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or _signature(info) != signature:
+            raise OSError(f"quarantine file changed before hashing: {path}")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if regular_signature(path) != signature:
+        raise OSError(f"quarantine file changed while hashing: {path}")
+    return digest
+
+
+def _require_digest(path: Path, actual: FileSignature, expected: _TrackedFile) -> None:
+    if expected.sha256 is not None and _file_digest(path, actual) != expected.sha256:
+        raise OSError(f"quarantine file contents changed: {path}")
+
+
 def _require_source(
-    source: Path, live: stat_result, expected: FileSignature, *, resuming: bool
+    source: Path, live: stat_result, expected: _TrackedFile, *, resuming: bool
 ) -> None:
-    # A permission repair can change ctime without changing the file contents.
     actual = _signature(live)
     if (
         not stat.S_ISREG(live.st_mode)
-        or actual[:4] != expected[:4]
-        or (not resuming and actual[4] != expected[4])
+        or actual.stable_identity != expected.signature.stable_identity
+        or (not resuming and actual.ctime_ns != expected.signature.ctime_ns)
     ):
         raise OSError(f"quarantine source changed: {source}")
+    if resuming:
+        if expected.sha256 is None and actual.ctime_ns != expected.signature.ctime_ns:
+            raise OSError(
+                f"manual review required for {source}: version 1 quarantine record "
+                "has no SHA-256 and the source ctime changed"
+            )
+        _require_digest(source, actual, expected)
 
 
 def _continue_move(
     source: Path,
     destination: Path,
-    expected: FileSignature,
+    expected: _TrackedFile,
     *,
     resuming: bool = False,
 ) -> bool:
@@ -167,14 +261,16 @@ def _continue_move(
     archived = _entry(destination)
     if archived is not None:
         # A rename can change ctime. The other identity fields remain stable.
+        actual = _signature(archived)
         if (
             live is not None
             or not stat.S_ISREG(archived.st_mode)
-            or _signature(archived)[:4] != expected[:4]
+            or actual.stable_identity != expected.signature.stable_identity
         ):
             raise OSError(
                 f"quarantine destination conflicts with {source}: {destination}"
             )
+        _require_digest(destination, actual, expected)
         return True
     if live is None:
         return False
@@ -192,25 +288,37 @@ def _retire_attempt(marker: Path) -> None:
     _sync_directory(marker.parent)
 
 
+def _recreate_archive(
+    source: Path, archive: Path, attempt: _Attempt, *, resuming: bool
+) -> bool:
+    if not resuming:
+        raise FileNotFoundError(f"missing quarantine directory: {archive}")
+    if (live := _entry(source)) is not None:
+        _require_source(source, live, attempt.score, resuming=True)
+    else:
+        receipt = receipt_path(source)
+        if attempt.receipt is None or (live := _entry(receipt)) is None:
+            return False
+        _require_source(receipt, live, attempt.receipt, resuming=True)
+    archive.mkdir(mode=0o700)
+    return True
+
+
 def _finish_attempt(
     scores: Path, marker: Path, attempt: _Attempt, *, resuming: bool = False
 ) -> None:
     archive = marker.parent.parent / attempt.archive
     source = scores / attempt.filename
-    if not _directory(archive):
-        if not resuming:
-            raise FileNotFoundError(f"missing quarantine directory: {archive}")
-        live = _entry(source)
-        if live is None:
-            _retire_attempt(marker)
-            print(
-                f"warning: retired quarantine record {marker} because both "
-                f"{source} and {archive} are missing",
-                file=sys.stderr,
-            )
-            return
-        _require_source(source, live, attempt.score, resuming=True)
-        archive.mkdir(mode=0o700)
+    if not _directory(archive) and not _recreate_archive(
+        source, archive, attempt, resuming=resuming
+    ):
+        _retire_attempt(marker)
+        print(
+            f"warning: retired quarantine record {marker} because "
+            f"no tracked files remain for {source} or {archive}",
+            file=sys.stderr,
+        )
+        return
     if resuming:
         _sync_file(marker)
     # Persist the marker and archive directory entries before moving either file.
@@ -218,27 +326,51 @@ def _finish_attempt(
     _sync_directory(archive.parent)
     _sync_directory(scores)
     destination = archive / attempt.filename
-    if not _continue_move(source, destination, attempt.score, resuming=resuming):
-        _retire_attempt(marker)
-        _remove_empty_directory(archive)
-        _sync_directory(archive.parent)
-        return
-    if attempt.receipt is not None:
-        _continue_move(
-            receipt_path(source),
-            receipt_path(destination),
-            attempt.receipt,
-            resuming=resuming,
-        )
+    score_moved = _continue_move(source, destination, attempt.score, resuming=resuming)
+    receipt_moved = attempt.receipt is not None and _continue_move(
+        receipt_path(source),
+        receipt_path(destination),
+        attempt.receipt,
+        resuming=resuming,
+    )
     _sync_directory(archive)
     _sync_directory(scores)
     _retire_attempt(marker)
+    if not score_moved:
+        if receipt_moved:
+            print(
+                f"warning: archived orphan score receipt at {receipt_path(destination)}",
+                file=sys.stderr,
+            )
+        elif not any(archive.iterdir()):
+            _remove_empty_directory(archive)
+            _sync_directory(archive.parent)
+        return
     action = (
         "quarantined corrupt score file"
         if attempt.archive.startswith("corrupt-")
         else "archived unreadable legacy score file"
     )
     print(f"{action}: {source.name} -> {destination} ({attempt.detail})")
+
+
+def _stage_attempt(attempt: _Attempt, marker: Path) -> Path:
+    receipt = attempt.receipt
+    return stage_text(
+        json.dumps(
+            {
+                "version": 2,
+                "filename": attempt.filename,
+                "archive": attempt.archive,
+                "score": attempt.score.signature,
+                "score_sha256": attempt.score.sha256,
+                "receipt": receipt.signature if receipt is not None else None,
+                "receipt_sha256": receipt.sha256 if receipt is not None else None,
+                "detail": attempt.detail,
+            }
+        ),
+        marker,
+    )
 
 
 def quarantine_score(
@@ -259,6 +391,17 @@ def quarantine_score(
                 file=sys.stderr,
             )
             receipt_info = None
+        try:
+            tracked_score = _TrackedFile(signature, _file_digest(path, signature))
+        except (FileNotFoundError,):  # noqa: B013 -- vanished before staging
+            return
+        tracked_receipt = None
+        if receipt_info is not None:
+            receipt_signature = _signature(receipt_info)
+            with suppress(FileNotFoundError):
+                tracked_receipt = _TrackedFile(
+                    receipt_signature, _file_digest(receipt, receipt_signature)
+                )
         quarantine = path.parent / "quarantine"
         quarantine.mkdir(exist_ok=True)
         _directory(quarantine)
@@ -272,12 +415,12 @@ def quarantine_score(
         attempt = _Attempt(
             path.name,
             archive.name,
-            signature,
-            _signature(receipt_info) if receipt_info is not None else None,
+            tracked_score,
+            tracked_receipt,
             detail,
         )
         try:
-            staged = stage_text(json.dumps({"version": 1, **asdict(attempt)}), marker)
+            staged = _stage_attempt(attempt, marker)
             try:
                 _sync_file(staged)
                 staged.replace(marker)
@@ -329,6 +472,18 @@ def _old_orphans(scores: Path) -> list[str]:
     )
 
 
+def _archived_token(path: Path) -> bytes | None:
+    from pyarrow import ArrowException  # noqa: PLC0415
+    from pyarrow.parquet import read_metadata  # noqa: PLC0415
+
+    try:
+        return (read_metadata(path).metadata or {}).get(PUBLICATION_KEY.encode())
+    except (ArrowException, OSError, UnicodeDecodeError) as error:
+        raise OSError(
+            f"could not read publication token from {path}: {error}"
+        ) from error
+
+
 def _repair_old_receipt(
     scores: Path, archives: list[Path], filename: str, identity: tuple[str, str]
 ) -> bool:
@@ -336,45 +491,50 @@ def _repair_old_receipt(
     source = scores / filename
     receipt = receipt_path(source)
     info = _entry(receipt)
-    if _entry(source) is not None or info is None:
+    if _entry(source) is not None or info is None or not stat.S_ISREG(info.st_mode):
         return False
-    matches = [
+    candidates = [
         folder / filename
         for folder in archives
         if regular_signature(folder / filename) is not None
     ]
-    if not matches:
+    if not candidates:
         return True
-    if len(matches) != 1:
-        raise OSError(f"expected one archived score, found {len(matches)}")
-    if not stat.S_ISREG(info.st_mode):
-        raise OSError(f"expected a regular score receipt at {receipt}")
     raw = json.loads(receipt.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or (
         raw.get("version") != 1
         or (raw.get("product"), raw.get("evaluation_id")) != identity
     ):
         raise ValueError("receipt identity does not match the archived score")
+    token = raw.get("token")
+    if not isinstance(token, str) or not token:
+        raise ValueError("receipt has no publication token")
+    encoded = token.encode()
+    matches = [
+        candidate for candidate in candidates if _archived_token(candidate) == encoded
+    ]
+    if not matches:
+        return True
+    if len(matches) != 1:
+        raise OSError(
+            f"expected one archived score with the receipt token, found {len(matches)}"
+        )
     destination = receipt_path(matches[0])
     if _entry(destination) is not None:
         raise OSError(f"archive already contains a receipt at {destination}")
-    if _continue_move(receipt, destination, _signature(info)):
+    if _continue_move(receipt, destination, _TrackedFile(_signature(info), None)):
         print(f"repaired historical score receipt: {receipt.name} -> {destination}")
     return False
 
 
 def _repair_old_receipts(scores: Path, quarantine: Path, orphans: list[str]) -> None:
-    try:
-        archives = [
-            path
-            for path in quarantine.iterdir()
-            if _ARCHIVE_NAME.fullmatch(path.name)
-            and (info := _entry(path)) is not None
-            and stat.S_ISDIR(info.st_mode)
-        ]
-    except (OSError,):  # noqa: B013 -- historical repair is best-effort
-        print("warning: could not list historical score archives", file=sys.stderr)
-        return
+    archives = [
+        path
+        for path in quarantine.iterdir()
+        if _ARCHIVE_NAME.fullmatch(path.name)
+        and (info := _entry(path)) is not None
+        and stat.S_ISDIR(info.st_mode)
+    ]
     unmatched = 0
     for filename in orphans:
         if (identity := score_identity(filename)) is None:
@@ -395,37 +555,40 @@ def _repair_old_receipts(scores: Path, quarantine: Path, orphans: list[str]) -> 
         )
 
 
+def _resume_pending(scores: Path, pending: list[Path]) -> tuple[list[str], set[str]]:
+    failures: list[str] = []
+    blocked: set[str] = set()
+    for marker in pending:
+        try:
+            _finish_attempt(scores, marker, _read_attempt(marker), resuming=True)
+        except (_QuarantineSyncError, ScoreCoordinationTimeout) as error:
+            for detail in failures:
+                error.add_note(detail)
+            raise
+        except (OSError,) as error:  # noqa: B013 -- continue with independent markers
+            detail = (
+                error.strerror
+                if error.filename in (marker, str(marker))
+                else str(error)
+            )
+            failures.append(f"quarantine record {marker}: {detail}")
+            blocked.add(marker.name.removesuffix(".json"))
+    return failures, blocked
+
+
 def recover_score_quarantine(scores: Path) -> None:
     """Resume tracked attempts before repairing any pre-existing orphan receipts."""
     quarantine = scores / "quarantine"
     if not _has_recoverable_directory(quarantine):
         return
-    pending = _pending_markers(quarantine)
-    try:
-        orphans = _old_orphans(scores)
-    except (OSError,) as error:  # noqa: B013 -- historical repair is best-effort
-        print(
-            f"warning: could not list historical score receipts: {error}",
-            file=sys.stderr,
-        )
-        orphans = []
-    if pending:
-        with score_write_lock(scores):
-            if _directory(quarantine):
-                for marker in _pending_markers(quarantine):
-                    try:
-                        _finish_attempt(
-                            scores, marker, _read_attempt(marker), resuming=True
-                        )
-                    except (OSError,) as error:  # noqa: B013 -- identify the stuck attempt
-                        raise OSError(f"quarantine record {marker}: {error}") from error
-    if orphans:
-        try:
-            with score_write_lock(scores):
-                if _directory(quarantine):
-                    _repair_old_receipts(scores, quarantine, orphans)
-        except (OSError,) as error:  # noqa: B013 -- historical repair is best-effort
-            print(
-                f"warning: could not repair historical score receipts: {error}",
-                file=sys.stderr,
-            )
+    if not _pending_markers(quarantine) and not _old_orphans(scores):
+        return
+    with score_write_lock(scores):
+        if not _directory(quarantine):
+            return
+        failures, blocked = _resume_pending(scores, _pending_markers(quarantine))
+        orphans = [name for name in _old_orphans(scores) if name not in blocked]
+        if orphans:
+            _repair_old_receipts(scores, quarantine, orphans)
+        if failures:
+            raise OSError("\n".join(failures))

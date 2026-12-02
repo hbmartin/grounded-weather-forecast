@@ -1229,6 +1229,10 @@ def _run_matrix_backtest(
     return _product_outcome(product, result.row_count, diagnostics, result.path)
 
 
+def _backtest_error_detail(error: BaseException) -> str:
+    return "\n".join((str(error), *getattr(error, "__notes__", ())))
+
+
 def _cmd_backtest(config: Config, args: argparse.Namespace) -> CommandOutcome:
     from grounded_weather_forecast.backtest.score_storage import (  # noqa: PLC0415
         ScoreCoordinationProbeError,
@@ -1255,15 +1259,16 @@ def _cmd_backtest(config: Config, args: argparse.Namespace) -> CommandOutcome:
         )
         return result.command()
     except (ScoreCoordinationProbeError,) as error:  # noqa: B013
-        detail = "; ".join((str(error), *getattr(error, "__notes__", ())))
+        detail = _backtest_error_detail(error)
         print(detail, file=sys.stderr)
         return _fatal_backtest(
             result, CommandOutcome(1, "score_coordination_probe", detail)
         )
     except (ScoreCoordinationTimeout,) as error:  # noqa: B013
-        print(f"score directory coordination timed out: {error}", file=sys.stderr)
+        detail = _backtest_error_detail(error)
+        print(f"score directory coordination timed out: {detail}", file=sys.stderr)
         return _fatal_backtest(
-            result, CommandOutcome(EXIT_CONTENTION, error_detail=str(error))
+            result, CommandOutcome(EXIT_CONTENTION, error_detail=detail)
         )
     except (ScoreCoordinationReleaseError,) as error:  # noqa: B013
         if error.partial_result is not None:
@@ -1271,7 +1276,7 @@ def _cmd_backtest(config: Config, args: argparse.Namespace) -> CommandOutcome:
             _print_score_temporaries(partial.deleted, partial.freed_mb)
             for note in partial.skipped:
                 print(f"skipped {note}")
-        detail = "; ".join((str(error), *getattr(error, "__notes__", ())))
+        detail = _backtest_error_detail(error)
         print(detail, file=sys.stderr)
         return _fatal_backtest(
             result, CommandOutcome(1, "score_coordination_release", detail)
@@ -1348,7 +1353,7 @@ def _backtest_products(
         except (ScoreCoordinationTimeout,):  # noqa: B013 -- preserve contention status
             raise
         except (OSError,) as error:  # noqa: B013 -- project exception style
-            detail = f"{scores / 'quarantine'}: {error}"
+            detail = _backtest_error_detail(error)
             print(f"could not recover score quarantine: {detail}", file=sys.stderr)
             return CommandOutcome(1, "quarantine_recovery_failed", detail)
         try:
@@ -1358,10 +1363,11 @@ def _backtest_products(
         except (ScoreCoordinationTimeout,):  # noqa: B013 -- preserve contention status
             raise
         except (OSError,) as error:  # noqa: B013 -- project exception style
+            detail = _backtest_error_detail(error)
             print(
-                f"could not verify retained backtest scores: {error}", file=sys.stderr
+                f"could not verify retained backtest scores: {detail}", file=sys.stderr
             )
-            return CommandOutcome(1, "retained_scores_unreadable", str(error))
+            return CommandOutcome(1, "retained_scores_unreadable", detail)
         if skipped:
             outcomes.extend(ProductBacktestOutcome(p, "skipped") for p in products)
             return result.command()

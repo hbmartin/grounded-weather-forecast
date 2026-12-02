@@ -151,6 +151,33 @@ def test_decoder_failure_scope(retained_score, monkeypatch, failure, file_local)
     assert not (scores / "quarantine").exists()
 
 
+@pytest.mark.parametrize("failure", [pa.ArrowKeyError, ValueError, IndexError])
+@pytest.mark.parametrize("matching", [False, True])
+def test_other_decoder_errors_use_recorded_digest(
+    retained_score, monkeypatch, failure, matching
+):
+    path, score = retained_score
+    score = replace(
+        score,
+        sha256=hashlib.sha256(
+            path.read_bytes() if matching else b"old bytes"
+        ).hexdigest(),
+    )
+
+    def unavailable(*_args, **_kwargs):
+        raise failure("fixture")
+
+    monkeypatch.setattr(skip, "_validate_score", unavailable)
+    if matching:
+        with pytest.raises(OSError, match="could not decode"):
+            skip._verify_score(path.parent, score)
+        assert path.is_file()
+    else:
+        assert not skip._verify_score(path.parent, score)
+        assert not path.exists()
+        assert list(path.parent.glob(f"quarantine/corrupt-*/{path.name}"))
+
+
 @pytest.mark.parametrize("missing", ["score", "receipt", "destination"])
 def test_quarantine_distinguishes_missing_sources_from_a_missing_destination(
     retained_score, monkeypatch, missing
@@ -193,8 +220,9 @@ def test_quarantine_distinguishes_missing_sources_from_a_missing_destination(
     archived = list((path.parent / "quarantine").glob(f"corrupt-*/{path.name}"))
     if missing == "score":
         assert not archived
-        assert not list((path.parent / "quarantine").glob("corrupt-*"))
-        assert receipt.read_text() == "{}"
+        (archived_receipt,) = path.parent.glob(f"quarantine/corrupt-*/{receipt.name}")
+        assert archived_receipt.read_text() == "{}"
+        assert not receipt.exists()
     else:
         assert len(archived) == 1
         assert archived[0].read_bytes() == damaged

@@ -8,7 +8,6 @@ import sqlite3
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
-from stat import S_IMODE, S_IWGRP
 
 import polars as pl
 import pytest
@@ -506,6 +505,49 @@ class TestBacktestSkip:
         assert archived.read_bytes() == b"undecodable with changed digest"
         assert receipt_path(archived).read_text() == "later receipt"
 
+    @pytest.mark.parametrize("terminal", ["io", "contention"])
+    def test_fatal_verification_reports_earlier_decoder_failure(
+        self, e2e_config, monkeypatch, capsys, terminal
+    ):
+        from grounded_weather_forecast import runs
+        from grounded_weather_forecast.backtest import skip
+        from grounded_weather_forecast.backtest.score_storage import (
+            ScoreCoordinationTimeout,
+        )
+        from grounded_weather_forecast.status import EXIT_CONTENTION
+
+        config, score = self.seed_retained_score(e2e_config)
+        marker = skip.skip_record_path(config)
+        payload = json.loads(marker.read_text())
+        payload["score_files"] *= 2
+        marker.write_text(json.dumps(payload))
+        first = skip._RetainedScoreDecodeError(
+            f"earlier decoder failure for {score.name}"
+        )
+        final = (
+            OSError(errno.EIO, "terminal fixture")
+            if terminal == "io"
+            else ScoreCoordinationTimeout("terminal fixture")
+        )
+        errors = iter((first, final))
+
+        def verify(*_args):
+            raise next(errors)
+
+        outcomes = []
+        monkeypatch.setattr(skip, "_verify_score", verify)
+        monkeypatch.setattr(
+            runs, "append_run", lambda outcome, _path: outcomes.append(outcome)
+        )
+        capsys.readouterr()
+        assert self.run(e2e_config) == (1 if terminal == "io" else EXIT_CONTENTION)
+        output = capsys.readouterr()
+        assert "earlier decoder failure" in output.err
+        assert "terminal fixture" in output.err
+        assert "earlier decoder failure" in outcomes[-1].error_detail
+        assert "terminal fixture" in outcomes[-1].error_detail
+        assert marker.exists()
+
     @pytest.mark.parametrize("location", ["symlink", "dangling-symlink", "file"])
     def test_quarantine_path_without_pending_work_allows_skip(
         self, e2e_config, capsys, location
@@ -675,11 +717,10 @@ class TestBacktestSkip:
         assert len(attempts) == (1 if fault == "rename" else 0)
         archives = list(quarantine.glob(f"corrupt-*/{score.name}"))
         if fault == "rename":
-            before = receipt.stat()
-            receipt.chmod(S_IMODE(before.st_mode) ^ S_IWGRP)
-            after = receipt.stat()
-            assert after.st_ctime_ns != before.st_ctime_ns
-            assert after.st_mtime_ns == before.st_mtime_ns
+            (marker,) = attempts
+            pending = json.loads(marker.read_text())
+            pending["receipt"][4] -= 1
+            marker.write_text(json.dumps(pending))
 
         assert self.run(e2e_config) == 0
         assert "score rows" in capsys.readouterr().out
@@ -695,7 +736,10 @@ class TestBacktestSkip:
     def test_historical_receipt_repair_failure_allows_maintenance_to_report(
         self, e2e_config, monkeypatch, capsys
     ):
-        from grounded_weather_forecast.backtest.score_receipt import receipt_path
+        from grounded_weather_forecast.backtest.score_receipt import (
+            PUBLICATION_KEY,
+            receipt_path,
+        )
 
         _, score = self.seed_retained_score(e2e_config)
         evaluation = "0000000000000000"
@@ -704,10 +748,20 @@ class TestBacktestSkip:
         )
         archive = score.parent / "quarantine" / "corrupt-historical"
         archive.mkdir(parents=True)
-        (archive / old_score.name).write_bytes(b"previously quarantined score")
+        token = "fixture-token"
+        pl.DataFrame({"value": [1]}).write_parquet(
+            archive / old_score.name, metadata={PUBLICATION_KEY: token}
+        )
         orphan = receipt_path(old_score)
         orphan.write_text(
-            json.dumps({"version": 1, "evaluation_id": evaluation, "product": "hourly"})
+            json.dumps(
+                {
+                    "version": 1,
+                    "evaluation_id": evaluation,
+                    "product": "hourly",
+                    "token": token,
+                }
+            )
         )
         replace_path = Path.replace
 
