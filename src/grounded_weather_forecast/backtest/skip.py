@@ -15,7 +15,9 @@ from grounded_weather_forecast.backtest.minutely import (
     MINUTELY_SCORE_VARIABLES,
 )
 from grounded_weather_forecast.backtest.score_quarantine import (
+    ScoreFileChangedError,
     open_file_signature,
+    open_regular_file,
     quarantine_score,
     regular_signature,
     score_identity,
@@ -344,9 +346,7 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
         signature = regular_signature(path)
         if signature is None:
             return False
-        with path.open("rb") as stream:
-            if open_file_signature(stream) != signature:
-                return False
+        with open_regular_file(path, signature) as stream:
             digest = None
             same_digest = False
             if score.sha256 is not None:
@@ -354,7 +354,10 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
                 same_digest = digest == score.sha256
                 stream.seek(0)
             inspection = _inspect_score(stream, score, same_digest=same_digest)
-            if open_file_signature(stream) != signature:
+            if (
+                open_file_signature(stream) != signature
+                or regular_signature(path) != signature
+            ):
                 return False
         if not isinstance(inspection, _ScoreArchive):
             valid, token = inspection
@@ -365,7 +368,7 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
             ):
                 return False
             return regular_signature(path) == signature
-    except (FileNotFoundError,):  # noqa: B013 -- project exception style
+    except (FileNotFoundError, ScoreFileChangedError):
         return False
     quarantine_score(
         path,

@@ -624,11 +624,16 @@ Notes that matter:
       sync failure or a storage error still stops quarantine.
       Recovery of a pending record requires a real quarantine directory. A
       symlinked quarantine directory with no pending records permits ordinary
-      score verification. Recovery continues with independent markers after a
-      file-specific failure, including a missing or inaccessible attempt archive.
-      A shared-directory error or a failed durability barrier stops recovery.
-      Any unresolved attempts return
-      `quarantine_recovery_failed` (exit 1) with the affected locations.
+      score verification. Recovery syncs possible destinations from earlier moves
+      before syncing `scores/`. If a pending record cannot be read, recovery
+      checks and syncs every attempt archive before continuing. Archive inspection
+      or sync failure during that check stops recovery before it syncs `scores/`.
+      During replay, an attempt-specific error permits independent attempts to
+      continue once any partial move to its archive has been synced. Failure to
+      sync the shared directories, a marker, or the archive of a partial move
+      stops recovery. Any unresolved attempts return
+      `quarantine_recovery_failed` (exit 1) with the affected locations. If neither
+      tracked file remains, recovery warns when it retires the marker.
     - Version 2 quarantine records save a SHA-256 for each tracked file. A
       metadata repair such as clearing an immutable flag can unblock a pending
       move when the hash, device, inode, size, and modification time still match.
@@ -636,8 +641,9 @@ Notes that matter:
       in the active directory differs from the recorded value.
     - At the start of quarantine, a nonregular receipt, a receipt that changes
       while being read, or a receipt that cannot be read because of permissions
-      stays in place with a warning. Quarantine proceeds for the score. A
-      storage read error still stops quarantine. If a tracked regular receipt
+      stays in place. Once the pending record is staged and synced, quarantine
+      prints a warning and proceeds with the score. A storage read error still
+      stops quarantine. If a tracked regular receipt
       changes type during an attempt, recovery reports a conflict. If a score
       disappears before its move, quarantine preserves the tracked receipt in
       the attempt's archive.
@@ -913,7 +919,9 @@ score in the catalog used by promotion and report.
 For `quarantine_recovery_failed`, start with the marker path under
 `<dataset dir>/scores/quarantine/.pending/` in the diagnostic. Check the active
 and archive locations named by the marker. Restore directory access or clear
-the permission or file flag blocking the recorded move. A version 1 marker that
+the permission or file flag blocking the recorded move. If an unreadable marker
+triggered an archive scan, restore access to any archive named in the diagnostic
+before retrying. A version 1 marker that
 reports a changed `ctime` requires manual review because it predates
 the saved hashes. Preserve the marker, score, receipt, and any archived copies
 while investigating that case, an unreadable marker, or a conflict with a
