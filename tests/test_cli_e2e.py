@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
+from stat import S_IMODE, S_IWGRP
 
 import polars as pl
 import pytest
@@ -554,6 +555,12 @@ class TestBacktestSkip:
         attempts = list(quarantine.glob(".pending/*.json"))
         assert len(attempts) == (1 if fault == "rename" else 0)
         archives = list(quarantine.glob(f"corrupt-*/{score.name}"))
+        if fault == "rename":
+            before = receipt.stat()
+            receipt.chmod(S_IMODE(before.st_mode) ^ S_IWGRP)
+            after = receipt.stat()
+            assert after.st_ctime_ns != before.st_ctime_ns
+            assert after.st_mtime_ns == before.st_mtime_ns
 
         assert self.run(e2e_config) == 0
         assert "score rows" in capsys.readouterr().out

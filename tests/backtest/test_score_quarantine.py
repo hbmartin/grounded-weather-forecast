@@ -2,6 +2,7 @@
 
 import errno
 import json
+import os
 import subprocess
 import sys
 
@@ -80,7 +81,9 @@ quarantine_score(score, regular_signature(score), kind="corrupt", detail="test")
     assert not list((quarantine / ".pending").iterdir())
 
 
-@pytest.mark.parametrize("problem", ["replacement", "symlink", "unsafe-record"])
+@pytest.mark.parametrize(
+    "problem", ["replacement", "receipt-replacement", "symlink", "unsafe-record"]
+)
 def test_pending_quarantine_preserves_files_on_conflict(pair, monkeypatch, problem):
     from grounded_weather_forecast.backtest.score_quarantine import (
         quarantine_score,
@@ -105,9 +108,23 @@ def test_pending_quarantine_preserves_files_on_conflict(pair, monkeypatch, probl
     archive = next(quarantine.glob("corrupt-*"))
     marker = next((quarantine / ".pending").glob("*.json"))
     archived = archive / score.name
+    receipt_bytes = receipt.read_bytes()
+    receipt_identity = regular_signature(receipt)
     if problem == "replacement":
         score.write_bytes(b"replacement")
         pattern = "quarantine destination conflicts"
+    elif problem == "receipt-replacement":
+        before = receipt.stat()
+        replacement = receipt.with_name("replacement.json")
+        replacement.write_bytes(receipt_bytes)
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        replacement.replace(receipt)
+        after = receipt.stat()
+        assert after.st_ino != before.st_ino
+        assert after.st_size == before.st_size
+        assert after.st_mtime_ns == before.st_mtime_ns
+        receipt_identity = regular_signature(receipt)
+        pattern = "quarantine source changed"
     elif problem == "symlink":
         actual = archive.with_name("displaced")
         archive.rename(actual)
@@ -122,7 +139,8 @@ def test_pending_quarantine_preserves_files_on_conflict(pair, monkeypatch, probl
     with pytest.raises(OSError, match=pattern):
         recover_score_quarantine(score.parent)
     assert marker.is_file()
-    assert receipt.is_file()
+    assert receipt.read_bytes() == receipt_bytes
+    assert regular_signature(receipt) == receipt_identity
     assert not receipt_path(archived).exists()
     assert archived.read_bytes() == b"damaged score"
     if problem == "replacement":
