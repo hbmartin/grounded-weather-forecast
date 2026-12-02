@@ -4,11 +4,14 @@ import errno
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import warnings
 from pathlib import Path
-from stat import S_IMODE, S_IWGRP
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from grounded_weather_forecast.backtest import score_quarantine
@@ -17,9 +20,47 @@ from grounded_weather_forecast.backtest.score_quarantine import (
     recover_score_quarantine,
     regular_signature,
 )
-from grounded_weather_forecast.backtest.score_receipt import receipt_path
+from grounded_weather_forecast.backtest.score_receipt import (
+    PUBLICATION_KEY,
+    receipt_path,
+)
 
 EVALUATION = "0000000000000001"
+TOKEN = "fixture-token"
+
+
+def write_historical_pair(score, archive, *, token=TOKEN):
+    contents = json.dumps(
+        {
+            "version": 1,
+            "evaluation_id": score.stem[-16:],
+            "product": "hourly",
+            "token": token,
+        }
+    )
+    receipt_path(score).write_text(contents)
+    archive.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({"value": [1]}).replace_schema_metadata({PUBLICATION_KEY: token}),
+        archive / score.name,
+    )
+
+
+def pause_quarantine(score, blocked, monkeypatch):
+    signature = regular_signature(score)
+    assert signature is not None
+    replace = Path.replace
+
+    def deny(source, target):
+        if source == blocked:
+            raise PermissionError(errno.EACCES, "fixture move blocked", source)
+        return replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", deny)
+        with pytest.raises(PermissionError, match="fixture move blocked"):
+            quarantine_score(score, signature, kind="corrupt", detail="test")
+    return score.parent / "quarantine" / ".pending" / f"{score.name}.json"
 
 
 @pytest.fixture
@@ -30,7 +71,14 @@ def pair(tmp_path):
     score.write_bytes(b"damaged score")
     receipt = receipt_path(score)
     receipt.write_text(
-        json.dumps({"version": 1, "evaluation_id": EVALUATION, "product": "hourly"})
+        json.dumps(
+            {
+                "version": 1,
+                "evaluation_id": EVALUATION,
+                "product": "hourly",
+                "token": TOKEN,
+            }
+        )
     )
     return score, receipt
 
@@ -190,11 +238,9 @@ def test_retry_of_tracked_score_move(pair, monkeypatch, state):
         assert not archive.exists()
         return
 
-    score.chmod(S_IMODE(before.st_mode) ^ S_IWGRP)
-    after = regular_signature(score)
-    assert after is not None
-    assert after[:4] == signature[:4]
-    assert after[4] != signature[4]
+    raw = json.loads(marker.read_text())
+    raw["score"][4] = signature.ctime_ns - 1
+    marker.write_text(json.dumps(raw))
 
     recover_score_quarantine(score.parent)
     assert not score.exists() and not receipt.exists()
@@ -226,6 +272,167 @@ def test_nonregular_receipt_does_not_block_quarantine(pair, capsys, receipt_type
         assert receipt.is_symlink()
         assert target.read_text() == "other evidence"
     assert str(receipt) in capsys.readouterr().err
+    recover_score_quarantine(score.parent)
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("target", ["score", "receipt"])
+def test_initial_move_requires_unchanged_ctime(pair, monkeypatch, target):
+    score, receipt = pair
+    path = score if target == "score" else receipt
+    signature = regular_signature(score)
+    target_signature = regular_signature(path)
+    assert signature is not None and target_signature is not None
+    stage_attempt = score_quarantine._stage_attempt
+    signature_from_stat = score_quarantine._signature
+    staged = False
+
+    def stage(attempt, marker):
+        nonlocal staged
+        result = stage_attempt(attempt, marker)
+        staged = True
+        return result
+
+    def changed(info):
+        actual = signature_from_stat(info)
+        if staged and actual.inode == target_signature.inode:
+            return actual._replace(ctime_ns=actual.ctime_ns + 1)
+        return actual
+
+    monkeypatch.setattr(score_quarantine, "_stage_attempt", stage)
+    monkeypatch.setattr(score_quarantine, "_signature", changed)
+    with pytest.raises(OSError, match=f"quarantine source changed: {path}"):
+        quarantine_score(score, signature, kind="corrupt", detail="test")
+    assert path.is_file()
+    assert list(score.parent.glob("quarantine/.pending/*.json"))
+
+
+@pytest.mark.parametrize("target", ["score", "receipt", "archived-score"])
+def test_resume_rejects_rewritten_v2_files(pair, monkeypatch, target):
+    score, receipt = pair
+    marker = pause_quarantine(
+        score, score if target == "score" else receipt, monkeypatch
+    )
+    raw = json.loads(marker.read_text())
+    assert raw["version"] == 2
+    archive = marker.parent.parent / raw["archive"]
+    path = {"score": score, "receipt": receipt, "archived-score": archive / score.name}[
+        target
+    ]
+    before = path.stat()
+    original = path.read_bytes()
+    updated = b"x" + original[1:]
+    path.write_bytes(updated)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+    )
+
+    with pytest.raises(OSError, match="quarantine file contents changed"):
+        recover_score_quarantine(score.parent)
+
+    assert marker.is_file()
+    assert path.read_bytes() == updated
+
+
+@pytest.mark.parametrize("target", ["score", "receipt", "archived-score"])
+def test_v1_marker_requires_review_for_ctime_change_in_live_file(
+    pair, monkeypatch, target
+):
+    score, receipt = pair
+    marker = pause_quarantine(
+        score, score if target == "score" else receipt, monkeypatch
+    )
+    raw = json.loads(marker.read_text())
+    raw["version"] = 1
+    del raw["score_sha256"], raw["receipt_sha256"]
+    raw["receipt" if target == "receipt" else "score"][4] -= 1
+    marker.write_text(json.dumps(raw))
+    archive = marker.parent.parent / raw["archive"]
+
+    if target == "archived-score":
+        recover_score_quarantine(score.parent)
+        assert not marker.exists()
+        assert (archive / receipt.name).is_file()
+    else:
+        with pytest.raises(OSError, match="manual review required.*version 1"):
+            recover_score_quarantine(score.parent)
+        assert marker.is_file()
+        assert (score if target == "score" else receipt).is_file()
+        assert not (archive / receipt.name).exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS immutable flag")
+@pytest.mark.parametrize("target", ["score", "receipt"])
+def test_mac_immutable_file_repair_smoke(pair, target):
+    score, receipt = pair
+    path = score if target == "score" else receipt
+    os.chflags(path, stat.UF_IMMUTABLE)
+    try:
+        signature = regular_signature(score)
+        assert signature is not None
+        with pytest.raises(PermissionError):
+            quarantine_score(score, signature, kind="corrupt", detail="test")
+    finally:
+        os.chflags(path, 0)
+    recover_score_quarantine(score.parent)
+    assert not path.exists()
+    assert not list(score.parent.glob("quarantine/.pending/*.json"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync")
+@pytest.mark.parametrize(
+    "failure", [errno.EINVAL, errno.EBADF, errno.ENOTSUP, errno.EIO]
+)
+def test_directory_sync_errors(pair, monkeypatch, failure):
+    score, receipt = pair
+    signature = regular_signature(score)
+    assert signature is not None
+    real_sync = score_quarantine._sync_fd
+
+    def sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(failure, "directory sync fixture")
+        real_sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(score_quarantine, "_sync_fd", sync)
+        if failure == errno.EIO:
+            with pytest.raises(OSError, match="could not sync quarantine directory"):
+                quarantine_score(score, signature, kind="corrupt", detail="test")
+            with pytest.raises(OSError, match="could not sync quarantine directory"):
+                recover_score_quarantine(score.parent)
+            assert score.is_file() and receipt.is_file()
+            assert list(score.parent.glob("quarantine/.pending/*.json"))
+        else:
+            with warnings.catch_warnings(record=True) as observed:
+                warnings.simplefilter("default")
+                quarantine_score(score, signature, kind="corrupt", detail="test")
+            assert len(observed) == 1
+            assert "directory sync is unsupported" in str(observed[0].message)
+    recover_score_quarantine(score.parent)
+    assert not score.exists() and not receipt.exists()
+    assert not list(score.parent.glob("quarantine/.pending/*.json"))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS full sync")
+def test_full_sync_unsupported_ioctl_falls_back(pair, monkeypatch):
+    import fcntl
+
+    score, _ = pair
+    synced = []
+
+    def unsupported(_fd, _op):
+        raise OSError(errno.ENOTTY, "unsupported ioctl")
+
+    monkeypatch.setattr(fcntl, "fcntl", unsupported)
+    monkeypatch.setattr(os, "fsync", synced.append)
+    with score.open("rb") as stream:
+        score_quarantine._sync_fd(stream.fileno())
+        assert synced == [stream.fileno()]
 
 
 @pytest.mark.parametrize("interrupted", ["staged", "quarantine", "score", "archive"])
@@ -327,7 +534,8 @@ def test_quarantine_sync_order_and_recovery(pair, monkeypatch, interrupted):
     assert not list(pending.iterdir())
 
 
-def test_retry_retires_marker_after_archive_was_removed(pair, monkeypatch, capsys):
+@pytest.mark.parametrize("receipt_survives", [True, False])
+def test_retry_after_archive_was_removed(pair, monkeypatch, capsys, receipt_survives):
     score, receipt = pair
     signature = regular_signature(score)
     assert signature is not None
@@ -347,15 +555,46 @@ def test_retry_retires_marker_after_archive_was_removed(pair, monkeypatch, capsy
     (marker,) = quarantine.glob(".pending/*.json")
     shutil.rmtree(archive)
     before = receipt.read_bytes()
+    if not receipt_survives:
+        receipt.unlink()
 
     recover_score_quarantine(score.parent)
 
     assert not marker.exists()
-    assert not archive.exists()
-    assert receipt.read_bytes() == before
-    assert f"retired quarantine record {marker}" in capsys.readouterr().err
+    assert not receipt.exists()
+    output = capsys.readouterr().err
+    if receipt_survives:
+        assert (archive / receipt.name).read_bytes() == before
+        assert "archived orphan score receipt" in output
+    else:
+        assert not archive.exists()
+        assert f"retired quarantine record {marker}" in output
     recover_score_quarantine(score.parent)
-    assert "retired quarantine record" not in capsys.readouterr().err
+    assert capsys.readouterr().err == ""
+
+
+def test_recovers_independent_markers_and_orphans(pair, monkeypatch):
+    score, receipt = pair
+    scores = score.parent
+    marker = pause_quarantine(score, score, monkeypatch)
+    quarantine = marker.parent.parent
+    archive = quarantine / "corrupt-historical"
+    blocked = score.with_name(score.name.replace(EVALUATION, "0" * 16))
+    historical = score.with_name(score.name.replace(EVALUATION, "f" * 16))
+    write_historical_pair(blocked, archive)
+    write_historical_pair(historical, archive)
+    malformed = marker.with_name(f"{blocked.name}.json")
+    malformed.write_text("malformed")
+
+    with pytest.raises(OSError, match="could not read quarantine record") as caught:
+        recover_score_quarantine(scores)
+
+    assert str(caught.value).count(str(malformed)) == 1
+    assert malformed.is_file() and receipt_path(blocked).is_file()
+    assert not (archive / receipt_path(blocked).name).exists()
+    assert not marker.exists() and not score.exists() and not receipt.exists()
+    assert not receipt_path(historical).exists()
+    assert (archive / receipt_path(historical).name).is_file()
 
 
 def test_unmatched_historical_receipts_are_summarized(pair, capsys):
@@ -375,32 +614,54 @@ def test_unmatched_historical_receipts_are_summarized(pair, capsys):
 
 
 @pytest.mark.parametrize(
-    "state", ["unique", "duplicate", "replacement", "occupied", "wrong-id"]
+    "state",
+    [
+        "unique",
+        "duplicate",
+        "distinct-tokens",
+        "replacement",
+        "occupied",
+        "wrong-id",
+        "wrong-token",
+        "missing-token",
+        "unreadable",
+    ],
 )
 def test_historical_orphan_repair_requires_an_unambiguous_pair(pair, capsys, state):
     score, receipt = pair
     quarantine = score.parent / "quarantine"
     archive = quarantine / "corrupt-original"
-    archive.mkdir(parents=True)
-    archived = score.replace(archive / score.name)
+    score.unlink()
+    write_historical_pair(score, archive)
+    archived = archive / score.name
     destination = receipt_path(archived)
-    if state == "duplicate":
+    if state in ("duplicate", "distinct-tokens"):
         second = quarantine / "unreadable-legacy-second"
-        second.mkdir()
-        (second / score.name).write_bytes(b"another archived score")
+        original = receipt.read_bytes()
+        write_historical_pair(
+            score, second, token=TOKEN if state == "duplicate" else "other-token"
+        )
+        receipt.write_bytes(original)
+    if state == "unreadable":
+        archived.write_bytes(b"unreadable footer")
+    if state in ("wrong-token", "missing-token", "wrong-id"):
+        raw = json.loads(receipt.read_text())
+        if state == "wrong-token":
+            raw["token"] = "other-token"
+        if state == "missing-token":
+            del raw["token"]
+        if state == "wrong-id":
+            raw["evaluation_id"] = "other"
+        receipt.write_text(json.dumps(raw))
     if state == "replacement":
         score.write_bytes(b"active replacement")
     if state == "occupied":
         destination.write_text("existing receipt")
-    if state == "wrong-id":
-        receipt.write_text(
-            json.dumps({"version": 1, "product": "hourly", "evaluation_id": "other"})
-        )
     expected = receipt.read_bytes()
 
     recover_score_quarantine(score.parent)
     output = capsys.readouterr()
-    if state == "unique":
+    if state in ("unique", "distinct-tokens"):
         assert "repaired historical score receipt" in output.out
         assert destination.read_bytes() == expected
         assert not receipt.exists()

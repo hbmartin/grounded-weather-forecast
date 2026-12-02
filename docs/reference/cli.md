@@ -618,21 +618,28 @@ Notes that matter:
       checks the skip record. Pending records are in
       `data/scores/quarantine/.pending/` under the configured dataset. On local
       filesystems that support directory sync, quarantine syncs the record before
-      moving files and syncs the moves before removing the record. On other
-      platforms the record supports recovery from process interruption.
+      moving files and syncs the moves before removing the record. When directory
+      sync is unsupported, the record provides process-interruption recovery.
+      POSIX filesystems that reject directory sync produce a warning. A marker
+      sync failure or a storage error still stops quarantine.
       Recovery of a pending record requires a real quarantine directory. A
       symlinked quarantine directory with no pending records permits ordinary
-      score verification. Recovery failures return `quarantine_recovery_failed`
-      (exit 1) and identify the affected location.
-    - A metadata repair such as clearing an immutable flag can unblock a pending
-      score or receipt move when the file's device, inode, size, and modification
-      time still match. Quarantine can complete if an optional receipt disappears
-      or is a symlink or other nonregular entry. It leaves any nonregular receipt
-      in place and warns. If both a pending score and its archive directory are
-      gone, backtest retires the record with a warning and keeps any remaining
-      receipt. Historical repair reunites orphan receipts with uniquely matched
-      quarantined scores. It summarizes unmatched receipts in one warning per
-      run and reports ambiguous matches and repair errors individually.
+      score verification. Recovery continues with independent markers after a
+      file-specific failure. Any unresolved attempts return
+      `quarantine_recovery_failed` (exit 1) with the affected locations.
+    - Version 2 quarantine records save a SHA-256 for each tracked file. A
+      metadata repair such as clearing an immutable flag can unblock a pending
+      move when the hash, device, inode, size, and modification time still match.
+      Version 1 records require manual review if the change time of a file still
+      in the active directory differs from the recorded value.
+    - At the start of quarantine, a symlink or other nonregular receipt is left
+      in place with a warning. If a tracked regular receipt changes type during
+      an attempt, recovery reports a conflict. If a score disappears before its
+      move, quarantine preserves the tracked receipt in the attempt's archive.
+      Historical repair pairs regular orphan receipts with a uniquely
+      token-matched archived score and leaves receipts owned by pending
+      attempts in place. It summarizes unmatched receipts and reports ambiguous
+      matches and repair errors individually.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
 An unsuccessful live hourly or daily receipt write fails that product and
@@ -899,11 +906,14 @@ score in the catalog used by promotion and report.
 For `quarantine_recovery_failed`, start with the marker path under
 `<dataset dir>/scores/quarantine/.pending/` in the diagnostic. Check the active
 and archive locations named by the marker. Restore directory access or clear
-the permission or file flag blocking the recorded move. If the marker is
-unreadable or conflicts with a replacement file, preserve the marker, score,
-receipt, and any archived copies while investigating. Once you have resolved
-the file placement, move an unusable marker out of `.pending/` while the pipeline
-is idle so the next run can verify the active scores.
+the permission or file flag blocking the recorded move. A version 1 marker that
+reports a changed `ctime` requires manual review because it predates
+the saved hashes. Preserve the marker, score, receipt, and any archived copies
+while investigating that case, an unreadable marker, or a conflict with a
+replacement file. Once you have resolved the file placement, move an unusable
+marker out of `.pending/` while the pipeline is idle so the next run can verify
+the active scores. Finish pending version 2 markers with the new runner before
+rolling back to a runner that reads only version 1.
 
 Rerun the original live backtest request with `--skip-if-truth-unchanged`,
 including its window and semantics. For synthetic data, rerun

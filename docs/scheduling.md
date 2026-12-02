@@ -246,8 +246,12 @@ legacy scores with ambiguous decoder failures in
 `data/scores/quarantine/unreadable-legacy-*/` before rescoring. A score that still
 matches its saved checksum stays in place if decoding fails, and the backtest
 exits 1 after checking other retained scores. An interrupted quarantine resumes
-from `data/scores/quarantine/.pending/`; a recovery error identifies the affected
-location and fails maintenance. For a persistent failure, follow the
+from `data/scores/quarantine/.pending/`. Recovery checks the recorded file
+hashes, completes independent attempts, and reports unresolved markers before
+failing maintenance. A version 1 marker requires manual review if an active
+file's `ctime` changed. When directory sync is unsupported, quarantine can
+recover from a process interruption and has limited power-loss durability.
+For a persistent failure, follow the
 [operator recovery steps](reference/cli.md#recovering-from-a-damaged-score-file).
 Restores always evaluate. See [`backtest`](reference/cli.md#backtest).
 
