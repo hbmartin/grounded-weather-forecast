@@ -40,6 +40,9 @@ from typing import cast
 import polars as pl
 from filelock import Timeout
 
+from grounded_weather_forecast.backtest.score_quarantine import (
+    cleanup_historical_receipt_stages,
+)
 from grounded_weather_forecast.backtest.score_receipt import receipt_path
 from grounded_weather_forecast.backtest.score_storage import (
     ScoreCoordinationFailure,
@@ -1286,6 +1289,27 @@ def _protected_evaluations(
         return None
 
 
+def _prune_score_temporaries(
+    scores: Path, *, dry_run: bool
+) -> tuple[ScoreTempCleanup, ScoreCoordinationFailure | None]:
+    leased = ScoreTempCleanup()
+    failure = None
+    try:
+        leased = cleanup_score_temporaries(scores, dry_run=dry_run)
+        historical = cleanup_historical_receipt_stages(scores, dry_run=dry_run)
+    except (ScoreCoordinationReleaseError,) as error:  # noqa: B013 -- preserve partial counts
+        historical = error.partial_result or ScoreTempCleanup()
+        failure = error.snapshot()
+    return (
+        ScoreTempCleanup(
+            leased.deleted + historical.deleted,
+            leased.freed_mb + historical.freed_mb,
+            leased.skipped + historical.skipped,
+        ),
+        failure,
+    )
+
+
 def prune_scores_files(
     config: Config, *, dry_run: bool, now: datetime | None = None
 ) -> PruneResult:
@@ -1304,12 +1328,7 @@ def prune_scores_files(
     """
     moment = now or datetime.now(tz=UTC)
     scores_dir = config.dataset.dir / "scores"
-    failure: ScoreCoordinationFailure | None = None
-    try:
-        temporary = cleanup_score_temporaries(scores_dir, dry_run=dry_run)
-    except (ScoreCoordinationReleaseError,) as error:  # noqa: B013
-        temporary = error.partial_result or ScoreTempCleanup()
-        failure = error.snapshot()
+    temporary, failure = _prune_score_temporaries(scores_dir, dry_run=dry_run)
     files = sorted(scores_dir.glob("scores_*.parquet")) if scores_dir.exists() else []
     protection_failures: list[str] = []
     issues: list[ApprovalIssue | VerificationIssue] = []

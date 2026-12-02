@@ -133,6 +133,13 @@ def write_receipt(
     atomic_write_text(json.dumps(payload, sort_keys=True), receipt_path(path))
 
 
+def _read_receipt_bytes(receipt: Path) -> bytes:
+    info = receipt.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"expected a regular score receipt at {receipt}")
+    return read_regular_bytes(receipt, file_signature(info))
+
+
 def read_receipt(
     path: Path, *, parquet_token: bytes | None = None, strict_io: bool = False
 ) -> ScoreReceipt | None:
@@ -141,12 +148,13 @@ def read_receipt(
 
     try:
         receipt = receipt_path(path)
-        info = receipt.lstat()
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError(f"expected a regular score receipt at {receipt}")
-        raw = json.loads(
-            read_regular_bytes(receipt, file_signature(info)).decode("utf-8")
-        )
+        try:
+            payload = _read_receipt_bytes(receipt)
+        except (FileChangedError,):  # noqa: B013 -- retry only the serving read
+            if strict_io:
+                raise
+            payload = _read_receipt_bytes(receipt)
+        raw = json.loads(payload.decode("utf-8"))
         if not isinstance(raw, dict) or raw.get("version") != 1:
             return None
         token = raw["token"]

@@ -10,6 +10,7 @@ import pytest
 from conftest import write_config
 
 import grounded_weather_forecast.serve.score_pool as score_pool_module
+from grounded_weather_forecast.backtest import score_receipt
 from grounded_weather_forecast.backtest.score_receipt import receipt_path, truth_prefix
 from grounded_weather_forecast.backtest.scores import (
     COMPACT_SCORES_SCHEMA,
@@ -373,6 +374,45 @@ class TestResidualDressing:
         later = replace(context, historical=True)
         bands, _ = dress_one(config, scores_dir, context=later)
         assert bool(bands) is (receipt_kind == "regular")
+
+    @pytest.mark.parametrize("scenario", ["once", "twice", "strict", "wrong-token"])
+    def test_receipt_replacement_has_one_serving_retry(
+        self, env, monkeypatch, scenario
+    ):
+        config, scores_dir = env
+        truth = pl.DataFrame({"valid_hour": [SCORE_DAY], HUMIDITY_TRUTH: [45.0]})
+        context, score = write_dated_scores(
+            config, scores_dir, make_scores(), truth, HUMIDITY_TRUTH
+        )
+        receipt = receipt_path(score)
+        payload = json.loads(receipt.read_text())
+        read_checked = score_receipt.read_regular_bytes
+        signatures = []
+
+        def read(path, signature):
+            assert path == receipt
+            signatures.append(signature)
+            if len(signatures) == 1 or scenario == "twice":
+                staged = path.with_suffix(".replacement")
+                extra = (
+                    {"token": "different publication"}
+                    if scenario == "wrong-token"
+                    else {}
+                )
+                staged.write_text(json.dumps(dict(payload, **extra)))
+                staged.replace(path)
+            return read_checked(path, signature)
+
+        monkeypatch.setattr(score_receipt, "read_regular_bytes", read)
+        if scenario == "strict":
+            assert score_receipt.read_receipt(score, strict_io=True) is None
+            assert len(signatures) == 1
+        else:
+            bands, _ = dress_one(
+                config, scores_dir, context=replace(context, historical=True)
+            )
+            assert len(signatures) == 2 and signatures[0] != signatures[1]
+            assert bool(bands) is (scenario == "once")
 
     def test_calibration_consumers_share_pinned_truth_hashes(self, env, monkeypatch):
         config, scores_dir = env
