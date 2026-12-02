@@ -613,9 +613,14 @@ Notes that matter:
       the skip record. The daily wrapper passes this flag. Unflagged backtests
       and `recover` always evaluate.
     - A flagged live run resumes any recorded quarantine attempt before it
-      checks the skip record. It also reunites historical orphan receipts with
-      uniquely matched quarantined scores. Ambiguous matches and historical
-      repair errors generate warnings and leave those files in place.
+      checks the skip record. A permission or ownership repair can unblock a
+      pending move when the receipt's device, inode, size, and modification time
+      still match. Quarantine completes if an optional receipt disappears.
+      If a score disappears before its move, its receipt remains in the scores
+      directory. Historical repair reunites orphan receipts with uniquely
+      matched quarantined scores. Missing or ambiguous matches and historical
+      repair errors generate warnings, preserve the files, and let maintenance
+      continue.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
 An unsuccessful live hourly or daily receipt write fails that product and

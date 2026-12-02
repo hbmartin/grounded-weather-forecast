@@ -112,7 +112,13 @@ def _move_if_present(source: Path, destination: Path) -> bool:
     return True
 
 
-def _continue_move(source: Path, destination: Path, expected: FileSignature) -> bool:
+def _continue_move(
+    source: Path,
+    destination: Path,
+    expected: FileSignature,
+    *,
+    ignore_source_ctime: bool = False,
+) -> bool:
     live = _entry(source)
     archived = _entry(destination)
     if archived is not None:
@@ -128,7 +134,12 @@ def _continue_move(source: Path, destination: Path, expected: FileSignature) -> 
         return True
     if live is None:
         return False
-    if not stat.S_ISREG(live.st_mode) or _signature(live) != expected:
+    actual = _signature(live)
+    if (
+        not stat.S_ISREG(live.st_mode)
+        or actual[:4] != expected[:4]
+        or (not ignore_source_ctime and actual[4] != expected[4])
+    ):
         raise OSError(f"quarantine source changed: {source}")
     return _move_if_present(source, destination)
 
@@ -153,7 +164,13 @@ def _finish_attempt(
         _remove_empty_directory(archive)
         return
     if attempt.receipt is not None:
-        _continue_move(receipt_path(source), receipt_path(destination), attempt.receipt)
+        # Operators may repair a tracked receipt's permissions before retrying.
+        _continue_move(
+            receipt_path(source),
+            receipt_path(destination),
+            attempt.receipt,
+            ignore_source_ctime=resuming,
+        )
     marker.unlink()
     action = (
         "quarantined corrupt score file"
