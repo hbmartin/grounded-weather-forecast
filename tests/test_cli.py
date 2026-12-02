@@ -574,6 +574,11 @@ def test_prune_scores_cli_respects_dry_run(tmp_path, capsys):
     config = write_config(tmp_path)
     scores_dir = config.dataset.dir / "scores"
     scores_dir.mkdir(parents=True, exist_ok=True)
+    receipt_stage = (
+        scores_dir / "quarantine" / "corrupt-example" / ".receipt-abandoned.tmp"
+    )
+    receipt_stage.parent.mkdir(parents=True)
+    receipt_stage.write_bytes(b"abandoned receipt")
     names = [f"scores_hourly_live_expanding_e{i}.parquet" for i in range(5)]
     for age, name in enumerate(reversed(names)):
         path = scores_dir / name
@@ -595,10 +600,16 @@ def test_prune_scores_cli_respects_dry_run(tmp_path, capsys):
     )
     base = ["--config", str(tmp_path / "config.toml"), "prune-scores"]
     assert main([*base, "--dry-run"]) == 0
-    assert "would delete 2 scores files" in capsys.readouterr().out
+    preview = capsys.readouterr().out
+    assert "would delete 2 scores files" in preview
+    assert f"would delete abandoned temporary {receipt_stage.name}" in preview
+    assert receipt_stage.is_file()
     assert len(list(scores_dir.glob("*.parquet"))) == 5
     assert main(base) == 0
-    assert "deleted 2 scores files" in capsys.readouterr().out
+    applied = capsys.readouterr().out
+    assert "deleted 2 scores files" in applied
+    assert f"deleted abandoned temporary {receipt_stage.name}" in applied
+    assert not receipt_stage.exists()
     assert len(list(scores_dir.glob("*.parquet"))) == 3
 
 

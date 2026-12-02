@@ -19,6 +19,7 @@ import pytest
 from grounded_weather_forecast import storage
 from grounded_weather_forecast.backtest import score_quarantine
 from grounded_weather_forecast.backtest.score_quarantine import (
+    cleanup_historical_receipt_stages,
     quarantine_score,
     recover_score_quarantine,
     regular_signature,
@@ -500,7 +501,8 @@ def test_quarantine_sync_order_and_recovery(pair, monkeypatch, interrupted):
         if event == interrupted:
             raise OSError(f"interrupted at {event}")
 
-    def sync_file(path):
+    def sync_file(path, signature):
+        assert signature == regular_signature(path)
         observe("marker-file" if path == marker else "staged")
 
     def sync_directory(path, **kwargs):
@@ -702,6 +704,94 @@ def test_replaced_marker_keeps_preflight_and_independent_recovery(
         changed.exists() and backup.is_file() and score.is_file() and receipt.is_file()
     )
     assert not independent.exists() and not other.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX no-follow and directory sync")
+@pytest.mark.parametrize("phase", ["sync-open", "retire", "empty-retire"])
+def test_late_marker_replacement_keeps_record_and_rechecks_archives(
+    pair, monkeypatch, phase
+):
+    score, receipt = pair
+    scores = score.parent
+    marker = pause_quarantine(score, score, monkeypatch)
+    quarantine = marker.parent.parent
+    archive = quarantine / json.loads(marker.read_text())["archive"]
+    other = score.with_name(score.name.replace(EVALUATION, "f" * 16))
+    other.write_bytes(b"independent score")
+    independent = pause_quarantine(other, other, monkeypatch)
+    possible_archive = quarantine / "corrupt-unknown"
+    possible_archive.mkdir()
+    events = []
+    opens = 0
+    if phase == "empty-retire":
+        score.unlink()
+        receipt.unlink()
+        archive.rmdir()
+
+    def replace_marker():
+        replacement = marker.with_suffix(".next")
+        replacement.write_text("new marker contents")
+        replacement.replace(marker)
+        events.append("replacement")
+
+    real_open = os.open
+    real_sync = score_quarantine._sync_directory
+    real_recreate = score_quarantine._recreate_archive
+
+    def open_path(path, flags, *args, **kwargs):
+        nonlocal opens
+        if Path(path) == marker:
+            opens += 1
+            if phase == "sync-open" and opens == 2:
+                assert flags & os.O_NOFOLLOW and flags & os.O_NONBLOCK
+                replace_marker()
+        return real_open(path, flags, *args, **kwargs)
+
+    def sync_directory(path, **kwargs):
+        events.append(path)
+        if phase == "retire" and path == scores and events.count(scores) == 2:
+            replace_marker()
+        return real_sync(path, **kwargs)
+
+    def recreate(*args, **kwargs):
+        result = real_recreate(*args, **kwargs)
+        if phase == "empty-retire":
+            assert result is None
+            replace_marker()
+        return result
+
+    monkeypatch.setattr(os, "open", open_path)
+    monkeypatch.setattr(score_quarantine, "_sync_directory", sync_directory)
+    monkeypatch.setattr(score_quarantine, "_recreate_archive", recreate)
+    with pytest.raises(OSError, match="quarantine record changed") as caught:
+        recover_score_quarantine(scores)
+
+    assert str(caught.value).count(str(marker)) == 1
+    assert marker.read_text() == "new marker contents"
+    after_replacement = events[events.index("replacement") + 1 :]
+    assert after_replacement.index(possible_archive) < after_replacement.index(scores)
+    assert not independent.exists() and not other.exists()
+    assert score.exists() is (phase == "sync-open")
+    assert (archive / score.name).exists() is (phase == "retire")
+
+
+def test_fresh_quarantine_checks_the_published_attempt(pair, monkeypatch):
+    score, receipt = pair
+    real_replace = Path.replace
+
+    def changed_publication(source, destination):
+        result = real_replace(source, destination)
+        if destination.parent.name == ".pending":
+            attempt = json.loads(destination.read_text())
+            destination.write_text(json.dumps(dict(attempt, detail="changed")))
+        return result
+
+    monkeypatch.setattr(Path, "replace", changed_publication)
+    with pytest.raises(OSError, match="quarantine record changed"):
+        quarantine_score(score, regular_signature(score), kind="corrupt", detail="test")
+    (marker,) = score.parent.glob("quarantine/.pending/*.json")
+    assert json.loads(marker.read_text())["detail"] == "changed"
+    assert score.is_file() and receipt.is_file()
 
 
 @pytest.mark.parametrize("pending_work", [False, True])
@@ -939,6 +1029,12 @@ def test_historical_orphan_repair_requires_an_unambiguous_pair(pair, capsys, sta
     write_historical_pair(score, archive)
     archived = archive / score.name
     destination = receipt_path(archived)
+    stage = archive / ".receipt-abandoned.tmp"
+    stage.touch()
+    unrelated = quarantine / "corrupt-unrelated"
+    unrelated.mkdir()
+    unrelated_stage = unrelated / stage.name
+    unrelated_stage.touch()
     if state in ("duplicate", "distinct-tokens"):
         second = quarantine / "unreadable-legacy-second"
         original = receipt.read_bytes()
@@ -969,10 +1065,12 @@ def test_historical_orphan_repair_requires_an_unambiguous_pair(pair, capsys, sta
 
     recover_score_quarantine(score.parent)
     output = capsys.readouterr()
+    assert unrelated_stage.is_file()
     if state in ("unique", "distinct-tokens", "one-unreadable"):
         assert "repaired historical score receipt" in output.out
         assert destination.read_bytes() == expected
         assert not receipt.exists()
+        assert not stage.exists()
     else:
         assert receipt.read_bytes() == expected
         assert ("warning:" in output.err) is (state != "replacement")
@@ -1324,9 +1422,31 @@ def test_existing_historical_receipt_uses_writable_sync_descriptor(
         assert not receipt.exists()
 
 
+def test_idle_recovery_skips_archive_listing_and_lock(pair, monkeypatch, capsys):
+    score, _ = pair
+    quarantine = score.parent / "quarantine"
+    archive = quarantine / "corrupt-historical"
+    archive.mkdir(parents=True)
+    stage = archive / ".receipt-abcdefgh.tmp"
+    stage.touch()
+    real_iterdir = Path.iterdir
+
+    def iterdir(path):
+        assert path not in (quarantine, archive)
+        return real_iterdir(path)
+
+    def unexpected_lock(*args, **kwargs):
+        pytest.fail("idle recovery acquired the score write lock")
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(score_quarantine, "score_write_lock", unexpected_lock)
+    recover_score_quarantine(score.parent)
+    assert capsys.readouterr().err == "" and stage.is_file()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="fixture uses symlinks")
-@pytest.mark.parametrize("failure", [None, "busy", "unlink", "changed"])
-def test_abandoned_receipt_cleanup_without_orphans(pair, monkeypatch, capsys, failure):
+@pytest.mark.parametrize("failure", [None, "busy", "unlink", "changed", "preview"])
+def test_abandoned_receipt_cleanup_without_orphans(pair, monkeypatch, failure):
     score, receipt = pair
     scores = score.parent
     quarantine = scores / "quarantine"
@@ -1345,6 +1465,10 @@ def test_abandoned_receipt_cleanup_without_orphans(pair, monkeypatch, capsys, fa
     outside_stage = alias_target / stage.name
     outside_stage.touch()
     (quarantine / "unreadable-legacy-alias").symlink_to(alias_target)
+    pending = quarantine / ".pending"
+    pending.mkdir()
+    marker = pending / f"{score.name}.json"
+    marker.touch()
 
     real_lock, real_unlink = score_quarantine.score_write_lock, Path.unlink
     in_lock = False
@@ -1371,19 +1495,21 @@ def test_abandoned_receipt_cleanup_without_orphans(pair, monkeypatch, capsys, fa
     with monkeypatch.context() as patch:
         patch.setattr(score_quarantine, "score_write_lock", lock)
         patch.setattr(Path, "unlink", unlink)
-        recover_score_quarantine(scores)
+        result = cleanup_historical_receipt_stages(scores, dry_run=failure == "preview")
 
-    output = capsys.readouterr().err
-    assert ("stage cleanup fixture" in output) is (failure in ("busy", "unlink"))
+    assert any("stage cleanup fixture" in note for note in result.skipped) is (
+        failure in ("busy", "unlink")
+    )
+    assert result.deleted == ((stage,) if failure in (None, "preview") else ())
     assert stage.exists() is (failure is not None)
-    recover_score_quarantine(scores)
+    cleanup_historical_receipt_stages(scores, dry_run=False)
     assert not stage.exists()
     assert (
         unrelated.is_file() and archived_receipt.is_file() and outside_stage.is_file()
     )
     assert (archive / ".receipt-directory.tmp").is_dir()
     assert (archive / ".receipt-symlink.tmp").is_symlink()
-    assert score.is_file() and receipt.is_file()
+    assert score.is_file() and receipt.is_file() and marker.is_file()
 
 
 def test_empty_archive_cleanup_warning_does_not_fail_retired_record(

@@ -246,14 +246,14 @@ legacy scores with ambiguous decoder failures in
 `data/scores/quarantine/unreadable-legacy-*/` before rescoring. A score that still
 matches its saved checksum stays in place if decoding fails, and the backtest
 exits 1 after checking other retained scores. An interrupted quarantine resumes
-from `data/scores/quarantine/.pending/`. Recovery checks the recorded file
-hashes, completes independent attempts, and reports unresolved markers before
+from `data/scores/quarantine/.pending/`. Recovery checks the marker identity and
+recorded file hashes, completes independent attempts, and reports unresolved markers before
 failing maintenance. A version 1 marker requires manual review if an active
 file's `ctime` changed. A permission or identity error capturing an optional
 receipt generates a warning when the attempt is published. Historical orphan
 repair uses readable publication tokens, syncs the archived copy before removing
 the active receipt, and warns if its optional work fails. Recovery syncs earlier
-archive moves before syncing `scores/`. An unreadable record triggers a scan of
+archive moves before syncing `scores/`. An unreadable or changed record triggers a scan of
 real attempt directories. An inspection error or failed durability barrier stops
 recovery. During replay, failure to open or sync an archive that received a move
 stops recovery even after both renames succeed. When directory sync is unsupported,
@@ -358,6 +358,8 @@ exit behavior, and later analysis commands.
   (product, source, window), anything referenced by the active release, and
   anything a release promoted in the last 7 days are kept. Files the evaluations
   catalog has never seen are never deleted.
+  Pruning also sweeps abandoned historical receipt stages in real quarantine
+  archives. Preview lists eligible stages, and a busy score lock defers the sweep.
   Every completed check journals clear/suspended protection and its recording
   time, including dry runs. The next report/dashboard reads that result rather
   than rescanning the served archive. With report before prune in the daily chain,

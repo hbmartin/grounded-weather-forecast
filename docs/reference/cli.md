@@ -626,9 +626,10 @@ Notes that matter:
       Recovery of a pending record requires a real quarantine directory. A
       symlinked quarantine directory with no pending records permits ordinary
       score verification. Recovery syncs possible destinations from earlier moves
-      before syncing `scores/`. Recovery checks that it reads the same regular
-      marker file it inspected. If a pending record cannot be read, recovery
-      checks and syncs the real attempt directories before continuing. It skips
+      before syncing `scores/`. Recovery verifies the marker's regular-file
+      identity when reading, syncing, and retiring it. If a pending record
+      cannot be read or changes during replay, recovery checks and syncs the
+      real attempt directories before continuing. It skips
       files and symlinks whose names resemble an archive. Archive inspection,
       open, or sync failure during that check stops recovery before it syncs
       `scores/`. During replay, an attempt-specific error permits independent
@@ -660,11 +661,11 @@ Notes that matter:
       link or an atomic rename that refuses to replace an existing receipt. If
       neither operation is available, repair warns and keeps the active copy.
       A retry can finish from an identical archived copy. Receipts owned by
-      pending attempts stay in place. Recovery also removes abandoned receipt
-      stages from real archive directories under the score write lock. When only
-      stage cleanup is needed, it tries the lock without waiting. Historical
-      discovery, repair, cleanup, and historical-only lock failures generate
-      warnings. The backtest still reports any unresolved pending markers.
+      pending attempts stay in place. Historical repair can remove abandoned
+      receipt stages in a matched archive. Run [`prune-scores`](#prune-scores)
+      to sweep all archives, including those whose active receipts are already
+      gone. Historical discovery, repair, cleanup, and historical-only lock
+      failures generate warnings. The backtest still reports unresolved markers.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
 An unsuccessful live hourly or daily receipt write fails that product and
@@ -1511,6 +1512,11 @@ exit behavior. Repair the affected release files before retrying. Catalog rows s
 deletion, so the history ledgers stay intact — only the bulky per-case scores are
 removed. Published files the evaluations catalog has never seen are skipped,
 never deleted.
+
+Pruning also sweeps abandoned historical receipt stages in real score quarantine
+archives. It checks stage identity under the score write lock and includes eligible
+stages in the same temporary-file output under `--dry-run`. If the lock is busy,
+the stage sweep is deferred and published-score retention continues.
 
 Each completed pruning check records clear/suspended verification through the
 existing structured run diagnostics, also under `--dry-run`. Reports/dashboard
