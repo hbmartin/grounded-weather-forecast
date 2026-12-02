@@ -250,14 +250,15 @@ from `data/scores/quarantine/.pending/`. Recovery checks the recorded file
 hashes, completes independent attempts, and reports unresolved markers before
 failing maintenance. A version 1 marker requires manual review if an active
 file's `ctime` changed. A permission or identity error capturing an optional
-receipt generates a warning and the score still moves. Historical orphan
-repair uses readable publication tokens and warns if its optional work fails.
-Recovery syncs earlier archive moves before syncing `scores/`. An unreadable
-record triggers a scan and sync of the attempt archives. A failed barrier or an
-inaccessible candidate during that check stops recovery. During replay,
-independent attempts can continue after a file-specific failure once any partial
-move has been synced. When directory sync is unsupported, quarantine can recover
-from a process interruption and has limited power-loss durability.
+receipt generates a warning when the attempt is published. Historical orphan
+repair uses readable publication tokens, syncs the archived copy before removing
+the active receipt, and warns if its optional work fails. Recovery syncs earlier
+archive moves before syncing `scores/`. An unreadable record triggers a scan of
+real attempt directories. An inspection error or failed durability barrier stops
+recovery. During replay, failure to open or sync an archive that received a move
+stops recovery even after both renames succeed. When directory sync is unsupported,
+quarantine can recover from a process interruption and has limited power-loss
+durability.
 For a persistent failure, follow the
 [operator recovery steps](reference/cli.md#recovering-from-a-damaged-score-file).
 Restores always evaluate. See [`backtest`](reference/cli.md#backtest).

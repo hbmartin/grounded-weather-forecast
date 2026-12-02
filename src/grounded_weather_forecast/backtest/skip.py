@@ -15,11 +15,7 @@ from grounded_weather_forecast.backtest.minutely import (
     MINUTELY_SCORE_VARIABLES,
 )
 from grounded_weather_forecast.backtest.score_quarantine import (
-    ScoreFileChangedError,
-    open_file_signature,
-    open_regular_file,
     quarantine_score,
-    regular_signature,
     score_identity,
 )
 from grounded_weather_forecast.backtest.score_receipt import (
@@ -34,7 +30,13 @@ from grounded_weather_forecast.backtest.scores import SCORES_SCHEMA
 from grounded_weather_forecast.config import Config, config_fingerprint
 from grounded_weather_forecast.dataset.matrix import matrix_path
 from grounded_weather_forecast.dataset.truth import truth_minute_grid
-from grounded_weather_forecast.storage import atomic_write_text
+from grounded_weather_forecast.storage import (
+    FileChangedError,
+    atomic_write_text,
+    open_file_signature,
+    open_regular_file,
+    regular_signature,
+)
 
 SKIP_RECORD = "backtest_skip.json"
 _RECORD_VERSION = 2
@@ -368,7 +370,7 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
             ):
                 return False
             return regular_signature(path) == signature
-    except (FileNotFoundError, ScoreFileChangedError):
+    except (FileNotFoundError, FileChangedError):
         return False
     quarantine_score(
         path,

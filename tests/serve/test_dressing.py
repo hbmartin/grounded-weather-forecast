@@ -355,20 +355,24 @@ class TestResidualDressing:
         assert source == "dressed_variable"
         assert quantiles["0.9"] == pytest.approx(52.0)
 
-    @pytest.mark.parametrize("missing_receipt", [True, False])
-    def test_historical_scores_require_receipt_at_issuance(self, env, missing_receipt):
+    @pytest.mark.parametrize("receipt_kind", ["regular", "missing", "symlink"])
+    def test_historical_scores_require_receipt_at_issuance(self, env, receipt_kind):
         config, scores_dir = env
         truth = pl.DataFrame({"valid_hour": [SCORE_DAY], HUMIDITY_TRUTH: [45.0]})
         context, path = write_dated_scores(
             config, scores_dir, make_scores(), truth, HUMIDITY_TRUTH
         )
-        if missing_receipt:
-            receipt_path(path).unlink()
+        receipt = receipt_path(path)
+        if receipt_kind == "missing":
+            receipt.unlink()
+        elif receipt_kind == "symlink":
+            original = receipt.rename(receipt.with_suffix(".original"))
+            receipt.symlink_to(original)
         cutoff = replace(context, historical=True, issuance=utc(2026, 8, 1, 12))
         assert dress_one(config, scores_dir, context=cutoff) == ({}, None)
         later = replace(context, historical=True)
         bands, _ = dress_one(config, scores_dir, context=later)
-        assert bool(bands) is not missing_receipt
+        assert bool(bands) is (receipt_kind == "regular")
 
     def test_calibration_consumers_share_pinned_truth_hashes(self, env, monkeypatch):
         config, scores_dir = env
