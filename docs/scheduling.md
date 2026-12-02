@@ -241,9 +241,15 @@ The daily wrapper runs its live backtest with `--skip-if-truth-unchanged`. A
 station outage can leave all scoring inputs unchanged even while forecasts keep
 arriving. When retained scores verify and each evaluated product has a compatible
 approval, the backtest exits 0 and report and pruning still run. The backtest
-moves proven corrupt retained scores into `data/scores/quarantine/` and rescores.
-Restores always evaluate.
-See [`backtest`](reference/cli.md#backtest).
+moves proven corrupt scores into `data/scores/quarantine/corrupt-*/` and archives
+legacy scores with ambiguous decoder failures in
+`data/scores/quarantine/unreadable-legacy-*/` before rescoring. A score that still
+matches its saved checksum stays in place if decoding fails, and the backtest
+exits 1 after checking other retained scores. An interrupted quarantine resumes
+from `data/scores/quarantine/.pending/`; a recovery error identifies the affected
+location and fails maintenance. For a persistent failure, follow the
+[operator recovery steps](reference/cli.md#recovering-from-a-damaged-score-file).
+Restores always evaluate. See [`backtest`](reference/cli.md#backtest).
 
 The daily wrapper treats only backtest exit 3 as expected pending evaluation.
 It continues diagnostics and returns 0 if all remaining required stages pass,

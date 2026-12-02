@@ -5,6 +5,7 @@ import hashlib
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -110,6 +111,44 @@ def test_parquet_stream_retains_errno_when_checksum_cannot_verify(
     ):
         skip._inspect_score(stream, score, same_digest=False)
     assert failure.value.errno == errno.EIO
+
+
+@pytest.mark.parametrize(
+    ("failure", "file_local"),
+    [
+        (pa.ArrowKeyError, True),
+        (pa.ArrowIndexError, True),
+        (pa.ArrowSerializationError, True),
+        (ValueError, True),
+        (IndexError, True),
+        (pa.ArrowMemoryError, False),
+        (pa.ArrowCapacityError, False),
+        (pa.ArrowCancelled, False),
+        (PermissionError, False),
+    ],
+)
+def test_decoder_failure_scope(retained_score, monkeypatch, failure, file_local):
+    path, score = retained_score
+    config = SimpleNamespace(dataset=SimpleNamespace(dir=path.parent))
+    scores = path.parent / "scores"
+    scores.mkdir()
+    path = path.replace(scores / path.name)
+    record = skip.SkipRecord(None, (score, score))
+    calls = 0
+
+    def fail(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise failure("decoder fixture")
+
+    monkeypatch.setattr(skip, "_validate_score", fail)
+    with pytest.raises(OSError, match="decoder fixture") as caught:
+        skip.verify_retained_scores(config, record)
+    assert calls == (2 if file_local else 1)
+    if file_local:
+        assert str(caught.value).count(path.name) == 2
+    assert path.is_file()
+    assert not (scores / "quarantine").exists()
 
 
 @pytest.mark.parametrize("missing", ["score", "receipt", "destination"])
