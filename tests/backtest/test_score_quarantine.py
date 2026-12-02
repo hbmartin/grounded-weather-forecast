@@ -8,12 +8,15 @@ import stat
 import subprocess
 import sys
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from grounded_weather_forecast import storage
 from grounded_weather_forecast.backtest import score_quarantine
 from grounded_weather_forecast.backtest.score_quarantine import (
     quarantine_score,
@@ -230,8 +233,9 @@ def test_pending_quarantine_preserves_files_on_conflict(pair, monkeypatch, probl
         marker.write_text(json.dumps(raw))
         pattern = "invalid quarantine record"
 
-    with pytest.raises(OSError, match=pattern):
+    with pytest.raises(OSError, match=pattern) as caught:
         recover_score_quarantine(score.parent)
+    assert "[Errno None]" not in str(caught.value)
     assert marker.is_file()
     assert receipt.read_bytes() == receipt_bytes
     assert regular_signature(receipt) == receipt_identity
@@ -656,6 +660,50 @@ def test_recovers_independent_markers_and_orphans(pair, monkeypatch):
     assert (archive / receipt_path(historical).name).is_file()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX no-follow and directory sync")
+@pytest.mark.parametrize("replacement", ["file", "symlink"])
+def test_replaced_marker_keeps_preflight_and_independent_recovery(
+    pair, monkeypatch, replacement
+):
+    score, receipt = pair
+    scores = score.parent
+    changed = pause_quarantine(score, score, monkeypatch)
+    other = score.with_name(score.name.replace(EVALUATION, "f" * 16))
+    other.write_bytes(b"another score")
+    independent = pause_quarantine(other, other, monkeypatch)
+    archive = changed.parent.parent / json.loads(changed.read_text())["archive"]
+    backup = changed.with_suffix(".backup")
+    real_open, real_sync = os.open, score_quarantine._sync_directory
+    synced = []
+
+    def open_path(path, flags, *args, **kwargs):
+        if Path(path) == changed and not backup.exists():
+            assert flags & os.O_NOFOLLOW
+            assert flags & os.O_NONBLOCK
+            changed.rename(backup)
+            if replacement == "symlink":
+                changed.symlink_to(backup)
+            else:
+                changed.write_bytes(backup.read_bytes())
+        return real_open(path, flags, *args, **kwargs)
+
+    def sync_directory(path, **kwargs):
+        synced.append(path)
+        return real_sync(path, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_path)
+    monkeypatch.setattr(score_quarantine, "_sync_directory", sync_directory)
+    with pytest.raises(OSError, match="file changed before reading") as caught:
+        recover_score_quarantine(scores)
+
+    assert str(changed) in str(caught.value)
+    assert synced.index(archive) < synced.index(scores)
+    assert (
+        changed.exists() and backup.is_file() and score.is_file() and receipt.is_file()
+    )
+    assert not independent.exists() and not other.exists()
+
+
 @pytest.mark.parametrize("pending_work", [False, True])
 @pytest.mark.parametrize("failure", ["orphan-list", "archive-list", "contention"])
 def test_optional_historical_repair_errors(
@@ -838,6 +886,7 @@ def test_recreated_archive_reuses_only_verified_file_signature(
 
     monkeypatch.setattr(score_quarantine, "_file_digest", digest)
     monkeypatch.setattr(score_quarantine, "_signature", signature)
+    monkeypatch.setattr(storage, "file_signature", signature)
     monkeypatch.setattr(score_quarantine, "_recreate_archive", recreate)
     if changed:
         with pytest.raises(OSError, match="quarantine file contents changed"):
@@ -952,6 +1001,10 @@ def test_previous_archive_synced_before_earlier_marker_replays(
     second.replace(archive / second.name)
     if unreadable:
         second_marker.write_text("broken marker")
+        (archive.parent / "corrupt-stray").write_text("stray file")
+        (archive.parent / "unreadable-legacy-alias").symlink_to(
+            archive, target_is_directory=True
+        )
     opens = []
     real_open = os.open
 
@@ -1087,3 +1140,382 @@ def test_archive_decoder_exception_does_not_hide_readable_match(
     assert not receipt.exists()
     assert receipt_path(good / score.name).is_file()
     assert not receipt_path(bad / score.name).exists()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["stage-sync", "link", "conflicting-link", "archive-sync", "unlink", "scores-sync"],
+)
+def test_historical_receipt_is_safe_to_retry(pair, monkeypatch, capsys, failure):
+    score, receipt = pair
+    scores = score.parent
+    score.unlink()
+    archive = scores / "quarantine" / "corrupt-historical"
+    write_historical_pair(score, archive)
+    destination = receipt_path(archive / score.name)
+    # A byte-for-byte copy keeps even insignificant whitespace and line endings.
+    payload = receipt.read_bytes() + b" \r\n"
+    receipt.write_bytes(payload)
+    receipt.chmod(0o640)
+    events = []
+    real_sync_fd = score_quarantine._sync_fd
+    real_sync_directory = score_quarantine._sync_directory
+    real_link, real_unlink = os.link, Path.unlink
+
+    def fail():
+        raise OSError(errno.EIO, f"injected {failure}")
+
+    def sync_fd(fd):
+        if failure == "stage-sync":
+            fail()
+        real_sync_fd(fd)
+
+    def link(source, target):
+        if failure == "link":
+            fail()
+        if failure == "conflicting-link":
+            destination.write_bytes(b"competing receipt")
+        real_link(source, target)
+
+    def sync_directory(path, **kwargs):
+        if path == archive:
+            assert kwargs["follow_symlinks"] is False
+            assert receipt.read_bytes() == payload
+            assert destination.read_bytes() == payload
+            events.append("archive")
+            if failure == "archive-sync":
+                fail()
+        elif path == scores:
+            assert not receipt.exists()
+            events.append("scores")
+            if failure == "scores-sync":
+                fail()
+        real_sync_directory(path, **kwargs)
+
+    def unlink(path, *args, **kwargs):
+        if path == receipt:
+            assert events == ["archive"]
+            events.append("unlink")
+            if failure == "unlink":
+                fail()
+        return real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(score_quarantine, "_sync_fd", sync_fd)
+        patch.setattr(score_quarantine, "_sync_directory", sync_directory)
+        patch.setattr(os, "link", link)
+        patch.setattr(Path, "unlink", unlink)
+        recover_score_quarantine(scores)
+
+    assert "could not repair historical receipt" in capsys.readouterr().err
+    assert not list(archive.glob(".receipt-*.tmp"))
+    if failure == "conflicting-link":
+        recover_score_quarantine(scores)
+        assert receipt.read_bytes() == payload
+        assert destination.read_bytes() == b"competing receipt"
+        return
+    if failure in ("stage-sync", "link"):
+        assert events == [] and not destination.exists()
+    elif failure == "archive-sync":
+        assert events == ["archive"]
+    elif failure == "unlink":
+        assert events == ["archive", "unlink"]
+    else:
+        assert events == ["archive", "unlink", "scores"]
+    if failure == "scores-sync":
+        assert not receipt.exists() and destination.read_bytes() == payload
+    else:
+        assert receipt.read_bytes() == payload
+
+    recover_score_quarantine(scores)
+    assert not receipt.exists()
+    assert destination.read_bytes() == payload
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(
+    sys.platform not in ("darwin", "linux"), reason="native POSIX rename"
+)
+@pytest.mark.parametrize(
+    "scenario", ["unsupported-link", "permission", "conflict", "neither"]
+)
+def test_historical_receipt_link_fallback(pair, monkeypatch, capsys, scenario):
+    score, receipt = pair
+    score.unlink()
+    archive = score.parent / "quarantine" / "corrupt-historical"
+    write_historical_pair(score, archive)
+    destination = receipt_path(archive / score.name)
+    payload = receipt.read_bytes()
+
+    def fail_link(staged, target):
+        assert staged.parent == archive and target == destination
+        assert staged.read_bytes() == payload
+        if scenario == "conflict":
+            target.write_bytes(b"competing receipt")
+        code = errno.EACCES if scenario == "permission" else errno.EOPNOTSUPP
+        raise OSError(code, "injected link failure", target)
+
+    def unsupported_rename(staged, target):
+        raise OSError(errno.ENOTSUP, "injected exclusive rename unavailable", target)
+
+    monkeypatch.setattr(os, "link", fail_link)
+    if scenario == "neither":
+        monkeypatch.setattr(
+            score_quarantine, "_rename_historical_receipt", unsupported_rename
+        )
+    recover_score_quarantine(score.parent)
+
+    output = capsys.readouterr()
+    assert not list(archive.glob(".receipt-*.tmp"))
+    if scenario in ("permission", "unsupported-link"):
+        assert not receipt.exists()
+        assert destination.read_bytes() == payload
+        assert "repaired historical score receipt" in output.out
+        assert output.err == ""
+    else:
+        assert receipt.read_bytes() == payload
+        assert "could not repair historical receipt" in output.err
+        if scenario == "conflict":
+            assert destination.read_bytes() == b"competing receipt"
+        else:
+            assert not destination.exists()
+            assert "exclusive rename unavailable" in output.err
+
+
+@pytest.mark.parametrize("sync_fails", [False, True])
+def test_existing_historical_receipt_uses_writable_sync_descriptor(
+    pair, monkeypatch, capsys, sync_fails
+):
+    score, receipt = pair
+    score.unlink()
+    archive = score.parent / "quarantine" / "corrupt-historical"
+    write_historical_pair(score, archive)
+    destination = receipt_path(archive / score.name)
+    payload = receipt.read_bytes()
+    destination.write_bytes(payload)
+    real_open = storage.open_regular_file
+    writable_fds = []
+
+    @contextmanager
+    def observed_open(path, signature, **kwargs):
+        with real_open(path, signature, **kwargs) as stream:
+            if path == destination:
+                assert stream.writable()
+                writable_fds.append(stream.fileno())
+            yield stream
+
+    def sync_fd(fd):
+        assert writable_fds == [fd] and receipt.read_bytes() == payload
+        if sync_fails:
+            raise OSError(errno.EIO, "injected archived receipt sync failure")
+        os.fsync(fd)
+
+    if os.name != "nt":
+        monkeypatch.setattr(score_quarantine, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(score_quarantine, "open_regular_file", observed_open)
+    monkeypatch.setattr(score_quarantine, "_sync_fd", sync_fd)
+    recover_score_quarantine(score.parent)
+
+    assert writable_fds and destination.read_bytes() == payload
+    if sync_fails:
+        assert receipt.read_bytes() == payload
+        assert "injected archived receipt sync failure" in capsys.readouterr().err
+    else:
+        assert not receipt.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fixture uses symlinks")
+@pytest.mark.parametrize("failure", [None, "busy", "unlink", "changed"])
+def test_abandoned_receipt_cleanup_without_orphans(pair, monkeypatch, capsys, failure):
+    score, receipt = pair
+    scores = score.parent
+    quarantine = scores / "quarantine"
+    archive = quarantine / "corrupt-historical"
+    archive.mkdir(parents=True)
+    stage = archive / ".receipt-abcdefgh.tmp"
+    stage.write_bytes(b"abandoned stage")
+    unrelated = archive / ".receipt-not.ours.tmp"
+    unrelated.touch()
+    archived_receipt = archive / receipt.name
+    archived_receipt.touch()
+    (archive / ".receipt-directory.tmp").mkdir()
+    (archive / ".receipt-symlink.tmp").symlink_to(unrelated)
+    alias_target = scores / "outside"
+    alias_target.mkdir()
+    outside_stage = alias_target / stage.name
+    outside_stage.touch()
+    (quarantine / "unreadable-legacy-alias").symlink_to(alias_target)
+
+    real_lock, real_unlink = score_quarantine.score_write_lock, Path.unlink
+    in_lock = False
+
+    @contextmanager
+    def lock(directory, *, timeout):
+        nonlocal in_lock
+        assert directory == scores and timeout == 0
+        if failure == "busy":
+            raise ScoreCoordinationTimeout("stage cleanup fixture")
+        with real_lock(directory, timeout=timeout):
+            if failure == "changed":
+                stage.write_bytes(b"a different stage identity")
+            in_lock = True
+            yield
+            in_lock = False
+
+    def unlink(path, *args, **kwargs):
+        assert path == stage and in_lock
+        if failure == "unlink":
+            raise PermissionError(errno.EACCES, "stage cleanup fixture", path)
+        return real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(score_quarantine, "score_write_lock", lock)
+        patch.setattr(Path, "unlink", unlink)
+        recover_score_quarantine(scores)
+
+    output = capsys.readouterr().err
+    assert ("stage cleanup fixture" in output) is (failure in ("busy", "unlink"))
+    assert stage.exists() is (failure is not None)
+    recover_score_quarantine(scores)
+    assert not stage.exists()
+    assert (
+        unrelated.is_file() and archived_receipt.is_file() and outside_stage.is_file()
+    )
+    assert (archive / ".receipt-directory.tmp").is_dir()
+    assert (archive / ".receipt-symlink.tmp").is_symlink()
+    assert score.is_file() and receipt.is_file()
+
+
+def test_empty_archive_cleanup_warning_does_not_fail_retired_record(
+    pair, monkeypatch, capsys
+):
+    score, receipt = pair
+    marker = pause_quarantine(score, score, monkeypatch)
+    archive = marker.parent.parent / json.loads(marker.read_text())["archive"]
+    score.unlink()
+    receipt.unlink()
+    real_iterdir = Path.iterdir
+
+    def iterdir(path):
+        if path == archive:
+            raise PermissionError(errno.EACCES, "injected cleanup error", path)
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    recover_score_quarantine(score.parent)
+    assert not marker.exists()
+    output = capsys.readouterr().err
+    assert "retired quarantine record" in output
+    assert f"could not clean up empty quarantine archive {archive}" in output
+    assert "injected cleanup error" in output
+
+
+def test_published_receipt_warning_precedes_failed_directory_sync(
+    pair, monkeypatch, capsys
+):
+    score, receipt = pair
+    receipt.unlink()
+    receipt.mkdir()
+    pending = score.parent / "quarantine" / ".pending"
+    real_sync = score_quarantine._sync_directory
+
+    def sync(path, **kwargs):
+        if path == pending:
+            raise OSError(errno.EIO, "injected pending directory sync error", path)
+        return real_sync(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(score_quarantine, "_sync_directory", sync)
+        with pytest.raises(OSError, match="injected pending directory sync error"):
+            quarantine_score(
+                score, regular_signature(score), kind="corrupt", detail="test"
+            )
+
+    (marker,) = pending.glob("*.json")
+    assert marker.is_file() and score.is_file()
+    assert f"leaving nonregular score receipt at {receipt}" in capsys.readouterr().err
+    recover_score_quarantine(score.parent)
+    assert not marker.exists() and not score.exists()
+    assert receipt.is_dir()
+    assert "leaving nonregular score receipt" not in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX nonblocking and no-follow flags")
+@pytest.mark.parametrize("reader", ["receipt", "historical"])
+@pytest.mark.parametrize("kind", ["fifo", "symlink"])
+@pytest.mark.parametrize("swap", [False, True])
+def test_nonregular_receipt_reads_are_bounded(pair, reader, kind, swap):
+    score, receipt = pair
+    if reader == "historical":
+        score.unlink()
+        archive = score.parent / "quarantine" / "corrupt-original"
+        write_historical_pair(score, archive)
+    data = json.loads(receipt.read_bytes())
+    data.update(published_at="2026-02-02T00:00:00+00:00", truth={})
+    receipt.write_text(json.dumps(data))
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import sys
+from pathlib import Path
+
+from grounded_weather_forecast.backtest.score_quarantine import recover_score_quarantine
+from grounded_weather_forecast.backtest.score_receipt import read_receipt, receipt_path
+
+score, reader, kind, swap, token = sys.argv[1:]
+score, swap = Path(score), swap == "True"
+receipt = receipt_path(score)
+backup = receipt.with_suffix(".original")
+real_open = os.open
+swapped = False
+
+def replace_receipt():
+    receipt.rename(backup)
+    if kind == "fifo":
+        os.mkfifo(receipt)
+    else:
+        receipt.symlink_to(backup)
+
+def observed_open(path, flags, *args, **kwargs):
+    global swapped
+    if Path(path) == receipt and not swapped:
+        assert swap
+        assert flags & os.O_NONBLOCK
+        assert flags & os.O_NOFOLLOW
+        replace_receipt()
+        swapped = True
+    return real_open(path, flags, *args, **kwargs)
+
+if not swap:
+    replace_receipt()
+os.open = observed_open
+if reader == "historical":
+    recover_score_quarantine(score.parent)
+    archived = score.parent / "quarantine" / "corrupt-original" / score.name
+    assert not receipt_path(archived).exists()
+elif swap:
+    assert read_receipt(score, parquet_token=token.encode(), strict_io=True) is None
+else:
+    try:
+        read_receipt(score, parquet_token=token.encode(), strict_io=True)
+    except (OSError,) as error:
+        assert "expected a regular score receipt" in str(error)
+    else:
+        raise AssertionError("strict receipt reader accepted a nonregular path")
+if reader == "receipt":
+    assert read_receipt(score, parquet_token=token.encode()) is None
+assert swapped == swap
+assert receipt.is_symlink() if kind == "symlink" else receipt.exists()
+""",
+            str(score),
+            reader,
+            kind,
+            str(swap),
+            TOKEN,
+        ],
+        check=True,
+        timeout=10,
+    )

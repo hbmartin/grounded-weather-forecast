@@ -1,4 +1,4 @@
-"""Locked, atomic filesystem writes shared by persistent artifact stores."""
+"""Checked filesystem reads and locked writes shared by persistent artifact stores."""
 
 import os
 import re
@@ -6,7 +6,10 @@ import secrets
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
+from io import BufferedRandom, BufferedReader
+from os import stat_result
 from pathlib import Path
+from typing import BinaryIO, NamedTuple
 
 import polars as pl
 from filelock import FileLock
@@ -16,6 +19,90 @@ from filelock import FileLock
 # operator tuned it.
 PIPELINE_LOCK_TIMEOUT_S = 60.0
 DATASET_LOCK_TIMEOUT_S = 60.0
+
+
+class FileSignature(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @property
+    def stable_identity(self) -> tuple[int, int, int, int]:
+        return self.device, self.inode, self.size, self.mtime_ns
+
+
+class FileChangedError(OSError):
+    """A path no longer identifies the regular file selected for reading."""
+
+
+def file_signature(info: stat_result) -> FileSignature:
+    return FileSignature(
+        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    )
+
+
+def regular_signature(path: Path) -> FileSignature | None:
+    try:
+        info = path.lstat()
+    except (FileNotFoundError,):  # noqa: B013 -- a missing entry has no signature
+        return None
+    return file_signature(info) if stat.S_ISREG(info.st_mode) else None
+
+
+def open_file_signature(stream: BinaryIO) -> FileSignature | None:
+    info = os.fstat(stream.fileno())
+    return file_signature(info) if stat.S_ISREG(info.st_mode) else None
+
+
+@contextmanager
+def open_regular_file(
+    path: Path, signature: FileSignature, *, writable: bool = False
+) -> Iterator[BufferedReader | BufferedRandom]:
+    """Verify the opened file before allowing blocking reads."""
+    nonblocking = getattr(os, "O_NONBLOCK", 0)
+    extra_flags = getattr(os, "O_NOFOLLOW", 0) | nonblocking
+
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | extra_flags)
+
+    try:
+        stream = (
+            open(path, "r+b", opener=opener)  # noqa: SIM115 -- checked below
+            if writable
+            else open(path, "rb", opener=opener)  # noqa: SIM115 -- checked below
+        )
+    except (OSError,) as error:  # noqa: B013 -- distinguish replacement from I/O
+        if isinstance(error, FileNotFoundError):
+            raise
+        try:
+            current = regular_signature(path)
+        except (OSError,) as inspection_error:  # noqa: B013 -- retain the original errno
+            raise error from inspection_error
+        if current != signature:
+            raise FileChangedError(f"file changed before reading: {path}") from error
+        raise
+    with stream:
+        if open_file_signature(stream) != signature:
+            raise FileChangedError(f"file changed before reading: {path}")
+        if nonblocking:
+            os.set_blocking(stream.fileno(), True)
+        yield stream
+
+
+def require_unchanged_file(
+    path: Path, stream: BinaryIO, signature: FileSignature
+) -> None:
+    if open_file_signature(stream) != signature or regular_signature(path) != signature:
+        raise FileChangedError(f"file changed while reading: {path}")
+
+
+def read_regular_bytes(path: Path, signature: FileSignature) -> bytes:
+    with open_regular_file(path, signature) as stream:
+        payload = stream.read()
+        require_unchanged_file(path, stream, signature)
+    return payload
 
 
 @contextmanager

@@ -600,9 +600,10 @@ Notes that matter:
       0. A miss clears the record and evaluates. Legacy records also trigger
       evaluation, as do missing or invalid receipts. An I/O error reading the
       score or receipt returns a failure and retains the skip record for retry.
-      Persistent permission errors or invalid receipt paths require operator
-      repair. Restore access to the affected score or receipt and repair any
-      invalid receipt path before retrying.
+      Persistent permission errors and receipt paths that are already nonregular
+      when checked require operator repair. Restore access to the affected score
+      or receipt and repair any invalid receipt path before retrying. A receipt
+      replaced while being read counts as a miss.
     - Proven corrupt retained files and their receipts move into
       `data/scores/quarantine/corrupt-*/`. A legacy score with no saved checksum
       and an ambiguous decoder failure moves with its receipt into
@@ -625,15 +626,19 @@ Notes that matter:
       Recovery of a pending record requires a real quarantine directory. A
       symlinked quarantine directory with no pending records permits ordinary
       score verification. Recovery syncs possible destinations from earlier moves
-      before syncing `scores/`. If a pending record cannot be read, recovery
-      checks and syncs every attempt archive before continuing. Archive inspection
-      or sync failure during that check stops recovery before it syncs `scores/`.
-      During replay, an attempt-specific error permits independent attempts to
-      continue once any partial move to its archive has been synced. Failure to
-      sync the shared directories, a marker, or the archive of a partial move
-      stops recovery. Any unresolved attempts return
-      `quarantine_recovery_failed` (exit 1) with the affected locations. If neither
-      tracked file remains, recovery warns when it retires the marker.
+      before syncing `scores/`. Recovery checks that it reads the same regular
+      marker file it inspected. If a pending record cannot be read, recovery
+      checks and syncs the real attempt directories before continuing. It skips
+      files and symlinks whose names resemble an archive. Archive inspection,
+      open, or sync failure during that check stops recovery before it syncs
+      `scores/`. During replay, an attempt-specific error permits independent
+      attempts to continue once any move to its archive has been synced. Failure
+      to sync a shared directory or marker, or to open or sync an archive that
+      received a move, stops recovery even if both renames succeeded. Any
+      unresolved attempts return `quarantine_recovery_failed` (exit 1) with the
+      affected locations. If neither tracked file remains, recovery warns when
+      it retires the marker. Failure to clean up an empty retired archive produces
+      a separate warning.
     - Version 2 quarantine records save a SHA-256 for each tracked file. A
       metadata repair such as clearing an immutable flag can unblock a pending
       move when the hash, device, inode, size, and modification time still match.
@@ -641,18 +646,25 @@ Notes that matter:
       in the active directory differs from the recorded value.
     - At the start of quarantine, a nonregular receipt, a receipt that changes
       while being read, or a receipt that cannot be read because of permissions
-      stays in place. Once the pending record is staged and synced, quarantine
-      prints a warning and proceeds with the score. A storage read error still
-      stops quarantine. If a tracked regular receipt
+      stays in place. Publishing the pending record logs a warning that the
+      attempt leaves the receipt untracked. A storage read error still stops
+      quarantine. If a tracked regular receipt
       changes type during an attempt, recovery reports a conflict. If a score
       disappears before its move, quarantine preserves the tracked receipt in
       the attempt's archive.
     - Historical repair examines archived scores independently and pairs a
       regular orphan receipt with a unique readable publication-token match.
       An undecodable footer in another archive cannot block that match.
-      Receipts owned by pending attempts stay in place. Historical discovery,
-      repair, and lock failures with only orphan work generate warnings. The
-      backtest still reports any unresolved pending markers.
+      On filesystems with directory sync, repair syncs the archived receipt
+      and its directory before removing the active copy. Publication uses a hard
+      link or an atomic rename that refuses to replace an existing receipt. If
+      neither operation is available, repair warns and keeps the active copy.
+      A retry can finish from an identical archived copy. Receipts owned by
+      pending attempts stay in place. Recovery also removes abandoned receipt
+      stages from real archive directories under the score write lock. When only
+      stage cleanup is needed, it tries the lock without waiting. Historical
+      discovery, repair, cleanup, and historical-only lock failures generate
+      warnings. The backtest still reports any unresolved pending markers.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
 An unsuccessful live hourly or daily receipt write fails that product and

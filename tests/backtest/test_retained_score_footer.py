@@ -345,3 +345,40 @@ def test_score_hash_reads_in_blocking_mode(retained_score, monkeypatch):
     )
     assert not skip._verify_score(path.parent, score)
     assert calls == [path, path]
+
+
+@pytest.mark.parametrize("errno_value", [errno.EACCES, errno.EIO, errno.EOPNOTSUPP])
+@pytest.mark.parametrize("recheck", ["same", "replaced", "failed"])
+def test_open_error_keeps_errno_unless_path_changed(
+    retained_score, monkeypatch, errno_value, recheck
+):
+    from grounded_weather_forecast import storage
+
+    path, _ = retained_score
+    signature = storage.regular_signature(path)
+    assert signature is not None
+    if recheck == "replaced":
+        path.rename(path.with_suffix(".old"))
+        path.write_bytes(b"replacement")
+    failure = OSError(errno_value, "injected open failure", path)
+    real_open = os.open
+
+    def deny(name, flags, *args, **kwargs):
+        if Path(name) == path:
+            raise failure
+        return real_open(name, flags, *args, **kwargs)
+
+    def deny_stat(path):
+        raise OSError(errno.EIO, "injected lstat failure", path)
+
+    monkeypatch.setattr(os, "open", deny)
+    if recheck == "failed":
+        monkeypatch.setattr(storage, "regular_signature", deny_stat)
+    error_type = storage.FileChangedError if recheck == "replaced" else OSError
+    with pytest.raises(error_type) as caught:
+        with storage.open_regular_file(path, signature):
+            pytest.fail("unexpected open")
+    if recheck == "replaced":
+        assert caught.value.__cause__ is failure
+    else:
+        assert caught.value is failure

@@ -4,6 +4,7 @@ build-dataset -> backtest -> report."""
 import errno
 import hashlib
 import json
+import os
 import sqlite3
 from contextlib import closing
 from datetime import timedelta
@@ -743,6 +744,7 @@ class TestBacktestSkip:
     def test_historical_receipt_repair_failure_allows_maintenance_to_report(
         self, e2e_config, monkeypatch, capsys
     ):
+        from grounded_weather_forecast.backtest import score_quarantine
         from grounded_weather_forecast.backtest.score_receipt import (
             PUBLICATION_KEY,
             receipt_path,
@@ -770,14 +772,15 @@ class TestBacktestSkip:
                 }
             )
         )
-        replace_path = Path.replace
+        destination = receipt_path(archive / old_score.name)
 
-        def deny_repair(source, target):
-            if source == orphan:
-                raise PermissionError(errno.EACCES, "historical repair blocked", source)
-            return replace_path(source, target)
+        def deny_repair(target, payload, mode):
+            assert target == destination
+            raise OSError(errno.EIO, "historical repair blocked", target)
 
-        monkeypatch.setattr(Path, "replace", deny_repair)
+        monkeypatch.setattr(
+            score_quarantine, "_publish_historical_receipt", deny_repair
+        )
         capsys.readouterr()
         assert self.maintain(e2e_config, monkeypatch) == 0
         captured = capsys.readouterr()
@@ -883,16 +886,16 @@ class TestBacktestSkip:
         record = read_record(config)
         assert record is not None
         receipt = receipt_path(score)
-        read_text = Path.read_text
+        real_open = os.open
 
         def fail_receipt(path, *args, **kwargs):
-            if path == receipt:
+            if Path(path) == receipt:
                 raise OSError(failure, "could not read receipt", path)
-            return read_text(path, *args, **kwargs)
+            return real_open(path, *args, **kwargs)
 
         capsys.readouterr()
         with monkeypatch.context() as patch:
-            patch.setattr(Path, "read_text", fail_receipt)
+            patch.setattr(os, "open", fail_receipt)
             assert (
                 read_receipt(score) is None
             )  # Serving treats the receipt as optional.
@@ -901,6 +904,29 @@ class TestBacktestSkip:
         assert "could not read receipt" in output.err
         assert "score rows" not in output.out
         assert read_record(config) == record
+        assert self.run(e2e_config) == 0
+        assert "backtest skipped" in capsys.readouterr().out
+
+    def test_nonregular_receipt_path_keeps_skip_record(self, e2e_config, capsys):
+        from grounded_weather_forecast.backtest.score_receipt import receipt_path
+        from grounded_weather_forecast.backtest.skip import read_record
+
+        config, score = self.seed_retained_score(e2e_config)
+        record = read_record(config)
+        assert record is not None
+        receipt = receipt_path(score)
+        target = receipt.rename(receipt.with_suffix(".original"))
+        receipt.symlink_to(target)
+
+        capsys.readouterr()
+        assert self.run(e2e_config) == 1
+        output = capsys.readouterr()
+        assert "expected a regular score receipt" in output.err
+        assert "score rows" not in output.out
+        assert read_record(config) == record
+
+        receipt.unlink()
+        target.replace(receipt)
         assert self.run(e2e_config) == 0
         assert "backtest skipped" in capsys.readouterr().out
 

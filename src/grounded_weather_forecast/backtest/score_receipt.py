@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import math
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -13,7 +14,12 @@ import polars as pl
 
 from grounded_weather_forecast.contracts import TruthSemantics, VariableSpec
 from grounded_weather_forecast.dataset.matrix import truth_column_for
-from grounded_weather_forecast.storage import atomic_write_text
+from grounded_weather_forecast.storage import (
+    FileChangedError,
+    atomic_write_text,
+    file_signature,
+    read_regular_bytes,
+)
 
 PUBLICATION_KEY = "grounded_score_publication_token"
 
@@ -134,7 +140,13 @@ def read_receipt(
     from pyarrow.parquet import read_metadata  # noqa: PLC0415
 
     try:
-        raw = json.loads(receipt_path(path).read_text(encoding="utf-8"))
+        receipt = receipt_path(path)
+        info = receipt.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"expected a regular score receipt at {receipt}")
+        raw = json.loads(
+            read_regular_bytes(receipt, file_signature(info)).decode("utf-8")
+        )
         if not isinstance(raw, dict) or raw.get("version") != 1:
             return None
         token = raw["token"]
@@ -154,7 +166,7 @@ def read_receipt(
         if not isinstance(evaluation_id, str) or product not in ("hourly", "daily"):
             return None
         return ScoreReceipt(evaluation_id, product, when, prefixes)
-    except (FileNotFoundError, KeyError, TypeError, ValueError):
+    except (FileNotFoundError, FileChangedError, KeyError, TypeError, ValueError):
         return None
     except (OSError,):  # noqa: B013 -- project exception style
         if strict_io:
