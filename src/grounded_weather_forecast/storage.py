@@ -6,7 +6,7 @@ import secrets
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
-from io import BufferedReader
+from io import BufferedRandom, BufferedReader
 from os import stat_result
 from pathlib import Path
 from typing import BinaryIO, NamedTuple
@@ -57,13 +57,21 @@ def open_file_signature(stream: BinaryIO) -> FileSignature | None:
 
 
 @contextmanager
-def open_regular_file(path: Path, signature: FileSignature) -> Iterator[BufferedReader]:
+def open_regular_file(
+    path: Path, signature: FileSignature, *, writable: bool = False
+) -> Iterator[BufferedReader | BufferedRandom]:
     """Verify the opened file before allowing blocking reads."""
     nonblocking = getattr(os, "O_NONBLOCK", 0)
     extra_flags = getattr(os, "O_NOFOLLOW", 0) | nonblocking
+
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | extra_flags)
+
     try:
-        stream = open(  # noqa: SIM115 -- identity and open errors precede the context
-            path, "rb", opener=lambda name, flags: os.open(name, flags | extra_flags)
+        stream = (
+            open(path, "r+b", opener=opener)  # noqa: SIM115 -- checked below
+            if writable
+            else open(path, "rb", opener=opener)  # noqa: SIM115 -- checked below
         )
     except (OSError,) as error:  # noqa: B013 -- distinguish replacement from I/O
         if isinstance(error, FileNotFoundError):

@@ -626,7 +626,8 @@ Notes that matter:
       Recovery of a pending record requires a real quarantine directory. A
       symlinked quarantine directory with no pending records permits ordinary
       score verification. Recovery syncs possible destinations from earlier moves
-      before syncing `scores/`. If a pending record cannot be read, recovery
+      before syncing `scores/`. Recovery checks that it reads the same regular
+      marker file it inspected. If a pending record cannot be read, recovery
       checks and syncs the real attempt directories before continuing. It skips
       files and symlinks whose names resemble an archive. Archive inspection,
       open, or sync failure during that check stops recovery before it syncs
@@ -655,11 +656,15 @@ Notes that matter:
       regular orphan receipt with a unique readable publication-token match.
       An undecodable footer in another archive cannot block that match.
       On filesystems with directory sync, repair syncs the archived receipt
-      and its directory before removing the active copy. A retry can finish
-      from an identical archived copy. Receipts owned by pending attempts stay
-      in place. Historical discovery, repair, and lock failures with only orphan
-      work generate warnings. The backtest still reports any unresolved pending
-      markers.
+      and its directory before removing the active copy. Publication uses a hard
+      link or an atomic rename that refuses to replace an existing receipt. If
+      neither operation is available, repair warns and keeps the active copy.
+      A retry can finish from an identical archived copy. Receipts owned by
+      pending attempts stay in place. Recovery also removes abandoned receipt
+      stages from real archive directories under the score write lock. When only
+      stage cleanup is needed, it tries the lock without waiting. Historical
+      discovery, repair, cleanup, and historical-only lock failures generate
+      warnings. The backtest still reports any unresolved pending markers.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
 An unsuccessful live hourly or daily receipt write fails that product and

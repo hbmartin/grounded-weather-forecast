@@ -744,6 +744,7 @@ class TestBacktestSkip:
     def test_historical_receipt_repair_failure_allows_maintenance_to_report(
         self, e2e_config, monkeypatch, capsys
     ):
+        from grounded_weather_forecast.backtest import score_quarantine
         from grounded_weather_forecast.backtest.score_receipt import (
             PUBLICATION_KEY,
             receipt_path,
@@ -771,15 +772,15 @@ class TestBacktestSkip:
                 }
             )
         )
-        real_link = os.link
         destination = receipt_path(archive / old_score.name)
 
-        def deny_repair(source, target):
-            if target == destination:
-                raise PermissionError(errno.EACCES, "historical repair blocked", target)
-            return real_link(source, target)
+        def deny_repair(target, payload, mode):
+            assert target == destination
+            raise OSError(errno.EIO, "historical repair blocked", target)
 
-        monkeypatch.setattr(os, "link", deny_repair)
+        monkeypatch.setattr(
+            score_quarantine, "_publish_historical_receipt", deny_repair
+        )
         capsys.readouterr()
         assert self.maintain(e2e_config, monkeypatch) == 0
         captured = capsys.readouterr()
