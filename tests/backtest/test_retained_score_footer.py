@@ -2,6 +2,9 @@
 
 import errno
 import hashlib
+import os
+import subprocess
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from io import BytesIO
@@ -262,3 +265,83 @@ def test_quarantine_distinguishes_missing_sources_from_a_missing_destination(
         assert len(archived) == 1
         assert archived[0].read_bytes() == damaged
         assert not receipt.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX nonblocking and no-follow flags")
+@pytest.mark.parametrize("reader", ["retained", "historical"])
+@pytest.mark.parametrize("replacement", ["fifo", "symlink"])
+def test_score_replacement_between_stat_and_open(retained_score, reader, replacement):
+    path, _ = retained_score
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import sys
+from pathlib import Path
+
+from grounded_weather_forecast.backtest import score_quarantine as quarantine, skip
+
+path, reader, replacement = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+stat_signature = quarantine.regular_signature
+original = path.with_suffix(".original")
+real_open = os.open
+opened = False
+
+def replace_after_stat(target):
+    signature = stat_signature(target)
+    target.replace(original)
+    if replacement == "fifo":
+        os.mkfifo(target)
+    else:
+        target.symlink_to(original)
+    return signature
+
+def checked_open(name, flags, *args, **kwargs):
+    global opened
+    if Path(name) == path:
+        opened = True
+        assert flags & os.O_NONBLOCK
+        assert flags & os.O_NOFOLLOW
+    return real_open(name, flags, *args, **kwargs)
+
+os.open = checked_open
+if reader == "retained":
+    skip.regular_signature = replace_after_stat
+    score = skip.RetainedScore("hourly", path.name, path.stem[-16:], None)
+    assert skip._verify_score(path.parent, score) is False
+else:
+    signature = replace_after_stat(path)
+    assert quarantine._archived_token(path, signature) is None
+assert opened
+""",
+            str(path),
+            reader,
+            replacement,
+        ],
+        check=True,
+        timeout=10,
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX nonblocking flags")
+def test_score_hash_reads_in_blocking_mode(retained_score, monkeypatch):
+    path, score = retained_score
+    real_file_digest = hashlib.file_digest
+    expected = hashlib.sha256(path.read_bytes()).hexdigest()
+    score = replace(score, sha256=expected)
+    calls = []
+
+    def digest(stream, method):
+        calls.append(Path(stream.name))
+        assert os.get_blocking(stream.fileno())
+        return real_file_digest(stream, method)
+
+    monkeypatch.setattr(hashlib, "file_digest", digest)
+    assert (
+        score_quarantine._file_digest(path, score_quarantine.regular_signature(path))
+        == expected
+    )
+    assert not skip._verify_score(path.parent, score)
+    assert calls == [path, path]

@@ -499,8 +499,7 @@ def test_quarantine_sync_order_and_recovery(pair, monkeypatch, interrupted):
     def sync_file(path):
         observe("marker-file" if path == marker else "staged")
 
-    def sync_directory(path, *, attempt_archive=False):
-        assert attempt_archive is path.name.startswith("corrupt-")
+    def sync_directory(path, **kwargs):
         observe("archive" if path.name.startswith("corrupt-") else path.name)
 
     def replace(source, target):
@@ -539,7 +538,9 @@ def test_quarantine_sync_order_and_recovery(pair, monkeypatch, interrupted):
         "retired",
         ".pending",
     ]
-    assert events == full[: full.index(interrupted) + 1]
+    assert events == full[: full.index(interrupted) + 1] + (
+        ["archive"] if interrupted == "score" else []
+    )
     assert score.exists() is (interrupted in ("staged", "quarantine"))
     assert receipt.exists() is (interrupted != "archive")
     assert marker.exists() is (interrupted != "staged")
@@ -555,6 +556,11 @@ def test_quarantine_sync_order_and_recovery(pair, monkeypatch, interrupted):
         (expected_archive,) = quarantine.glob("corrupt-*")
         recover_score_quarantine(scores)
         assert events == [
+            *(
+                ["archive"]
+                if failed in ("score", "archive") and os.name == "posix"
+                else []
+            ),
             "marker-file",
             ".pending",
             "quarantine",
@@ -579,7 +585,10 @@ def test_quarantine_sync_order_and_recovery(pair, monkeypatch, interrupted):
 
 
 @pytest.mark.parametrize("receipt_survives", [True, False])
-def test_retry_after_archive_was_removed(pair, monkeypatch, capsys, receipt_survives):
+@pytest.mark.parametrize("archive_survives", [True, False])
+def test_retry_when_tracked_files_disappear(
+    pair, monkeypatch, capsys, receipt_survives, archive_survives
+):
     score, receipt = pair
     signature = regular_signature(score)
     assert signature is not None
@@ -597,7 +606,10 @@ def test_retry_after_archive_was_removed(pair, monkeypatch, capsys, receipt_surv
     quarantine = score.parent / "quarantine"
     (archive,) = quarantine.glob("corrupt-*")
     (marker,) = quarantine.glob(".pending/*.json")
-    shutil.rmtree(archive)
+    if archive_survives:
+        (archive / score.name).unlink()
+    else:
+        shutil.rmtree(archive)
     before = receipt.read_bytes()
     if not receipt_survives:
         receipt.unlink()
@@ -654,12 +666,16 @@ def test_optional_historical_repair_errors(
     quarantine = scores / "quarantine"
     quarantine.mkdir()
     score.unlink()
-    pending = quarantine / ".pending"
-    marker = pending / "scores_hourly_live_expanding_0000000000000000.parquet.json"
+    blocked = score.with_name(score.name.replace(EVALUATION, "0000000000000000"))
+    iterdir, replace = Path.iterdir, Path.replace
     if pending_work:
-        pending.mkdir()
-        marker.write_text("malformed")
-    iterdir = Path.iterdir
+        blocked.write_bytes(b"blocked score")
+        marker = pause_quarantine(blocked, blocked, monkeypatch)
+
+    def fail_rename(source, target):
+        if source == blocked:
+            raise PermissionError(errno.EACCES, "pending rename fixture", source)
+        return replace(source, target)
 
     def fail_listing(path):
         if (failure == "orphan-list" and path == scores) or (
@@ -672,6 +688,7 @@ def test_optional_historical_repair_errors(
         raise ScoreCoordinationTimeout("historical lock fixture")
 
     monkeypatch.setattr(Path, "iterdir", fail_listing)
+    monkeypatch.setattr(Path, "replace", fail_rename)
     if failure == "contention":
         monkeypatch.setattr(score_quarantine, "score_write_lock", busy)
     if pending_work:
@@ -681,9 +698,7 @@ def test_optional_historical_repair_errors(
             ):
                 recover_score_quarantine(scores)
         else:
-            with pytest.raises(
-                OSError, match="could not read quarantine record"
-            ) as caught:
+            with pytest.raises(OSError, match="pending rename fixture") as caught:
                 recover_score_quarantine(scores)
             assert str(caught.value).count(str(marker)) == 1
             assert "historical listing fixture" in capsys.readouterr().err
@@ -716,10 +731,11 @@ def test_pending_marker_arriving_during_orphan_lock_contention(pair, monkeypatch
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync")
 @pytest.mark.parametrize(
-    "failure", ["archive-open", "shared-open", "archive-sync", "marker-sync"]
+    "failure",
+    ["archive-open", "shared-open", "archive-sync", "marker-sync", "partial-move"],
 )
 def test_recovery_classifies_durability_failures(pair, monkeypatch, failure):
-    score, _ = pair
+    score, receipt = pair
     scores = score.parent
     later = score.with_name(score.name.replace(EVALUATION, "0" * 15 + "2"))
     later.write_bytes(b"second score")
@@ -727,11 +743,15 @@ def test_recovery_classifies_durability_failures(pair, monkeypatch, failure):
     later_marker = pause_quarantine(later, later, monkeypatch)
     archive = marker.parent.parent / json.loads(marker.read_text())["archive"]
     real_open, real_sync = os.open, score_quarantine._sync_fd
+    real_replace = Path.replace
     target = marker if failure == "marker-sync" else archive
     identity = target.stat()
+    transitions = []
 
     def open_directory(path, flags, *args, **kwargs):
-        if (failure == "archive-open" and path == archive) or (
+        if path in (archive, scores):
+            transitions.append(path)
+        if (failure in ("archive-open", "partial-move") and path == archive) or (
             failure == "shared-open" and path == marker.parent
         ):
             raise PermissionError(errno.EACCES, "directory open fixture", path)
@@ -746,22 +766,33 @@ def test_recovery_classifies_durability_failures(pair, monkeypatch, failure):
             raise OSError(errno.EIO, "sync fixture")
         real_sync(fd)
 
+    def replace_path(source, destination):
+        if failure == "partial-move" and source == receipt:
+            raise PermissionError(
+                errno.EACCES, "fixture receipt rename failed", receipt
+            )
+        return real_replace(source, destination)
+
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", open_directory)
         patch.setattr(score_quarantine, "_sync_fd", sync)
+        patch.setattr(Path, "replace", replace_path)
         with pytest.raises(OSError, match="fixture") as caught:
             recover_score_quarantine(scores)
 
     error = caught.value
     detail = " | ".join((str(error), *getattr(error, "__notes__", ())))
     assert detail.count(str(marker)) == 1
-    if failure == "archive-open":
-        assert not later_marker.exists() and not later.exists()
-        assert str(archive) in detail
-    else:
-        assert isinstance(error, score_quarantine._QuarantineSyncError)
-        assert later_marker.exists() and later.is_file()
-        assert str(marker.parent if failure == "shared-open" else target) in detail
+    assert isinstance(error, score_quarantine._QuarantineSyncError)
+    assert later_marker.exists() and later.is_file()
+    assert str(marker.parent if failure == "shared-open" else target) in detail
+    if failure in ("archive-open", "archive-sync", "partial-move"):
+        assert transitions == [scores, archive]
+        assert (archive / score.name).is_file()
+        assert not score.exists()
+    if failure == "partial-move":
+        assert receipt.is_file()
+        assert "fixture receipt rename failed" in detail
     assert marker.exists()
     recover_score_quarantine(scores)
     assert not list(marker.parent.iterdir())
@@ -900,3 +931,159 @@ def test_historical_orphan_repair_requires_an_unambiguous_pair(pair, capsys, sta
             assert destination.read_text() == "existing receipt"
         else:
             assert not destination.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync")
+@pytest.mark.parametrize("unreadable", [False, True])
+@pytest.mark.parametrize("denied", [False, True])
+def test_previous_archive_synced_before_earlier_marker_replays(
+    pair, monkeypatch, unreadable, denied
+):
+    first, _ = pair
+    scores = first.parent
+    second = first.with_name(first.name.replace(EVALUATION, "0000000000000002"))
+    second.write_bytes(b"second score")
+    first_marker = pause_quarantine(first, first, monkeypatch)
+    second_marker = pause_quarantine(second, second, monkeypatch)
+    archive = (
+        second_marker.parent.parent / json.loads(second_marker.read_text())["archive"]
+    )
+    # Simulate a prior process exiting right after the rename of the later score.
+    second.replace(archive / second.name)
+    if unreadable:
+        second_marker.write_text("broken marker")
+    opens = []
+    real_open = os.open
+
+    def observe_open(path, flags, *args, **kwargs):
+        if path in (scores, archive):
+            opens.append(path)
+        if path == archive and denied:
+            raise PermissionError(errno.EACCES, "inaccessible archive", path)
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", observe_open)
+        if denied or unreadable:
+            with pytest.raises(OSError) as caught:
+                recover_score_quarantine(scores)
+            detail = " | ".join(
+                (str(caught.value), *getattr(caught.value, "__notes__", ()))
+            )
+            assert detail.count(str(second_marker)) == 1
+            if denied:
+                assert str(archive) in detail
+        else:
+            recover_score_quarantine(scores)
+
+    if denied:
+        assert opens == [archive]
+        assert first_marker.exists() and first.exists() and second_marker.exists()
+        if unreadable:
+            return
+        recover_score_quarantine(scores)
+    else:
+        assert opens.index(archive) < opens.index(scores)
+    assert not first_marker.exists() and not first.exists()
+    assert second_marker.exists() is unreadable
+    assert (archive / second.name).read_bytes() == b"second score"
+
+
+@pytest.mark.parametrize("block_receipt", [False, True])
+def test_recovery_continues_after_local_move_error(pair, monkeypatch, block_receipt):
+    first, receipt = pair
+    scores = first.parent
+    second = first.with_name(first.name.replace(EVALUATION, "0000000000000002"))
+    second.write_bytes(b"second score")
+    first_marker = pause_quarantine(first, first, monkeypatch)
+    second_marker = pause_quarantine(second, second, monkeypatch)
+    archive = (
+        first_marker.parent.parent / json.loads(first_marker.read_text())["archive"]
+    )
+    blocked = receipt if block_receipt else first
+    events = []
+    real_replace, real_sync = Path.replace, score_quarantine._sync_directory
+
+    def replace(source, destination):
+        if source == blocked:
+            events.append("rename blocked")
+            raise PermissionError(errno.EACCES, "fixture move blocked", source)
+        return real_replace(source, destination)
+
+    def sync(path, **kwargs):
+        events.append(path)
+        real_sync(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", replace)
+        patch.setattr(score_quarantine, "_sync_directory", sync)
+        with pytest.raises(OSError, match="fixture move blocked"):
+            recover_score_quarantine(scores)
+
+    assert first_marker.exists() and receipt.exists()
+    assert not second_marker.exists() and not second.exists()
+    assert (archive / first.name).exists() is block_receipt
+    after_error = events[events.index("rename blocked") + 1 :]
+    if block_receipt:
+        assert after_error.index(archive) < after_error.index(scores)
+    else:
+        assert archive not in after_error
+    recover_score_quarantine(scores)
+    assert not first_marker.exists()
+
+
+@pytest.mark.parametrize("failure", ["score-gone", "already-pending", "marker-sync"])
+def test_unstaged_optional_receipt_has_no_warning(pair, monkeypatch, capsys, failure):
+    score, receipt = pair
+    signature = regular_signature(score)
+    assert signature is not None
+    receipt.unlink()
+    receipt.mkdir()
+
+    def missing(*args):
+        raise FileNotFoundError(errno.ENOENT, "score disappeared", score)
+
+    def bad_sync(*args):
+        raise OSError(errno.EIO, "marker sync failed")
+
+    if failure == "score-gone":
+        monkeypatch.setattr(score_quarantine, "_file_digest", missing)
+        quarantine_score(score, signature, kind="corrupt", detail="test")
+    else:
+        if failure == "already-pending":
+            pending = score.parent / "quarantine" / ".pending"
+            pending.mkdir(parents=True)
+            (pending / f"{score.name}.json").touch()
+        else:
+            monkeypatch.setattr(score_quarantine, "_sync_file", bad_sync)
+        with pytest.raises(OSError, match="already pending|marker sync failed"):
+            quarantine_score(score, signature, kind="corrupt", detail="test")
+
+    assert capsys.readouterr().err == ""
+    assert score.is_file()
+
+
+@pytest.mark.parametrize("decoder_error", [ValueError, IndexError])
+def test_archive_decoder_exception_does_not_hide_readable_match(
+    pair, monkeypatch, decoder_error
+):
+    score, receipt = pair
+    score.unlink()
+    quarantine = score.parent / "quarantine"
+    bad, good = quarantine / "corrupt-older", quarantine / "unreadable-legacy-match"
+    write_historical_pair(score, bad, token="other-token")
+    write_historical_pair(score, good)
+    real_read_metadata = pq.read_metadata
+
+    def read_metadata(stream):
+        if Path(stream.name).parent == bad:
+            raise decoder_error("fixture metadata error")
+        if getattr(os, "O_NONBLOCK", 0):
+            assert os.get_blocking(stream.fileno())
+        return real_read_metadata(stream)
+
+    monkeypatch.setattr(pq, "read_metadata", read_metadata)
+    recover_score_quarantine(score.parent)
+    assert not receipt.exists()
+    assert receipt_path(good / score.name).is_file()
+    assert not receipt_path(bad / score.name).exists()
