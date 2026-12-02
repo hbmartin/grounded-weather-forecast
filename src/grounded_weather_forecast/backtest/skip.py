@@ -72,6 +72,10 @@ class _ScoreArchive:
     detail: str
 
 
+class _RetainedScoreDecodeError(OSError):
+    """An isolated decoder failure that leaves the score in place."""
+
+
 def skip_record_path(config: Config) -> Path:
     return config.artifacts_dir / SKIP_RECORD
 
@@ -281,6 +285,9 @@ def _inspect_score(
 ) -> tuple[bool, bytes | None] | _ScoreArchive:
     """Classify decoder failures separately from local filesystem errors."""
     from pyarrow import (  # noqa: PLC0415
+        ArrowCancelled,
+        ArrowCapacityError,
+        ArrowException,
         ArrowInvalid,
         ArrowNotImplementedError,
         ArrowTypeError,
@@ -288,6 +295,8 @@ def _inspect_score(
 
     try:
         return _validate_score(stream, score, read_all=not same_digest)
+    except (ArrowCancelled, ArrowCapacityError, MemoryError) as error:
+        raise OSError(f"could not finish decoding {score.filename}: {error}") from error
     except (
         ArrowInvalid,
         ArrowNotImplementedError,
@@ -301,7 +310,7 @@ def _inspect_score(
         ):
             raise
         if same_digest:
-            raise OSError(
+            raise _RetainedScoreDecodeError(
                 f"could not decode {score.filename} with matching SHA-256: {error}"
             ) from error
         detail = str(error)
@@ -316,6 +325,10 @@ def _inspect_score(
         return _ScoreArchive(
             "corrupt" if proven_damage else "unreadable-legacy", detail
         )
+    except (ArrowException, IndexError, ValueError) as error:
+        raise _RetainedScoreDecodeError(
+            f"could not decode {score.filename}: {error}"
+        ) from error
 
 
 def _verify_score(directory: Path, score: RetainedScore) -> bool:
@@ -360,8 +373,17 @@ def _verified_receipt(path: Path, score: RetainedScore, token: bytes | None) -> 
 
 def verify_retained_scores(config: Config, record: SkipRecord) -> bool:
     directory = config.dataset.dir / "scores"
-    results = [_verify_score(directory, score) for score in record.scores]
-    return all(results)
+    verified = True
+    failures: list[str] = []
+    for score in record.scores:
+        try:
+            if not _verify_score(directory, score):
+                verified = False
+        except (_RetainedScoreDecodeError,) as error:  # noqa: B013 -- check the remaining scores
+            failures.append(str(error))
+    if failures:
+        raise OSError("\n".join(failures))
+    return verified
 
 
 def record_evaluated_run(

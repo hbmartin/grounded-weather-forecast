@@ -1296,13 +1296,17 @@ def _fatal_backtest(result: BacktestResult, outcome: CommandOutcome) -> CommandO
 def _backtest_products(
     config: Config, args: argparse.Namespace, *, result: BacktestResult | None = None
 ) -> CommandOutcome:
+    from grounded_weather_forecast.backtest.score_quarantine import (  # noqa: PLC0415
+        recover_score_quarantine,
+    )
     from grounded_weather_forecast.backtest.score_storage import (  # noqa: PLC0415
         ScoreCoordinationTimeout,
         cleanup_score_temporaries,
     )
     from grounded_weather_forecast.blenders import available_methods  # noqa: PLC0415
 
-    temporary = cleanup_score_temporaries(config.dataset.dir / "scores")
+    scores = config.dataset.dir / "scores"
+    temporary = cleanup_score_temporaries(scores)
     _print_score_temporaries(temporary.deleted, temporary.freed_mb)
     for note in temporary.skipped:
         print(f"skipped {note}")
@@ -1339,6 +1343,14 @@ def _backtest_products(
         scope, skip_inputs = _skip_inputs(
             config, args, methods, products, variables, promotion_semantics
         )
+        try:
+            recover_score_quarantine(scores)
+        except (ScoreCoordinationTimeout,):  # noqa: B013 -- preserve contention status
+            raise
+        except (OSError,) as error:  # noqa: B013 -- project exception style
+            detail = f"{scores / 'quarantine'}: {error}"
+            print(f"could not recover score quarantine: {detail}", file=sys.stderr)
+            return CommandOutcome(1, "quarantine_recovery_failed", detail)
         try:
             skipped = _skipped_unchanged(
                 config, skip_inputs, scope, promotion_semantics
@@ -1380,16 +1392,12 @@ def _skipped_unchanged(
     semantics: Mapping[str, TruthSemantics],
 ) -> bool:
     """Check the prior scores even when this run's scoring inputs changed."""
-    from grounded_weather_forecast.backtest.score_quarantine import (  # noqa: PLC0415
-        recover_score_quarantine,
-    )
     from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
         clear_record,
         read_record,
         verify_retained_scores,
     )
 
-    recover_score_quarantine(config.dataset.dir / "scores")
     record = read_record(config)
     if (
         record is not None

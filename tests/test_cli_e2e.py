@@ -456,6 +456,125 @@ class TestBacktestSkip:
         assert original.is_file()
         assert not (original.parent / "quarantine").exists()
 
+    def test_decoder_failure_still_checks_later_retained_scores(
+        self, e2e_config, monkeypatch, capsys
+    ):
+        from grounded_weather_forecast import runs
+        from grounded_weather_forecast.backtest.score_receipt import receipt_path
+        from grounded_weather_forecast.backtest.skip import skip_record_path
+
+        config, first = self.seed_retained_score(e2e_config)
+        first.write_bytes(b"undecodable with matching digest")
+        receipt_before = receipt_path(first).read_bytes()
+        later_id = "0" * 16
+        later = first.with_name(f"scores_daily_live_expanding_{later_id}.parquet")
+        later.write_bytes(b"undecodable with changed digest")
+        receipt_path(later).write_text("later receipt")
+        record = skip_record_path(config)
+        payload = json.loads(record.read_text())
+        payload["score_files"][0]["sha256"] = hashlib.sha256(
+            first.read_bytes()
+        ).hexdigest()
+        payload["score_files"].append(
+            {
+                "filename": later.name,
+                "product": "daily",
+                "evaluation_id": later_id,
+                "sha256": hashlib.sha256(b"old score").hexdigest(),
+            }
+        )
+        original = json.dumps(payload)
+        record.write_text(original)
+        outcomes = []
+        monkeypatch.setattr(
+            runs, "append_run", lambda outcome, _path: outcomes.append(outcome)
+        )
+
+        capsys.readouterr()
+        assert self.run(e2e_config) == 1
+
+        captured = capsys.readouterr()
+        assert outcomes[-1].failure_kind == "retained_scores_unreadable"
+        assert first.name in captured.err
+        assert "quarantined corrupt score file" in captured.out
+        assert "score rows" not in captured.out
+        assert record.read_text() == original
+        assert first.read_bytes() == b"undecodable with matching digest"
+        assert receipt_path(first).read_bytes() == receipt_before
+        assert not later.exists() and not receipt_path(later).exists()
+        (archived,) = later.parent.glob(f"quarantine/corrupt-*/{later.name}")
+        assert archived.read_bytes() == b"undecodable with changed digest"
+        assert receipt_path(archived).read_text() == "later receipt"
+
+    @pytest.mark.parametrize("location", ["symlink", "dangling-symlink", "file"])
+    def test_quarantine_path_without_pending_work_allows_skip(
+        self, e2e_config, capsys, location
+    ):
+        _, score = self.seed_retained_score(e2e_config)
+        quarantine = score.parent / "quarantine"
+        if location == "file":
+            quarantine.write_text("placeholder")
+        else:
+            target = quarantine.with_name("other-quarantine")
+            if location == "symlink":
+                target.mkdir()
+                (target / ".pending").mkdir()
+            quarantine.symlink_to(target, target_is_directory=True)
+
+        capsys.readouterr()
+        assert self.run(e2e_config) == 0
+        assert "backtest skipped" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("fault", ["malformed", "symlink", "contention"])
+    def test_pending_quarantine_diagnostics(
+        self, e2e_config, monkeypatch, capsys, fault
+    ):
+        from grounded_weather_forecast import runs
+        from grounded_weather_forecast.backtest import score_quarantine, skip
+        from grounded_weather_forecast.backtest.score_storage import (
+            ScoreCoordinationTimeout,
+        )
+        from grounded_weather_forecast.status import EXIT_CONTENTION
+
+        config, score = self.seed_retained_score(e2e_config)
+        record = skip.skip_record_path(config)
+        original = record.read_bytes()
+        quarantine = score.parent / "quarantine"
+        if fault == "symlink":
+            target = quarantine.with_name("other-quarantine")
+            target.mkdir()
+            quarantine.symlink_to(target, target_is_directory=True)
+        pending = quarantine / ".pending"
+        pending.mkdir(parents=True)
+        marker = pending / f"{score.name}.json"
+        marker.write_text("malformed")
+        outcomes = []
+        monkeypatch.setattr(
+            runs, "append_run", lambda outcome, _path: outcomes.append(outcome)
+        )
+
+        def busy(directory):
+            raise ScoreCoordinationTimeout(str(directory))
+
+        if fault == "contention":
+            monkeypatch.setattr(score_quarantine, "score_write_lock", busy)
+
+        capsys.readouterr()
+        assert self.run(e2e_config) == (EXIT_CONTENTION if fault == "contention" else 1)
+
+        captured = capsys.readouterr()
+        assert "score rows" not in captured.out
+        assert "could not verify retained backtest scores" not in captured.err
+        if fault == "contention":
+            assert "score directory coordination timed out" in captured.err
+        else:
+            assert "could not recover score quarantine" in captured.err
+            assert outcomes[-1].failure_kind == "quarantine_recovery_failed"
+            assert str(quarantine if fault == "symlink" else marker) in captured.err
+        assert marker.read_text() == "malformed"
+        assert record.read_bytes() == original
+        assert score.is_file()
+
     def test_quarantine_does_not_move_a_concurrent_replacement(
         self, e2e_config, monkeypatch
     ):

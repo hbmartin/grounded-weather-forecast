@@ -1,6 +1,8 @@
 """Quarantine score pairs with enough state to resume interrupted moves."""
 
+import errno
 import json
+import os
 import re
 import stat
 import sys
@@ -13,7 +15,7 @@ from typing import Literal, cast
 
 from grounded_weather_forecast.backtest.score_receipt import receipt_path
 from grounded_weather_forecast.backtest.score_storage import score_write_lock
-from grounded_weather_forecast.storage import atomic_write_text
+from grounded_weather_forecast.storage import stage_text
 
 _SCORE_NAME = re.compile(
     r"scores_(hourly|daily|minutely)_live_(?:expanding|rolling)_([0-9a-f]{16})\.parquet"
@@ -64,6 +66,35 @@ def _directory(path: Path) -> bool:
     return True
 
 
+def _sync_fd(fd: int) -> None:
+    if sys.platform == "darwin":
+        import fcntl  # noqa: PLC0415 -- platform-specific durability barrier
+
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+        except (OSError,) as error:  # noqa: B013 -- preserve storage failures
+            if error.errno not in (errno.EINVAL, errno.ENOTSUP):
+                raise
+        else:
+            return
+    os.fsync(fd)
+
+
+def _sync_file(path: Path) -> None:
+    with path.open("rb" if os.name == "posix" else "r+b") as stream:
+        _sync_fd(stream.fileno())
+
+
+def _sync_directory(path: Path) -> None:
+    if os.name != "posix":
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _sync_fd(fd)
+    finally:
+        os.close(fd)
+
+
 def _read_signature(value: object) -> FileSignature:
     if (
         isinstance(value, list)
@@ -112,12 +143,25 @@ def _move_if_present(source: Path, destination: Path) -> bool:
     return True
 
 
+def _require_source(
+    source: Path, live: stat_result, expected: FileSignature, *, resuming: bool
+) -> None:
+    # A permission repair can change ctime without changing the file contents.
+    actual = _signature(live)
+    if (
+        not stat.S_ISREG(live.st_mode)
+        or actual[:4] != expected[:4]
+        or (not resuming and actual[4] != expected[4])
+    ):
+        raise OSError(f"quarantine source changed: {source}")
+
+
 def _continue_move(
     source: Path,
     destination: Path,
     expected: FileSignature,
     *,
-    ignore_source_ctime: bool = False,
+    resuming: bool = False,
 ) -> bool:
     live = _entry(source)
     archived = _entry(destination)
@@ -134,13 +178,7 @@ def _continue_move(
         return True
     if live is None:
         return False
-    actual = _signature(live)
-    if (
-        not stat.S_ISREG(live.st_mode)
-        or actual[:4] != expected[:4]
-        or (not ignore_source_ctime and actual[4] != expected[4])
-    ):
-        raise OSError(f"quarantine source changed: {source}")
+    _require_source(source, live, expected, resuming=resuming)
     return _move_if_present(source, destination)
 
 
@@ -149,29 +187,52 @@ def _remove_empty_directory(path: Path) -> None:
         path.rmdir()
 
 
+def _retire_attempt(marker: Path) -> None:
+    marker.unlink()
+    _sync_directory(marker.parent)
+
+
 def _finish_attempt(
     scores: Path, marker: Path, attempt: _Attempt, *, resuming: bool = False
 ) -> None:
     archive = marker.parent.parent / attempt.archive
     source = scores / attempt.filename
     if not _directory(archive):
-        if not resuming or regular_signature(source) != attempt.score:
+        if not resuming:
             raise FileNotFoundError(f"missing quarantine directory: {archive}")
+        live = _entry(source)
+        if live is None:
+            _retire_attempt(marker)
+            print(
+                f"warning: retired quarantine record {marker} because both "
+                f"{source} and {archive} are missing",
+                file=sys.stderr,
+            )
+            return
+        _require_source(source, live, attempt.score, resuming=True)
         archive.mkdir(mode=0o700)
+    if resuming:
+        _sync_file(marker)
+    # Persist the marker and archive directory entries before moving either file.
+    _sync_directory(marker.parent)
+    _sync_directory(archive.parent)
+    _sync_directory(scores)
     destination = archive / attempt.filename
-    if not _continue_move(source, destination, attempt.score):
-        marker.unlink()
+    if not _continue_move(source, destination, attempt.score, resuming=resuming):
+        _retire_attempt(marker)
         _remove_empty_directory(archive)
+        _sync_directory(archive.parent)
         return
     if attempt.receipt is not None:
-        # Operators may repair a tracked receipt's permissions before retrying.
         _continue_move(
             receipt_path(source),
             receipt_path(destination),
             attempt.receipt,
-            ignore_source_ctime=resuming,
+            resuming=resuming,
         )
-    marker.unlink()
+    _sync_directory(archive)
+    _sync_directory(scores)
+    _retire_attempt(marker)
     action = (
         "quarantined corrupt score file"
         if attempt.archive.startswith("corrupt-")
@@ -193,7 +254,11 @@ def quarantine_score(
         receipt = receipt_path(path)
         receipt_info = _entry(receipt)
         if receipt_info is not None and not stat.S_ISREG(receipt_info.st_mode):
-            raise OSError(f"expected a regular score receipt at {receipt}")
+            print(
+                f"warning: leaving nonregular score receipt at {receipt}",
+                file=sys.stderr,
+            )
+            receipt_info = None
         quarantine = path.parent / "quarantine"
         quarantine.mkdir(exist_ok=True)
         _directory(quarantine)
@@ -212,7 +277,12 @@ def quarantine_score(
             detail,
         )
         try:
-            atomic_write_text(json.dumps({"version": 1, **asdict(attempt)}), marker)
+            staged = stage_text(json.dumps({"version": 1, **asdict(attempt)}), marker)
+            try:
+                _sync_file(staged)
+                staged.replace(marker)
+            finally:
+                staged.unlink(missing_ok=True)
         except (OSError,):  # noqa: B013 -- clean up an unpublished attempt
             if _entry(marker) is None:
                 _remove_empty_directory(archive)
@@ -225,6 +295,26 @@ def _pending_markers(quarantine: Path) -> list[Path]:
     if not _directory(pending):
         return []
     return sorted(path for path in pending.iterdir() if path.suffix == ".json")
+
+
+def _has_recoverable_directory(quarantine: Path) -> bool:
+    info = _entry(quarantine)
+    if info is None:
+        return False
+    if stat.S_ISDIR(info.st_mode):
+        return True
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            target = quarantine.stat()
+        except (OSError,) as error:  # noqa: B013 -- a dangling link has no markers
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+        else:
+            if stat.S_ISDIR(target.st_mode) and _pending_markers(quarantine):
+                raise OSError(
+                    f"pending quarantine records require a real directory at {quarantine}"
+                )
+    return False
 
 
 def _old_orphans(scores: Path) -> list[str]:
@@ -241,21 +331,24 @@ def _old_orphans(scores: Path) -> list[str]:
 
 def _repair_old_receipt(
     scores: Path, archives: list[Path], filename: str, identity: tuple[str, str]
-) -> None:
+) -> bool:
+    """Repair one historical orphan and report whether it had no archive match."""
     source = scores / filename
     receipt = receipt_path(source)
     info = _entry(receipt)
     if _entry(source) is not None or info is None:
-        return
-    if not stat.S_ISREG(info.st_mode):
-        raise OSError(f"expected a regular score receipt at {receipt}")
+        return False
     matches = [
         folder / filename
         for folder in archives
         if regular_signature(folder / filename) is not None
     ]
+    if not matches:
+        return True
     if len(matches) != 1:
         raise OSError(f"expected one archived score, found {len(matches)}")
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"expected a regular score receipt at {receipt}")
     raw = json.loads(receipt.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or (
         raw.get("version") != 1
@@ -267,6 +360,7 @@ def _repair_old_receipt(
         raise OSError(f"archive already contains a receipt at {destination}")
     if _continue_move(receipt, destination, _signature(info)):
         print(f"repaired historical score receipt: {receipt.name} -> {destination}")
+    return False
 
 
 def _repair_old_receipts(scores: Path, quarantine: Path, orphans: list[str]) -> None:
@@ -281,22 +375,30 @@ def _repair_old_receipts(scores: Path, quarantine: Path, orphans: list[str]) -> 
     except (OSError,):  # noqa: B013 -- historical repair is best-effort
         print("warning: could not list historical score archives", file=sys.stderr)
         return
+    unmatched = 0
     for filename in orphans:
         if (identity := score_identity(filename)) is None:
             continue
         try:
-            _repair_old_receipt(scores, archives, filename, identity)
+            if _repair_old_receipt(scores, archives, filename, identity):
+                unmatched += 1
         except (OSError, ValueError) as error:
             print(
                 f"warning: could not repair historical receipt for {filename}: {error}",
                 file=sys.stderr,
             )
+    if unmatched:
+        print(
+            f"warning: kept {unmatched} historical score receipt(s) without "
+            f"matching archives in {scores}",
+            file=sys.stderr,
+        )
 
 
 def recover_score_quarantine(scores: Path) -> None:
     """Resume tracked attempts before repairing any pre-existing orphan receipts."""
     quarantine = scores / "quarantine"
-    if not _directory(quarantine):
+    if not _has_recoverable_directory(quarantine):
         return
     pending = _pending_markers(quarantine)
     try:
@@ -309,12 +411,19 @@ def recover_score_quarantine(scores: Path) -> None:
         orphans = []
     if pending:
         with score_write_lock(scores):
-            for marker in _pending_markers(quarantine):
-                _finish_attempt(scores, marker, _read_attempt(marker), resuming=True)
+            if _directory(quarantine):
+                for marker in _pending_markers(quarantine):
+                    try:
+                        _finish_attempt(
+                            scores, marker, _read_attempt(marker), resuming=True
+                        )
+                    except (OSError,) as error:  # noqa: B013 -- identify the stuck attempt
+                        raise OSError(f"quarantine record {marker}: {error}") from error
     if orphans:
         try:
             with score_write_lock(scores):
-                _repair_old_receipts(scores, quarantine, orphans)
+                if _directory(quarantine):
+                    _repair_old_receipts(scores, quarantine, orphans)
         except (OSError,) as error:  # noqa: B013 -- historical repair is best-effort
             print(
                 f"warning: could not repair historical score receipts: {error}",

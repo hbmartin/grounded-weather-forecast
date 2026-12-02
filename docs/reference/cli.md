@@ -607,20 +607,32 @@ Notes that matter:
       `data/scores/quarantine/corrupt-*/`. A legacy score with no saved checksum
       and an ambiguous decoder failure moves with its receipt into
       `data/scores/quarantine/unreadable-legacy-*/`. The backtest then rescores.
-      If the saved checksum matches but decoding fails, verification returns a
-      failure and keeps the score, receipt, and skip record. If quarantine cannot
-      acquire the score-directory lock, the backtest returns exit 75 and retains
-      the skip record. The daily wrapper passes this flag. Unflagged backtests
-      and `recover` always evaluate.
+      If the saved checksum matches but decoding fails, verification keeps that
+      score and receipt in place, checks the remaining scores, then returns
+      `retained_scores_unreadable` (exit 1) and retains the skip record. Follow the
+      [operator recovery steps](#recovering-from-a-damaged-score-file) if the
+      failure persists. If quarantine cannot acquire the score-directory lock,
+      backtest returns exit 75 and retains the skip record. The daily wrapper
+      passes this flag. Unflagged backtests and `recover` always evaluate.
     - A flagged live run resumes any recorded quarantine attempt before it
-      checks the skip record. A permission or ownership repair can unblock a
-      pending move when the receipt's device, inode, size, and modification time
-      still match. Quarantine completes if an optional receipt disappears.
-      If a score disappears before its move, its receipt remains in the scores
-      directory. Historical repair reunites orphan receipts with uniquely
-      matched quarantined scores. Missing or ambiguous matches and historical
-      repair errors generate warnings, preserve the files, and let maintenance
-      continue.
+      checks the skip record. Pending records are in
+      `data/scores/quarantine/.pending/` under the configured dataset. On local
+      filesystems that support directory sync, quarantine syncs the record before
+      moving files and syncs the moves before removing the record. On other
+      platforms the record supports recovery from process interruption.
+      Recovery of a pending record requires a real quarantine directory. A
+      symlinked quarantine directory with no pending records permits ordinary
+      score verification. Recovery failures return `quarantine_recovery_failed`
+      (exit 1) and identify the affected location.
+    - A metadata repair such as clearing an immutable flag can unblock a pending
+      score or receipt move when the file's device, inode, size, and modification
+      time still match. Quarantine can complete if an optional receipt disappears
+      or is a symlink or other nonregular entry. It leaves any nonregular receipt
+      in place and warns. If both a pending score and its archive directory are
+      gone, backtest retires the record with a warning and keeps any remaining
+      receipt. Historical repair reunites orphan receipts with uniquely matched
+      quarantined scores. It summarizes unmatched receipts in one warning per
+      run and reports ambiguous matches and repair errors individually.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
 An unsuccessful live hourly or daily receipt write fails that product and
@@ -877,16 +889,32 @@ from pruning against an incomplete catalog.
 ### Recovering from a damaged score file
 
 Use the basename and error on stderr or in the dashboard to identify the fault.
-Retain a copy of that file outside `<dataset dir>/scores`, then move the damaged
-original out of the score directory while no pipeline command is running. Run
-`backtest` for the affected product and source (with its original window and
-semantics), then `report` to regenerate compatible evidence and confirm the
-read fault is gone. Keep release and evidence-history artifacts intact.
+For a matching-checksum decoder failure, first check whether restoring a
+compatible reader makes the scores readable. If the score is unusable, wait
+until the pipeline is idle and move the score and any associated `.receipt.json`
+out of `<dataset dir>/scores` into a recovery location. Keep both files for
+diagnosis. Clearing `artifacts/backtest_skip.json` alone leaves the unreadable
+score in the catalog used by promotion and report.
+
+For `quarantine_recovery_failed`, start with the marker path under
+`<dataset dir>/scores/quarantine/.pending/` in the diagnostic. Check the active
+and archive locations named by the marker. Restore directory access or clear
+the permission or file flag blocking the recorded move. If the marker is
+unreadable or conflicts with a replacement file, preserve the marker, score,
+receipt, and any archived copies while investigating. Once you have resolved
+the file placement, move an unusable marker out of `.pending/` while the pipeline
+is idle so the next run can verify the active scores.
+
+Rerun the original live backtest request with `--skip-if-truth-unchanged`,
+including its window and semantics. For synthetic data, rerun
+`backtest --source synthetic` with the original request. Then run `report` to
+regenerate compatible evidence and confirm the read fault is gone. Keep release
+and evidence-history artifacts intact.
 
 `prune-scores` manages retention; it does not repair corrupt scores. It protects
 the newest files and skips evaluations that were never cataloged, so repeated
-maintenance is not a substitute for this manual recovery. No automatic
-quarantine or repair command is provided.
+maintenance is not a substitute for this manual recovery. Automatic score
+quarantine is part of flagged live backtests.
 
 With `[promotion] rule = "mcs"` or `"legacy"`, report and dashboard share completed
 score summaries, loading each score file once and releasing its full frame
