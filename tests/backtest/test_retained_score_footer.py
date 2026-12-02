@@ -132,19 +132,29 @@ def test_quarantine_distinguishes_missing_sources_from_a_missing_destination(
             destination.parent.rmdir()
         return replace_path(source, destination)
 
-    monkeypatch.setattr(Path, "replace", disappear)
     if missing == "destination":
-        with pytest.raises(FileNotFoundError):
-            skip._verify_score(path.parent, score)
+        from grounded_weather_forecast.backtest.score_quarantine import (
+            recover_score_quarantine,
+        )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "replace", disappear)
+            with pytest.raises(FileNotFoundError):
+                skip._verify_score(path.parent, score)
         assert path.read_bytes() == damaged
         assert receipt.read_text() == "{}"
+        recover_score_quarantine(path.parent)
+        assert not path.exists()
+        assert not receipt.exists()
         return
 
+    monkeypatch.setattr(Path, "replace", disappear)
     assert not skip._verify_score(path.parent, score)
     assert not path.exists()
     archived = list((path.parent / "quarantine").glob(f"corrupt-*/{path.name}"))
     if missing == "score":
         assert not archived
+        assert not list((path.parent / "quarantine").glob("corrupt-*"))
         assert receipt.read_text() == "{}"
     else:
         assert len(archived) == 1

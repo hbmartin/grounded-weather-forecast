@@ -601,7 +601,8 @@ Notes that matter:
       evaluation, as do missing or invalid receipts. An I/O error reading the
       score or receipt returns a failure and retains the skip record for retry.
       Persistent permission errors or invalid receipt paths require operator
-      repair. Correct access to the receipt or repair its path before retrying.
+      repair. Restore access to the affected score or receipt and repair any
+      invalid receipt path before retrying.
     - Proven corrupt retained files and their receipts move into
       `data/scores/quarantine/corrupt-*/`. A legacy score with no saved checksum
       and an ambiguous decoder failure moves with its receipt into
@@ -611,6 +612,10 @@ Notes that matter:
       acquire the score-directory lock, the backtest returns exit 75 and retains
       the skip record. The daily wrapper passes this flag. Unflagged backtests
       and `recover` always evaluate.
+    - A flagged live run resumes any recorded quarantine attempt before it
+      checks the skip record. It also reunites historical orphan receipts with
+      uniquely matched quarantined scores. Ambiguous matches and historical
+      repair errors generate warnings and leave those files in place.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
 An unsuccessful live hourly or daily receipt write fails that product and

@@ -378,9 +378,7 @@ class TestBacktestSkip:
         damaged = (SCORE_FIXTURES / f"retained-score-{fixture}.parquet").read_bytes()
         path.write_bytes(damaged)
         with pytest.raises(OSError, match=decoder):
-            with ParquetFile(path) as parquet:
-                _ = parquet.schema_arrow.names
-                list(parquet.iter_batches())
+            ParquetFile(path)
         skip_record_path(config).write_text(json.dumps({"score_files": [str(path)]}))
         capsys.readouterr()
 
@@ -484,7 +482,7 @@ class TestBacktestSkip:
     def test_quarantine_lock_contention_leaves_the_run_retryable(
         self, e2e_config, monkeypatch, capsys
     ):
-        from grounded_weather_forecast.backtest import skip
+        from grounded_weather_forecast.backtest import score_quarantine, skip
         from grounded_weather_forecast.backtest.score_storage import (
             SCORE_WRITE_LOCK,
             ScoreCoordinationTimeout,
@@ -501,7 +499,7 @@ class TestBacktestSkip:
             raise ScoreCoordinationTimeout(str(directory / SCORE_WRITE_LOCK))
 
         with monkeypatch.context() as patch:
-            patch.setattr(skip, "score_write_lock", busy)
+            patch.setattr(score_quarantine, "score_write_lock", busy)
             assert self.run(e2e_config) == EXIT_CONTENTION
         output = capsys.readouterr()
         assert "score directory coordination timed out" in output.err
@@ -514,6 +512,92 @@ class TestBacktestSkip:
         assert "quarantined corrupt score file" in capsys.readouterr().out
         assert not score.exists()
         assert skip.read_record(config) != record
+
+    @pytest.mark.parametrize("fault", ["metadata", "rename"])
+    def test_receipt_io_failure_during_quarantine_is_retryable(
+        self, e2e_config, monkeypatch, capsys, fault
+    ):
+        from grounded_weather_forecast.backtest import skip
+        from grounded_weather_forecast.backtest.score_receipt import receipt_path
+
+        config, score = self.seed_retained_score(e2e_config)
+        receipt = receipt_path(score)
+        receipt_bytes = receipt.read_bytes()
+        score.write_bytes(b"not parquet")
+        record = skip.skip_record_path(config)
+        record_bytes = record.read_bytes()
+        quarantine = score.parent / "quarantine"
+        lstat = Path.lstat
+        replace_path = Path.replace
+
+        def deny_metadata(path):
+            if path == receipt:
+                raise OSError(errno.EIO, "receipt metadata failed", path)
+            return lstat(path)
+
+        def deny_rename(source, target):
+            if source == receipt:
+                raise PermissionError(errno.EACCES, "receipt rename failed", source)
+            return replace_path(source, target)
+
+        capsys.readouterr()
+        with monkeypatch.context() as patch:
+            if fault == "metadata":
+                patch.setattr(Path, "lstat", deny_metadata)
+            else:
+                patch.setattr(Path, "replace", deny_rename)
+            assert self.run(e2e_config) == 1
+        assert f"receipt {fault} failed" in capsys.readouterr().err
+        assert record.read_bytes() == record_bytes
+        assert receipt.read_bytes() == receipt_bytes
+        assert score.exists() is (fault == "metadata")
+        attempts = list(quarantine.glob(".pending/*.json"))
+        assert len(attempts) == (1 if fault == "rename" else 0)
+        archives = list(quarantine.glob(f"corrupt-*/{score.name}"))
+
+        assert self.run(e2e_config) == 0
+        assert "score rows" in capsys.readouterr().out
+        (archived,) = quarantine.glob(f"corrupt-*/{score.name}")
+        if archives:
+            assert archives == [archived]
+        assert archived.read_bytes() == b"not parquet"
+        assert receipt_path(archived).read_bytes() == receipt_bytes
+        assert not receipt.exists()
+        assert not list(quarantine.glob(".pending/*.json"))
+        assert record.read_bytes() != record_bytes
+
+    def test_historical_receipt_repair_failure_allows_maintenance_to_report(
+        self, e2e_config, monkeypatch, capsys
+    ):
+        from grounded_weather_forecast.backtest.score_receipt import receipt_path
+
+        _, score = self.seed_retained_score(e2e_config)
+        evaluation = "0000000000000000"
+        old_score = score.with_name(
+            f"scores_hourly_live_expanding_{evaluation}.parquet"
+        )
+        archive = score.parent / "quarantine" / "corrupt-historical"
+        archive.mkdir(parents=True)
+        (archive / old_score.name).write_bytes(b"previously quarantined score")
+        orphan = receipt_path(old_score)
+        orphan.write_text(
+            json.dumps({"version": 1, "evaluation_id": evaluation, "product": "hourly"})
+        )
+        replace_path = Path.replace
+
+        def deny_repair(source, target):
+            if source == orphan:
+                raise PermissionError(errno.EACCES, "historical repair blocked", source)
+            return replace_path(source, target)
+
+        monkeypatch.setattr(Path, "replace", deny_repair)
+        capsys.readouterr()
+        assert self.maintain(e2e_config, monkeypatch) == 0
+        captured = capsys.readouterr()
+        assert "historical repair blocked" in captured.err
+        assert "pipeline step: report" in captured.out
+        assert orphan.is_file()
+        assert not receipt_path(archive / old_score.name).exists()
 
     @pytest.mark.parametrize("files", [[], None, "truth"])
     def test_bad_manifest_shape_falls_through_to_evaluation(
