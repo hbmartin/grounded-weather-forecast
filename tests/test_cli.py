@@ -578,7 +578,15 @@ def test_prune_scores_cli_respects_dry_run(tmp_path, capsys):
         scores_dir / "quarantine" / "corrupt-example" / ".receipt-abandoned.tmp"
     )
     receipt_stage.parent.mkdir(parents=True)
-    receipt_stage.write_bytes(b"abandoned receipt")
+    receipt_stage.write_bytes(b"x" * 200_000)
+    published_receipt = receipt_stage.parent / "published.receipt.json"
+    published_payload = b"y" * 500_000
+    published_receipt.write_bytes(published_payload)
+    linked_stage = receipt_stage.with_name(".receipt-linked.tmp")
+    os.link(published_receipt, linked_stage)
+    stage_paths = [
+        path.relative_to(scores_dir) for path in (receipt_stage, linked_stage)
+    ]
     names = [f"scores_hourly_live_expanding_e{i}.parquet" for i in range(5)]
     for age, name in enumerate(reversed(names)):
         path = scores_dir / name
@@ -602,14 +610,20 @@ def test_prune_scores_cli_respects_dry_run(tmp_path, capsys):
     assert main([*base, "--dry-run"]) == 0
     preview = capsys.readouterr().out
     assert "would delete 2 scores files" in preview
-    assert f"would delete abandoned temporary {receipt_stage.name}" in preview
-    assert receipt_stage.is_file()
+    for path in stage_paths:
+        assert f"would delete abandoned historical receipt stage {path}" in preview
+    assert "would delete 2 abandoned temporary files (0.2 MB)" in preview
+    assert receipt_stage.is_file() and linked_stage.is_file()
+    assert published_receipt.read_bytes() == published_payload
     assert len(list(scores_dir.glob("*.parquet"))) == 5
     assert main(base) == 0
     applied = capsys.readouterr().out
     assert "deleted 2 scores files" in applied
-    assert f"deleted abandoned temporary {receipt_stage.name}" in applied
-    assert not receipt_stage.exists()
+    for path in stage_paths:
+        assert f"deleted abandoned historical receipt stage {path}" in applied
+    assert "deleted 2 abandoned temporary files (0.2 MB)" in applied
+    assert not receipt_stage.exists() and not linked_stage.exists()
+    assert published_receipt.read_bytes() == published_payload
     assert len(list(scores_dir.glob("*.parquet"))) == 3
 
 

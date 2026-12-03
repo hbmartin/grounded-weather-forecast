@@ -794,6 +794,60 @@ def test_fresh_quarantine_checks_the_published_attempt(pair, monkeypatch):
     assert score.is_file() and receipt.is_file()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync")
+@pytest.mark.parametrize("changed", [False, True])
+def test_failed_marker_retirement_rechecks_identity(pair, monkeypatch, changed):
+    score, _ = pair
+    scores = score.parent
+    marker = pause_quarantine(score, score, monkeypatch)
+    other = score.with_name(score.name.replace(EVALUATION, "f" * 16))
+    other.write_bytes(b"independent score")
+    independent = pause_quarantine(other, other, monkeypatch)
+    possible_archive = marker.parent.parent / "corrupt-unknown"
+    possible_archive.mkdir()
+    events = []
+    unlink_failed = False
+    real_unlink = Path.unlink
+    real_signature = score_quarantine.regular_signature
+    real_sync = score_quarantine._sync_directory
+
+    def unlink(path, *args, **kwargs):
+        nonlocal unlink_failed
+        if path == marker:
+            unlink_failed = True
+            events.append("unlink failed")
+            if changed:
+                raise IsADirectoryError(
+                    errno.EISDIR, "fixture entry is a directory", path
+                )
+            raise PermissionError(errno.EACCES, "fixture unlink denied", path)
+        return real_unlink(path, *args, **kwargs)
+
+    def signature(path):
+        if path == marker and unlink_failed and changed:
+            return None
+        return real_signature(path)
+
+    def sync_directory(path, **kwargs):
+        events.append(path)
+        return real_sync(path, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(score_quarantine, "regular_signature", signature)
+    monkeypatch.setattr(score_quarantine, "_sync_directory", sync_directory)
+    detail = "quarantine record changed" if changed else "fixture unlink denied"
+    with pytest.raises(OSError, match=detail):
+        recover_score_quarantine(scores)
+
+    after_failure = events[events.index("unlink failed") + 1 :]
+    if changed:
+        assert after_failure.index(possible_archive) < after_failure.index(scores)
+    else:
+        assert possible_archive not in after_failure
+    assert marker.exists() and not independent.exists()
+    assert not score.exists() and not other.exists()
+
+
 @pytest.mark.parametrize("pending_work", [False, True])
 @pytest.mark.parametrize("failure", ["orphan-list", "archive-list", "contention"])
 def test_optional_historical_repair_errors(
@@ -1078,6 +1132,46 @@ def test_historical_orphan_repair_requires_an_unambiguous_pair(pair, capsys, sta
             assert destination.read_text() == "existing receipt"
         else:
             assert not destination.exists()
+
+
+def test_incomplete_archive_discovery_defers_repair_only(pair, monkeypatch, capsys):
+    score, receipt = pair
+    scores = score.parent
+    quarantine = scores / "quarantine"
+    first = quarantine / "corrupt-first"
+    second = quarantine / "corrupt-second"
+    score.unlink()
+    write_historical_pair(score, first)
+    write_historical_pair(score, second)
+    payload = receipt.read_bytes()
+    stage = first / ".receipt-abandoned.tmp"
+    stage.write_bytes(b"abandoned stage")
+    real_lstat = Path.lstat
+
+    def lstat(path, *args, **kwargs):
+        if path == second:
+            raise OSError(errno.EIO, "fixture archive inspection failed", path)
+        return real_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", lstat)
+        recover_score_quarantine(scores)
+        assert "fixture archive inspection failed" in capsys.readouterr().err
+        assert receipt.read_bytes() == payload and stage.is_file()
+        sweep = cleanup_historical_receipt_stages(scores, dry_run=False)
+
+    assert sweep.deleted == (stage,)
+    assert any("fixture archive inspection failed" in note for note in sweep.skipped)
+    assert not stage.exists()
+    assert receipt.read_bytes() == payload
+    assert not any((archive / receipt.name).exists() for archive in (first, second))
+
+    recover_score_quarantine(scores)
+    assert "expected one archived score with the receipt token, found 2" in (
+        capsys.readouterr().err
+    )
+    assert receipt.read_bytes() == payload
+    assert not any((archive / receipt.name).exists() for archive in (first, second))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync")

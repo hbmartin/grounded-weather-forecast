@@ -152,7 +152,7 @@ def read_receipt(
             payload = _read_receipt_bytes(receipt)
         except (FileChangedError,):  # noqa: B013 -- retry only the serving read
             if strict_io:
-                raise
+                return None
             payload = _read_receipt_bytes(receipt)
         raw = json.loads(payload.decode("utf-8"))
         if not isinstance(raw, dict) or raw.get("version") != 1:
