@@ -178,3 +178,80 @@ def test_observability_state_is_compact():
     assert set(state["importance_gain"]) == set(state["feature_names"])
     assert set(state["importance_split"]) == set(state["feature_names"])
     assert "src__alpha" in state["feature_names"]
+
+
+def _warm_season(matrix, shift=15.0):
+    """The same weather, shifted into a month and level training never saw."""
+    shifted = [
+        "t__temp_c__inst",
+        "t__temp_c__mean",
+        "obs__temp_c",
+        "fx__alpha__temp_c",
+        "fx__beta__temp_c",
+    ]
+    return matrix.with_columns(
+        *(pl.col(column) + shift for column in shifted),
+        pl.lit(7).alias("valid_month"),
+    )
+
+
+class TestGbmResidual:
+    def test_registered_for_continuous_variables_only(self):
+        from grounded_weather_forecast.blenders.registry import supports_product
+        from grounded_weather_forecast.contracts import Product
+
+        assert "gbm_residual" in available_methods()
+        assert supports_product("gbm_residual", Product.HOURLY, TEMP)
+        assert not supports_product(
+            "gbm_residual", Product.HOURLY, hourly_variable("pop")
+        )
+
+    def test_follows_an_unseen_season_the_level_model_cannot(self):
+        biases = {"alpha": 2.0, "beta": -1.0}
+        train = to_supervised_slice(
+            synthetic_hourly_matrix(days=30, biases=biases, seed=3), TEMP
+        )
+        test = to_supervised_slice(
+            _warm_season(synthetic_hourly_matrix(days=5, biases=biases, seed=9)),
+            TEMP,
+        )
+        level = get_factory("gbm")().fit(train)
+        residual = get_factory("gbm_residual")().fit(train)
+        level_mae = mae(level.predict(test.x).point, test.y)
+        residual_mae = mae(residual.predict(test.x).point, test.y)
+        assert residual_mae < 1.0
+        assert residual_mae < 0.25 * level_mae
+
+    def test_excludes_month_and_round_trips(self):
+        from grounded_weather_forecast.blenders.gbm import GbmResidual
+
+        train = to_supervised_slice(synthetic_hourly_matrix(days=15, seed=1), TEMP)
+        fitted = GbmResidual().fit(train)
+        state = fitted.to_state()
+        assert "valid_month" not in state["feature_names"]
+        assert state["target"] == "residual_to_blend_mean"
+        restored = GbmResidual.from_state(state)
+        np.testing.assert_allclose(
+            restored.predict(train.x).point, fitted.predict(train.x).point
+        )
+
+    def test_no_sources_means_no_forecast(self):
+        from grounded_weather_forecast.blenders.gbm import GbmResidual
+
+        train = to_supervised_slice(synthetic_hourly_matrix(days=15, seed=1), TEMP)
+        fitted = GbmResidual().fit(train)
+        blank = ForecastMatrix.build(
+            sources=train.x.sources,
+            values=np.full_like(train.x.values, np.nan),
+            lead_hours=train.x.lead_hours,
+            features=train.x.features,
+        )
+        assert np.isnan(fitted.predict(blank).point).all()
+
+    def test_abstains_below_floor(self):
+        from grounded_weather_forecast.blenders.gbm import GbmResidual
+
+        train = to_supervised_slice(synthetic_hourly_matrix(days=2, seed=1), TEMP)
+        fitted = GbmResidual().fit(train)
+        assert np.isnan(fitted.predict(train.x).point).all()
+        assert fitted.to_state()["fit_status"] == "insufficient_rows"

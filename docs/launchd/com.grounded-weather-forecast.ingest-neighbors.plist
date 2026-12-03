@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Neighbour-station reports for nbr__ features: api.weather.gov keeps
+       about seven days, and a report only counts from the moment it was
+       first fetched, so a 30-minute poll keeps the features fresh. -->
+  <key>Label</key>
+  <string>com.grounded-weather-forecast.ingest-neighbors</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-lc</string>
+    <string>cd __REPO__ &amp;&amp; grounded-weather-forecast ingest-neighbors</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>1800</integer>
+  <key>StandardOutPath</key>
+  <string>__LOG_DIR__/ingest-neighbors.log</string>
+  <key>StandardErrorPath</key>
+  <string>__LOG_DIR__/ingest-neighbors.log</string>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>

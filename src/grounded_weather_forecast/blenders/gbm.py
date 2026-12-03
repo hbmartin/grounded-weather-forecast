@@ -5,6 +5,15 @@ One model per (variable, product) mapping [source forecasts + lead + calendar
 missing sources natively (NaN goes down a learned default branch), so no
 imputation or availability special-casing is needed.
 
+``gbm_residual`` boosts the *correction* to the equal-weight consensus
+instead of the level. Trees cannot extrapolate: a level model's output is
+bounded by the training labels, so a season it has not seen (a November after
+a summer-only archive) is clipped toward the nearest training month. The
+residual model inherits the season from the providers and learns only their
+station-specific error, which transfers across seasons far better. It drops
+``valid_month`` (an unseen month would land on an arbitrary split) and fits an
+L1 objective, the loss the leaderboard promotes on.
+
 lightgbm is imported lazily and the method registers only when the import
 succeeds, so the package stays importable where wheels lag (e.g. new CPython).
 """
@@ -52,6 +61,16 @@ _PARAMS: dict[str, Any] = {
     "verbosity": -1,
 }
 _NUM_ROUNDS = 300
+# Calendar month is excluded from the residual model: with under a year of
+# archive, an unseen month falls on an arbitrary split.
+_RESIDUAL_EXCLUDED_FEATURES: tuple[str, ...] = ("valid_month",)
+# Probability targets have no meaningful L1 residual (the median of a 0/1
+# outcome is 0 or 1), so the residual model is continuous-only.
+_RESIDUAL_VARIABLES = frozenset(
+    spec.name
+    for spec in (*HOURLY_VARIABLES, *DAILY_VARIABLES)
+    if spec.kind is TargetKind.CONTINUOUS
+)
 # The quantile head trains one booster per level; fewer rounds per booster
 # bounds the ~19x fit cost.
 _QUANTILE_ROUNDS = 150
@@ -63,7 +82,7 @@ def _numeric_feature_columns(x: ForecastMatrix) -> list[str]:
         c
         for c in x.features.columns
         if c in ("valid_hour_local", "valid_month", *CONTEXT_FEATURE_COLUMNS)
-        or c.startswith(("age__", "obs__", "ewagg__", "ens__"))
+        or c.startswith(("age__", "obs__", "ewagg__", "ens__", "nbr__"))
     )
 
 
@@ -232,6 +251,54 @@ class GbmStacker:
 
 
 @dataclass
+class GbmResidual(GbmStacker):
+    """L1 booster on ``truth - blend_mean``, added back to the consensus."""
+
+    method_id: str = "gbm_residual"
+    exclude_features: tuple[str, ...] = _RESIDUAL_EXCLUDED_FEATURES
+
+    def fit(self, train: SupervisedSlice) -> Self:
+        features = self._begin_fit(train)
+        if features is None:
+            return self
+        keep = [
+            position
+            for position, name in enumerate(self._feature_names)
+            if name not in self.exclude_features
+        ]
+        self._feature_names = [self._feature_names[position] for position in keep]
+        features = features[:, keep]
+        consensus = features[:, self._feature_names.index("blend_mean")]
+        if (usable := np.isfinite(consensus)).sum() < self.min_fit_rows:
+            self._fit_status = "insufficient_rows"
+            return self
+        lightgbm = import_module("lightgbm")
+        dataset = lightgbm.Dataset(
+            features[usable],
+            label=train.y[usable] - consensus[usable],
+            feature_name=self._feature_names,
+        )
+        params = {**_PARAMS, "objective": "regression_l1"}
+        self._booster = lightgbm.train(params, dataset, num_boost_round=_NUM_ROUNDS)
+        self._fit_status = "fit"
+        return self
+
+    def predict(self, x: ForecastMatrix) -> BlendResult:
+        """Consensus plus learned correction; no sources means no forecast."""
+        if self._fit_status != "fit":
+            return super().predict(x)
+        correction = np.asarray(
+            self._booster.predict(self._aligned_features(x)), dtype=np.float64
+        )
+        point = masked_average(x.values, x.availability) + correction
+        return BlendResult(point=finalize_point(point, self._kind, self._variable))
+
+    def to_state(self) -> dict[str, Any]:
+        state = super().to_state()
+        return {**state, "target": "residual_to_blend_mean"}
+
+
+@dataclass
 class GbmQuantile(GbmStacker):
     """Native quantile head: one pinball-loss booster per level.
 
@@ -343,3 +410,4 @@ HAVE_LIGHTGBM = find_spec("lightgbm") is not None
 if HAVE_LIGHTGBM:  # pragma: no branch
     register("gbm", GbmStacker)
     register("gbm_quantile", GbmQuantile)
+    register("gbm_residual", GbmResidual, variables=_RESIDUAL_VARIABLES)

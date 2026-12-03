@@ -1122,3 +1122,55 @@ class TestBacktestSkip:
         assert main([*command, "build-dataset"]) == 0
         assert self.run(e2e_config, *extra) == 0
         assert "minutely: " in capsys.readouterr().out
+
+
+class TestIngestNeighbors:
+    """`ingest-neighbors` appends what it can and fails only when nothing works."""
+
+    @staticmethod
+    def configure(tmp_path, stations=('"E9934"', '"F0025"')):
+        write_config(
+            tmp_path, extra_toml=f"[neighbors]\nstations = [{', '.join(stations)}]\n"
+        )
+        return ["--config", str(tmp_path / "config.toml"), "ingest-neighbors"]
+
+    @staticmethod
+    def payload(url):
+        if "F0025" in url:
+            raise OSError("timed out")
+        return {
+            "features": [
+                {
+                    "properties": {
+                        "timestamp": "2026-11-30T20:00:00+00:00",
+                        "temperature": {"value": 9.4, "unitCode": "wmoUnit:degC"},
+                    }
+                }
+            ]
+        }
+
+    def test_partial_failure_still_appends(self, tmp_path, monkeypatch, capsys):
+        import polars as pl
+
+        from grounded_weather_forecast.dataset import neighbor_obs
+
+        monkeypatch.setattr(neighbor_obs, "nws_http_fetcher", self.payload)
+        assert main(self.configure(tmp_path)) == 0
+        output = capsys.readouterr().out
+        assert "neighbor F0025 failed: OSError: timed out" in output
+        assert "+1 new rows" in output
+        stored = pl.read_parquet(tmp_path / "data" / "neighbor_obs.parquet")
+        assert stored["stid"].to_list() == ["E9934"]
+
+    def test_every_station_failing_is_a_failed_run(self, tmp_path, monkeypatch):
+        from grounded_weather_forecast.dataset import neighbor_obs
+
+        monkeypatch.setattr(neighbor_obs, "nws_http_fetcher", self.payload)
+        assert main(self.configure(tmp_path, stations=('"F0025"',))) == 1
+
+    def test_unconfigured_is_a_quiet_no_op(self, tmp_path, capsys):
+        write_config(tmp_path)
+        assert (
+            main(["--config", str(tmp_path / "config.toml"), "ingest-neighbors"]) == 0
+        )
+        assert "no [neighbors].stations" in capsys.readouterr().out

@@ -136,3 +136,112 @@ class TestHarmonicGrounding:
         )
 
         np.testing.assert_array_equal(harmonic.transform(alternate), alternate.values)
+
+
+def _daily_offset_slice(*, days=60, rows_per_day=24, bias=3.0, day_sd=2.0, seed=0):
+    """One source in one (24-48 h, hour-bin) cell: a fixed bias plus a per-day
+    synoptic offset shared by every row verified that day."""
+    from datetime import UTC, datetime
+
+    from grounded_weather_forecast.contracts import SourceKind, SupervisedSlice
+
+    rng = np.random.default_rng(seed)
+    start = datetime(2026, 9, 1, 12, tzinfo=UTC)
+    offsets = rng.normal(0.0, day_sd, days)
+    issue, known, values, y = [], [], [], []
+    for day in range(days):
+        for row in range(rows_per_day):
+            issued = start + timedelta(days=day, minutes=row)
+            issue.append(issued - timedelta(hours=30))
+            known.append(issued)
+            truth = 10.0 + 0.1 * row
+            y.append(truth)
+            values.append(truth + bias + offsets[day])
+    n = len(y)
+    x = ForecastMatrix.build(
+        sources=("s0",),
+        values=np.asarray(values, dtype=np.float64)[:, np.newaxis],
+        lead_hours=np.full(n, 30.0),
+        features=pl.DataFrame(
+            {
+                "issue_time": issue,
+                "truth_known_at": known,
+                "valid_hour_local": [12] * n,
+            }
+        ),
+    )
+    train = SupervisedSlice(
+        x=x, y=np.asarray(y), variable=TEMP, source_kind=SourceKind.LIVE
+    )
+    return train, offsets
+
+
+def _cell(state, field="bias"):
+    """The 24-48 h, 12:00-14:59 local cell every row of the fixture lands in."""
+    return state["sources"]["s0"][field][state["bucket_labels"].index("24-48h")][4]
+
+
+class TestEwmaDailyUpdates:
+    def test_daily_memory_averages_over_days_not_rows(self):
+        """Per-row updates at a long lead chase the last day's weather; a daily
+        update with ~40-day memory recovers the persistent bias."""
+        row_errors, daily_errors = [], []
+        for seed in range(20):
+            train, _offsets = _daily_offset_slice(seed=seed)
+            row = EwmaBiasGrounding().fit(train)
+            daily = EwmaBiasGrounding(learning_rate=0.025, n0=3.0, update="daily").fit(
+                train
+            )
+            row_errors.append(abs(_cell(row.to_state()) - 3.0))
+            daily_errors.append(abs(_cell(daily.to_state()) - 3.0))
+        assert np.mean(daily_errors) < 0.5 * np.mean(row_errors)
+
+    def test_normalized_average_is_unbiased_early(self):
+        """Three verified days give their plain median error, not a value
+        dragged toward zero by the decay's initial state."""
+        train, offsets = _daily_offset_slice(days=3, day_sd=0.0)
+        grounding = EwmaBiasGrounding(learning_rate=0.025, n0=3.0, update="daily")
+        state = grounding.fit(train).to_state()
+        assert _cell(state) == pytest.approx(3.0)
+        assert _cell(state, "count") == 3.0
+        assert state["update"] == "daily"
+        assert state["n0"] == 3.0
+        assert offsets.shape == (3,)
+
+    def test_ten_day_memory_follows_a_step(self):
+        train, _ = _daily_offset_slice(days=60, day_sd=0.0)
+        stepped = np.where(
+            np.arange(train.y.shape[0]) >= 30 * 24,
+            train.x.values[:, 0] + 4.0,
+            train.x.values[:, 0],
+        )
+        x = ForecastMatrix.build(
+            sources=train.x.sources,
+            values=stepped[:, np.newaxis],
+            lead_hours=train.x.lead_hours,
+            features=train.x.features,
+        )
+        shifted = type(train)(
+            x=x, y=train.y, variable=train.variable, source_kind=train.source_kind
+        )
+        fast = get_factory("ewma_daily10_equal_weight")().fit(shifted)
+        slow = get_factory("ewma_daily40_equal_weight")().fit(shifted)
+        fast_bias = _cell(fast._grounding.to_state())
+        slow_bias = _cell(slow._grounding.to_state())
+        assert fast_bias == pytest.approx(7.0, abs=0.3)
+        assert 3.5 < slow_bias < fast_bias
+
+    @pytest.mark.parametrize(
+        "method_id",
+        [
+            "ewma_daily10_equal_weight",
+            "ewma_daily40_equal_weight",
+            "anchored_fitted_ewma_daily10",
+            "anchored_fitted_ewma_daily40",
+        ],
+    )
+    def test_variants_are_registered_and_predict(self, method_id):
+        train = to_supervised_slice(diurnal_bias_matrix(days=20), TEMP)
+        blender = get_factory(method_id)().fit(train)
+        assert blender.method_id == method_id
+        assert np.isfinite(blender.predict(train.x).point).any()

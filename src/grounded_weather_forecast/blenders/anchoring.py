@@ -368,6 +368,22 @@ def _anchored_fitted_ewma() -> Blender:
     return AnchoredEmpirical(EwmaGroundedBlend, "anchored_fitted_ewma")
 
 
+def _anchored_fitted_ewma_daily10() -> Blender:
+    from grounded_weather_forecast.blenders.ewma_grounding import (  # noqa: PLC0415
+        ewma_daily10,
+    )
+
+    return AnchoredEmpirical(ewma_daily10, "anchored_fitted_ewma_daily10")
+
+
+def _anchored_fitted_ewma_daily40() -> Blender:
+    from grounded_weather_forecast.blenders.ewma_grounding import (  # noqa: PLC0415
+        ewma_daily40,
+    )
+
+    return AnchoredEmpirical(ewma_daily40, "anchored_fitted_ewma_daily40")
+
+
 def _anchored_trend_gew() -> Blender:
     return AnchoredEmpirical(
         GroundedEqualWeight, "anchored_trend_grounded", use_trend=True
@@ -378,4 +394,6 @@ register("anchored_grounded_equal_weight", _anchored_gew)
 register("anchored_inverse_mse", _anchored_inverse_mse)
 register("anchored_fitted_grounded", _anchored_fitted_gew)
 register("anchored_fitted_ewma", _anchored_fitted_ewma)
+register("anchored_fitted_ewma_daily10", _anchored_fitted_ewma_daily10)
+register("anchored_fitted_ewma_daily40", _anchored_fitted_ewma_daily40)
 register("anchored_trend_grounded", _anchored_trend_gew)

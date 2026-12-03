@@ -84,10 +84,24 @@ def test_wet_evidence_counts_days_not_repeated_forecast_vintages(is_daily):
         [bucket],
         daily=is_daily,
         timezone="America/Los_Angeles",
+        variable="pop",
     )[0]
     assert guarded.method_id == "equal_weight"
     assert guarded.release_id is None
     assert "4 wet local days" in guarded.reason
+    amount = "precip_sum_mm" if is_daily else "precip_mm"
+    scaled = rainfall_selections(
+        pl.DataFrame(data),
+        [selection],
+        [bucket],
+        daily=is_daily,
+        timezone="America/Los_Angeles",
+        variable=amount,
+    )[0]
+    assert scaled.method_id == "orographic_equal_weight"
+    assert scaled.degraded
+    assert scaled.release_id is None
+    assert "orographic prior" in scaled.reason
     pinned = Selection("damped_equal_weight", reason="pinned", pinned=True)
     assert (
         rainfall_selections(
@@ -96,6 +110,7 @@ def test_wet_evidence_counts_days_not_repeated_forecast_vintages(is_daily):
             [bucket],
             daily=is_daily,
             timezone="America/Los_Angeles",
+            variable="pop",
         )[0]
         is pinned
     )
@@ -111,7 +126,12 @@ def test_five_wet_days_allow_calibrated_selection():
     )
     choice = Selection("grounded_equal_weight", reason="selected")
     assert rainfall_selections(
-        frame, [choice], ["1-3h"], daily=False, timezone="America/Los_Angeles"
+        frame,
+        [choice],
+        ["1-3h"],
+        daily=False,
+        timezone="America/Los_Angeles",
+        variable="precip_mm",
     ) == [choice]
 
 

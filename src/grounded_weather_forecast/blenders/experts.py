@@ -34,6 +34,7 @@ import numpy as np
 from grounded_weather_forecast.blenders.grounding import AffineGrounding
 from grounded_weather_forecast.blenders.protocol import finalize_point
 from grounded_weather_forecast.blenders.registry import register
+from grounded_weather_forecast.blenders.row_time import time_us
 from grounded_weather_forecast.contracts import (
     BlendResult,
     BoolArray,
@@ -233,16 +234,7 @@ class OnlineExperts:
 
     @staticmethod
     def _time_us(x: ForecastMatrix, name: str) -> np.ndarray | None:
-        if name not in x.features.columns:
-            return None
-        values = x.features[name].to_numpy()
-        try:
-            return values.astype("datetime64[us]").astype(np.int64)
-        except (TypeError, ValueError):
-            return np.asarray(
-                [np.datetime64(value, "us").astype(np.int64) for value in values],
-                dtype=np.int64,
-            )
+        return time_us(x, name)
 
     @classmethod
     def _row_times(cls, x: ForecastMatrix) -> tuple[np.ndarray, np.ndarray]:

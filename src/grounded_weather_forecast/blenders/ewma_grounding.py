@@ -16,15 +16,28 @@ because clock-hour bins never pool midnight with noon.
 Cells warm up with count-based shrinkage ``n / (n + n0)`` toward zero
 correction, so a thin cell degrades smoothly to the raw forecast instead of
 falling off the ``min_rows`` cliff the static fitter has.
+
+``update="row"`` (the original variants) applies one update per training row.
+Rows per cell per day grow with lead time — about 2 at 0-1 h but about 90 at
+96-168 h on the live hourly cadence — so a per-row ``w = 0.05`` remembers ~10
+days at the shortest leads and only hours at the longest: the long-lead bias
+chases yesterday's weather. ``update="daily"`` instead folds each verified
+day's median error per cell into one update, so ``w`` is a per-day rate
+(memory ~1/w days at every lead). The daily average is normalized —
+``S/W`` with ``S <- (1-w) S + w e`` and ``W <- (1-w) W + w`` — so an early
+estimate is the plain mean of the days seen rather than one biased toward zero,
+and the day count drives the warm-up shrinkage.
 """
 
 from dataclasses import dataclass, field
-from typing import Self
+from typing import Literal, Self
 
 import numpy as np
+import polars as pl
 
 from grounded_weather_forecast.blenders.protocol import finalize_point, masked_average
 from grounded_weather_forecast.blenders.registry import register
+from grounded_weather_forecast.blenders.row_time import resolution_days
 from grounded_weather_forecast.contracts import (
     BlendResult,
     FloatArray,
@@ -37,6 +50,11 @@ from grounded_weather_forecast.leads import LeadBucket, buckets_for_product
 
 LEARNING_RATE = 0.05
 _WARMUP_N0 = 10.0
+# Daily-update variants: per-day rates (memory ~1/w verified days) and a warm-up
+# measured in days.
+DAILY10_RATE = 0.1
+DAILY40_RATE = 0.025
+DAILY_WARMUP_DAYS = 3.0
 _HOURS_PER_BIN = 3
 _N_HOUR_BINS = 24 // _HOURS_PER_BIN
 
@@ -78,6 +96,8 @@ class EwmaBiasGrounding:
     """Decaying-average bias per (source, lead bucket, hour bin)."""
 
     learning_rate: float = LEARNING_RATE
+    n0: float = _WARMUP_N0
+    update: Literal["row", "daily"] = "row"
     _buckets: tuple[LeadBucket, ...] = ()
     _bias: dict[str, np.ndarray] = field(default_factory=dict)
     _count: dict[str, np.ndarray] = field(default_factory=dict)
@@ -90,6 +110,9 @@ class EwmaBiasGrounding:
             self._count[source] = np.zeros(shape)
         bucket_index = _bucket_indices(train.x.lead_hours, self._buckets)
         hour_bin = _hour_bins(train.x)
+        if self.update == "daily":
+            self._fit_daily(train, bucket_index, hour_bin)
+            return self
         values, y, availability = train.x.values, train.y, train.x.availability
         w = self.learning_rate
         for row in _replay_order(train.x):
@@ -107,6 +130,38 @@ class EwmaBiasGrounding:
                 self._count[source][cell] += 1.0
         return self
 
+    def _fit_daily(
+        self, train: SupervisedSlice, bucket_index: np.ndarray, hour_bin: np.ndarray
+    ) -> None:
+        """One normalized decaying-average update per cell per verified day."""
+        days = resolution_days(train.x)
+        w = self.learning_rate
+        for position, source in enumerate(train.x.sources):
+            rows = train.x.availability[:, position] & (bucket_index >= 0)
+            if not rows.any():
+                continue
+            daily = (
+                pl.DataFrame(
+                    {
+                        "bucket": bucket_index[rows],
+                        "bin": hour_bin[rows],
+                        "day": days[rows],
+                        "error": train.x.values[rows, position] - train.y[rows],
+                    }
+                )
+                .group_by("bucket", "bin", "day")
+                .agg(pl.col("error").median())
+                .sort("day", "bucket", "bin")
+            )
+            total = np.zeros_like(self._bias[source])
+            weight = np.zeros_like(self._bias[source])
+            for bucket, hour, _day, error in daily.iter_rows():
+                total[bucket, hour] = (1.0 - w) * total[bucket, hour] + w * error
+                weight[bucket, hour] = (1.0 - w) * weight[bucket, hour] + w
+                self._count[source][bucket, hour] += 1.0
+            with np.errstate(invalid="ignore", divide="ignore"):
+                self._bias[source] = np.where(weight > 0, total / weight, 0.0)
+
     def transform(self, x: ForecastMatrix) -> FloatArray:
         """Corrected forecasts; unknown sources and unseen cells pass through."""
         corrected = x.values.copy()
@@ -119,7 +174,7 @@ class EwmaBiasGrounding:
             if bias is None or count is None:
                 continue
             cells = (bucket_index[usable], hour_bin[usable])
-            shrinkage = count[cells] / (count[cells] + _WARMUP_N0)
+            shrinkage = count[cells] / (count[cells] + self.n0)
             corrected[usable, position] -= shrinkage * bias[cells]
         return corrected
 
@@ -127,6 +182,8 @@ class EwmaBiasGrounding:
         """JSON-serializable state for the artifact store."""
         return {
             "learning_rate": self.learning_rate,
+            "n0": self.n0,
+            "update": self.update,
             "bucket_labels": [bucket.label for bucket in self._buckets],
             "sources": {
                 source: {
@@ -149,6 +206,9 @@ class EwmaGroundedBlend:
 
     method_id: str = "ewma_grounded_equal_weight"
     weighting: str = "equal"
+    learning_rate: float = LEARNING_RATE
+    n0: float = _WARMUP_N0
+    update: Literal["row", "daily"] = "row"
     _kind: TargetKind = TargetKind.CONTINUOUS
     _variable: VariableSpec | None = None
     _grounding: EwmaBiasGrounding = field(default_factory=EwmaBiasGrounding)
@@ -157,7 +217,9 @@ class EwmaGroundedBlend:
     def fit(self, train: SupervisedSlice) -> Self:
         self._kind = train.variable.kind
         self._variable = train.variable
-        self._grounding = EwmaBiasGrounding().fit(train)
+        self._grounding = EwmaBiasGrounding(
+            learning_rate=self.learning_rate, n0=self.n0, update=self.update
+        ).fit(train)
         if self.weighting == "inverse_mae":
             corrected = self._grounding.transform(train.x)
             errors = np.abs(corrected - train.y[:, np.newaxis])
@@ -186,5 +248,27 @@ def _ewma_inverse_mae() -> EwmaGroundedBlend:
     return EwmaGroundedBlend(method_id="ewma_inverse_mae", weighting="inverse_mae")
 
 
+def ewma_daily10() -> EwmaGroundedBlend:
+    """Daily-update EWMA grounding remembering ~10 verified days."""
+    return EwmaGroundedBlend(
+        method_id="ewma_daily10_equal_weight",
+        learning_rate=DAILY10_RATE,
+        n0=DAILY_WARMUP_DAYS,
+        update="daily",
+    )
+
+
+def ewma_daily40() -> EwmaGroundedBlend:
+    """Daily-update EWMA grounding remembering ~40 verified days."""
+    return EwmaGroundedBlend(
+        method_id="ewma_daily40_equal_weight",
+        learning_rate=DAILY40_RATE,
+        n0=DAILY_WARMUP_DAYS,
+        update="daily",
+    )
+
+
 register("ewma_grounded_equal_weight", EwmaGroundedBlend)
 register("ewma_inverse_mae", _ewma_inverse_mae)
+register("ewma_daily10_equal_weight", ewma_daily10)
+register("ewma_daily40_equal_weight", ewma_daily40)

@@ -97,8 +97,13 @@ FALLBACK_METHOD = "equal_weight"
 # fit-free provider mean is not in the station frame — the console offsets
 # (about +26 hPa pressure, +3 m/s wind) went straight to readers — so degraded
 # rows refit bias-only grounding on the as-of training slice instead.
-# Precipitation keeps the fit-free mean: its wet-evidence guard owns that policy.
+# Precipitation keeps provider means: its wet-evidence guard owns that policy.
 DEGRADED_METHOD = "grounded_equal_weight"
+# Rain amounts scale the provider mean by an orographic factor shrunk toward a
+# measured prior (blenders/orographic.py); PoP keeps the fit-free mean.
+RAIN_AMOUNT_METHOD = "orographic_equal_weight"
+RAIN_AMOUNT_VARIABLES: frozenset[str] = frozenset({"precip_mm", "precip_sum_mm"})
+DEGRADED_METHODS: frozenset[str] = frozenset({DEGRADED_METHOD, RAIN_AMOUNT_METHOD})
 _LIVE_KEY = ("product", "variable", "lead_bucket", "method_id")
 # How long a served row may still testify. A module constant rather than a
 # config field on purpose: a new field changes `repr(config)`, hence
@@ -1053,6 +1058,7 @@ def _live_verification(config: Config, now: datetime) -> pl.DataFrame:
         daily,
         issued_after=now - _LIVE_EVIDENCE_WINDOW,
         issued_before=now,
+        station_anchored_only=True,
     )
 
 
@@ -1329,6 +1335,8 @@ def no_evidence_reason(
 
 def degraded_method_for(variable: str) -> str:
     """The method a slice serves when no release evidence covers it."""
+    if variable in RAIN_AMOUNT_VARIABLES:
+        return RAIN_AMOUNT_METHOD
     return FALLBACK_METHOD if variable in RAIN_VARIABLES else DEGRADED_METHOD
 
 

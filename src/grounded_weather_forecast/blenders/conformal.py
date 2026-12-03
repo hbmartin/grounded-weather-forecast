@@ -37,6 +37,10 @@ from grounded_weather_forecast.blenders.protocol import (
     finalize_quantiles,
 )
 from grounded_weather_forecast.blenders.registry import BlenderFactory, register
+from grounded_weather_forecast.blenders.row_time import (
+    resolution_us as _resolution_us,
+)
+from grounded_weather_forecast.blenders.row_time import time_us as _time_us
 from grounded_weather_forecast.contracts import (
     Blender,
     BlendResult,
@@ -61,8 +65,6 @@ _MIN_UPDATES = 20
 _MIN_PROPER_ROWS = 60
 _MIN_CALIBRATION_ROWS = 20
 _PROPER_FRACTION = 0.7
-_HOURLY_RESOLUTION_DELAY_US = 2 * 3_600_000_000
-_DAILY_RESOLUTION_DELAY_US = 25 * 3_600_000_000
 
 
 @dataclass
@@ -151,31 +153,6 @@ def _day_flags(x: ForecastMatrix) -> np.ndarray:
         )
         return elevation > 0.0
     return np.zeros(x.n_rows, dtype=bool)
-
-
-def _time_us(x: ForecastMatrix, column: str) -> np.ndarray | None:
-    if column not in x.features.columns:
-        return None
-    values = x.features[column].to_numpy()
-    try:
-        return values.astype("datetime64[us]").astype(np.int64)
-    except (TypeError, ValueError):
-        return np.asarray(
-            [np.datetime64(value, "us").astype(np.int64) for value in values],
-            dtype=np.int64,
-        )
-
-
-def _resolution_us(x: ForecastMatrix, issue_us: np.ndarray) -> np.ndarray:
-    if (known := _time_us(x, "truth_known_at")) is not None:
-        return known
-    if (valid := _time_us(x, "valid_time")) is not None:
-        return valid + _HOURLY_RESOLUTION_DELAY_US
-    if (forecast_date := _time_us(x, "forecast_date")) is not None:
-        # Persisted daily matrices carry the exact timezone-aware value. This
-        # conservative fallback supports manually constructed contracts.
-        return forecast_date + _DAILY_RESOLUTION_DELAY_US
-    return issue_us + np.rint(x.lead_hours * 3_600_000_000).astype(np.int64)
 
 
 def _subset(train: SupervisedSlice, rows: np.ndarray) -> SupervisedSlice:

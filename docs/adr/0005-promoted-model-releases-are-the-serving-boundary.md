@@ -108,6 +108,10 @@ reconstructed with future data.
   raw provider mean. The fit-free mean had carried provider-vs-station offsets (about
   +26 hPa pressure and +3 m/s wind in October 2026) straight to readers. Abstaining
   release choices fall back instead of serving null.
+- *Amended 2026-11-30.* Degraded rain amounts serve `orographic_equal_weight`, the
+  provider mean scaled by a ratio shrunk toward a measured prior (1.24, from four
+  years of a nearby CoCoRaHS gauge), instead of the fit-free mean; PoP keeps
+  `equal_weight`. Without training truth it serves the fit-free cold start.
 - *Amended 2026-11-30.* Scheduled maintenance may skip a live backtest whose
   scoring inputs match the last evaluated run when its score files verify
   and each evaluated product still has compatible approval in scope

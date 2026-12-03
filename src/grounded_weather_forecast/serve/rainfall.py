@@ -17,7 +17,11 @@ from grounded_weather_forecast.serve.schema import (
     HourlyPoint,
     MinutelyPoint,
 )
-from grounded_weather_forecast.serve.selection import Selection
+from grounded_weather_forecast.serve.selection import (
+    FALLBACK_METHOD,
+    Selection,
+    degraded_method_for,
+)
 from grounded_weather_forecast.timeutil import local_day_start_utc
 
 __all__ = ["RAIN_VARIABLES"]
@@ -92,6 +96,12 @@ class RainfallEffects:
     reconciled_release_removed: bool = False
 
 
+_FALLBACK_DESCRIPTION = {
+    FALLBACK_METHOD: "uncalibrated provider mean",
+    "orographic_equal_weight": "provider mean scaled toward the orographic prior",
+}
+
+
 def rainfall_selections(
     train: pl.DataFrame,
     chosen: list[Selection],
@@ -99,8 +109,15 @@ def rainfall_selections(
     *,
     daily: bool,
     timezone: str,
+    variable: str,
 ) -> list[Selection]:
-    """Repeated vintages of one storm cannot qualify a dry-season rain fit."""
+    """Repeated vintages of one storm cannot qualify a dry-season rain fit.
+
+    The fallback is the variable's degraded method: the orographically scaled
+    mean for amounts, the fit-free mean for PoP.
+    """
+    fallback = degraded_method_for(variable)
+    description = _FALLBACK_DESCRIPTION.get(fallback, fallback)
     counts: dict[str | None, set[object]] = defaultdict(set)
     if "t__pop" in train.columns:
         wet = train.filter(pl.col("t__pop").is_finite() & (pl.col("t__pop") >= 0.5))
@@ -121,8 +138,8 @@ def rainfall_selections(
             counts[bucket].add(day)
     return [
         Selection(
-            "equal_weight",
-            reason=f"rainfall fallback: {len(counts[bucket])} wet local days in {bucket}; need {MIN_WET_DAYS}; uncalibrated provider mean; original selection: {selection.reason}",
+            fallback,
+            reason=f"rainfall fallback: {len(counts[bucket])} wet local days in {bucket}; need {MIN_WET_DAYS}; {description}; original selection: {selection.reason}",
             degraded=True,
             truth_semantics=selection.truth_semantics,
         )

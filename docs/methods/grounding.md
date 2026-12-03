@@ -148,6 +148,38 @@ matrices have no `valid_hour_local` and collapse to a single bin.
 
 Registered as `ewma_grounded_equal_weight` and `ewma_inverse_mae`.
 
+### Daily updates
+
+*Implemented in: `blenders/ewma_grounding.py::EwmaBiasGrounding._fit_daily`,
+`blenders/row_time.py::resolution_days`*
+
+Per-row updates make $w$ a rate per *row*, and rows per cell per day grow with
+lead: on the live hourly cadence a 0–1 h cell sees about 2 rows a day but a
+96–168 h cell about 90. With $w = 0.05$ the short-lead memory is about ten days
+and the long-lead memory a few hours, so the long-lead bias chases yesterday's
+synoptic error instead of estimating the provider's. The daily mode makes $w$ a
+rate per *verified day*. Rows are grouped by the UTC day their truth became
+known (`truth_known_at`), each cell's day contributes the median of its errors
+$\tilde e_d$, and the average is normalized so an early estimate is the plain
+mean of the days seen rather than one shrunk toward the zero initial state:
+
+$$S \leftarrow (1-w)\,S + w\,\tilde e_d, \qquad W \leftarrow (1-w)\,W + w,
+\qquad \beta = S / W$$
+
+$$x^{\text{corrected}}_t = x_t - \frac{n_d}{n_d + n_0}\,\beta, \qquad n_0 = 3$$
+
+with $n_d$ the number of verified days in the cell. Two memories are
+registered; the leaderboard chooses (Lang et al. 2020 found a roughly 40-day
+window adequate with under a year of data):
+
+| Method | $w$ per day | Memory ≈ $1/w$ |
+|---|---|---|
+| `ewma_daily10_equal_weight` | `DAILY10_RATE = 0.1` | 10 days |
+| `ewma_daily40_equal_weight` | `DAILY40_RATE = 0.025` | 40 days |
+
+`anchored_fitted_ewma_daily10` and `anchored_fitted_ewma_daily40` wrap them in
+the empirical anchor, as `anchored_fitted_ewma` wraps the per-row variant.
+
 ---
 
 ## 4. Harmonic grounding
@@ -182,7 +214,7 @@ borrowed from another bucket. Registered as `harmonic_grounded_equal_weight`.
 
 ## 5. Which grounding to use
 
-Nothing here is chosen by argument. All five variants are registered, all are
+Nothing here is chosen by argument. Every variant is registered, all are
 scored on the same rolling-origin folds, and the promotion machinery in
 [model selection](model-selection.md) decides per variable × lead bucket. What
 this page provides is the ability to read that verdict — to know that

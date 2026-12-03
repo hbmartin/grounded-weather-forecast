@@ -78,10 +78,11 @@ replaces all parquets, then replaces the manifest last. `predict` and `publish`
 copy and validate all live files under that lock, waiting up to 60 s before
 exiting `75`. Selection and fitting use the pinned in-memory snapshot after
 releasing the lock, so serving sees one complete dataset publication. They do not wait
-behind an hour-long backtest or report. `ingest-ensembles` keeps its own
-store-level lock and runs freely alongside the chain. `verify-served` likewise
-runs outside the pipeline lock. It shares the served-quality ledger's sidecar
-lock with `report` and exits `75` if that lock stays busy for five seconds.
+behind an hour-long backtest or report. `ingest-ensembles` and
+`ingest-neighbors` keep their own store-level locks and run freely alongside
+the chain. `verify-served` likewise runs outside the pipeline lock. It shares
+the served-quality ledger's sidecar lock with `report` and exits `75` if that
+lock stays busy for five seconds.
 
 ---
 
@@ -212,6 +213,7 @@ runs roughly:
 flowchart LR
     A[qc] --> B[build-dataset]
     I[ingest-ensembles] --> B
+    N[ingest-neighbors] --> B
     K[backfill] --> B
     B --> C[alignment]
     C --> D[backtest]
@@ -1102,13 +1104,57 @@ checks. Nothing here ever corrects truth — see
 | `--models` | CSV | `[ensembles] models` | ensemble models to poll |
 
 **Writes** `data/ensembles.parquet` — mean, sd, and percentiles per (model, valid
-time, variable), joined as-of into `ens__*` **feature** columns by the next
-`build-dataset`. Run it *before* building matrices.
-Incompatible shared column types return exit 1 with an error identifying the
-ensemble store. The existing parquet is preserved.
+time, variable), plus `pexc` for `precip_mm` (the fraction of members at or above
+`[dataset].pop_threshold_mm`), joined as-of into `ens__*` **feature** columns by
+the next `build-dataset`. Run it *before* building matrices. A store written
+before `pexc` existed loads with that column null.
+
+When `precip_mm` is among `[ensembles].variables` it also **writes**
+`data/ensembles_daily.parquet`: each member's local-day precipitation total,
+reduced to its mean and `pexc` per (model, local date). Only days the payload
+covers completely are kept. These become the daily matrix's
+`ens__{model}__precip_sum_mm__{mean,pexc}` columns. Both stores fill forward
+only, because Open-Meteo keeps members for the latest run alone.
+
+Incompatible shared column types in either store return exit 1 with an error
+naming that store. That store's existing parquet is preserved.
 
 These are features, not sources: adding 51 members as 51 sources would inflate
 apparent diversity without adding information.
+
+---
+
+## `ingest-neighbors`
+
+> fetch the [neighbors] stations' recent reports from api.weather.gov into the neighbour-observation store (features only, never truth)
+
+No flags. With `[neighbors].stations` empty it prints a notice and exits `0`.
+
+**Writes** `data/neighbor_obs.parquet` — one row per (station, observed instant)
+with temperature, dew point, humidity, wind, gust and pressure in canonical
+units, plus the instant the report was **first fetched**. The store keeps that
+first fetch, and the next `build-dataset` joins reports as of it into
+`nbr__{station}__{variable}` and `nbr__{station}__age_min` feature columns, so
+a backtest never sees a report before the live system had it
+([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)).
+
+It follows the API's pagination cursor (the endpoint caps a page at 500
+reports), and a failing station is reported without blocking the others.
+Exit `0` when at least one station was fetched or none is configured, `1`
+when every station failed or the store could not be written.
+
+The API keeps about seven days, so the first run captures that week and the
+history grows forward from there. Schedule it every 30 minutes
+(`docs/launchd/com.grounded-weather-forecast.ingest-neighbors.plist`).
+
+`uv run python scripts/evaluate_surrogate.py --config config.toml` reads the
+live hourly matrix and backtests the observation-reading methods on issues
+where a calibrated neighbour fill exists, three ways: with the station's
+reading, with the neighbour stand-in, and with no reading. Training is a single
+fold before those issues and each day's offsets use only earlier overlap.
+`--start` sets the first evaluated issue (default: 21 days after the first
+neighbour report) and `--out` writes the table as JSON. It never writes under
+the dataset directory and never promotes. Exit `2` when no overlap exists yet.
 
 ---
 
@@ -1153,8 +1199,9 @@ release only when its selected method actually produced the value.
 Hourly and daily release IDs are emitted only for finite normalized values;
 null or nonfinite predictions cannot make an automatic forecast ready.
 
-Automatic rainfall uses the uncalibrated provider mean when its lead bucket has
-fewer than five distinct wet training days. Minute coverage is filled from the
+Automatic rainfall falls back when its lead bucket has fewer than five distinct
+wet training days: amounts to `orographic_equal_weight` (the provider mean scaled
+toward a measured orographic prior), PoP to the uncalibrated provider mean. Minute coverage is filled from the
 hourly path where necessary; hourly and daily amounts and probabilities receive
 containment checks, including station-measured rain today. Adjusted fields carry
 their own provenance and discard inherited model quantiles and release IDs.

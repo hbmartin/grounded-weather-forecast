@@ -258,6 +258,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="comma-separated ensemble models (default: [ensembles].models)",
     )
+    subparsers.add_parser(
+        "ingest-neighbors",
+        help="fetch the [neighbors] stations' recent reports from api.weather.gov"
+        " into the neighbour-observation store (features only, never truth)",
+    )
     predict = subparsers.add_parser(
         "predict", help="emit the current blended forecast as JSON"
     )
@@ -772,6 +777,8 @@ def _cmd_ingest_ensembles(config: Config, args: argparse.Namespace) -> int:
     from grounded_weather_forecast.dataset.ensembles import (  # noqa: PLC0415
         EnsembleError,
         append_ensembles,
+        append_ensembles_daily,
+        ensembles_daily_path,
         ensembles_path,
         ingest_ensembles,
     )
@@ -782,14 +789,46 @@ def _cmd_ingest_ensembles(config: Config, args: argparse.Namespace) -> int:
     try:
         fresh = ingest_ensembles(config)
         path = ensembles_path(config)
-        new_rows, total_rows = append_ensembles(path, fresh)
+        new_rows, total_rows = append_ensembles(path, fresh.hourly)
+        daily_path = ensembles_daily_path(config)
+        daily_new, daily_total = append_ensembles_daily(daily_path, fresh.daily)
     except (EnsembleError, OSError, ValueError, pl.exceptions.PolarsError) as exc:
         print(f"ensemble ingest failed: {exc}")
         return 1
-    models_seen = ", ".join(sorted(fresh["model"].unique().to_list()))
-    print(f"ingested {fresh.height} statistic rows from {models_seen}")
+    models_seen = ", ".join(sorted(fresh.hourly["model"].unique().to_list()))
+    print(f"ingested {fresh.hourly.height} statistic rows from {models_seen}")
     print(f"ensembles store: +{new_rows} new rows, {total_rows} total -> {path}")
+    print(
+        f"daily ensembles store: +{daily_new} new rows, {daily_total} total "
+        f"-> {daily_path}"
+    )
     return 0
+
+
+def _cmd_ingest_neighbors(config: Config) -> int:
+    from grounded_weather_forecast.dataset.neighbor_obs import (  # noqa: PLC0415
+        append_neighbor_obs,
+        ingest_neighbors,
+        neighbor_store_path,
+    )
+
+    if not config.neighbors.stations:
+        print("no [neighbors].stations configured; nothing to ingest")
+        return 0
+    result = ingest_neighbors(config)
+    for station, reason in sorted(result.failures.items()):
+        print(f"neighbor {station} failed: {reason}")
+    path = neighbor_store_path(config)
+    try:
+        new_rows, total_rows = append_neighbor_obs(path, result.frame)
+    except (OSError, ValueError) as exc:
+        print(f"neighbor store write failed: {exc}")
+        return 1
+    counts = result.frame.group_by("stid").len().sort("stid").iter_rows()
+    print(", ".join(f"{station}: {rows}" for station, rows in counts) or "no reports")
+    print(f"neighbor store: +{new_rows} new rows, {total_rows} total -> {path}")
+    # Partial success still appends; every station failing is a failed run.
+    return 1 if len(result.failures) == len(config.neighbors.stations) else 0
 
 
 def _forecast_document(
@@ -2260,9 +2299,9 @@ def _cmd_recover(config: Config, args: argparse.Namespace) -> int | CommandOutco
 
 # Commands that mutate or bulk-read the scores directory and its artifacts.
 # `predict` is excluded: serving must never block behind an hour-long report.
-# `ingest-ensembles` is excluded: its store has its own sidecar lock and
-# atomic replace, and the coarse lock would make its 6-hourly launchd fire
-# lose an API snapshot whenever the maintain chain is running.
+# `ingest-ensembles` and `ingest-neighbors` are excluded: their stores have
+# their own sidecar locks and atomic replaces, and the coarse lock would make a
+# launchd fire lose an API snapshot whenever the maintain chain is running.
 # `verify-served` reads station/history snapshots and uses the quality ledger's
 # own lock; it neither reads nor mutates backtest scores or model approvals.
 _LOCKED_COMMANDS = frozenset(
@@ -2326,6 +2365,8 @@ def _run_command(
             return _cmd_backfill(config, args)
         case "ingest-ensembles":
             return _cmd_ingest_ensembles(config, args)
+        case "ingest-neighbors":
+            return _cmd_ingest_neighbors(config)
         case "truth-qc":
             return _cmd_truth_qc(config, args)
         case "predict":

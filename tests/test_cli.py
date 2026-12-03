@@ -279,9 +279,13 @@ def test_ensemble_store_failure_is_an_actionable_cli_error(
     tmp_path, capsys, monkeypatch
 ):
     write_config(tmp_path)
+    from grounded_weather_forecast.dataset.ensembles import EnsembleIngest
+
     monkeypatch.setattr(
         "grounded_weather_forecast.dataset.ensembles.ingest_ensembles",
-        lambda _config: pl.DataFrame({"model": ["gefs"]}),
+        lambda _config: EnsembleIngest(
+            hourly=pl.DataFrame({"model": ["gefs"]}), daily=pl.DataFrame()
+        ),
     )
 
     def fail_append(_path, _fresh):

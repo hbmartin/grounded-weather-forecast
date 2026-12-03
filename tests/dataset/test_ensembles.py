@@ -112,7 +112,7 @@ class TestIngestAndAppend:
             seen.append(url)
             return payload()
 
-        frame = ingest_ensembles(config, fetcher=fetcher, now=FETCHED)
+        frame = ingest_ensembles(config, fetcher=fetcher, now=FETCHED).hourly
         assert len(seen) == 2
         assert sorted(frame["model"].unique().to_list()) == ["aifs", "gefs"]
 
@@ -135,7 +135,7 @@ class TestIngestAndAppend:
             "grounded_weather_forecast.dataset.ensembles.datetime",
             TickingDateTime,
         )
-        frame = ingest_ensembles(config, fetcher=lambda _url: payload())
+        frame = ingest_ensembles(config, fetcher=lambda _url: payload()).hourly
         fetched = {
             model: group["fetched_at"][0]
             for (model,), group in frame.group_by("model", maintain_order=True)
@@ -152,7 +152,9 @@ class TestIngestAndAppend:
 
     def test_append_is_idempotent(self, tmp_path):
         config = self.make_config(tmp_path)
-        frame = ingest_ensembles(config, fetcher=lambda _url: payload(), now=FETCHED)
+        frame = ingest_ensembles(
+            config, fetcher=lambda _url: payload(), now=FETCHED
+        ).hourly
         store = tmp_path / "data" / "ensembles.parquet"
         first_new, first_total = append_ensembles(store, frame)
         second_new, second_total = append_ensembles(store, frame)

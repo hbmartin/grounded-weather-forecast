@@ -72,9 +72,16 @@ def verify_history(
     *,
     issued_after: datetime | None = None,
     issued_before: datetime | None = None,
+    station_anchored_only: bool = False,
 ) -> pl.DataFrame:
-    """Realized skill scoped to the exact served slice and release cohort."""
+    """Realized skill scoped to the exact served slice and release cohort.
+
+    ``station_anchored_only`` drops documents whose observation came from a
+    neighbour stand-in: they are reported, but never gate evidence (ADR 0006).
+    """
     history = load_history(history_path)
+    if station_anchored_only:
+        history = history.filter(pl.col("observation_source").is_null())
     if issued_after is not None:
         history = history.filter(pl.col("issued_at") >= issued_after)
     if issued_before is not None:

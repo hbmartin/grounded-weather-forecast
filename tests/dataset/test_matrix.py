@@ -322,6 +322,11 @@ class TestBuildDailyMatrix:
         assert contract.lead_hours[0] == 24.0
         assert contract.features["forecast_date"][0].isoformat() == "2026-03-23"
         assert contract.features["truth_known_at"][0] == utc(2026, 3, 24, 8)
+        # ...and reach the blender contract, not just the matrix
+        assert any(
+            column.startswith("path__") and column.endswith("__max")
+            for column in contract.features.columns
+        )
 
     def test_ewagg_from_hourly(self, fixture_config):
         config = fixture_config
@@ -367,6 +372,38 @@ class TestBuildDailyMatrix:
         row = _equal_weight_daily_aggregates(hourly, config).row(0, named=True)
         assert row["ewagg__coverage_frac"] == pytest.approx(1.0)
 
+    def test_ensemble_mean_extremes_need_most_of_the_day(self, tmp_path):
+        config = write_config(tmp_path)
+        start = utc(2026, 3, 10, 7)  # local midnight PDT
+        hours = 24
+        full = [5.0 + hour * 0.5 for hour in range(hours)]
+        sparse = [7.0] * 12 + [None] * 12
+        hourly = pl.DataFrame(
+            {
+                "issue_time": [utc(2026, 3, 9)] * hours,
+                "valid_time": [start + timedelta(hours=hour) for hour in range(hours)],
+                "fx__nws__temp_c": [10.0] * hours,
+                "fx__nws__pop": [0.0] * hours,
+                "fx__nws__precip_mm": [0.0] * hours,
+                "ens__gefs__temp_c__mean": full,
+                "ens__gefs__temp_c__sd": [1.0] * hours,
+                "ens__aifs__temp_c__mean": sparse,
+            },
+            schema_overrides={
+                "issue_time": pl.Datetime("us", "UTC"),
+                "valid_time": pl.Datetime("us", "UTC"),
+                "ens__aifs__temp_c__mean": pl.Float64,
+            },
+        )
+        row = _equal_weight_daily_aggregates(hourly, config).row(0, named=True)
+        assert row["ens__gefs__temp_max_c__mean"] == pytest.approx(16.5)
+        assert row["ens__gefs__temp_min_c__mean"] == pytest.approx(5.0)
+        # half a day of members cannot see the real extreme
+        assert row["ens__aifs__temp_max_c__mean"] is None
+        assert row["ens__aifs__temp_min_c__mean"] is None
+        # only the mean path becomes a daily source; spread stays hourly
+        assert not any("temp_max_c__sd" in column for column in row)
+
 
 class TestWriteDataset:
     def test_snapshot_rejects_live_file_without_manifest(self, tmp_path):
@@ -402,6 +439,43 @@ class TestWriteDataset:
         matrix = pl.read_parquet(live_matrix)
         assert matrix.height == 2
         assert manifest.files["forecasts_long"].rows == 3
+
+    def test_configured_neighbors_become_as_of_features(self, tmp_path):
+        from dataclasses import replace
+
+        from grounded_weather_forecast.config import NeighborsConfig
+        from grounded_weather_forecast.dataset.neighbor_obs import (
+            append_neighbor_obs,
+            neighbor_store_path,
+            parse_observations,
+        )
+
+        config = build_fixture(tmp_path)
+        config = replace(config, neighbors=NeighborsConfig(stations=("E9934", "HHPC1")))
+        make_station_db(
+            tmp_path / "station.db",
+            [("2026-03-22 17:56:00", {"outTemp": 48.0})],
+        )
+        report = {
+            "properties": {
+                "timestamp": "2026-03-22T11:40:00+00:00",
+                "temperature": {"value": 8.5, "unitCode": "wmoUnit:degC"},
+            }
+        }
+        path = neighbor_store_path(config)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        append_neighbor_obs(
+            path,
+            parse_observations(
+                {"features": [report]}, "E9934", utc(2026, 3, 22, 11, 50)
+            ),
+        )
+        write_dataset(config)
+        matrix = pl.read_parquet(matrix_path(config.dataset.dir, "hourly", "live"))
+        assert matrix["nbr__E9934__temp_c"].to_list() == [8.5, 8.5]
+        assert matrix["nbr__HHPC1__temp_c"].null_count() == matrix.height
+        contract = to_forecast_matrix(matrix, hourly_variable("temp_c"))
+        assert "nbr__E9934__age_min" in contract.features.columns
 
     def test_fingerprint_stable_across_rebuilds(self, tmp_path):
         config = build_fixture(tmp_path)

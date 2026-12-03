@@ -126,18 +126,23 @@ grounded_equal_weight  grounded_median_equal_weight
 affine_equal_weight  inverse_mae  inverse_mse
 trimmed_mean  grounded_trimmed_mean                          <- grounding + weighting
 ewma_grounded_equal_weight  ewma_inverse_mae
+ewma_daily10_equal_weight  ewma_daily40_equal_weight
 harmonic_grounded_equal_weight                               <- drift-tracking grounding
 anchored_grounded_equal_weight  anchored_inverse_mse
 anchored_fitted_grounded  anchored_fitted_ewma
+anchored_fitted_ewma_daily10  anchored_fitted_ewma_daily40
 anchored_trend_grounded                                      <- + short-lead anchoring
 raft_grounded  seamless_regression  inverse_covariance       <- structure challengers
-gbm                                                          <- the nonlinear ceiling
+gbm  gbm_quantile  gbm_residual                               <- the nonlinear ceiling
 ewa  boa                                                     <- online experts
 emos  csgd_emos  idr  idr_bucket  idr_bucket_dcp
 conformal_gew  conformal_ewma                                <- distributional heads
 pop_platt  pop_beta                                          <- PoP recalibration (pop only)
+ens_exceedance_pop  ens_exceedance_platt                     <- member exceedance PoP
 precip_sparse_shrink                                         <- sparse daily precip
+orographic_equal_weight                                      <- orographic amount scale
 daily_marginal_emos  daily_path_extreme                      <- daily temp heads
+ens_grounded_equal_weight                                    <- + ensemble means at D4+
 damped_grounded_equal_weight                                 <- climatology-damped long leads
 analog_ensemble                                              <- analog distributions (AnEn)
 cluster_equal_weight                                         <- de-duplicated provider mean
@@ -145,8 +150,9 @@ cluster_equal_weight                                         <- de-duplicated pr
 
 `available_methods()` is the authority; this list is a reading aid, not a
 contract. Some methods register with a variable scope
-(`register(..., variables=...)`) — `csgd_emos` and `precip_sparse_shrink` for
-precipitation, `pop_platt`/`pop_beta` for PoP, the daily heads for daily
+(`register(..., variables=...)`) — `csgd_emos`, `precip_sparse_shrink` and
+`orographic_equal_weight` for precipitation, `pop_platt`/`pop_beta` and the
+`ens_exceedance_*` pair for PoP, the daily heads for daily
 temperature — and never appear off-scope.
 
 `--methods all` runs everything (recommended — the baselines are the point). Or

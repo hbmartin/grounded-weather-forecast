@@ -52,6 +52,7 @@ from grounded_weather_forecast.contracts import (
 )
 from grounded_weather_forecast.dataset.matrix import (
     active_ensembles,
+    active_ensembles_daily,
     build_daily_matrix,
     build_hourly_matrix,
     build_observation_features,
@@ -63,6 +64,7 @@ from grounded_weather_forecast.dataset.matrix import (
     to_supervised_slice,
     truth_column_for,
 )
+from grounded_weather_forecast.dataset.neighbor_obs import active_neighbor_obs
 from grounded_weather_forecast.dataset.providers import read_forecast_archive
 from grounded_weather_forecast.dataset.station import read_observations
 from grounded_weather_forecast.dataset.truth import observed_rainfall
@@ -105,7 +107,7 @@ from grounded_weather_forecast.serve.schema import (
 )
 from grounded_weather_forecast.serve.score_pool import PoolContext
 from grounded_weather_forecast.serve.selection import (
-    DEGRADED_METHOD,
+    DEGRADED_METHODS,
     FALLBACK_METHOD,
     Selection,
     SelectionMap,
@@ -115,6 +117,7 @@ from grounded_weather_forecast.serve.selection import (
     no_evidence_reason,
 )
 from grounded_weather_forecast.serve.shadow_capture import capture_issue
+from grounded_weather_forecast.serve.surrogate import fill_from_neighbors
 
 MINUTELY_HORIZON_MINUTES = 60
 HOURLY_HORIZON_HOURS = 96
@@ -204,12 +207,18 @@ def build_snapshot(
         # to the configured models/variables, so serving must too or EMOS fits
         # its spread coefficient against one predictor and applies it to another.
         ensembles=active_ensembles(config),
+        neighbors=active_neighbor_obs(config),
     )
     # The daily aggregates (`ewagg__`, `path__`) see every hourly lead, as in the
     # dataset build; capping first would leave D4+ days partial at serve time
     # while training saw them complete.
     daily = build_daily_matrix(
-        archive.daily, snapshots, full_hourly, daily_truth, config
+        archive.daily,
+        snapshots,
+        full_hourly,
+        daily_truth,
+        config,
+        ensembles_daily=active_ensembles_daily(config),
     ).filter(pl.col("lead_days") < DAILY_HORIZON_DAYS)
     hourly = full_hourly.filter(pl.col("lead_hours") <= HOURLY_HORIZON_HOURS)
     minutely = archive.minutely.filter(
@@ -247,6 +256,28 @@ def build_snapshot(
         truth_hourly=hourly_truth if capture else pl.DataFrame(),
         completions=archive.completions if capture else pl.DataFrame(),
     )
+
+
+def _served_snapshot(
+    snapshot: Snapshot, train: pl.DataFrame, config: Config
+) -> tuple[Snapshot, str | None]:
+    """The snapshot the products see, with a labelled neighbour stand-in.
+
+    Only when ``[neighbors].serve_surrogate`` is on and the station has no
+    usable reading at all (ADR 0006). The caller keeps the original snapshot
+    for the shadow capture, so captured inputs stay the station's own.
+    """
+    if not config.neighbors.serve_surrogate or snapshot.observation_at is not None:
+        return snapshot, None
+    fill = fill_from_neighbors(snapshot.hourly, train, config, snapshot.issue_time)
+    if fill is None:
+        return snapshot, None
+    served = replace(
+        snapshot,
+        hourly=fill.hourly,
+        observation={**snapshot.observation, **fill.observation},
+    )
+    return served, fill.source
 
 
 _STATEFUL_METHODS = frozenset({"ewa", "boa"})
@@ -499,6 +530,7 @@ def _rainfall_choices(
         _lead_buckets(predict_frame, daily=daily),
         daily=daily,
         timezone=config.station.timezone,
+        variable=variable.name,
     )
     removed = tuple(
         before.release_id if after.release_id is None else None
@@ -528,15 +560,17 @@ def _cold_start_allowed(chosen: Sequence[Selection], *, automatic: bool) -> bool
     """Without training truth, may this variable serve the fit-free mean?
 
     ``equal_weight`` needs no fit. With no release and no explicit ``--method``,
-    an automatic degraded selection or a config pin to
-    ``grounded_equal_weight`` may also serve the fit-free mean (ADR 0005).
-    A promoted fitted method or explicitly forced grounding stays unavailable.
+    an automatic degraded selection or a config pin to one of the degraded
+    methods (station-frame grounding, orographic rain scaling) may also serve
+    the fit-free mean: they cannot be fitted, so they must not be claimed
+    (ADR 0005). A promoted fitted method or an explicitly forced degraded
+    method stays unavailable.
     """
     return all(
         selection.method_id == FALLBACK_METHOD
         or (
             automatic
-            and selection.method_id == DEGRADED_METHOD
+            and selection.method_id in DEGRADED_METHODS
             and selection.release_id is None
         )
         for selection in chosen
@@ -544,7 +578,7 @@ def _cold_start_allowed(chosen: Sequence[Selection], *, automatic: bool) -> bool
 
 
 def _cold_start_reason(selection: Selection) -> str:
-    if selection.pinned and selection.method_id == DEGRADED_METHOD:
+    if selection.pinned and selection.method_id in DEGRADED_METHODS:
         return (
             f"degraded cold start: {selection.method_id} (pinned) "
             "has no scoreable training truth"
@@ -1720,8 +1754,9 @@ def predict(
     hourly_train = _training_matrix(
         config, "hourly", issue_time, frame=raw_hourly, fit_diagnostics=fit_diagnostics
     )
+    served, observation_source = _served_snapshot(snapshot, hourly_train, config)
     hourly, hourly_blend = hourly_product(
-        snapshot,
+        served,
         hourly_train,
         selections,
         config,
@@ -1774,7 +1809,7 @@ def predict(
     fit_diagnostics.resolve_training("daily", raw_daily, issue_time)
     del raw_daily
     minutely = minutely_product(
-        snapshot,
+        served,
         hourly_blend,
         config,
         plans=_minutely_plans(
@@ -1835,6 +1870,7 @@ def predict(
         status="degraded" if degraded else "ready",
         status_reason=status_reason,
         release_ids=release_ids,
+        observation_source=observation_source,
     )
     if shadow_capture is not None:
         try:
