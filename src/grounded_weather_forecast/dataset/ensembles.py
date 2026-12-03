@@ -343,11 +343,16 @@ def load_ensembles(path: Path) -> pl.DataFrame:
 
 
 def append_ensembles(path: Path, fresh: pl.DataFrame) -> tuple[int, int]:
-    """Append-dedupe onto the parquet store; returns (new_rows, total_rows)."""
+    """Append-dedupe, preserving additive columns from other runtime versions.
+
+    A writer that cannot produce an archived statistic (for example member
+    exceedance probability) leaves it null. Never infer it from mean/spread,
+    drop it from older rows, or coerce conflicting shared-column types.
+    """
     with locked_path(path):
         existing = load_ensembles(path)
         combined = (
-            pl.concat([existing, fresh.select(existing.columns)], how="vertical")
+            pl.concat([existing, fresh], how="diagonal")
             .unique(subset=list(_KEY), keep="first")
             .sort(list(_KEY))
         )

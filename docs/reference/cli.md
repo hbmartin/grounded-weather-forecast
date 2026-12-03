@@ -883,6 +883,32 @@ a latched drift verdict stays red. Successful refreshes clear older failures.
 
 ---
 
+## `verify-served`
+
+```bash
+uv run grounded-weather-forecast --config config.toml verify-served
+```
+
+Scores `[predict] history_path` against QC-filtered station observations and
+appends qualified cohorts to `artifacts/history/served_quality.parquet`. This
+command runs independently of the pipeline lock, backtest score files, and
+model approval updates, so a long or interrupted maintenance run need not
+delay realized-quality evaluation. It uses the quality ledger's own lock and
+atomic replacement. It does not change schedules or start automatically.
+
+Each cohort retains its served release, dataset, method, variable, truth
+semantics, product and lead bucket. At least five matched forecasts are
+required. Missing or insufficient truth remains unscored; backtest metrics are
+never substituted. `backtest_mae` and `mae_gap` remain null for these rows.
+Existing daily cohorts retain the ledger's first-write-wins behavior; later
+dates can record newly matured forecasts. As with other commands, invocation
+status is recorded in the runs ledger.
+
+Exit **0** means verification completed, including the explicitly printed
+pending result when no cohort qualifies (the quality ledger stays unchanged).
+Exit **1** reports input, lock, or persistence errors. An unreadable existing
+quality ledger is preserved and reported instead of replaced with empty history.
+
 ## `report`
 
 > render leaderboards and correlation reports from scores

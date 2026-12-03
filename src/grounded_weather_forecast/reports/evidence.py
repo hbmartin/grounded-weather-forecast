@@ -468,9 +468,14 @@ def prune_ledger(
 
 
 def append_ledger(
-    fresh: pl.DataFrame, path: Path, spec: LedgerSpec, *, now: datetime | None = None
+    fresh: pl.DataFrame,
+    path: Path,
+    spec: LedgerSpec,
+    *,
+    now: datetime | None = None,
+    strict: bool = False,
 ) -> None:
-    """Append novel rows only; a ledger failure never reaches the report."""
+    """Append novel rows; strict callers preserve/report unreadable ledgers."""
     try:
         if fresh.is_empty():
             return
@@ -488,7 +493,7 @@ def append_ledger(
         )
         path.parent.mkdir(parents=True, exist_ok=True)
         with locked_path(path, timeout=_LOCK_TIMEOUT_SECONDS):
-            existing = load_ledger(path, spec.schema)
+            existing = (read_ledger if strict else load_ledger)(path, spec.schema)
             novel = fresh.join(
                 existing,
                 on=list(spec.dedupe_keys),
@@ -504,6 +509,8 @@ def append_ledger(
                 path,
             )
     except _RECORDER_ERRORS:
+        if strict:
+            raise
         return
 
 
@@ -1104,7 +1111,11 @@ def record_eprocess_wealth(
 
 
 def record_served_quality(
-    config: Config, served: pl.DataFrame, *, now: datetime | None = None
+    config: Config,
+    served: pl.DataFrame,
+    *,
+    now: datetime | None = None,
+    strict: bool = False,
 ) -> None:
     try:
         moment = now or datetime.now(tz=UTC)
@@ -1119,8 +1130,11 @@ def record_served_quality(
             ledger_path(config, SERVED_QUALITY_LEDGER),
             SERVED_QUALITY_LEDGER,
             now=moment,
+            strict=strict,
         )
     except _RECORDER_ERRORS:
+        if strict:
+            raise
         return
 
 
