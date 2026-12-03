@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import polars as pl
 
@@ -44,6 +45,11 @@ from grounded_weather_forecast.status import (
     record_progress,
     write_outcome_hint,
 )
+
+if TYPE_CHECKING:
+    from grounded_weather_forecast.reports.served_comparison import (
+        ServedComparisonCatalog,
+    )
 
 HOURLY_DEFAULT_VARIABLES = (
     "temp_c,humidity_pct,dew_point_c,wind_speed_ms,wind_gust_ms,"
@@ -515,6 +521,7 @@ def _cmd_backfill_ensembles(config: Config, args: argparse.Namespace, end: date)
         ensembles_path,
         load_ensembles,
         trim_backfill_to_live,
+        validate_ensemble_store_schema,
     )
 
     start = args.start or config.backfill.start_date
@@ -528,7 +535,9 @@ def _cmd_backfill_ensembles(config: Config, args: argparse.Namespace, end: date)
         frame = backfill_ensembles(
             config, start, end, chunk_days=args.chunk_days, models=models
         )
-        frame = trim_backfill_to_live(frame, load_ensembles(store))
+        existing = load_ensembles(store)
+        validate_ensemble_store_schema(existing, frame, store)
+        frame = trim_backfill_to_live(frame, existing)
         new_rows, total_rows = append_ensembles(store, frame)
     except (EnsembleError, OSError, ValueError, pl.exceptions.PolarsError) as exc:
         print(f"backfill failed: {exc}")
@@ -806,7 +815,10 @@ def _cmd_ingest_ensembles(config: Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_ingest_neighbors(config: Config) -> int:
+    from filelock import Timeout  # noqa: PLC0415
+
     from grounded_weather_forecast.dataset.neighbor_obs import (  # noqa: PLC0415
+        NeighborError,
         append_neighbor_obs,
         ingest_neighbors,
         neighbor_store_path,
@@ -817,22 +829,34 @@ def _cmd_ingest_neighbors(config: Config) -> int:
         print("no [neighbors].stations configured; nothing to ingest")
         return 0
     path = neighbor_store_path(config)
+    operation = "neighbor poll lock"
     try:
         # Serializing polls preserves receipt order when consecutive duplicates
         # are compacted, without holding the dataset or forecast publishing lock.
         with locked_path(path.with_suffix(".poll")):
+            operation = "neighbor fetch"
             result = ingest_neighbors(config)
+            for station, reason in sorted(result.failures.items()):
+                print(f"neighbor {station} failed: {reason}")
+            operation = "neighbor store write"
             new_rows, total_rows = append_neighbor_obs(path, result.frame)
-    except (OSError, ValueError) as exc:
-        print(f"neighbor store write failed: {exc}")
+            operation = "neighbor poll unlock"
+    except (
+        Timeout,
+        OSError,
+        ValueError,
+        NeighborError,
+        pl.exceptions.PolarsError,
+    ) as exc:
+        print(f"{operation} failed: {exc}")
         return 1
-    for station, reason in sorted(result.failures.items()):
-        print(f"neighbor {station} failed: {reason}")
     counts = result.frame.group_by("stid").len().sort("stid").iter_rows()
     print(", ".join(f"{station}: {rows}" for station, rows in counts) or "no reports")
     print(f"neighbor store: +{new_rows} new rows, {total_rows} total -> {path}")
-    # Partial success still appends; every station failing is a failed run.
-    return 1 if len(result.failures) == len(config.neighbors.stations) else 0
+    return int(
+        result.frame.is_empty()
+        and len(result.failures) == len(config.neighbors.stations)
+    )
 
 
 def _forecast_document(
@@ -1728,7 +1752,43 @@ def _cmd_verify_served(config: Config) -> int:
     return 0
 
 
-def _record_report_served_quality(config: Config, served: pl.DataFrame) -> None:
+def _report_verified_history(config: Config) -> pl.DataFrame | None:
+    import sqlite3  # noqa: PLC0415
+
+    from grounded_weather_forecast.dataset.matrix import build_truth  # noqa: PLC0415
+    from grounded_weather_forecast.reports.verification import (  # noqa: PLC0415
+        verify_history,
+    )
+
+    try:
+        minute, hourly, daily = build_truth(config)
+        return verify_history(config.predict.history_path, hourly, minute, daily)
+    except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as exc:
+        print(f"self-verification skipped: {exc}")
+        return None
+
+
+def _report_file_comparison(
+    live: pl.DataFrame, product: str, board: pl.DataFrame
+) -> pl.DataFrame | None:
+    from grounded_weather_forecast.reports.verification import (  # noqa: PLC0415
+        compare_to_backtest,
+    )
+
+    try:
+        cohort = live if live.is_empty() else live.filter(pl.col("product") == product)
+        return compare_to_backtest(cohort, board)
+    except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+        print(f"self-verification skipped: {exc}")
+        return None
+
+
+def _record_report_served_quality(
+    config: Config,
+    served: pl.DataFrame,
+    catalog: "ServedComparisonCatalog",
+    now: datetime,
+) -> None:
     from filelock import Timeout  # noqa: PLC0415
 
     from grounded_weather_forecast.reports.evidence import (  # noqa: PLC0415
@@ -1738,7 +1798,7 @@ def _record_report_served_quality(config: Config, served: pl.DataFrame) -> None:
     )
 
     try:
-        record_served_quality(config, served)
+        record_served_quality(config, catalog.compare(config, served, now), now=now)
     except (Timeout, OSError, ValueError, pl.exceptions.PolarsError) as exc:
         path = ledger_path(config, SERVED_QUALITY_LEDGER)
         print(
@@ -1747,24 +1807,76 @@ def _record_report_served_quality(config: Config, served: pl.DataFrame) -> None:
         )
 
 
+def _report_matrix_evidence(config: Config, written: list[Path]) -> None:
+    from grounded_weather_forecast.contracts import hourly_variable  # noqa: PLC0415
+    from grounded_weather_forecast.reports.correlation import (  # noqa: PLC0415
+        error_correlation,
+    )
+    from grounded_weather_forecast.reports.render import (  # noqa: PLC0415
+        print_summary,
+        write_markdown_report,
+    )
+
+    matrix_file = _live_hourly_matrix_path(config)
+    if matrix_file.exists():
+        matrix = pl.read_parquet(matrix_file)
+        if not matrix.is_empty():
+            from grounded_weather_forecast.reports.drift import (  # noqa: PLC0415
+                drift_report,
+                write_drift_artifact,
+            )
+
+            truth_qc_payload: dict[str, object] | None = None
+            truth_qc_path = config.artifacts_dir / "truth_qc.json"
+            if truth_qc_path.exists():
+                import json  # noqa: PLC0415
+
+                try:
+                    truth_qc_payload = json.loads(
+                        truth_qc_path.read_text(encoding="utf-8")
+                    )
+                except (OSError, ValueError):
+                    truth_qc_payload = None
+            alarms = drift_report(matrix, HOURLY_VARIABLES, truth_qc_payload)
+            write_drift_artifact(alarms, config.artifacts_dir / "drift.json")
+            if alarms.is_empty():
+                print("drift: no alarms")
+            else:
+                print_summary("drift alarms", alarms)
+            written.append(
+                write_markdown_report(
+                    config.reports_dir,
+                    "drift",
+                    "Provider drift alarms (consensus + residual tiers)",
+                    [("Alarms", alarms)],
+                )
+            )
+            correlation = error_correlation(
+                matrix, hourly_variable("temp_c"), TruthSemantics.INSTANTANEOUS
+            )
+            written.append(
+                write_markdown_report(
+                    config.reports_dir,
+                    "correlation_temp_c",
+                    "Provider error correlation (temp_c)",
+                    [("Pearson correlation of forecast errors", correlation)],
+                )
+            )
+
+
 def _cmd_report(config: Config) -> int:
     from grounded_weather_forecast.backtest.scores import load_scores  # noqa: PLC0415
     from grounded_weather_forecast.contracts import (  # noqa: PLC0415
         MixedProvenanceError,
-        hourly_variable,
     )
     from grounded_weather_forecast.dashboard import write_dashboard  # noqa: PLC0415
     from grounded_weather_forecast.dashboard.score_summary import (  # noqa: PLC0415
         ScoreSummary,
         summarize_scores,
     )
-    from grounded_weather_forecast.dataset.matrix import build_truth  # noqa: PLC0415
     from grounded_weather_forecast.reports import (  # noqa: PLC0415
         evidence,
         operations,
-    )
-    from grounded_weather_forecast.reports.correlation import (  # noqa: PLC0415
-        error_correlation,
     )
     from grounded_weather_forecast.reports.eprocess import (  # noqa: PLC0415
         EProcessStore,
@@ -1787,14 +1899,14 @@ def _cmd_report(config: Config) -> int:
         print_summary,
         write_markdown_report,
     )
-    from grounded_weather_forecast.reports.verification import (  # noqa: PLC0415
-        compare_to_backtest,
-        verify_history,
+    from grounded_weather_forecast.reports.served_comparison import (  # noqa: PLC0415
+        ServedComparisonCatalog,
     )
     from grounded_weather_forecast.reports.winner_curse import (  # noqa: PLC0415
         winner_curse_adjusted,
     )
 
+    now = datetime.now(tz=UTC)
     scores_dir = config.dataset.dir / "scores"
     score_files = sorted(scores_dir.glob("scores_*.parquet"))
     summaries: dict[str, ScoreSummary] | None = (
@@ -1811,6 +1923,9 @@ def _cmd_report(config: Config) -> int:
     gap_threshold = config.promotion.report_gap_threshold
     references = union_references(config.promotion)
     eprocess_stores: dict[str, EProcessStore] = {}
+    comparisons = ServedComparisonCatalog()
+    live: pl.DataFrame | None = None
+    history_checked = False
     for path in score_files:
         try:
             scores = load_scores(path, compact=True)
@@ -1912,26 +2027,19 @@ def _cmd_report(config: Config) -> int:
             ),
             *live_sections,
         ]
-        if is_live and config.predict.history_path.exists():
-            try:
-                minute_truth, hourly_truth, daily_truth = build_truth(config)
-                live = verify_history(
-                    config.predict.history_path,
-                    hourly_truth,
-                    minute_truth,
-                    daily_truth,
-                )
-                # Compare each product's served rows with its own live board.
-                live = live.filter(pl.col("product") == product)
-                served = compare_to_backtest(live, board)
-                sections.append(("Self-verification (served vs realized)", served))
-                _record_report_served_quality(config, served)
-            # PolarsError derives straight from Exception, so a corrupt or
-            # schema-incompatible history parquet escaped this guard and took
-            # the whole report -- and the dashboard with it -- down. Skipping
-            # self-verification is the documented contract here.
-            except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
-                print(f"self-verification skipped: {exc}")
+        if is_live:
+            if not history_checked:
+                history_checked = True
+                if config.predict.history_path.exists():
+                    live = _report_verified_history(config)
+            if live is not None:
+                comparison = _report_file_comparison(live, product, board)
+                if comparison is not None:
+                    sections.append(
+                        ("Self-verification (served vs realized)", comparison)
+                    )
+                if not live.is_empty():
+                    comparisons.add_live_scores(product, scores)
         report_name = path.stem.replace("scores_", "leaderboard_")
         written.append(
             write_markdown_report(
@@ -1943,51 +2051,9 @@ def _cmd_report(config: Config) -> int:
         if not blocked.is_empty():
             print_summary(f"blocked promotions ({path.stem})", blocked)
         del scores
-    matrix_file = _live_hourly_matrix_path(config)
-    if matrix_file.exists():
-        matrix = pl.read_parquet(matrix_file)
-        if not matrix.is_empty():
-            from grounded_weather_forecast.reports.drift import (  # noqa: PLC0415
-                drift_report,
-                write_drift_artifact,
-            )
-
-            truth_qc_payload: dict[str, object] | None = None
-            truth_qc_path = config.artifacts_dir / "truth_qc.json"
-            if truth_qc_path.exists():
-                import json  # noqa: PLC0415
-
-                try:
-                    truth_qc_payload = json.loads(
-                        truth_qc_path.read_text(encoding="utf-8")
-                    )
-                except (OSError, ValueError):
-                    truth_qc_payload = None
-            alarms = drift_report(matrix, HOURLY_VARIABLES, truth_qc_payload)
-            write_drift_artifact(alarms, config.artifacts_dir / "drift.json")
-            if alarms.is_empty():
-                print("drift: no alarms")
-            else:
-                print_summary("drift alarms", alarms)
-            written.append(
-                write_markdown_report(
-                    config.reports_dir,
-                    "drift",
-                    "Provider drift alarms (consensus + residual tiers)",
-                    [("Alarms", alarms)],
-                )
-            )
-            correlation = error_correlation(
-                matrix, hourly_variable("temp_c"), TruthSemantics.INSTANTANEOUS
-            )
-            written.append(
-                write_markdown_report(
-                    config.reports_dir,
-                    "correlation_temp_c",
-                    "Provider error correlation (temp_c)",
-                    [("Pearson correlation of forecast errors", correlation)],
-                )
-            )
+    if live is not None and not live.is_empty():
+        _record_report_served_quality(config, live, comparisons, now)
+    _report_matrix_evidence(config, written)
     _report_evidence_tail(config, written)
     _report_pipeline_health(config, written, catalog_rows)
     written.append(

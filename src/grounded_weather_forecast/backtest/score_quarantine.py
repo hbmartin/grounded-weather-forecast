@@ -208,10 +208,12 @@ def _marker_signature(marker: Path) -> FileSignature:
 
 def _read_attempt(marker: Path) -> tuple[_Attempt, FileSignature]:
     try:
-        signature = _marker_signature(marker)
+        signature = regular_signature(marker)
     except (OSError,) as error:  # noqa: B013 -- report the failed inspection
         detail = _io_action_detail("could not inspect quarantine record", error)
         raise _MarkerError(error.errno, detail, marker) from error
+    if signature is None:
+        raise _MarkerError(None, "expected an existing regular file", marker)
     try:
         payload = read_regular_bytes(marker, signature)
     except (FileChangedError,) as error:  # noqa: B013 -- name the marker once

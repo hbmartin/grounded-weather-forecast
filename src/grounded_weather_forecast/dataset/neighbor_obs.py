@@ -10,7 +10,7 @@ features — never as truth, and never as ``obs__`` (ADR 0006).
 The NWS API keeps only about seven days, so history is forward-only. Each
 distinct report revision carries its receipt time, including revisions that add
 fields after quality control. The as-of view only shows revisions received by
-the issue time.
+the issue time and whose observation timestamp has arrived.
 """
 
 import math
@@ -140,6 +140,14 @@ def _next_page(payload: Mapping[str, Any]) -> str | None:
     return url if isinstance(url, str) and url.startswith(NWS_API_PREFIX) else None
 
 
+class _StationPageError(NeighborError):
+    def __init__(
+        self, page: int, error: Exception, received: list[pl.DataFrame]
+    ) -> None:
+        super().__init__(f"page {page}: {type(error).__name__}: {error}")
+        self.received = received
+
+
 def fetch_station(
     station: str,
     fetcher: Fetcher,
@@ -151,12 +159,15 @@ def fetch_station(
     """Every report the API still holds for ``station``, following the cursor."""
     url: str | None = build_station_observations_url(station, hours, now)
     pages: list[pl.DataFrame] = []
-    for _ in range(MAX_PAGES):
+    for page in range(1, MAX_PAGES + 1):
         if url is None:
             break
-        payload = fetcher(url)
-        received = receipt_clock() if receipt_clock is not None else now
-        pages.append(parse_observations(payload, station, received))
+        try:
+            payload = fetcher(url)
+            received = receipt_clock() if receipt_clock is not None else now
+            pages.append(parse_observations(payload, station, received))
+        except (OSError, ValueError, NeighborError) as exc:
+            raise _StationPageError(page, exc, pages) from exc
         url = _next_page(payload)
     return pl.concat(pages) if pages else empty_neighbor_obs()
 
@@ -188,6 +199,9 @@ def ingest_neighbors(
                     station, fetch, request_cutoff, receipt_clock=receipt_clock
                 )
             )
+        except (_StationPageError,) as exc:  # noqa: B013 -- salvage received pages
+            frames.extend(exc.received)
+            failures[station] = str(exc)
         except (OSError, ValueError, NeighborError) as exc:
             failures[station] = f"{type(exc).__name__}: {exc}"
     frame = pl.concat(frames) if frames else empty_neighbor_obs()
@@ -229,18 +243,22 @@ def active_neighbor_obs(config: Config) -> pl.DataFrame | None:
 
 
 def _frontier(reports: pl.DataFrame) -> pl.DataFrame:
-    """The newest report known at each fetch instant, as a time series.
+    """The newest report known at each visibility instant, as a time series.
 
     A report that arrives after a newer one was already known never advances
     what the system could see, so it is dropped from the as-of view.
     """
-    ordered = reports.filter(pl.col("observed_at") <= pl.col("fetched_at")).sort(
-        "fetched_at", "observed_at"
+    ordered = (
+        reports.drop_nulls(["fetched_at", "observed_at"])
+        .with_columns(
+            pl.max_horizontal("fetched_at", "observed_at").alias("_visible_at")
+        )
+        .sort("_visible_at", "observed_at", "fetched_at")
     )
     return (
         ordered.filter(pl.col("observed_at") == pl.col("observed_at").cum_max())
-        .unique(subset="fetched_at", keep="last", maintain_order=True)
-        .sort("fetched_at")
+        .unique(subset="_visible_at", keep="last", maintain_order=True)
+        .sort("_visible_at")
     )
 
 
@@ -259,7 +277,7 @@ def neighbor_features(
     frame = pl.DataFrame({"issue_time": issue_times.unique().sort()})
     for station in stations:
         timeline = _frontier(reports.filter(pl.col("stid") == station)).select(
-            "fetched_at",
+            "_visible_at",
             pl.col("observed_at").alias("_observed_at"),
             *(
                 pl.col(variable).alias(nbr_col(station, variable))
@@ -272,7 +290,7 @@ def neighbor_features(
             frame.join_asof(
                 timeline,
                 left_on="issue_time",
-                right_on="fetched_at",
+                right_on="_visible_at",
                 strategy="backward",
             )
             .with_columns(
@@ -284,6 +302,6 @@ def neighbor_features(
                 ),
                 pl.when(fresh).then(age).alias(nbr_age_col(station)),
             )
-            .drop("fetched_at", "_observed_at")
+            .drop("_visible_at", "_observed_at")
         )
     return frame

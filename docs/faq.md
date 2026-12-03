@@ -258,7 +258,7 @@ start is not a fault and should not page anyone.
 `data/scores/` via `prune-scores` (use `--dry-run` first).
 
 **Not safe:** `data/predict_history.parquet` (the record of what you served),
-`artifacts/history/` (append-only ledgers), and `artifacts/eprocess/` (sequential
+`artifacts/history/` (bounded evidence ledgers), and `artifacts/eprocess/` (sequential
 accumulated evidence — deleting it restarts every gate from zero wealth). And
 above all, the two upstream SQLite files, which cannot be recreated.
 

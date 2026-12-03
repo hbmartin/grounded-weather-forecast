@@ -28,12 +28,24 @@ disable a gate, re-label old evidence or copy an old release into a new identity
 For the precipitation and neighbour storage upgrade, preserve the original
 observation, ensemble, served-history, and served-document archives. Keep
 `predict_history.surrogate-issues.json` with the history through rollback.
-Start `ingest-neighbors` under the new runtime to collect v2 receipts. Run a
-fresh ensemble ingest to populate threshold and timezone metadata, then
-rebuild matrices, backtest and produce compatible approvals before switching
-normal publication. Confirm a ready forecast and successful public publish.
-Keep the neighbour stand-in disabled until the paired 0–6 h outage evaluation
-shows a gain with adequate coverage.
+Start `ingest-neighbors` under the new runtime to collect v2 receipts. The
+v1 archive records poll-start times. Keep it for reference and let v2
+calibration accumulate from documented page receipts. Before rebuilding,
+review the station's rain fallback. On Crestline, retaining the orographic
+fallback requires opting in with `scale = 1.24` and the effective timestamp
+`2026-12-01T00:00:00-08:00` from the
+[Crestline example](reference/configuration.md#precipitationorographic_prior).
+Without that table the fallback uses the provider mean. Apply the opt-in
+only to the station supported by the analysis.
+
+Run a fresh ensemble ingest to populate threshold and timezone metadata,
+then rebuild matrices, backtest and produce compatible approvals before
+switching normal publication. Confirm a ready forecast and successful
+public publish. Verify that a neighbour has 48 usable overlapping issue
+times for each target variable and three-hour local bin before relying on
+that offset. Keep the stand-in disabled until the
+[paired 0–6 h outage evaluation](reference/cli.md#ingest-neighbors) shows a
+gain with adequate coverage.
 
 Use the operator's actual configured paths in the reviewed commands below.
 These are preparation instructions, not an instruction to execute them now:

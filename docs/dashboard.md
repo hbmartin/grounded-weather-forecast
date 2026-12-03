@@ -132,7 +132,7 @@ to the exact served point. Minutely rows are selectable, but the dataset
 contract does not expose their raw provider-input matrix.
 The same document is replayable byte-for-byte with `predict --now <issue>`.
 
-**H — Quality over time.** Trend views over the append-only ledgers under
+**H — Quality over time.** Trend views over the evidence ledgers under
 `[artifacts].dir/history/` that every nightly `report` maintains, so
 movement survives fingerprint resets instead of living only in tonight's
 report: recent-window backtest MAE per variable, selection churn between

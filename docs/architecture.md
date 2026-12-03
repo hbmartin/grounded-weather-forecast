@@ -206,7 +206,7 @@ property of the filesystem and not merely of a runtime check.
 `drift.json`, `truth_qc.json`, `releases/` (the promoted Model Releases),
 `state/` (the blender rehydration store), `observability/` (write-only
 glass-box snapshots), `eprocess/` (sequential-gate wealth, era-keyed), and
-`history/` (the append-only quality/operations ledgers behind dashboard
+`history/` (the bounded quality and operations ledgers behind dashboard
 zones H and I).
 
 The **scores frame** is the pivot of the whole design. It is deliberately *long

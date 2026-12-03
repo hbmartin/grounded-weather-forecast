@@ -172,6 +172,13 @@ validated rollback snapshots and refuses WAL/journal dependencies. It does not u
 immutable live reads or write sidecars/private disk snapshots. See
 [daily reporting](daily-report.md) for evidence compatibility and isolation policy.
 
+The [served-quality comparisons](verification.md#8-self-verification) in
+`reports/served_comparison.py` and `reports/evidence.py` use a shared UTC
+report cutoff, immutable release references, and separately attributed
+backtest metadata. The [release provenance contract](../adr/0005-promoted-model-releases-are-the-serving-boundary.md)
+and [Python aware datetime rules](https://docs.python.org/3/library/datetime.html#determining-if-an-object-is-aware-or-naive)
+underlie this operational policy.
+
 The shadow evidence helpers implement operational consistency policies: atomic
 enrollment publication, process-owned publication guards, schema validation before
 sealing, and reuse of declared byte snapshots in validation and reconstruction.

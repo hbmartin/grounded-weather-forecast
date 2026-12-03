@@ -1321,6 +1321,23 @@ def test_marker_load_errors_include_operation_and_errno(pair, monkeypatch, opera
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("kind", ["directory", "symlink"])
+def test_nonregular_pending_marker_has_a_direct_diagnostic(pair, monkeypatch, kind):
+    score, receipt = pair
+    marker = pause_quarantine(score, score, monkeypatch)
+    marker.unlink()
+    if kind == "directory":
+        marker.mkdir()
+    else:
+        marker.symlink_to(receipt)
+    with pytest.raises(OSError, match="expected an existing regular file") as caught:
+        recover_score_quarantine(score.parent)
+    assert "could not inspect" not in str(caught.value)
+    assert marker.exists()
+    assert score.exists()
+    assert receipt.exists()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync")
 @pytest.mark.parametrize("unreadable", [False, True])
 @pytest.mark.parametrize("denied", [False, True])

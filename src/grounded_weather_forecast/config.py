@@ -820,7 +820,7 @@ def _orographic_prior(raw: Mapping[str, Any]) -> OrographicPrior | None:
             if isinstance(effective, str)
             else effective
         )
-    except ValueError as exc:
+    except (ValueError,) as exc:  # noqa: B013 -- project exception style
         raise ConfigError(
             f"[{context}].effective_at must be a timezone-aware ISO timestamp"
         ) from exc
