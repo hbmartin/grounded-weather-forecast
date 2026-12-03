@@ -518,16 +518,16 @@ def _cmd_backfill_ensembles(config: Config, args: argparse.Namespace, end: date)
         print(f"backfill failed: {msg}")
         return 1
     models = tuple(_split_csv(args.models)) or None
+    store = ensembles_path(config)
     try:
         frame = backfill_ensembles(
             config, start, end, chunk_days=args.chunk_days, models=models
         )
-    except (EnsembleError, OSError, ValueError) as exc:
+        frame = trim_backfill_to_live(frame, load_ensembles(store))
+        new_rows, total_rows = append_ensembles(store, frame)
+    except (EnsembleError, OSError, ValueError, pl.exceptions.PolarsError) as exc:
         print(f"backfill failed: {exc}")
         return 1
-    store = ensembles_path(config)
-    frame = trim_backfill_to_live(frame, load_ensembles(store))
-    new_rows, total_rows = append_ensembles(store, frame)
     print(f"backfilled {frame.height} ensemble statistics rows")
     print(f"models: {', '.join(sorted(frame['model'].unique().to_list()))}")
     print(f"ensemble store: +{new_rows} new rows -> {total_rows} total")
@@ -783,7 +783,7 @@ def _cmd_ingest_ensembles(config: Config, args: argparse.Namespace) -> int:
         fresh = ingest_ensembles(config)
         path = ensembles_path(config)
         new_rows, total_rows = append_ensembles(path, fresh)
-    except (EnsembleError, OSError, ValueError) as exc:
+    except (EnsembleError, OSError, ValueError, pl.exceptions.PolarsError) as exc:
         print(f"ensemble ingest failed: {exc}")
         return 1
     models_seen = ", ".join(sorted(fresh["model"].unique().to_list()))
@@ -1620,6 +1620,8 @@ def _explain_no_folds(config: Config, matrix: pl.DataFrame, product: str) -> Non
 def _cmd_verify_served(config: Config) -> int:
     import sqlite3  # noqa: PLC0415
 
+    from filelock import Timeout  # noqa: PLC0415
+
     from grounded_weather_forecast.dataset.matrix import build_truth  # noqa: PLC0415
     from grounded_weather_forecast.reports.evidence import (  # noqa: PLC0415
         SERVED_QUALITY_LEDGER,
@@ -1630,25 +1632,55 @@ def _cmd_verify_served(config: Config) -> int:
         verify_history,
     )
 
+    history = config.predict.history_path
     try:
         minute, hourly, daily = build_truth(config)
-        served = verify_history(config.predict.history_path, hourly, minute, daily)
+        served = verify_history(history, hourly, minute, daily)
         if served.is_empty():
-            print(
-                "served verification pending: no cohort has five matched "
-                "forecasts; quality ledger unchanged"
-            )
+            try:
+                history.stat()
+            except (FileNotFoundError,):  # noqa: B013 -- cold start before first predict
+                print(
+                    f"served verification pending: waiting for served history at {history}"
+                )
+            else:
+                print(
+                    "served verification pending: no cohort has five matched "
+                    "forecasts; quality ledger unchanged"
+                )
             return 0
-        record_served_quality(config, served, strict=True)
+        added = record_served_quality(config, served)
+    except (Timeout,) as exc:  # noqa: B013 -- distinguish lock contention from I/O
+        print(f"served verification busy: {exc}", file=sys.stderr)
+        return EXIT_CONTENTION
     except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as exc:
         print(f"served verification failed: {exc}", file=sys.stderr)
         return 1
     print(
         f"verified {served.height} served cohorts "
-        f"({served['n'].sum()} matched forecasts) -> "
+        f"({served['n'].sum()} matched forecasts), added {added} new cohorts to "
         f"{ledger_path(config, SERVED_QUALITY_LEDGER)}"
     )
     return 0
+
+
+def _record_report_served_quality(config: Config, served: pl.DataFrame) -> None:
+    from filelock import Timeout  # noqa: PLC0415
+
+    from grounded_weather_forecast.reports.evidence import (  # noqa: PLC0415
+        SERVED_QUALITY_LEDGER,
+        ledger_path,
+        record_served_quality,
+    )
+
+    try:
+        record_served_quality(config, served)
+    except (Timeout, OSError, ValueError, pl.exceptions.PolarsError) as exc:
+        path = ledger_path(config, SERVED_QUALITY_LEDGER)
+        print(
+            f"warning: could not record served quality in {path}: {exc}",
+            file=sys.stderr,
+        )
 
 
 def _cmd_report(config: Config) -> int:
@@ -1825,14 +1857,11 @@ def _cmd_report(config: Config) -> int:
                     minute_truth,
                     daily_truth,
                 )
-                # Only this product's served rows may face this product's
-                # board: the whole-history frame once poisoned the ledger —
-                # the first live file in the loop wrote every product's rows
-                # with null gaps and first-write-wins dedupe kept them.
+                # Compare each product's served rows with its own live board.
                 live = live.filter(pl.col("product") == product)
                 served = compare_to_backtest(live, board)
                 sections.append(("Self-verification (served vs realized)", served))
-                evidence.record_served_quality(config, served)
+                _record_report_served_quality(config, served)
             # PolarsError derives straight from Exception, so a corrupt or
             # schema-incompatible history parquet escaped this guard and took
             # the whole report -- and the dashboard with it -- down. Skipping

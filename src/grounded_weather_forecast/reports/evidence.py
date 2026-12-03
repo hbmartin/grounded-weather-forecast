@@ -21,8 +21,8 @@ Contracts, all inherited from the ``runs.py`` run ledger:
   every night — appends nothing.
 - **Bounded**: wall-clock age horizon plus a row-count burst backstop.
 - **Forward-compatible**: older files load with missing columns null-filled.
-- **Harmless**: a recorder can never fail the report; the corrupt-ledger
-  trade (read empty, rewrite with fresh) is the documented telemetry cost.
+- **Harmless**: report handles recorder failures. Best-effort telemetry may
+  replace unreadable ledgers; both served-quality writers preserve them.
 - **No config keys**: paths derive from ``artifacts_dir`` and constants are
   module-level, so this module adds zero config-fingerprint churn.
 
@@ -434,7 +434,9 @@ def ledger_path(config: Config, spec: LedgerSpec) -> Path:
 
 def read_ledger(path: Path, schema: pl.Schema) -> pl.DataFrame:
     """Read and normalize a ledger, raising when an existing file is unusable."""
-    if not path.exists():
+    try:
+        path.lstat()
+    except (FileNotFoundError,):  # noqa: B013 -- other stat errors are read failures
         return pl.DataFrame(schema=schema)
     frame = pl.read_parquet(path)
     missing = [
@@ -1110,32 +1112,68 @@ def record_eprocess_wealth(
         return
 
 
+def _complete_served_comparisons(
+    existing: pl.DataFrame, fresh: pl.DataFrame, keys: list[str]
+) -> pl.DataFrame:
+    expected = fresh.filter(pl.col("backtest_mae").is_finite()).select(
+        *keys, pl.col("backtest_mae").alias("_incoming_backtest_mae")
+    )
+    if expected.is_empty() or existing.is_empty():
+        return existing
+    backtest = pl.coalesce("backtest_mae", "_incoming_backtest_mae")
+    complete = (
+        pl.col("_incoming_backtest_mae").is_not_null()
+        & pl.col("live_mae").is_finite()
+        & backtest.is_finite()
+        & (pl.col("backtest_mae").is_null() | pl.col("mae_gap").is_null())
+    )
+    return (
+        existing.join(
+            expected, on=keys, how="left", nulls_equal=True, maintain_order="left"
+        )
+        .with_columns(
+            pl.when(complete)
+            .then(backtest)
+            .otherwise(pl.col("backtest_mae"))
+            .alias("backtest_mae"),
+            pl.when(complete)
+            .then(pl.col("live_mae") - backtest)
+            .otherwise(pl.col("mae_gap"))
+            .alias("mae_gap"),
+        )
+        .drop("_incoming_backtest_mae")
+    )
+
+
 def record_served_quality(
     config: Config,
     served: pl.DataFrame,
     *,
     now: datetime | None = None,
-    strict: bool = False,
-) -> None:
-    try:
-        moment = now or datetime.now(tz=UTC)
-        fresh = served_quality_rows(
-            served,
-            config_fingerprint_value=config_fingerprint(config),
-            code_version=code_identity(),
-            now=moment,
+) -> int:
+    """Record daily cohorts and complete missing comparisons under one lock."""
+    if served.is_empty():
+        return 0
+    moment = now or datetime.now(tz=UTC)
+    spec = SERVED_QUALITY_LEDGER
+    keys = list(spec.dedupe_keys)
+    fresh = served_quality_rows(
+        served,
+        config_fingerprint_value=config_fingerprint(config),
+        code_version=code_identity(),
+        now=moment,
+    ).unique(subset=keys, keep="first", maintain_order=True)
+    path = ledger_path(config, spec)
+    with locked_path(path, timeout=_LOCK_TIMEOUT_SECONDS):
+        existing = read_ledger(path, spec.schema)
+        novel = fresh.join(
+            existing, on=keys, how="anti", nulls_equal=True, maintain_order="left"
         )
-        append_ledger(
-            fresh,
-            ledger_path(config, SERVED_QUALITY_LEDGER),
-            SERVED_QUALITY_LEDGER,
-            now=moment,
-            strict=strict,
-        )
-    except _RECORDER_ERRORS:
-        if strict:
-            raise
-        return
+        completed = _complete_served_comparisons(existing, fresh, keys)
+        retained = prune_ledger(pl.concat([completed, novel]), spec, now=moment)
+        if not retained.equals(existing):
+            atomic_write_parquet(retained, path)
+        return min(novel.height, retained.height)
 
 
 def record_winner_curse(

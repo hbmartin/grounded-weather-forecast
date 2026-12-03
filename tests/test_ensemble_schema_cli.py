@@ -10,7 +10,12 @@ from conftest import write_config
 from polars.testing import assert_frame_equal
 
 from grounded_weather_forecast.cli import main
-from grounded_weather_forecast.dataset.ensembles import append_ensembles, parse_ensemble
+from grounded_weather_forecast.dataset import ensembles
+from grounded_weather_forecast.dataset.ensembles import (
+    EnsembleError,
+    append_ensembles,
+    parse_ensemble,
+)
 
 
 def member_payload():
@@ -87,6 +92,39 @@ def test_shared_column_type_conflict_does_not_rewrite_archive(tmp_path):
     old.write_parquet(path)
     before = path.read_bytes()
     invalid = old.with_columns(pl.col("mean").cast(pl.String))
-    with pytest.raises(pl.exceptions.SchemaError):
+    with pytest.raises(
+        EnsembleError, match="incompatible ensemble store schema"
+    ) as error:
         append_ensembles(path, invalid)
+    assert isinstance(error.value.__cause__, pl.exceptions.SchemaError)
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("command", ["ingest-ensembles", "backfill"])
+def test_cli_reports_shared_column_type_conflict(
+    tmp_path, monkeypatch, capsys, command
+):
+    config = write_config(tmp_path)
+    store = ensembles.ensembles_path(config)
+    store.parent.mkdir(parents=True)
+    fresh = legacy_frame()
+    fresh.with_columns(pl.col("mean").cast(pl.String)).write_parquet(store)
+    before = store.read_bytes()
+    args = ["--config", str(tmp_path / "config.toml"), command]
+    if command == "backfill":
+        monkeypatch.setattr(ensembles, "backfill_ensembles", lambda *_a, **_kw: fresh)
+        args.extend(
+            [
+                "--provider",
+                "open_meteo_ensemble",
+                "--start",
+                "2026-12-01",
+                "--end",
+                "2026-12-02",
+            ]
+        )
+    else:
+        monkeypatch.setattr(ensembles, "ingest_ensembles", lambda _config: fresh)
+    assert main(args) == 1
+    assert f"incompatible ensemble store schema at {store}" in capsys.readouterr().out
+    assert store.read_bytes() == before

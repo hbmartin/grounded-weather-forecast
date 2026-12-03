@@ -207,9 +207,22 @@ def _marker_signature(marker: Path) -> FileSignature:
 
 
 def _read_attempt(marker: Path) -> tuple[_Attempt, FileSignature]:
-    signature = _marker_signature(marker)
     try:
-        raw = json.loads(read_regular_bytes(marker, signature).decode("utf-8"))
+        signature = _marker_signature(marker)
+    except (OSError,) as error:  # noqa: B013 -- report the failed inspection
+        detail = _io_action_detail("could not inspect quarantine record", error)
+        raise _MarkerError(error.errno, detail, marker) from error
+    try:
+        payload = read_regular_bytes(marker, signature)
+    except (FileChangedError,) as error:  # noqa: B013 -- name the marker once
+        changed = str(error).removesuffix(f": {marker}")
+        detail = f"could not read quarantine record: {changed}"
+        raise _MarkerError(error.errno, detail, marker) from error
+    except (OSError,) as error:  # noqa: B013 -- report the failed read
+        detail = _io_action_detail("could not read quarantine record", error)
+        raise _MarkerError(error.errno, detail, marker) from error
+    try:
+        raw = json.loads(payload.decode("utf-8"))
         filename = marker.name.removesuffix(".json")
         archive = raw["archive"]
         version = raw["version"]
@@ -327,7 +340,7 @@ def _remove_empty_directory(path: Path) -> None:
         path.rmdir()
 
 
-def _marker_io_detail(action: str, error: OSError) -> str:
+def _io_action_detail(action: str, error: OSError) -> str:
     if error.errno is not None:
         detail = error.strerror or os.strerror(error.errno)
         return f"{action} [Errno {error.errno}]: {detail}"
@@ -338,7 +351,7 @@ def _check_marker(marker: Path, signature: FileSignature) -> None:
     try:
         current = regular_signature(marker)
     except (OSError,) as error:  # noqa: B013 -- a marker we cannot inspect has unknown identity
-        detail = _marker_io_detail("could not verify quarantine record identity", error)
+        detail = _io_action_detail("could not verify quarantine record identity", error)
         raise _MarkerChangedError(
             marker, detail=detail, error_number=error.errno
         ) from error
@@ -352,10 +365,10 @@ def _retire_attempt(marker: Path, signature: FileSignature) -> None:
         marker.unlink()
     except (FileNotFoundError,) as error:  # noqa: B013 -- vanished after the final check
         changed = _MarkerChangedError(marker)
-        changed.add_note(_marker_io_detail("could not delete quarantine record", error))
+        changed.add_note(_io_action_detail("could not delete quarantine record", error))
         raise changed from error
     except (OSError,) as error:  # noqa: B013 -- a replacement may explain the failed unlink
-        detail = _marker_io_detail("could not delete quarantine record", error)
+        detail = _io_action_detail("could not delete quarantine record", error)
         try:
             _check_marker(marker, signature)
         except (_MarkerChangedError,) as changed:  # noqa: B013 -- keep both errors
@@ -624,8 +637,16 @@ def _has_recoverable_directory(quarantine: Path) -> bool:
     return False
 
 
-def _old_orphans(scores: Path) -> list[str]:
-    names = {path.name for path in scores.iterdir()}
+def _historical_orphans(scores: Path, notes: list[str]) -> list[str]:
+    try:
+        names = {path.name for path in scores.iterdir()}
+    except (OSError,) as error:  # noqa: B013 -- historical repair is best effort
+        notes.append(
+            _io_action_detail(
+                f"could not list historical score receipts in {scores}", error
+            )
+        )
+        return []
     orphans: list[str] = []
     for name in sorted(names):
         if not name.endswith(_RECEIPT_SUFFIX):
@@ -637,9 +658,10 @@ def _old_orphans(scores: Path) -> list[str]:
         try:
             signature = regular_signature(receipt)
         except (OSError,) as error:  # noqa: B013 -- inspect the other candidates
-            print(
-                f"warning: could not inspect historical receipt {receipt}: {error}",
-                file=sys.stderr,
+            notes.append(
+                _io_action_detail(
+                    f"could not inspect historical receipt {receipt}", error
+                )
             )
             continue
         if signature is not None:
@@ -647,15 +669,9 @@ def _old_orphans(scores: Path) -> list[str]:
     return orphans
 
 
-def _historical_orphans(scores: Path) -> list[str]:
-    try:
-        return _old_orphans(scores)
-    except (OSError,) as error:  # noqa: B013 -- historical repair is best effort
-        print(
-            f"warning: could not list historical score receipts in {scores}: {error}",
-            file=sys.stderr,
-        )
-        return []
+def _warn_historical_inspection(notes: list[str]) -> None:
+    for note in notes:
+        print(f"warning: {note}", file=sys.stderr)
 
 
 def _archived_token(path: Path, signature: FileSignature) -> bytes | None:
@@ -1153,9 +1169,11 @@ def recover_score_quarantine(scores: Path) -> None:
     if not _has_recoverable_directory(quarantine):
         return
     pending = _pending_markers(quarantine)
-    if not pending and not _historical_orphans(scores):
-        return
     with ExitStack() as stack:
+        inspection_notes: list[str] = []
+        stack.callback(_warn_historical_inspection, inspection_notes)
+        if not pending and not _historical_orphans(scores, inspection_notes):
+            return
         try:
             stack.enter_context(score_write_lock(scores))
         except (OSError,) as error:  # noqa: B013 -- historical-only lock acquisition is optional
@@ -1180,7 +1198,13 @@ def recover_score_quarantine(scores: Path) -> None:
         failures, blocked = _resume_pending(
             scores, quarantine, _pending_markers(quarantine)
         )
-        orphans = [name for name in _historical_orphans(scores) if name not in blocked]
+        # Only the latest scan can describe the repair candidates under the lock.
+        inspection_notes.clear()
+        orphans = [
+            name
+            for name in _historical_orphans(scores, inspection_notes)
+            if name not in blocked
+        ]
         if orphans:
             skipped: list[str] = []
             archives, complete = _historical_archives(quarantine, skipped)

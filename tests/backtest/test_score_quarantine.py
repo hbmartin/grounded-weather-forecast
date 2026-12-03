@@ -1190,7 +1190,6 @@ def test_historical_orphan_repair_requires_an_unambiguous_pair(pair, capsys, sta
             assert not destination.exists()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="fixture includes a symlink")
 def test_incomplete_archive_discovery_defers_repair_only(pair, monkeypatch, capsys):
     score, receipt = pair
     scores = score.parent
@@ -1209,7 +1208,8 @@ def test_incomplete_archive_discovery_defers_repair_only(pair, monkeypatch, caps
         receipt_path(score.with_name(score.name.replace(EVALUATION, f"{index:016x}")))
         for index in (2, 3, 4, 5)
     )
-    symlink.symlink_to(receipt)
+    if os.name == "posix":
+        symlink.symlink_to(receipt)
     directory.mkdir()
     vanished.write_bytes(payload)
     unreadable.write_bytes(payload)
@@ -1255,6 +1255,70 @@ def test_incomplete_archive_discovery_defers_repair_only(pair, monkeypatch, caps
     assert not any((archive / receipt.name).exists() for archive in (first, second))
     assert not unique_receipt.exists()
     assert (first / unique_receipt.name).read_bytes() == unique_payload
+
+
+@pytest.mark.parametrize("scans", [1, 2])
+def test_historical_receipt_inspection_warns_once(pair, monkeypatch, capsys, scans):
+    score, receipt = pair
+    scores = score.parent
+    quarantine = scores / "quarantine"
+    quarantine.mkdir()
+    score.unlink()
+    if scans == 2:
+        other = score.with_name(score.name.replace(EVALUATION, "f" * 16))
+        write_historical_pair(other, quarantine / "corrupt-second")
+    real_lstat = Path.lstat
+    inspections: list[Path] = []
+
+    def lstat(path, *args, **kwargs):
+        if path == receipt:
+            inspections.append(path)
+            raise PermissionError(
+                errno.EACCES, "fixture receipt inspection denied", path
+            )
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    recover_score_quarantine(scores)
+    assert inspections == [receipt] * scans
+    (warning,) = capsys.readouterr().err.splitlines()
+    assert warning == (
+        f"warning: could not inspect historical receipt {receipt} "
+        f"[Errno {errno.EACCES}]: fixture receipt inspection denied"
+    )
+
+
+@pytest.mark.parametrize("operation", ["inspect", "read"])
+def test_marker_load_errors_include_operation_and_errno(pair, monkeypatch, operation):
+    score, receipt = pair
+    marker = pause_quarantine(score, score, monkeypatch)
+    error = PermissionError(errno.EACCES, "fixture marker access denied", marker)
+
+    def deny_lstat(path):
+        if path == marker:
+            raise error
+        return original_lstat(path)
+
+    def deny_read(_path, _signature):
+        raise error
+
+    original_lstat = Path.lstat
+    with monkeypatch.context() as patch:
+        if operation == "inspect":
+            patch.setattr(Path, "lstat", deny_lstat)
+        else:
+            patch.setattr(score_quarantine, "read_regular_bytes", deny_read)
+        with pytest.raises(OSError) as caught:
+            recover_score_quarantine(score.parent)
+    detail = str(caught.value)
+    assert detail.count(str(marker)) == 1
+    assert f"could not {operation} quarantine record [Errno {errno.EACCES}]" in detail
+    assert "fixture marker access denied" in detail
+    assert marker.exists()
+    assert score.exists()
+    assert receipt.exists()
+    recover_score_quarantine(score.parent)
+    assert not marker.exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync")

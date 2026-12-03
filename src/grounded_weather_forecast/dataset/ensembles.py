@@ -351,11 +351,13 @@ def append_ensembles(path: Path, fresh: pl.DataFrame) -> tuple[int, int]:
     """
     with locked_path(path):
         existing = load_ensembles(path)
-        combined = (
-            pl.concat([existing, fresh], how="diagonal")
-            .unique(subset=list(_KEY), keep="first")
-            .sort(list(_KEY))
-        )
+        try:
+            combined = pl.concat([existing, fresh], how="diagonal")
+        except (pl.exceptions.SchemaError,) as exc:  # noqa: B013 -- reject type conflicts
+            raise EnsembleError(
+                f"incompatible ensemble store schema at {path}: {exc}"
+            ) from exc
+        combined = combined.unique(subset=list(_KEY), keep="first").sort(list(_KEY))
         atomic_write_parquet(combined, path)
         return combined.height - existing.height, combined.height
 

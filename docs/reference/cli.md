@@ -79,7 +79,9 @@ copy and validate all live files under that lock, waiting up to 60 s before
 exiting `75`. Selection and fitting use the pinned in-memory snapshot after
 releasing the lock, so serving sees one complete dataset publication. They do not wait
 behind an hour-long backtest or report. `ingest-ensembles` keeps its own
-store-level lock and runs freely alongside the chain.
+store-level lock and runs freely alongside the chain. `verify-served` likewise
+runs outside the pipeline lock. It shares the served-quality ledger's sidecar
+lock with `report` and exits `75` if that lock stays busy for five seconds.
 
 ---
 
@@ -637,8 +639,9 @@ Notes that matter:
       to sync a shared directory or marker, or to open or sync an archive that
       received a move, stops recovery even if both renames succeeded. Any
       unresolved attempts return `quarantine_recovery_failed` (exit 1) with the
-      affected locations. A marker deletion failure names the failed operation
-      and its filesystem error, including when the recheck confirms the marker
+      affected locations. Marker inspection, read, and deletion failures each
+      name the operation and include the filesystem error number when available.
+      A deletion failure is reported even when the recheck confirms the marker
       changed. If the identity check also fails, the diagnostic includes both
       filesystem errors. If neither tracked file remains, recovery warns when it
       retires the marker. Failure to clean up an empty retired archive produces
@@ -659,6 +662,8 @@ Notes that matter:
     - Historical repair examines archived scores independently and pairs a
       regular orphan receipt with a unique readable publication-token match.
       An undecodable footer in another archive cannot block that match.
+      A failed orphan receipt inspection produces one warning per affected path
+      per invocation.
       If listing or inspecting potential archive directories fails, repair
       warns with the affected path and the number of regular orphan receipts
       deferred. Those receipts remain in place for a later run.
@@ -898,16 +903,20 @@ atomic replacement. It does not change schedules or start automatically.
 
 Each cohort retains its served release, dataset, method, variable, truth
 semantics, product and lead bucket. At least five matched forecasts are
-required. Missing or insufficient truth remains unscored; backtest metrics are
-never substituted. `backtest_mae` and `mae_gap` remain null for these rows.
-Existing daily cohorts retain the ledger's first-write-wins behavior; later
-dates can record newly matured forecasts. As with other commands, invocation
-status is recorded in the runs ledger.
+required. Missing or insufficient truth remains unscored. Standalone verification
+initially leaves `backtest_mae` and `mae_gap` null. A later `report` on the same
+UTC day can complete the comparison for a matching cohort, using the originally
+recorded live MAE to compute the gap. The first write determines the cohort's live
+metrics and forecast count. Reruns print the number of forecasts verified and
+the number of new cohorts added. Later dates can record newly matured forecasts.
+Invocation status is recorded in the runs ledger.
 
-Exit **0** means verification completed, including the explicitly printed
-pending result when no cohort qualifies (the quality ledger stays unchanged).
-Exit **1** reports input, lock, or persistence errors. An unreadable existing
-quality ledger is preserved and reported instead of replaced with empty history.
+Exit **0** covers completed verification and pending results. A pending result
+names the configured path when served history is missing, or explains that
+fewer than five forecasts matched per cohort. Neither changes the ledger.
+Exit **75** means the ledger sidecar lock stayed busy. Exit **1** reports invalid
+inputs or other read and write failures. An unreadable existing quality ledger
+is preserved and reported.
 
 ## `report`
 
@@ -924,6 +933,9 @@ No flags, and the heaviest command. For every readable scores file it builds the
 leaderboard, applies BH and e-BH multiplicity control, updates the e-process
 store, computes MCS winners and winner's-curse corrections, gates promotions,
 scores served forecasts against realized truth, and detects drift.
+It completes missing backtest comparisons on matching same-day served-quality
+rows. If that ledger is unreadable or cannot be updated, `report` warns,
+preserves the existing ledger, and continues generating its other outputs.
 
 **Writes** into `[reports] dir` (default `reports/`) and `[artifacts] dir`:
 
@@ -1041,7 +1053,8 @@ Providers differ in what they can give you:
   (`uv sync --extra backfill`).
 - **`open_meteo_ensemble`** — archived ensemble mean and spread into the `ens__`
   feature store. Backfilled vintages carry `mean` and `sd` only; percentiles stay
-  null rather than being synthesized from a normal assumption.
+  null rather than being synthesized from a normal assumption. Incompatible
+  shared column types return exit 1 and preserve the existing ensemble store.
 
 Everything written here is tagged `synthetic` and can never be pooled with live
 data. Read [Limitations §3](../limitations.md#3-what-the-synthetic-backfill-can-and-cannot-tell-you)
@@ -1091,6 +1104,8 @@ checks. Nothing here ever corrects truth — see
 **Writes** `data/ensembles.parquet` — mean, sd, and percentiles per (model, valid
 time, variable), joined as-of into `ens__*` **feature** columns by the next
 `build-dataset`. Run it *before* building matrices.
+Incompatible shared column types return exit 1 with an error identifying the
+ensemble store. The existing parquet is preserved.
 
 These are features, not sources: adding 51 members as 51 sources would inflate
 apparent diversity without adding information.
