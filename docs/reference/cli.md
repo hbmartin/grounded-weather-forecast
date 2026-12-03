@@ -656,6 +656,8 @@ Notes that matter:
     - Historical repair examines archived scores independently and pairs a
       regular orphan receipt with a unique readable publication-token match.
       An undecodable footer in another archive cannot block that match.
+      If listing or inspecting potential archive directories fails, repair
+      warns and keeps active orphan receipts for a later run.
       On filesystems with directory sync, repair syncs the archived receipt
       and its directory before removing the active copy. Publication uses a hard
       link or an atomic rename that refuses to replace an existing receipt. If
@@ -1514,9 +1516,12 @@ removed. Published files the evaluations catalog has never seen are skipped,
 never deleted.
 
 Pruning also sweeps abandoned historical receipt stages in real score quarantine
-archives. It checks stage identity under the score write lock and includes eligible
-stages in the same temporary-file output under `--dry-run`. If the lock is busy,
-the stage sweep is deferred and published-score retention continues.
+archives. It checks stage identity under the score write lock. Both preview and
+apply list these stages by their paths relative to `scores/`. The reported size
+estimates reclaimed bytes from receipt stages with a single link at the time of
+the check. Removing a stage linked to a published receipt still counts as one
+removed entry. If the lock is busy, the stage sweep is deferred and published-score
+retention continues.
 
 Each completed pruning check records clear/suspended verification through the
 existing structured run diagnostics, also under `--dry-run`. Reports/dashboard

@@ -1273,7 +1273,9 @@ def _cmd_backtest(config: Config, args: argparse.Namespace) -> CommandOutcome:
     except (ScoreCoordinationReleaseError,) as error:  # noqa: B013
         if error.partial_result is not None:
             partial = error.partial_result
-            _print_score_temporaries(partial.deleted, partial.freed_mb)
+            _print_score_temporaries(
+                config.dataset.dir / "scores", partial.deleted, partial.freed_mb
+            )
             for note in partial.skipped:
                 print(f"skipped {note}")
         detail = _backtest_error_detail(error)
@@ -1312,7 +1314,7 @@ def _backtest_products(
 
     scores = config.dataset.dir / "scores"
     temporary = cleanup_score_temporaries(scores)
-    _print_score_temporaries(temporary.deleted, temporary.freed_mb)
+    _print_score_temporaries(scores, temporary.deleted, temporary.freed_mb)
     for note in temporary.skipped:
         print(f"skipped {note}")
     methods = available_methods() if args.methods == "all" else _split_csv(args.methods)
@@ -1957,15 +1959,21 @@ def _report_pipeline_health(
 
 
 def _print_score_temporaries(
-    paths: tuple[Path, ...], freed_mb: float, *, dry_run: bool = False
+    scores: Path, paths: tuple[Path, ...], freed_mb: float, *, dry_run: bool = False
 ) -> None:
     verb = "would delete" if dry_run else "deleted"
+    has_receipt_stages = False
     for path in paths:
-        print(f"{verb} abandoned temporary {path.name}")
+        if path.parent == scores:
+            print(f"{verb} abandoned temporary {path.name}")
+        else:
+            has_receipt_stages = True
+            print(
+                f"{verb} abandoned historical receipt stage {path.relative_to(scores)}"
+            )
     if paths:
-        print(
-            f"{verb} {len(paths)} abandoned score temporary files ({freed_mb:.1f} MB)"
-        )
+        label = "temporary files" if has_receipt_stages else "score temporary files"
+        print(f"{verb} {len(paths)} abandoned {label} ({freed_mb:.1f} MB)")
 
 
 def _cmd_prune_scores(config: Config, args: argparse.Namespace) -> int | CommandOutcome:
@@ -1998,7 +2006,10 @@ def _cmd_prune_scores(config: Config, args: argparse.Namespace) -> int | Command
         f"kept {len(result.kept)}"
     )
     _print_score_temporaries(
-        result.temporary_deleted, result.temporary_freed_mb, dry_run=args.dry_run
+        config.dataset.dir / "scores",
+        result.temporary_deleted,
+        result.temporary_freed_mb,
+        dry_run=args.dry_run,
     )
     if result.coordination_release_failure is not None:
         detail = result.coordination_release_failure.diagnostic()

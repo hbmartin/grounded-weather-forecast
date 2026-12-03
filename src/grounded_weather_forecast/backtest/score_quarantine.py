@@ -329,6 +329,9 @@ def _retire_attempt(marker: Path, signature: FileSignature) -> None:
         marker.unlink()
     except (FileNotFoundError,) as error:  # noqa: B013 -- vanished after the final check
         raise _MarkerChangedError(marker) from error
+    except (OSError,):  # noqa: B013 -- a replacement may explain the failed unlink
+        _check_marker(marker, signature)
+        raise
     _sync_directory(marker.parent)
 
 
@@ -864,24 +867,29 @@ def _is_historical_archive(path: Path) -> bool:
     return bool(_ARCHIVE_NAME.fullmatch(path.name)) and _is_real_directory(_entry(path))
 
 
-def _historical_archives(quarantine: Path, skipped: list[str]) -> list[Path] | None:
+def _historical_archives(
+    quarantine: Path, skipped: list[str]
+) -> tuple[list[Path], bool]:
+    """Return verified directories and whether discovery is complete."""
     try:
         entries = list(quarantine.iterdir())
     except (OSError,) as error:  # noqa: B013 -- archive discovery is optional
         skipped.append(
             f"could not list historical receipt archives in {quarantine}: {error}"
         )
-        return None
-    archives = []
+        return [], False
+    archives: list[Path] = []
+    complete = True
     for path in entries:
         try:
             if _is_historical_archive(path):
                 archives.append(path)
         except (OSError,) as error:  # noqa: B013 -- continue with other archives
+            complete = False
             skipped.append(
                 f"could not inspect historical receipt archive {path}: {error}"
             )
-    return archives
+    return archives, complete
 
 
 type _ReceiptStage = tuple[Path, FileSignature]
@@ -908,24 +916,29 @@ def _receipt_stages(archives: list[Path], skipped: list[str]) -> list[_ReceiptSt
 
 def _cleanup_receipt_stages(
     stages: list[_ReceiptStage], skipped: list[str], *, dry_run: bool
-) -> list[_ReceiptStage]:
-    reclaimed = []
+) -> tuple[list[Path], int]:
+    reclaimed: list[Path] = []
+    freed_bytes = 0
     for path, signature in stages:
         try:
             if (
                 _is_historical_archive(path.parent)
-                and regular_signature(path) == signature
+                and (info := _entry(path)) is not None
+                and stat.S_ISREG(info.st_mode)
+                and _signature(info) == signature
             ):
                 if not dry_run:
                     path.unlink()
-                reclaimed.append((path, signature))
+                reclaimed.append(path)
+                if info.st_nlink == 1:
+                    freed_bytes += info.st_size
         except (FileNotFoundError,):  # noqa: B013 -- a vanished stage is already gone
             pass
         except (OSError,) as error:  # noqa: B013 -- keep checking independent stages
             skipped.append(
                 f"could not clean up historical receipt stage {path}: {error}"
             )
-    return reclaimed
+    return reclaimed, freed_bytes
 
 
 def cleanup_historical_receipt_stages(
@@ -934,16 +947,17 @@ def cleanup_historical_receipt_stages(
     """Preview or remove abandoned archive stages without waiting for a writer."""
     quarantine = scores / "quarantine"
     skipped: list[str] = []
-    reclaimed: list[_ReceiptStage] = []
-    release_failure = None
+    reclaimed: list[Path] = []
+    freed_bytes = 0
+    release_failure: ScoreCoordinationReleaseError | None = None
     try:
         if _is_real_directory(_entry(quarantine)):
-            archives = _historical_archives(quarantine, skipped)
-            stages = _receipt_stages(archives or [], skipped)
+            archives, _ = _historical_archives(quarantine, skipped)
+            stages = _receipt_stages(archives, skipped)
             if stages:
                 with score_write_lock(scores, timeout=0):
                     if _is_real_directory(_entry(quarantine)):
-                        reclaimed = _cleanup_receipt_stages(
+                        reclaimed, freed_bytes = _cleanup_receipt_stages(
                             stages, skipped, dry_run=dry_run
                         )
     except (ScoreCoordinationReleaseError,) as error:  # noqa: B013 -- keep partial counts
@@ -952,11 +966,7 @@ def cleanup_historical_receipt_stages(
         skipped.append(
             f"historical receipt stage cleanup deferred for {quarantine}: {error}"
         )
-    result = ScoreTempCleanup(
-        tuple(path for path, _ in reclaimed),
-        sum(signature.size for _, signature in reclaimed) / 1e6,
-        tuple(skipped),
-    )
+    result = ScoreTempCleanup(tuple(reclaimed), freed_bytes / 1e6, tuple(skipped))
     if release_failure is not None:
         release_failure.partial_result = result
         raise release_failure
@@ -1121,10 +1131,10 @@ def recover_score_quarantine(scores: Path) -> None:
         orphans = [name for name in _historical_orphans(scores) if name not in blocked]
         if orphans:
             skipped: list[str] = []
-            archives = _historical_archives(quarantine, skipped)
+            archives, complete = _historical_archives(quarantine, skipped)
             for note in skipped:
                 print(f"warning: {note}", file=sys.stderr)
-            if archives is not None:
+            if complete:
                 _repair_old_receipts(scores, archives, orphans)
         if failures:
             raise OSError(" | ".join(failures))

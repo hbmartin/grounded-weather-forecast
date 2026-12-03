@@ -1293,7 +1293,7 @@ def _prune_score_temporaries(
     scores: Path, *, dry_run: bool
 ) -> tuple[ScoreTempCleanup, ScoreCoordinationFailure | None]:
     leased = ScoreTempCleanup()
-    failure = None
+    failure: ScoreCoordinationFailure | None = None
     try:
         leased = cleanup_score_temporaries(scores, dry_run=dry_run)
         historical = cleanup_historical_receipt_stages(scores, dry_run=dry_run)
