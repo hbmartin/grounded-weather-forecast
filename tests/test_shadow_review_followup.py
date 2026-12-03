@@ -20,6 +20,7 @@ from test_shadow_evidence import evaluate
 from test_shadow_evidence import mature_record as mature_record_fixture
 from test_shadow_v3 import original_receipt, remove_record
 from test_temperature_shadow import (
+    SHADOW_CLOCK_BOOTSTRAP,
     make_capsule,
     make_prospective_record,
     template_protocol,
@@ -116,12 +117,11 @@ def test_finalize_recovers_a_hard_exit_at_record_publication(
         shadow, frames, tmp_path, monkeypatch
     )
     remove_record(target)
-    program = """
-import os, runpy, sys
-from pathlib import Path
-script, capsule, output, protocol, after = sys.argv[1:]
-sys.path.insert(0, str(Path(script).parent))
-runner = runpy.run_path(script)
+    program = (
+        SHADOW_CLOCK_BOOTSTRAP
+        + """
+import os
+script, capsule, output, protocol, after = sys.argv
 rename = Path.rename
 def interrupted(self, target):
     if Path(target).parent == Path(output):
@@ -132,11 +132,13 @@ def interrupted(self, target):
 Path.rename = interrupted
 runner['finalize'](Path(capsule), Path(output), Path(protocol), source=None, mode='prospective')
 """
+    )
     result = subprocess.run(  # noqa: S603 -- real synthetic finalization interrupted at publication
         [
             sys.executable,
             "-c",
             program,
+            clock.instant.isoformat(),
             shadow.__file__,
             str(capsule),
             str(target.parent),

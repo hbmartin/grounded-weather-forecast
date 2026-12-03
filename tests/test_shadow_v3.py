@@ -18,7 +18,11 @@ from test_shadow_evidence import (
 from test_shadow_evidence import (
     mature_record as mature_record_fixture,
 )
-from test_temperature_shadow import make_prospective_record, publisher_receipt
+from test_temperature_shadow import (
+    SHADOW_CLOCK_BOOTSTRAP,
+    make_prospective_record,
+    publisher_receipt,
+)
 
 from grounded_weather_forecast.shadow_artifacts import json_value
 
@@ -419,7 +423,13 @@ def test_preflight_validates_the_selected_runtime_enrollment(
     wrapper = load_script(SCRIPT.with_name("hourly-predict-publish.py"))
     monkeypatch.setattr(wrapper, "datetime", clock)
     paths = SimpleNamespace(
-        project=Path(shadow.__file__).parents[1], command=lambda _name: [sys.executable]
+        project=Path(shadow.__file__).parents[1],
+        command=lambda _name: [
+            sys.executable,
+            "-c",
+            SHADOW_CLOCK_BOOTSTRAP + '\nrunner["main"]()',
+            clock.instant.isoformat(),
+        ],
     )
     assert wrapper.shadow_preflight(paths, protocol) == (True, None)
     locked = protocol.with_suffix(".lock.json")
