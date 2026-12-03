@@ -794,6 +794,34 @@ def test_fresh_quarantine_checks_the_published_attempt(pair, monkeypatch):
     assert score.is_file() and receipt.is_file()
 
 
+def test_fresh_quarantine_reports_the_actual_marker_errno(pair, monkeypatch):
+    score, receipt = pair
+    signature = regular_signature(score)
+    assert signature is not None
+    marker = score.parent / "quarantine" / ".pending" / f"{score.name}.json"
+    inspections = 0
+
+    def inspect(path):
+        nonlocal inspections
+        if path == marker:
+            inspections += 1
+            if inspections == 2:
+                raise PermissionError(errno.EACCES, "fixture inspection denied", path)
+        return regular_signature(path)
+
+    monkeypatch.setattr(score_quarantine, "regular_signature", inspect)
+    with pytest.raises(OSError) as caught:
+        quarantine_score(score, signature, kind="corrupt", detail="test")
+
+    error = caught.value
+    detail = str(error)
+    assert error.errno == errno.EACCES
+    assert detail.count("[Errno ") == 1
+    assert f"[Errno {errno.EACCES}]: fixture inspection denied" in detail
+    assert detail.count(str(marker)) == 1
+    assert marker.is_file() and score.is_file() and receipt.is_file()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync")
 @pytest.mark.parametrize("identity", ["unchanged", "changed", "unreadable"])
 def test_failed_marker_retirement_rechecks_identity(pair, monkeypatch, identity):
@@ -821,6 +849,10 @@ def test_failed_marker_retirement_rechecks_identity(pair, monkeypatch, identity)
                     errno.EISDIR, "fixture entry is a directory", path
                 )
             raise OSError(errno.EIO, "fixture unlink failed", path)
+        if path == independent and identity == "changed":
+            raise PermissionError(
+                errno.EPERM, "fixture independent unlink denied", path
+            )
         return real_unlink(path, *args, **kwargs)
 
     def signature(path):
@@ -845,19 +877,29 @@ def test_failed_marker_retirement_rechecks_identity(pair, monkeypatch, identity)
     assert detail.count(str(marker)) == 1
     after_failure = events[events.index("unlink failed") + 1 :]
     if identity == "unchanged":
-        assert "fixture unlink failed" in detail
+        assert (
+            f"could not delete quarantine record [Errno {errno.EIO}]: fixture unlink failed"
+            in detail
+        )
+        assert detail.count("[Errno ") == 1
         assert possible_archive not in after_failure
     else:
         assert after_failure.index(possible_archive) < after_failure.index(scores)
         assert "could not delete quarantine record" in detail
         if identity == "changed":
-            assert "quarantine record changed" in detail
-            assert f"[Errno {errno.EISDIR}]: fixture entry is a directory" in detail
+            first, second = detail.split(" | ")
+            assert str(marker) in first and str(independent) in second
+            assert (
+                "quarantine record changed; could not delete quarantine record" in first
+            )
+            assert f"[Errno {errno.EISDIR}]: fixture entry is a directory" in first
+            assert f"[Errno {errno.EPERM}]: fixture independent unlink denied" in second
         else:
             assert "could not verify quarantine record identity" in detail
             assert f"[Errno {errno.EACCES}]: fixture inspection denied" in detail
             assert f"[Errno {errno.EIO}]: fixture unlink failed" in detail
-    assert marker.exists() and not independent.exists()
+            assert detail.count("[Errno ") == 2
+    assert marker.exists() and independent.exists() is (identity == "changed")
     assert not score.exists() and not other.exists()
 
 
@@ -1148,6 +1190,7 @@ def test_historical_orphan_repair_requires_an_unambiguous_pair(pair, capsys, sta
             assert not destination.exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="fixture includes a symlink")
 def test_incomplete_archive_discovery_defers_repair_only(pair, monkeypatch, capsys):
     score, receipt = pair
     scores = score.parent
@@ -1162,6 +1205,14 @@ def test_incomplete_archive_discovery_defers_repair_only(pair, monkeypatch, caps
     write_historical_pair(unique, first)
     unique_receipt = receipt_path(unique)
     unique_payload = unique_receipt.read_bytes()
+    symlink, directory, vanished, unreadable = (
+        receipt_path(score.with_name(score.name.replace(EVALUATION, f"{index:016x}")))
+        for index in (2, 3, 4, 5)
+    )
+    symlink.symlink_to(receipt)
+    directory.mkdir()
+    vanished.write_bytes(payload)
+    unreadable.write_bytes(payload)
     stage = first / ".receipt-abandoned.tmp"
     stage.write_bytes(b"abandoned stage")
     real_lstat = Path.lstat
@@ -1169,6 +1220,12 @@ def test_incomplete_archive_discovery_defers_repair_only(pair, monkeypatch, caps
     def lstat(path, *args, **kwargs):
         if path == second:
             raise OSError(errno.EIO, "fixture archive inspection failed", path)
+        if path == vanished:
+            raise FileNotFoundError(errno.ENOENT, "fixture receipt disappeared", path)
+        if path == unreadable:
+            raise PermissionError(
+                errno.EACCES, "fixture receipt inspection denied", path
+            )
         return real_lstat(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
@@ -1176,6 +1233,8 @@ def test_incomplete_archive_discovery_defers_repair_only(pair, monkeypatch, caps
         recover_score_quarantine(scores)
         warnings = capsys.readouterr().err
         assert "fixture archive inspection failed" in warnings
+        assert "fixture receipt inspection denied" in warnings
+        assert "fixture receipt disappeared" not in warnings
         assert "deferred historical repair for 2 score receipt(s)" in warnings
         assert receipt.read_bytes() == payload and stage.is_file()
         assert unique_receipt.read_bytes() == unique_payload

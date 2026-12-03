@@ -637,10 +637,12 @@ Notes that matter:
       to sync a shared directory or marker, or to open or sync an archive that
       received a move, stops recovery even if both renames succeeded. Any
       unresolved attempts return `quarantine_recovery_failed` (exit 1) with the
-      affected locations. If marker deletion fails and its identity is unknown,
-      the diagnostic includes the deletion and identity-check errors. If neither
-      tracked file remains, recovery warns when it retires the marker. Failure to
-      clean up an empty retired archive produces a separate warning.
+      affected locations. A marker deletion failure names the failed operation
+      and its filesystem error, including when the recheck confirms the marker
+      changed. If the identity check also fails, the diagnostic includes both
+      filesystem errors. If neither tracked file remains, recovery warns when it
+      retires the marker. Failure to clean up an empty retired archive produces
+      a separate warning.
     - Version 2 quarantine records save a SHA-256 for each tracked file. A
       metadata repair such as clearing an immutable flag can unblock a pending
       move when the hash, device, inode, size, and modification time still match.
@@ -658,8 +660,8 @@ Notes that matter:
       regular orphan receipt with a unique readable publication-token match.
       An undecodable footer in another archive cannot block that match.
       If listing or inspecting potential archive directories fails, repair
-      warns with the affected path and the number of receipts deferred. Those
-      receipts remain in place for a later run.
+      warns with the affected path and the number of regular orphan receipts
+      deferred. Those receipts remain in place for a later run.
       On filesystems with directory sync, repair syncs the archived receipt
       and its directory before removing the active copy. Publication uses a hard
       link or an atomic rename that refuses to replace an existing receipt. If
@@ -668,9 +670,11 @@ Notes that matter:
       pending attempts stay in place. Historical repair can remove abandoned
       receipt stages in a matched archive. Run [`prune-scores`](#prune-scores)
       for a per-path listing and to sweep all archives, including those whose
-      active receipts are already gone. Historical discovery, repair, cleanup,
-      and historical-only lock failures generate warnings. The backtest still
-      reports unresolved markers.
+      active receipts are already gone. Historical discovery, repair, and cleanup
+      failures generate warnings. After a lock failure, historical maintenance
+      is deferred with a warning if a recheck finds no pending markers. If the
+      recheck fails, the diagnostic preserves the lock failure and the recheck
+      error. A score-lock timeout in this case returns exit 75.
 
 **Writes** `data/scores/scores_{product}_{kind}_{window}_{evaluation_id}.parquet`.
 An unsuccessful live hourly or daily receipt write fails that product and
