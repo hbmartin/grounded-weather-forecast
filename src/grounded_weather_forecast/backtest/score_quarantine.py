@@ -78,8 +78,10 @@ class _QuarantineSyncError(OSError):
 class _MarkerChangedError(OSError):
     """The current directory entry can refer to a different attempt."""
 
-    def __init__(self, path: Path) -> None:
-        super().__init__(errno.ESTALE, "quarantine record changed", path)
+    def __init__(
+        self, path: Path, *, detail: str = "quarantine record changed"
+    ) -> None:
+        super().__init__(errno.ESTALE, detail, path)
 
 
 def _durability_error(path: Path, action: str, error: OSError) -> _QuarantineSyncError:
@@ -314,11 +316,19 @@ def _remove_empty_directory(path: Path) -> None:
         path.rmdir()
 
 
+def _marker_io_detail(action: str, error: OSError) -> str:
+    detail = error.strerror or str(error)
+    if error.errno is not None:
+        return f"{action} [Errno {error.errno}]: {detail}"
+    return f"{action}: {detail}"
+
+
 def _check_marker(marker: Path, signature: FileSignature) -> None:
     try:
         current = regular_signature(marker)
     except (OSError,) as error:  # noqa: B013 -- a marker we cannot inspect has unknown identity
-        raise _MarkerChangedError(marker) from error
+        detail = _marker_io_detail("could not verify quarantine record identity", error)
+        raise _MarkerChangedError(marker, detail=detail) from error
     if current != signature:
         raise _MarkerChangedError(marker)
 
@@ -329,8 +339,14 @@ def _retire_attempt(marker: Path, signature: FileSignature) -> None:
         marker.unlink()
     except (FileNotFoundError,) as error:  # noqa: B013 -- vanished after the final check
         raise _MarkerChangedError(marker) from error
-    except (OSError,):  # noqa: B013 -- a replacement may explain the failed unlink
-        _check_marker(marker, signature)
+    except (OSError,) as error:  # noqa: B013 -- a replacement may explain the failed unlink
+        try:
+            _check_marker(marker, signature)
+        except (_MarkerChangedError,) as changed:  # noqa: B013 -- keep both errors
+            changed.add_note(
+                _marker_io_detail("could not delete quarantine record", error)
+            )
+            raise
         raise
     _sync_directory(marker.parent)
 
@@ -1052,7 +1068,9 @@ def _sync_pending_archives(
 
 def _marker_failure(marker: Path, error: OSError) -> str:
     detail = error.strerror if error.filename in (marker, str(marker)) else str(error)
-    return f"quarantine record {marker}: {detail}"
+    return " | ".join(
+        (f"quarantine record {marker}: {detail}", *getattr(error, "__notes__", ()))
+    )
 
 
 def _preflight_pending_archives(
@@ -1136,5 +1154,11 @@ def recover_score_quarantine(scores: Path) -> None:
                 print(f"warning: {note}", file=sys.stderr)
             if complete:
                 _repair_old_receipts(scores, archives, orphans)
+            else:
+                print(
+                    f"warning: deferred historical repair for {len(orphans)} score "
+                    "receipt(s) because archive discovery was incomplete",
+                    file=sys.stderr,
+                )
         if failures:
             raise OSError(" | ".join(failures))

@@ -625,6 +625,65 @@ class TestBacktestSkip:
         assert record.read_bytes() == original
         assert score.is_file()
 
+    def test_pending_retirement_reports_both_io_errors(
+        self, e2e_config, monkeypatch, capsys
+    ):
+        from grounded_weather_forecast import runs
+        from grounded_weather_forecast.backtest import score_quarantine
+
+        config, retained = self.seed_retained_score(e2e_config)
+        score = retained.with_name(
+            "scores_hourly_live_expanding_0000000000000000.parquet"
+        )
+        score.write_bytes(b"damaged older scores")
+        signature = score_quarantine.regular_signature(score)
+        assert signature is not None
+        replace = Path.replace
+
+        def defer_move(path, destination):
+            if path == score:
+                raise PermissionError(errno.EACCES, "fixture move denied", path)
+            return replace(path, destination)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "replace", defer_move)
+            with pytest.raises(PermissionError, match="fixture move denied"):
+                score_quarantine.quarantine_score(
+                    score, signature, kind="corrupt", detail="fixture damaged score"
+                )
+
+        marker = score.parent / "quarantine" / ".pending" / f"{score.name}.json"
+        unlink, regular_signature = Path.unlink, score_quarantine.regular_signature
+        retirement_failed = False
+
+        def fail_unlink(path, *args, **kwargs):
+            nonlocal retirement_failed
+            if path == marker:
+                retirement_failed = True
+                raise OSError(errno.EIO, "fixture unlink failed", path)
+            return unlink(path, *args, **kwargs)
+
+        def fail_recheck(path):
+            if path == marker and retirement_failed:
+                raise PermissionError(errno.EACCES, "fixture stat denied", path)
+            return regular_signature(path)
+
+        monkeypatch.setattr(Path, "unlink", fail_unlink)
+        monkeypatch.setattr(score_quarantine, "regular_signature", fail_recheck)
+        capsys.readouterr()
+        assert self.run(e2e_config) == 1
+
+        errors = runs.read_runs(runs.runs_path(config)).filter(
+            pl.col("failure_kind") == "quarantine_recovery_failed"
+        )
+        assert errors.height == 1
+        for detail in (capsys.readouterr().err, errors["error_detail"].item()):
+            assert "could not verify quarantine record identity" in detail
+            assert f"[Errno {errno.EACCES}]: fixture stat denied" in detail
+            assert f"[Errno {errno.EIO}]: fixture unlink failed" in detail
+            assert detail.count(str(marker)) == 1
+        assert marker.is_file() and retained.is_file()
+
     def test_quarantine_does_not_move_a_concurrent_replacement(
         self, e2e_config, monkeypatch
     ):
@@ -741,8 +800,9 @@ class TestBacktestSkip:
         assert not list(quarantine.glob(".pending/*.json"))
         assert record.read_bytes() != record_bytes
 
+    @pytest.mark.parametrize("failure", ["archive-list", "publish"])
     def test_historical_receipt_repair_failure_allows_maintenance_to_report(
-        self, e2e_config, monkeypatch, capsys
+        self, e2e_config, monkeypatch, capsys, failure
     ):
         from grounded_weather_forecast.backtest import score_quarantine
         from grounded_weather_forecast.backtest.score_receipt import (
@@ -778,13 +838,27 @@ class TestBacktestSkip:
             assert target == destination
             raise OSError(errno.EIO, "historical repair blocked", target)
 
-        monkeypatch.setattr(
-            score_quarantine, "_publish_historical_receipt", deny_repair
-        )
+        iterdir = Path.iterdir
+
+        def deny_listing(path):
+            if path == archive.parent:
+                raise OSError(errno.EIO, "fixture archive listing failed", path)
+            return iterdir(path)
+
+        if failure == "publish":
+            monkeypatch.setattr(
+                score_quarantine, "_publish_historical_receipt", deny_repair
+            )
+        else:
+            monkeypatch.setattr(Path, "iterdir", deny_listing)
         capsys.readouterr()
         assert self.maintain(e2e_config, monkeypatch) == 0
         captured = capsys.readouterr()
-        assert "historical repair blocked" in captured.err
+        if failure == "publish":
+            assert "historical repair blocked" in captured.err
+        else:
+            assert "fixture archive listing failed" in captured.err
+            assert "deferred historical repair for 1 score receipt(s)" in captured.err
         assert "pipeline step: report" in captured.out
         assert orphan.is_file()
         assert not receipt_path(archive / old_score.name).exists()

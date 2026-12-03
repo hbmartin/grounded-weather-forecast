@@ -795,8 +795,8 @@ def test_fresh_quarantine_checks_the_published_attempt(pair, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync")
-@pytest.mark.parametrize("changed", [False, True])
-def test_failed_marker_retirement_rechecks_identity(pair, monkeypatch, changed):
+@pytest.mark.parametrize("identity", ["unchanged", "changed", "unreadable"])
+def test_failed_marker_retirement_rechecks_identity(pair, monkeypatch, identity):
     score, _ = pair
     scores = score.parent
     marker = pause_quarantine(score, score, monkeypatch)
@@ -816,16 +816,19 @@ def test_failed_marker_retirement_rechecks_identity(pair, monkeypatch, changed):
         if path == marker:
             unlink_failed = True
             events.append("unlink failed")
-            if changed:
+            if identity == "changed":
                 raise IsADirectoryError(
                     errno.EISDIR, "fixture entry is a directory", path
                 )
-            raise PermissionError(errno.EACCES, "fixture unlink denied", path)
+            raise OSError(errno.EIO, "fixture unlink failed", path)
         return real_unlink(path, *args, **kwargs)
 
     def signature(path):
-        if path == marker and unlink_failed and changed:
-            return None
+        if path == marker and unlink_failed:
+            if identity == "changed":
+                return None
+            if identity == "unreadable":
+                raise PermissionError(errno.EACCES, "fixture inspection denied", path)
         return real_signature(path)
 
     def sync_directory(path, **kwargs):
@@ -835,15 +838,25 @@ def test_failed_marker_retirement_rechecks_identity(pair, monkeypatch, changed):
     monkeypatch.setattr(Path, "unlink", unlink)
     monkeypatch.setattr(score_quarantine, "regular_signature", signature)
     monkeypatch.setattr(score_quarantine, "_sync_directory", sync_directory)
-    detail = "quarantine record changed" if changed else "fixture unlink denied"
-    with pytest.raises(OSError, match=detail):
+    with pytest.raises(OSError) as caught:
         recover_score_quarantine(scores)
 
+    detail = str(caught.value)
+    assert detail.count(str(marker)) == 1
     after_failure = events[events.index("unlink failed") + 1 :]
-    if changed:
-        assert after_failure.index(possible_archive) < after_failure.index(scores)
-    else:
+    if identity == "unchanged":
+        assert "fixture unlink failed" in detail
         assert possible_archive not in after_failure
+    else:
+        assert after_failure.index(possible_archive) < after_failure.index(scores)
+        assert "could not delete quarantine record" in detail
+        if identity == "changed":
+            assert "quarantine record changed" in detail
+            assert f"[Errno {errno.EISDIR}]: fixture entry is a directory" in detail
+        else:
+            assert "could not verify quarantine record identity" in detail
+            assert f"[Errno {errno.EACCES}]: fixture inspection denied" in detail
+            assert f"[Errno {errno.EIO}]: fixture unlink failed" in detail
     assert marker.exists() and not independent.exists()
     assert not score.exists() and not other.exists()
 
@@ -893,16 +906,17 @@ def test_optional_historical_repair_errors(
             with pytest.raises(OSError, match="pending rename fixture") as caught:
                 recover_score_quarantine(scores)
             assert str(caught.value).count(str(marker)) == 1
-            assert "historical listing fixture" in capsys.readouterr().err
         assert marker.exists()
     else:
         recover_score_quarantine(scores)
-        message = (
-            "historical lock fixture"
-            if failure == "contention"
-            else "historical listing fixture"
-        )
-        assert message in capsys.readouterr().err
+    warnings = capsys.readouterr().err
+    if failure != "contention":
+        assert "historical listing fixture" in warnings
+    elif not pending_work:
+        assert "historical lock fixture" in warnings
+    assert ("deferred historical repair for 1 score receipt(s)" in warnings) is (
+        failure == "archive-list"
+    )
     assert receipt.is_file()
 
 
@@ -1144,6 +1158,10 @@ def test_incomplete_archive_discovery_defers_repair_only(pair, monkeypatch, caps
     write_historical_pair(score, first)
     write_historical_pair(score, second)
     payload = receipt.read_bytes()
+    unique = score.with_name(score.name.replace(EVALUATION, "f" * 16))
+    write_historical_pair(unique, first)
+    unique_receipt = receipt_path(unique)
+    unique_payload = unique_receipt.read_bytes()
     stage = first / ".receipt-abandoned.tmp"
     stage.write_bytes(b"abandoned stage")
     real_lstat = Path.lstat
@@ -1156,8 +1174,12 @@ def test_incomplete_archive_discovery_defers_repair_only(pair, monkeypatch, caps
     with monkeypatch.context() as patch:
         patch.setattr(Path, "lstat", lstat)
         recover_score_quarantine(scores)
-        assert "fixture archive inspection failed" in capsys.readouterr().err
+        warnings = capsys.readouterr().err
+        assert "fixture archive inspection failed" in warnings
+        assert "deferred historical repair for 2 score receipt(s)" in warnings
         assert receipt.read_bytes() == payload and stage.is_file()
+        assert unique_receipt.read_bytes() == unique_payload
+        assert not (first / unique_receipt.name).exists()
         sweep = cleanup_historical_receipt_stages(scores, dry_run=False)
 
     assert sweep.deleted == (stage,)
@@ -1172,6 +1194,8 @@ def test_incomplete_archive_discovery_defers_repair_only(pair, monkeypatch, caps
     )
     assert receipt.read_bytes() == payload
     assert not any((archive / receipt.name).exists() for archive in (first, second))
+    assert not unique_receipt.exists()
+    assert (first / unique_receipt.name).read_bytes() == unique_payload
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync")
