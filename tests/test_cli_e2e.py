@@ -625,6 +625,59 @@ class TestBacktestSkip:
         assert record.read_bytes() == original
         assert score.is_file()
 
+    def test_historical_lock_timeout_survives_failed_pending_recheck(
+        self, e2e_config, monkeypatch, capsys
+    ):
+        from grounded_weather_forecast import runs
+        from grounded_weather_forecast.backtest import score_quarantine, skip
+        from grounded_weather_forecast.backtest.score_receipt import receipt_path
+        from grounded_weather_forecast.backtest.score_storage import (
+            ScoreCoordinationTimeout,
+        )
+        from grounded_weather_forecast.status import EXIT_CONTENTION
+
+        config, retained = self.seed_retained_score(e2e_config)
+        record = skip.skip_record_path(config)
+        original = record.read_bytes()
+        scores = retained.parent
+        pending = scores / "quarantine" / ".pending"
+        pending.mkdir(parents=True)
+        orphan = receipt_path(
+            scores / "scores_hourly_live_expanding_0000000000000000.parquet"
+        )
+        orphan.write_text("{}")
+        rechecking = False
+        iterdir = Path.iterdir
+
+        def busy(directory):
+            nonlocal rechecking
+            assert directory == scores
+            rechecking = True
+            raise ScoreCoordinationTimeout("fixture score lock")
+
+        def fail_pending_listing(path):
+            if path == pending and rechecking:
+                raise OSError(errno.EIO, "fixture pending recheck failed", path)
+            return iterdir(path)
+
+        monkeypatch.setattr(score_quarantine, "score_write_lock", busy)
+        monkeypatch.setattr(Path, "iterdir", fail_pending_listing)
+        capsys.readouterr()
+        assert self.run(e2e_config) == EXIT_CONTENTION
+
+        contended = runs.read_runs(runs.runs_path(config)).filter(
+            pl.col("exit_code") == EXIT_CONTENTION
+        )
+        assert contended.height == 1
+        stderr = capsys.readouterr().err
+        assert "score directory coordination timed out" in stderr
+        for detail in (stderr, contended["error_detail"].item()):
+            assert "fixture score lock" in detail
+            assert "could not recheck pending quarantine records" in detail
+            assert "fixture pending recheck failed" in detail
+        assert record.read_bytes() == original
+        assert retained.is_file() and orphan.read_text() == "{}"
+
     def test_pending_retirement_reports_both_io_errors(
         self, e2e_config, monkeypatch, capsys
     ):
@@ -682,6 +735,7 @@ class TestBacktestSkip:
             assert f"[Errno {errno.EACCES}]: fixture stat denied" in detail
             assert f"[Errno {errno.EIO}]: fixture unlink failed" in detail
             assert detail.count(str(marker)) == 1
+            assert detail.count("[Errno ") == 2
         assert marker.is_file() and retained.is_file()
 
     def test_quarantine_does_not_move_a_concurrent_replacement(

@@ -75,13 +75,24 @@ class _QuarantineSyncError(OSError):
     """A failed durability barrier that must stop recovery."""
 
 
-class _MarkerChangedError(OSError):
+class _MarkerError(OSError):
+    """An operation failed on a quarantine record."""
+
+    def __str__(self) -> str:
+        return f"quarantine record {self.filename}: {self.strerror}"
+
+
+class _MarkerChangedError(_MarkerError):
     """The current directory entry can refer to a different attempt."""
 
     def __init__(
-        self, path: Path, *, detail: str = "quarantine record changed"
+        self,
+        path: Path,
+        *,
+        detail: str = "quarantine record changed",
+        error_number: int | None = None,
     ) -> None:
-        super().__init__(errno.ESTALE, detail, path)
+        super().__init__(error_number, detail, path)
 
 
 def _durability_error(path: Path, action: str, error: OSError) -> _QuarantineSyncError:
@@ -317,10 +328,10 @@ def _remove_empty_directory(path: Path) -> None:
 
 
 def _marker_io_detail(action: str, error: OSError) -> str:
-    detail = error.strerror or str(error)
     if error.errno is not None:
+        detail = error.strerror or os.strerror(error.errno)
         return f"{action} [Errno {error.errno}]: {detail}"
-    return f"{action}: {detail}"
+    return f"{action}: {error.strerror or error}"
 
 
 def _check_marker(marker: Path, signature: FileSignature) -> None:
@@ -328,7 +339,9 @@ def _check_marker(marker: Path, signature: FileSignature) -> None:
         current = regular_signature(marker)
     except (OSError,) as error:  # noqa: B013 -- a marker we cannot inspect has unknown identity
         detail = _marker_io_detail("could not verify quarantine record identity", error)
-        raise _MarkerChangedError(marker, detail=detail) from error
+        raise _MarkerChangedError(
+            marker, detail=detail, error_number=error.errno
+        ) from error
     if current != signature:
         raise _MarkerChangedError(marker)
 
@@ -338,16 +351,17 @@ def _retire_attempt(marker: Path, signature: FileSignature) -> None:
     try:
         marker.unlink()
     except (FileNotFoundError,) as error:  # noqa: B013 -- vanished after the final check
-        raise _MarkerChangedError(marker) from error
+        changed = _MarkerChangedError(marker)
+        changed.add_note(_marker_io_detail("could not delete quarantine record", error))
+        raise changed from error
     except (OSError,) as error:  # noqa: B013 -- a replacement may explain the failed unlink
+        detail = _marker_io_detail("could not delete quarantine record", error)
         try:
             _check_marker(marker, signature)
         except (_MarkerChangedError,) as changed:  # noqa: B013 -- keep both errors
-            changed.add_note(
-                _marker_io_detail("could not delete quarantine record", error)
-            )
+            changed.add_note(detail)
             raise
-        raise
+        raise _MarkerError(error.errno, detail, marker) from error
     _sync_directory(marker.parent)
 
 
@@ -612,14 +626,25 @@ def _has_recoverable_directory(quarantine: Path) -> bool:
 
 def _old_orphans(scores: Path) -> list[str]:
     names = {path.name for path in scores.iterdir()}
-    candidates = [
-        f"{name.removesuffix(_RECEIPT_SUFFIX)}.parquet"
-        for name in names
-        if name.endswith(_RECEIPT_SUFFIX)
-    ]
-    return sorted(
-        name for name in candidates if name not in names and score_identity(name)
-    )
+    orphans: list[str] = []
+    for name in sorted(names):
+        if not name.endswith(_RECEIPT_SUFFIX):
+            continue
+        filename = f"{name.removesuffix(_RECEIPT_SUFFIX)}.parquet"
+        if filename in names or score_identity(filename) is None:
+            continue
+        receipt = scores / name
+        try:
+            signature = regular_signature(receipt)
+        except (OSError,) as error:  # noqa: B013 -- inspect the other candidates
+            print(
+                f"warning: could not inspect historical receipt {receipt}: {error}",
+                file=sys.stderr,
+            )
+            continue
+        if signature is not None:
+            orphans.append(filename)
+    return orphans
 
 
 def _historical_orphans(scores: Path) -> list[str]:
@@ -1068,7 +1093,7 @@ def _sync_pending_archives(
 
 def _marker_failure(marker: Path, error: OSError) -> str:
     detail = error.strerror if error.filename in (marker, str(marker)) else str(error)
-    return " | ".join(
+    return "; ".join(
         (f"quarantine record {marker}: {detail}", *getattr(error, "__notes__", ()))
     )
 
@@ -1134,13 +1159,22 @@ def recover_score_quarantine(scores: Path) -> None:
         try:
             stack.enter_context(score_write_lock(scores))
         except (OSError,) as error:  # noqa: B013 -- historical-only lock acquisition is optional
-            if pending or _pending_markers(quarantine):
+            if pending:
                 raise
-            print(
-                f"warning: could not lock scores for historical receipt maintenance: {error}",
-                file=sys.stderr,
-            )
-            return
+            try:
+                remaining = _pending_markers(quarantine)
+            except (OSError,) as recheck:  # noqa: B013 -- keep lock contention retryable
+                error.add_note(
+                    f"could not recheck pending quarantine records: {recheck}"
+                )
+            else:
+                if not remaining:
+                    print(
+                        f"warning: could not lock scores for historical receipt maintenance: {error}",
+                        file=sys.stderr,
+                    )
+                    return
+            raise
         if not _directory(quarantine):
             return
         failures, blocked = _resume_pending(
