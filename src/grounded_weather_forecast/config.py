@@ -9,11 +9,13 @@ import math
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from grounded_weather_forecast.contracts import OROGRAPHIC_SCALE_BOUNDS
 
 
 class ConfigError(ValueError):
@@ -256,6 +258,12 @@ class NeighborsConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class OrographicPrior:
+    scale: float
+    effective_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class PromotionConfig:
     """How slice winners are promoted to serving releases."""
 
@@ -308,6 +316,13 @@ class Config:
     reports_dir: Path
     artifacts_dir: Path
     neighbors: NeighborsConfig = NeighborsConfig()
+    orographic_prior: OrographicPrior | None = None
+
+    def orographic_prior_at(self, instant: datetime | None) -> OrographicPrior | None:
+        prior = self.orographic_prior
+        if prior is not None and instant is not None and instant >= prior.effective_at:
+            return prior
+        return None
 
 
 def _section(raw: Mapping[str, Any], name: str) -> Mapping[str, Any]:
@@ -788,6 +803,34 @@ def _neighbors(raw: Mapping[str, Any]) -> NeighborsConfig:
     )
 
 
+def _orographic_prior(raw: Mapping[str, Any]) -> OrographicPrior | None:
+    precipitation = _section(raw, "precipitation")
+    if "orographic_prior" not in precipitation:
+        return None
+    context = "precipitation.orographic_prior"
+    section = _section(precipitation, "orographic_prior")
+    scale = _finite_number(_require(section, "scale", context), "scale", context)
+    minimum, maximum = OROGRAPHIC_SCALE_BOUNDS
+    if not minimum <= scale <= maximum:
+        raise ConfigError(f"[{context}].scale must be between {minimum} and {maximum}")
+    effective = _require(section, "effective_at", context)
+    try:
+        instant = (
+            datetime.fromisoformat(effective)
+            if isinstance(effective, str)
+            else effective
+        )
+    except ValueError as exc:
+        raise ConfigError(
+            f"[{context}].effective_at must be a timezone-aware ISO timestamp"
+        ) from exc
+    if not isinstance(instant, datetime) or instant.utcoffset() is None:
+        raise ConfigError(
+            f"[{context}].effective_at must be a timezone-aware ISO timestamp"
+        )
+    return OrographicPrior(scale, instant.astimezone(UTC))
+
+
 def _promotion_references(
     value: Any,
 ) -> Mapping[str, tuple[str, ...]]:
@@ -878,4 +921,5 @@ def load_config(path: Path) -> Config:
         reports_dir=Path(str(_section(raw, "reports").get("dir", "reports"))),
         artifacts_dir=Path(str(_section(raw, "artifacts").get("dir", "artifacts"))),
         neighbors=_neighbors(raw),
+        orographic_prior=_orographic_prior(raw),
     )

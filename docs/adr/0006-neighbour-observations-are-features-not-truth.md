@@ -20,10 +20,10 @@ several fitted methods assume.
 
 ## Decision
 
-1. **A forward-only store** (`ingest-neighbors`, `data/neighbor_obs.parquet`)
-   keeps each report with the instant it was *first fetched*. The matrix
-   shows a report only as of that fetch, so a backtest never sees a reading the
-   live system could not have had.
+1. **A forward-only store** (`ingest-neighbors`, `data/neighbor_obs_v2.parquet`)
+   keeps report revisions with the receipt time of each page. Fields that
+   arrive on a later poll appear from that receipt forward. The original store
+   remains a legacy archive.
 2. **Features, not observations.** Every configured station contributes
    `nbr__{station}__{variable}` and `nbr__{station}__age_min` columns to the
    hourly matrix, even when it has no data, so the feature signature does not
@@ -37,8 +37,9 @@ several fitted methods assume.
    - the shadow capture and the training rows keep the station's nulls;
    - the document says so in `observation_source` (`"neighbor:E9934"`) while
      `observation_at` stays `null`;
-   - the history rows carry the label, and the live gate's evidence excludes
-     them (`verify_history(..., station_anchored_only=True)`).
+   - the history rows carry the label. A separate issue index preserves the
+     exclusion across rollback writes. Live-gate verification uses the index
+     and the archived document to establish provenance.
 
 ## Consequences
 

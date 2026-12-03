@@ -1,4 +1,4 @@
-"""How much more rain falls here than the gridded forecast says? (PRIOR_SCALE)
+"""Estimate an optional station-specific orographic rainfall prior.
 
 Compares a CoCoRaHS gauge's daily totals (RCC-ACIS, keyless) with Open-Meteo
 Historical Forecast ``best_match`` hourly precipitation at the gauge's own
@@ -6,8 +6,8 @@ coordinates, summed over the same 24 h window (CoCoRaHS reports about 07:00
 local for the 24 h ending then). The estimate is the ratio of totals over
 wet days, those where either side reached ``--wet-mm``, with a day-resampled
 bootstrap interval; the median of per-day ratios on days both sides were wet is
-reported as a robustness check. ``blenders/orographic.py::PRIOR_SCALE`` records
-the result, and docs/research/orographic-prior-2026-11-30.md the run.
+reported as a robustness check. The Crestline run is recorded in
+docs/research/orographic-prior-2026-11-30.md.
 
     uv run python scripts/orographic_prior.py [--sid US1CASR0084] [--out prior.json]
 """

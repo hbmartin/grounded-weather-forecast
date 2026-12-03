@@ -387,10 +387,10 @@ for.
 | Situation | Served method | Release id |
 |---|---|---|
 | slice without compatible evidence (`DEGRADED_METHOD`) | `grounded_equal_weight` refit on the as-of training slice | none |
-| …for `precip_mm`, `precip_sum_mm` | `orographic_equal_weight` (provider mean × shrunk orographic scale) under the wet-evidence guard | none |
+| …for `precip_mm`, `precip_sum_mm` | `orographic_equal_weight` with an effective station prior, otherwise `equal_weight` | none |
 | …for `pop` | `equal_weight` under the wet-evidence guard | none |
 | automatic degraded selection or unreleased config pin to `grounded_equal_weight` or `orographic_equal_weight` with no training truth | `equal_weight`, labelled cold start | none |
-| promoted method abstains (NaN) for a row | first finite method of `fallback_chain`: `grounded_equal_weight`, then `equal_weight` (rain amounts: `orographic_equal_weight`, then `equal_weight`; PoP: `equal_weight`) | none |
+| promoted method abstains (NaN) for a row | first finite degraded method, then `equal_weight` | none |
 
 Degraded rows use the station bias correction where the training data support it. The fit-free provider mean had served
 console offsets straight to readers: in October 2026, degraded rows averaged

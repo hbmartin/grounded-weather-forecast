@@ -114,15 +114,20 @@ Hourly, $x_{m,j}$ is the member's hourly precipitation, stored as
 `ens__{m}__precip_mm__pexc`. Daily, it is the member's **local-day total**,
 summed at ingest from the hours whose interval starts on that day (23, 24 or 25
 of them). A day missing any hour is dropped, and so is any member missing an
-hour of it. These totals are stored as `ens__{m}__precip_sum_mm__pexc` and
+hour of it. Days whose boundaries fall between UTC hour intervals are dropped
+as well. These totals are stored as `ens__{m}__precip_sum_mm__pexc` and
 `__mean` in `ensembles_daily.parquet`. Daily exceedance cannot be rebuilt from
 hourly statistics, and Open-Meteo keeps only the latest run's members, so both
-stores fill forward from the first ingest.
+stores fill forward from the first ingest. At matrix build and serve time the
+threshold must match the configured event. Daily totals also require the
+recorded station timezone.
 
 `ens_exceedance_pop` serves the mean of $\text{pexc}_m$ over the reporting
 models. `ens_exceedance_platt` passes that mean through the per-bucket Platt
-map above, which stays the identity until a bucket holds five wet and five dry
-labels. Members are under-dispersed, and a 0.254 mm threshold at a mountain
+map above, which returns the exact input fraction until a bucket holds five
+wet and five dry labels paired with finite member probabilities. Shrinkage in
+qualified buckets uses the count of those pairs. Members are under-dispersed,
+and a 0.254 mm threshold at a mountain
 gauge is sensitive to the orographic under-forecast in §5. Both abstain where
 no model reports, so the coverage bar excludes them until the stores fill.
 Hamill & Scheuerer (2018) post-process exceedance probabilities from ensembles
@@ -237,7 +242,7 @@ equal-weight provider mean $\overline{x}$ is multiplied by one scale per fit:
 
 $$\hat{y} = s\,\overline{x},\qquad
 s = \operatorname{clip}\!\left(\frac{\sum_t y_t + s_0 F_0}{\sum_t \overline{x}_t + F_0},
-\ 0.5,\ 2.5\right),\qquad s_0 = 1.24,\quad F_0 = 100\text{ mm}$$
+\ 0.5,\ 2.5\right),\qquad F_0 = 100\text{ mm}$$
 
 The sums run over distinct targets (valid hours, or local days), each averaged
 over the issues that forecast it. The prior is therefore worth the same 100 mm
@@ -246,7 +251,8 @@ slice holds. A dry window serves $s_0$, and a wet season moves $s$ toward the
 station's own ratio. A ratio of totals weights storms by their size, which is
 what an amount bias is.
 
-The prior $s_0$ comes from `scripts/orographic_prior.py`, run on 2026-11-30. It
+The site config supplies $s_0$ and the time it became available. The Crestline
+example uses $s_0 = 1.24$ from `scripts/orographic_prior.py`, run on 2026-11-30. It
 compared the Crestline 1.4 ESE CoCoRaHS gauge (US1CASR0084, 1395 m) with
 Open-Meteo Historical Forecast `best_match` precipitation at the gauge,
 summed over the same 07:00-to-07:00 local windows.
@@ -259,9 +265,11 @@ summed over the same 07:00-to-07:00 local windows.
 | Full water years 2023–2026 | 1.09, 1.31, 1.27, 1.23 |
 
 The [research memo](../research/orographic-prior-2026-11-30.md) has the run.
-`orographic_equal_weight` is also the rain-amount fallback: when a lead bucket
-has fewer than `MIN_WET_DAYS = 5` wet training days, or no release evidence,
-amounts are served from it (labelled degraded), and PoP from `equal_weight`.
+`orographic_equal_weight` is the rain-amount fallback for an effective prior
+when a lead bucket has fewer than `MIN_WET_DAYS = 5` wet training days or has
+no release evidence. The provider mean covers PoP and rain amounts without an
+effective prior. The orographic candidate abstains in backtest folds before
+the configured effective time.
 
 ### Method scoping
 

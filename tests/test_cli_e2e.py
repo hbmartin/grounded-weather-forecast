@@ -1159,7 +1159,7 @@ class TestIngestNeighbors:
         output = capsys.readouterr().out
         assert "neighbor F0025 failed: OSError: timed out" in output
         assert "+1 new rows" in output
-        stored = pl.read_parquet(tmp_path / "data" / "neighbor_obs.parquet")
+        stored = pl.read_parquet(tmp_path / "data" / neighbor_obs.NEIGHBOR_STORE)
         assert stored["stid"].to_list() == ["E9934"]
 
     def test_every_station_failing_is_a_failed_run(self, tmp_path, monkeypatch):

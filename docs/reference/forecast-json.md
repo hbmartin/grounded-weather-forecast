@@ -44,7 +44,7 @@ everything it needs.
 | `dataset_fingerprint` | str | identity of the matrices this forecast was fitted on |
 | `sources` | list of str | the provider/model slugs available at this snapshot |
 | `observation_at` | ISO 8601 or `null` | timestamp of the station reading used for anchoring; `null` means no usable station observation |
-| `observation_source` | str, optional | present only when `[neighbors].serve_surrogate` stood calibrated neighbour reports in for a silent station: `"neighbor:<station,...>"`. Absent otherwise, so station-anchored documents are unchanged. Such documents never count as live-gate evidence ([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)) |
+| `observation_source` | str, optional | `"neighbor:<station,...>"` when calibrated neighbour reports supplied an observation. Surrogate issues are scored in ordinary verification and excluded from promotion evidence. [ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md) |
 | `status` | `"ready"` \| `"degraded"` | see below |
 | `status_reason` | str or `null` | why, when degraded |
 | `release_ids` | list of str | every promoted release that contributed |

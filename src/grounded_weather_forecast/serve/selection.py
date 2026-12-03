@@ -1333,16 +1333,19 @@ def no_evidence_reason(
     )
 
 
-def degraded_method_for(variable: str) -> str:
+def degraded_method_for(variable: str, *, rain_prior_available: bool = False) -> str:
     """The method a slice serves when no release evidence covers it."""
-    if variable in RAIN_AMOUNT_VARIABLES:
+    if rain_prior_available and variable in RAIN_AMOUNT_VARIABLES:
         return RAIN_AMOUNT_METHOD
     return FALLBACK_METHOD if variable in RAIN_VARIABLES else DEGRADED_METHOD
 
 
-def fallback_chain(variable: str) -> tuple[str, ...]:
+def fallback_chain(
+    variable: str, *, rain_prior_available: bool = False
+) -> tuple[str, ...]:
     """Methods tried, in order, for a row whose selected method abstained."""
-    return tuple(dict.fromkeys((degraded_method_for(variable), FALLBACK_METHOD)))
+    degraded = degraded_method_for(variable, rain_prior_available=rain_prior_available)
+    return tuple(dict.fromkeys((degraded, FALLBACK_METHOD)))
 
 
 def method_for(
@@ -1351,6 +1354,8 @@ def method_for(
     variable: str,
     lead_bucket: str | None,
     config: Config | None = None,
+    *,
+    issue_time: datetime | None = None,
 ) -> Selection:
     """The selected method, falling back explicitly when a slice has no scores."""
     if config is not None:
@@ -1371,7 +1376,12 @@ def method_for(
         if found is not None:
             return found
     return Selection(
-        degraded_method_for(variable), reason="no backtest evidence for this slice"
+        degraded_method_for(
+            variable,
+            rain_prior_available=config is not None
+            and config.orographic_prior_at(issue_time) is not None,
+        ),
+        reason="no backtest evidence for this slice",
     )
 
 

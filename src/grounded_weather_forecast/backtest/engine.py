@@ -9,6 +9,7 @@ snapshots issued in the following step. Output is the scores frame.
 from collections.abc import Generator, Sequence
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 
 import polars as pl
 
@@ -22,7 +23,12 @@ from grounded_weather_forecast.backtest.splits import (
     WindowMode,
     daily_truth_known_at,
     fold_plans,
+    holdout_fold,
     hourly_truth_known_at,
+)
+from grounded_weather_forecast.blenders.orographic import (
+    OROGRAPHIC_METHOD_ID,
+    OrographicEqualWeight,
 )
 from grounded_weather_forecast.blenders.registry import (
     BlenderFactory,
@@ -49,6 +55,7 @@ class BacktestRequest:
     window: WindowMode = "expanding"
     daily: bool = False
     semantics: TruthSemantics | dict[str, TruthSemantics] = TruthSemantics.INSTANTANEOUS
+    holdout_start: datetime | None = None
 
     def semantics_for(self, variable: VariableSpec) -> TruthSemantics:
         if not variable.has_dual_semantics:
@@ -114,13 +121,17 @@ def iter_backtest_scores(
         if request.daily
         else hourly_truth_known_at(matrix)
     )
-    folds = fold_plans(
-        matrix["issue_time"],
-        truth_known,
-        config.backtest,
-        request.window,
-        diagnostics=diagnostics,
-    )
+    if request.holdout_start is None:
+        folds = fold_plans(
+            matrix["issue_time"],
+            truth_known,
+            config.backtest,
+            request.window,
+            diagnostics=diagnostics,
+        )
+    else:
+        fold = holdout_fold(matrix["issue_time"], truth_known, request.holdout_start)
+        folds = [fold] if fold is not None else []
     for fold in folds:
         train_frame = matrix[fold.train_rows]
         test_frame = matrix[fold.test_rows]
@@ -155,12 +166,16 @@ def iter_backtest_scores(
             for method_id in request.methods:
                 if not supports_product(method_id, product_kind, variable):
                     continue
-                factory = (
-                    factories[method_id]
-                    if factories is not None
-                    else get_factory(method_id)
-                )
-                blender = factory().fit(train_slice)
+                if factories is not None:
+                    blender = factories[method_id]()
+                elif method_id == OROGRAPHIC_METHOD_ID:
+                    prior = config.orographic_prior_at(fold.origin)
+                    blender = OrographicEqualWeight(
+                        prior_scale=prior.scale if prior is not None else None
+                    )
+                else:
+                    blender = get_factory(method_id)()
+                blender = blender.fit(train_slice)
                 prediction = blender.predict(test_slice.x)
                 yield from stamped_score_batches(
                     keys,

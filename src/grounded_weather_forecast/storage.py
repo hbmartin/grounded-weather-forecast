@@ -224,10 +224,19 @@ def publish_parquet(temporary: Path, path: Path) -> None:
     temporary.replace(path)
 
 
-def atomic_write_text(text: str, path: Path) -> None:
+def atomic_write_text(text: str, path: Path, *, durable: bool = False) -> None:
     """Write text beside its destination, then replace it atomically."""
     temporary = stage_text(text, path)
     try:
+        if durable:
+            with temporary.open("r+b") as stream:
+                os.fsync(stream.fileno())
         temporary.replace(path)
+        if durable and os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)

@@ -1,9 +1,9 @@
 # Orographic precipitation prior (2026-11-30)
 
 **Question.** By how much does the gridded forecast under-forecast precipitation
-on this slope? The answer becomes `PRIOR_SCALE` in
-`blenders/orographic.py`, the value `orographic_equal_weight` serves until the
-station's own wet seasons move it.
+on this slope? The estimate supplies an optional Crestline site prior for
+`orographic_equal_weight`. Station training moves the fit away from the prior
+as wet seasons accumulate.
 
 **Why not the station.** The station's daily rain truth holds 83 valid days
 (2025-06-15 to 2026-10-26), only six of them at or above 2.5 mm. Its receiver
@@ -54,7 +54,7 @@ water year lands between 1.09 and 1.31. WY2023 is the low point: its huge
 atmospheric-river totals were well forecast in absolute terms. The two partial
 years are noisy and should not be read alone.
 
-The prior is set to **1.24**, the ratio of totals, because
+The Crestline example uses **1.24**, the ratio of totals, because
 `orographic_equal_weight` estimates the same statistic on its training slice.
 It is shrunk with a pseudo-count of 100 mm of forecast precipitation, so roughly
 one wet season of station data outweighs it.

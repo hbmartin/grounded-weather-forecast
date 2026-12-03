@@ -397,9 +397,9 @@ tuning, or the loss of ability to A/B test the pieces.
 Anchoring needs $\text{obs}(t_0)$; while the station is down there is none and
 every anchored method collapses to its base. Configured neighbours
 (`[neighbors].stations`) reach the hourly matrix as features
-$n_{s,v}(t_0)$ (`nbr__{s}__{v}`), as of the instant each report was first
-fetched and nulled beyond `max_age_minutes` (default 90). With
-`serve_surrogate` on and no station reading at all, serving fills the predict
+$n_{s,v}(t_0)$ (`nbr__{s}__{v}`), as of each revision's receipt and nulled
+beyond `max_age_minutes` (default 90). With `serve_surrogate` on and every
+stand-in channel unavailable after station QC, serving fills the predict
 rows' observation from a neighbour, never the matrix
 ([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)):
 
@@ -494,4 +494,3 @@ long-lead training rows, and only fitted models are read at predict time, so
 an ungrounded ensemble never passes through. Sop Nkuiate et al. (2026) found
 AI-model ensembles add skill to a multi-model blend; here the leaderboard
 decides whether they do at this station.
-

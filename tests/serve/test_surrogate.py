@@ -6,11 +6,15 @@ from datetime import UTC, datetime, timedelta
 import numpy as np
 import polars as pl
 import pytest
-from conftest import utc, write_config
+from conftest import canonical_minute_frame, utc, write_config
 
 from grounded_weather_forecast.reports.verification import verify_history
 from grounded_weather_forecast.serve.history import append_history, forecast_to_rows
-from grounded_weather_forecast.serve.predict import Snapshot, _served_snapshot
+from grounded_weather_forecast.serve.predict import (
+    Snapshot,
+    _latest_observation,
+    _served_snapshot,
+)
 from grounded_weather_forecast.serve.schema import Forecast, HourlyPoint
 from grounded_weather_forecast.serve.surrogate import (
     MIN_CALIBRATION_ISSUES,
@@ -197,6 +201,21 @@ class TestServedSnapshot:
         # the original stays the station's own, for the shadow capture
         assert snapshot.hourly["obs__temp_c"].null_count() == 2
 
+    def test_recent_qc_empty_row_does_not_suppress_fill(self, tmp_path):
+        minute = canonical_minute_frame(
+            [ISSUE - timedelta(minutes=1)], rain_counter_mm=[3.0]
+        )
+        observation, observation_at = _latest_observation(minute, ISSUE)
+        snapshot = replace(
+            self.snapshot(), observation=observation, observation_at=observation_at
+        )
+        served, source = _served_snapshot(
+            snapshot, overlap_history(days=60), neighbors_config(tmp_path)
+        )
+        assert observation_at is None
+        assert source == "neighbor:E9934"
+        assert served.observation["temp_c"] == pytest.approx(9.5, abs=0.05)
+
 
 class TestLabels:
     def test_station_documents_are_unchanged_on_the_wire(self):
@@ -219,11 +238,16 @@ class TestLabels:
 
     def test_neighbour_rows_never_count_as_gate_evidence(self, tmp_path):
         path = tmp_path / "history.parquet"
-        for temp in (19.0, 20.0, 21.0, 20.0, 19.0, 21.0):
-            append_history(make_forecast(temp), path)
-        for temp in (30.0, 31.0, 29.0, 30.0, 31.0, 29.0):
+        station = (19.0, 20.0, 21.0, 20.0, 19.0, 21.0)
+        surrogate = tuple(temp + 10.0 for temp in station)
+        start = datetime.fromisoformat(make_forecast().issued_at)
+        for index, temp in enumerate((*station, *surrogate)):
+            issue = (start + timedelta(minutes=index)).isoformat()
+            source = "neighbor:E9934" if index >= len(station) else None
             append_history(
-                replace(make_forecast(temp), observation_source="neighbor:E9934"),
+                replace(
+                    make_forecast(temp), issued_at=issue, observation_source=source
+                ),
                 path,
             )
         truth = hourly_truth(20.0)
@@ -233,3 +257,23 @@ class TestLabels:
         assert reported["n"].item() == 12
         assert gated["n"].item() == 6
         assert gated["live_mae"].item() == pytest.approx(4 / 6)
+
+        # An old writer drops the new parquet column and replaces the archived
+        # document when it publishes another forecast for the same issue.
+        old = replace(
+            make_forecast(30.0), issued_at=(start + timedelta(minutes=6)).isoformat()
+        )
+        rows = pl.concat([pl.read_parquet(path), forecast_to_rows(old)])
+        rows.drop("observation_source").write_parquet(path)
+        archive = (
+            tmp_path
+            / "served_forecasts"
+            / f"{old.issued_at.replace(':', '-').replace('+', '_')}.json"
+        )
+        archive.write_text(old.to_json(), encoding="utf-8")
+        assert verify_history(path, truth, station_anchored_only=True)["n"].item() == 6
+
+        erased = start.isoformat().replace(":", "-").replace("+", "_")
+        (tmp_path / "served_forecasts" / f"{erased}.json").unlink()
+        assert verify_history(path, truth, station_anchored_only=True)["n"].item() == 5
+        assert verify_history(path, truth)["n"].item() == 13

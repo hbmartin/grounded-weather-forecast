@@ -71,6 +71,21 @@ def daily_truth_known_at(frame: pl.DataFrame, timezone: str) -> pl.Series:
 _US_PER_DAY = 86_400_000_000
 
 
+def holdout_fold(
+    issue_time: pl.Series, truth_known_at: pl.Series, start: datetime
+) -> Fold | None:
+    """One holdout on an exact issue boundary with only resolved training truth."""
+    if start.utcoffset() is None:
+        raise ValueError("holdout start must be timezone-aware")
+    train = ((issue_time < start) & (truth_known_at <= start)).fill_null(value=False)
+    test = (issue_time >= start).fill_null(value=False)
+    if not train.any() or not test.any():
+        return None
+    return Fold(
+        start, np.flatnonzero(train.to_numpy()), np.flatnonzero(test.to_numpy())
+    )
+
+
 def fold_plans(
     issue_time: pl.Series,
     truth_known_at: pl.Series,

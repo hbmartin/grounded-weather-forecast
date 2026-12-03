@@ -86,6 +86,20 @@ class TestParse:
 
 
 class TestFetch:
+    def test_page_receipt_controls_when_the_report_appears(self):
+        observed = NOW - timedelta(minutes=15)
+        receipt = NOW + timedelta(minutes=2, microseconds=123)
+        frame = fetch_station(
+            "E9934",
+            lambda _: {"features": [report(observed.isoformat())]},
+            NOW,
+            receipt_clock=lambda: receipt,
+        )
+        issues = pl.Series("issue_time", [NOW + timedelta(minutes=1), receipt])
+        features = neighbor_features(frame, issues, ("E9934",), 90.0)
+        assert frame["fetched_at"].item() == receipt
+        assert features[nbr_col("E9934", "dew_point_c")].to_list() == [None, 8.0]
+
     def test_follows_the_cursor_until_an_empty_page(self):
         pages = {
             "first": {
@@ -131,20 +145,22 @@ class TestFetch:
 
 
 class TestStore:
-    def test_keeps_each_reports_first_fetch(self, tmp_path):
-        path = tmp_path / "neighbor_obs.parquet"
+    def test_keeps_each_revision_at_its_first_fetch(self, tmp_path):
+        path = tmp_path / neighbor_obs.NEIGHBOR_STORE
         payload = {"features": [report("2026-11-30T20:00:00Z", temp=9.0)]}
+        payload["features"][0]["properties"]["relativeHumidity"]["value"] = None
         first = parse_observations(payload, "E9934", NOW)
-        later = parse_observations(
-            {"features": [report("2026-11-30T20:00:00Z", temp=9.9)]},
-            "E9934",
-            NOW + timedelta(minutes=30),
-        )
+        revision = {"features": [report("2026-11-30T20:00:00Z", temp=9.9)]}
+        later = parse_observations(revision, "E9934", NOW + timedelta(minutes=30))
+        retry = parse_observations(revision, "E9934", NOW + timedelta(minutes=35))
         assert append_neighbor_obs(path, first) == (1, 1)
-        assert append_neighbor_obs(path, later) == (0, 1)
-        stored = load_neighbor_obs(path).row(0, named=True)
-        assert stored["fetched_at"] == NOW
-        assert stored["temp_c"] == 9.0
+        assert append_neighbor_obs(path, later) == (1, 2)
+        assert append_neighbor_obs(path, retry) == (0, 2)
+        stored = load_neighbor_obs(path)
+        issues = pl.Series("issue_time", [NOW, NOW + timedelta(minutes=30)])
+        features = neighbor_features(stored, issues, ("E9934",), 1440.0)
+        assert features[nbr_col("E9934", "temp_c")].to_list() == [9.0, 9.9]
+        assert features[nbr_col("E9934", "humidity_pct")].to_list() == [None, 90.0]
 
 
 def store(*rows):

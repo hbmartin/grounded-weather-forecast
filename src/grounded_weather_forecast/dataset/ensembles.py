@@ -46,7 +46,7 @@ from grounded_weather_forecast.dataset.backfill import (
 )
 from grounded_weather_forecast.dataset.snapshots import snapshot_long
 from grounded_weather_forecast.storage import atomic_write_parquet, locked_path
-from grounded_weather_forecast.timeutil import local_day_minutes
+from grounded_weather_forecast.timeutil import local_day_start_utc
 
 ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 # Open-Meteo archives per-run ensemble mean and spread (std dev of members)
@@ -58,6 +58,8 @@ ENSEMBLE_MEAN_SUFFIX = "_ensemble_mean"
 FEATURE_PREFIX = "ens__"
 STAT_COLUMNS: tuple[str, ...] = ("mean", "sd", "p10", "p25", "p50", "p75", "p90")
 EXCEEDANCE_STAT = "pexc"
+EXCEEDANCE_THRESHOLD = "pexc_threshold_mm"
+AGGREGATION_TIMEZONE = "aggregation_timezone"
 # Member exceedance is kept only where the matrix scores it as a probability.
 EXCEEDANCE_VARIABLES: frozenset[str] = frozenset({"precip_mm"})
 DAILY_PRECIP_VARIABLE = "precip_sum_mm"
@@ -67,7 +69,7 @@ _OPEN_METEO_NAME = {canonical: name for name, canonical in BACKFILL_VARIABLES.it
 _FORECAST_DAYS = 16
 _KEY = ("model", "fetched_at", "valid_time", "variable")
 _DAILY_KEY = ("model", "fetched_at", "forecast_date", "variable")
-_MINUTES_PER_HOUR = 60
+_HOUR = timedelta(hours=1)
 
 _SCHEMA: dict[str, pl.DataType] = {
     "model": pl.String(),
@@ -77,6 +79,7 @@ _SCHEMA: dict[str, pl.DataType] = {
     **{stat: pl.Float64() for stat in STAT_COLUMNS},
     "n_members": pl.Int32(),
     EXCEEDANCE_STAT: pl.Float64(),
+    EXCEEDANCE_THRESHOLD: pl.Float64(),
 }
 _DAILY_SCHEMA: dict[str, pl.DataType] = {
     "model": pl.String(),
@@ -85,6 +88,8 @@ _DAILY_SCHEMA: dict[str, pl.DataType] = {
     "variable": pl.String(),
     **{stat: pl.Float64() for stat in DAILY_STAT_COLUMNS},
     "n_members": pl.Int32(),
+    EXCEEDANCE_THRESHOLD: pl.Float64(),
+    AGGREGATION_TIMEZONE: pl.String(),
 }
 
 
@@ -219,6 +224,7 @@ def parse_ensemble(
                 "fetched_at": fetched_at,
                 "valid_time": valid,
                 "variable": canonical,
+                EXCEEDANCE_THRESHOLD: threshold,
                 **_stat_row(matrix[i], threshold),
             }
             for i, valid in enumerate(times)
@@ -240,9 +246,24 @@ def _local_day_hours(
     zone = ZoneInfo(timezone_name)
     days: dict[date, list[int]] = {}
     for index, valid in enumerate(times):
-        day = (valid - timedelta(hours=1)).astimezone(zone).date()
+        day = (valid - _HOUR).astimezone(zone).date()
         days.setdefault(day, []).append(index)
     return days
+
+
+def _complete_day(
+    times: Sequence[datetime], indices: list[int], day: date, timezone_name: str
+) -> bool:
+    start = local_day_start_utc(day, timezone_name)
+    end = local_day_start_utc(day + timedelta(days=1), timezone_name)
+    count, remainder = divmod(end - start, _HOUR)
+    if remainder or len(indices) != count:
+        return False
+    actual = sorted(times[index] for index in indices)
+    return all(
+        instant == start + _HOUR * offset
+        for offset, instant in enumerate(actual, start=1)
+    )
 
 
 def _member_day_sums(block: np.ndarray) -> np.ndarray:
@@ -270,8 +291,7 @@ def parse_ensemble_daily(
     rows: list[dict[str, object]] = []
     if matrix is not None:
         for day, indices in sorted(_local_day_hours(times, timezone_name).items()):
-            expected = local_day_minutes(day, timezone_name) // _MINUTES_PER_HOUR
-            if len(indices) != expected:
+            if not _complete_day(times, indices, day, timezone_name):
                 continue
             if (sums := _member_day_sums(matrix[indices])).size == 0:
                 continue
@@ -283,6 +303,8 @@ def parse_ensemble_daily(
                     "variable": DAILY_PRECIP_VARIABLE,
                     "mean": float(sums.mean()),
                     EXCEEDANCE_STAT: _exceedance(sums, pop_threshold_mm),
+                    EXCEEDANCE_THRESHOLD: pop_threshold_mm,
+                    AGGREGATION_TIMEZONE: timezone_name,
                     "n_members": int(sums.size),
                 }
             )
@@ -304,7 +326,7 @@ def ingest_ensembles(
     daily: list[pl.DataFrame] = [pl.DataFrame(schema=_DAILY_SCHEMA)]
     for model in config.ensembles.models:
         payload = dict(fetcher(build_ensemble_url(config, model)))
-        fetched_at = (now or datetime.now(tz=UTC)).replace(microsecond=0)
+        fetched_at = now or datetime.now(tz=UTC)
         hourly.append(
             parse_ensemble(
                 payload,
@@ -414,6 +436,7 @@ def parse_ensemble_mean_runs(
                     "sd": float(spread) if isinstance(spread, (int, float)) else None,
                     "n_members": None,
                     EXCEEDANCE_STAT: None,
+                    EXCEEDANCE_THRESHOLD: None,
                 }
                 for valid, mean, spread in zip(times, means, spreads, strict=True)
                 if isinstance(mean, (int, float))

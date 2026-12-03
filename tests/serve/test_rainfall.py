@@ -5,7 +5,12 @@ import polars as pl
 import pytest
 from conftest import canonical_minute_frame, utc, write_config
 
+from grounded_weather_forecast.contracts import TruthSemantics, hourly_variable
 from grounded_weather_forecast.dataset.truth import observed_rainfall
+from grounded_weather_forecast.serve.predict import (
+    UnsupportedMethodError,
+    _blend_variable,
+)
 from grounded_weather_forecast.serve.rainfall import (
     RainfallEffects,
     RainfallTimeline,
@@ -25,6 +30,53 @@ from grounded_weather_forecast.serve.selection import Selection
 from grounded_weather_forecast.timeutil import local_day_start_utc
 
 NOW = utc(2026, 10, 11, 14)
+
+
+def test_rain_amounts_change_only_with_an_effective_station_prior(tmp_path):
+    plain = write_config(tmp_path)
+    opted_in = write_config(
+        tmp_path,
+        extra_toml=f"[precipitation.orographic_prior]\nscale = 1.24\neffective_at = {NOW.isoformat()}\n",
+    )
+    training = pl.DataFrame(
+        {
+            "source_kind": ["live"],
+            "valid_time": [NOW - timedelta(hours=5)],
+            "lead_hours": [1.0],
+            "t__pop": [0.0],
+            "t__precip_mm": [0.0],
+            "fx__nws__precip_mm": [0.0],
+        }
+    )
+    snapshot = pl.DataFrame(
+        {
+            "valid_time": [NOW + timedelta(hours=1)],
+            "lead_hours": [1.0],
+            "fx__nws__precip_mm": [2.0],
+        }
+    )
+
+    def blend(config, issue, method=None):
+        return _blend_variable(
+            training,
+            snapshot,
+            hourly_variable("precip_mm"),
+            {},
+            config,
+            daily=False,
+            semantics=TruthSemantics.INSTANTANEOUS,
+            issue_time=issue,
+            force_method=method,
+        )
+
+    unscaled = blend(plain, NOW)
+    prior = blend(opted_in, NOW)
+    assert unscaled.point.tolist() == [2.0]
+    assert unscaled.methods == ["equal_weight"]
+    assert prior.point.tolist() == [2.48]
+    assert prior.methods == ["orographic_equal_weight"]
+    with pytest.raises(UnsupportedMethodError, match="effective by the issue time"):
+        blend(opted_in, NOW - timedelta(seconds=1), "orographic_equal_weight")
 
 
 def hour(t, amount=1.0, pop=0.6):
@@ -97,6 +149,7 @@ def test_wet_evidence_counts_days_not_repeated_forecast_vintages(is_daily):
         daily=is_daily,
         timezone="America/Los_Angeles",
         variable=amount,
+        rain_prior_available=True,
     )[0]
     assert scaled.method_id == "orographic_equal_weight"
     assert scaled.degraded

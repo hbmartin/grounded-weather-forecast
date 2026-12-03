@@ -98,7 +98,9 @@ class EnsembleExceedancePlatt:
     """Per-bucket Platt recalibration of the mean member exceedance."""
 
     method_id: str = "ens_exceedance_platt"
-    _inner: PopCalibrator = field(default_factory=lambda: PopCalibrator("pop_platt"))
+    _inner: PopCalibrator = field(
+        default_factory=lambda: PopCalibrator("pop_platt", require_bucket_support=True)
+    )
 
     def fit(self, train: SupervisedSlice) -> Self:
         self._inner.fit(

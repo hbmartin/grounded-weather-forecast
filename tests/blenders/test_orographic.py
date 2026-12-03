@@ -9,7 +9,6 @@ import pytest
 from grounded_weather_forecast.blenders.orographic import (
     MAX_SCALE,
     PRIOR_FORECAST_MM,
-    PRIOR_SCALE,
     OrographicEqualWeight,
     shrunk_scale,
     target_totals,
@@ -24,6 +23,7 @@ from grounded_weather_forecast.contracts import (
 )
 
 START = datetime(2026, 12, 1, tzinfo=UTC)
+PRIOR_SCALE = 1.24
 
 
 def hourly_matrix(values, valid_times):
@@ -55,7 +55,9 @@ def train(x, y, variable="precip_mm"):
 
 def test_a_dry_window_serves_the_prior():
     x = hourly_matrix([[0.0, 0.0]] * 3, [START + timedelta(hours=h) for h in range(3)])
-    blender = OrographicEqualWeight().fit(train(x, [0.0, 0.0, 0.0]))
+    blender = OrographicEqualWeight(prior_scale=PRIOR_SCALE).fit(
+        train(x, [0.0, 0.0, 0.0])
+    )
     assert blender.scale == pytest.approx(PRIOR_SCALE)
     wet = hourly_matrix([[2.0, 4.0]], [START])
     assert blender.predict(wet).point == pytest.approx([3.0 * PRIOR_SCALE])
@@ -64,7 +66,7 @@ def test_a_dry_window_serves_the_prior():
 def test_wet_evidence_moves_the_scale_toward_the_station():
     hours = [START + timedelta(hours=h) for h in range(100)]
     x = hourly_matrix([[1.0, 1.0]] * 100, hours)
-    blender = OrographicEqualWeight().fit(train(x, [2.0] * 100))
+    blender = OrographicEqualWeight(prior_scale=PRIOR_SCALE).fit(train(x, [2.0] * 100))
     expected = (200.0 + PRIOR_SCALE * PRIOR_FORECAST_MM) / (100.0 + PRIOR_FORECAST_MM)
     assert blender.scale == pytest.approx(expected)
     assert blender.to_state()["observed_mm"] == pytest.approx(200.0)
@@ -96,11 +98,21 @@ def test_rows_without_providers_or_truth_are_ignored_and_abstain():
         [[np.nan, np.nan], [1.0, np.nan]], [START, START + timedelta(hours=1)]
     )
     assert target_totals(x, np.array([5.0, np.nan])) == (0.0, 0.0)
-    point = OrographicEqualWeight().predict(x).point
+    point = (
+        OrographicEqualWeight(prior_scale=PRIOR_SCALE)
+        .fit(train(x, [0.0, 0.0]))
+        .predict(x)
+        .point
+    )
     assert np.isnan(point[0])
-    assert point[1] == pytest.approx(PRIOR_SCALE)
+    assert point[1] == pytest.approx(shrunk_scale(0.0, 1.0, PRIOR_SCALE))
 
 
 def test_the_scale_is_bounded():
-    assert shrunk_scale(1e6, 1.0) == MAX_SCALE
-    assert shrunk_scale(0.0, 1e6) == pytest.approx(0.5)
+    assert shrunk_scale(1e6, 1.0, PRIOR_SCALE) == MAX_SCALE
+    assert shrunk_scale(0.0, 1e6, PRIOR_SCALE) == pytest.approx(0.5)
+
+
+def test_unconfigured_orographic_method_abstains():
+    x = hourly_matrix([[2.0, 4.0]], [START])
+    assert np.isnan(OrographicEqualWeight().fit(train(x, [1.0])).predict(x).point[0])

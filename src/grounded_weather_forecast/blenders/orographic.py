@@ -11,7 +11,7 @@ interval 1.16-1.34, every full water year 1.09-1.31; see
 scale per fit, the ratio of observed to forecast totals over the training
 rows, shrunk toward that prior:
 
-    scale = (sum y + PRIOR_SCALE * PRIOR_FORECAST_MM) / (sum x + PRIOR_FORECAST_MM)
+    scale = (sum y + prior_scale * PRIOR_FORECAST_MM) / (sum x + PRIOR_FORECAST_MM)
 
 Sums run over distinct targets (valid hours or local days), each averaged over
 the issues that forecast it, so the prior is worth the same 100 mm of forecast
@@ -29,6 +29,7 @@ import polars as pl
 from grounded_weather_forecast.blenders.protocol import finalize_point, masked_average
 from grounded_weather_forecast.blenders.registry import register
 from grounded_weather_forecast.contracts import (
+    OROGRAPHIC_SCALE_BOUNDS,
     BlendResult,
     FloatArray,
     ForecastMatrix,
@@ -38,10 +39,9 @@ from grounded_weather_forecast.contracts import (
     VariableSpec,
 )
 
-PRIOR_SCALE = 1.24
+OROGRAPHIC_METHOD_ID = "orographic_equal_weight"
 PRIOR_FORECAST_MM = 100.0
-MIN_SCALE = 0.5
-MAX_SCALE = 2.5
+MIN_SCALE, MAX_SCALE = OROGRAPHIC_SCALE_BOUNDS
 OROGRAPHIC_VARIABLES = frozenset({"precip_mm", "precip_sum_mm"})
 
 
@@ -69,8 +69,8 @@ def target_totals(x: ForecastMatrix, y: FloatArray) -> tuple[float, float]:
     return float(per_target["observed"].sum()), float(per_target["forecast"].sum())
 
 
-def shrunk_scale(observed_mm: float, forecast_mm: float) -> float:
-    scale = (observed_mm + PRIOR_SCALE * PRIOR_FORECAST_MM) / (
+def shrunk_scale(observed_mm: float, forecast_mm: float, prior_scale: float) -> float:
+    scale = (observed_mm + prior_scale * PRIOR_FORECAST_MM) / (
         forecast_mm + PRIOR_FORECAST_MM
     )
     return float(np.clip(scale, MIN_SCALE, MAX_SCALE))
@@ -80,20 +80,28 @@ def shrunk_scale(observed_mm: float, forecast_mm: float) -> float:
 class OrographicEqualWeight:
     """Equal-weight provider precipitation times a shrunk orographic scale."""
 
-    method_id: str = "orographic_equal_weight"
-    scale: float = PRIOR_SCALE
+    method_id: str = OROGRAPHIC_METHOD_ID
+    prior_scale: float | None = None
+    scale: float | None = None
     _observed_mm: float = 0.0
     _forecast_mm: float = 0.0
     _variable: VariableSpec | None = None
 
     def fit(self, train: SupervisedSlice) -> Self:
         self._variable = train.variable
-        self._observed_mm, self._forecast_mm = target_totals(train.x, train.y)
-        self.scale = shrunk_scale(self._observed_mm, self._forecast_mm)
+        if self.prior_scale is not None:
+            self._observed_mm, self._forecast_mm = target_totals(train.x, train.y)
+            self.scale = shrunk_scale(
+                self._observed_mm, self._forecast_mm, self.prior_scale
+            )
         return self
 
     def predict(self, x: ForecastMatrix) -> BlendResult:
-        point = masked_average(x.values, x.availability) * self.scale
+        point = (
+            masked_average(x.values, x.availability) * self.scale
+            if self.scale is not None
+            else np.full(x.n_rows, np.nan)
+        )
         return BlendResult(
             point=finalize_point(point, TargetKind.CONTINUOUS, self._variable)
         )
@@ -102,13 +110,11 @@ class OrographicEqualWeight:
         return {
             "method_id": self.method_id,
             "scale": self.scale,
-            "prior_scale": PRIOR_SCALE,
+            "prior_scale": self.prior_scale,
             "prior_forecast_mm": PRIOR_FORECAST_MM,
             "observed_mm": self._observed_mm,
             "forecast_mm": self._forecast_mm,
         }
 
 
-register(
-    "orographic_equal_weight", OrographicEqualWeight, variables=OROGRAPHIC_VARIABLES
-)
+register(OROGRAPHIC_METHOD_ID, OrographicEqualWeight, variables=OROGRAPHIC_VARIABLES)

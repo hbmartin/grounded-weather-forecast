@@ -110,13 +110,14 @@ def rainfall_selections(
     daily: bool,
     timezone: str,
     variable: str,
+    rain_prior_available: bool = False,
 ) -> list[Selection]:
     """Repeated vintages of one storm cannot qualify a dry-season rain fit.
 
     The fallback is the variable's degraded method: the orographically scaled
     mean for amounts, the fit-free mean for PoP.
     """
-    fallback = degraded_method_for(variable)
+    fallback = degraded_method_for(variable, rain_prior_available=rain_prior_available)
     description = _FALLBACK_DESCRIPTION.get(fallback, fallback)
     counts: dict[str | None, set[object]] = defaultdict(set)
     if "t__pop" in train.columns:
@@ -443,7 +444,7 @@ def reconcile_daily_rain(
 def rainfall_status_reason(effects: RainfallEffects) -> str | None:
     """Name only safeguards that actually removed served attribution."""
     if effects.guarded_release_removed:
-        return f"rainfall safeguard: fewer than {MIN_WET_DAYS} wet local days in one or more served lead buckets; using uncalibrated rainfall"
+        return f"rainfall safeguard: fewer than {MIN_WET_DAYS} wet local days in one or more served lead buckets; using rainfall fallback"
     if effects.reconciled_release_removed:
         return "rainfall reconciliation changed served values; original release attribution no longer applies"
     return None

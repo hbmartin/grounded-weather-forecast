@@ -234,6 +234,10 @@ least once per model cycle or the members are gone. `build-dataset` must run
 after each ingest before the `ens__*` features are visible to backtests and
 serving.
 
+Member exceedance uses the threshold stored at ingestion. After changing
+`pop_threshold_mm`, eligible exceedance features accumulate through new polls.
+Daily member totals also carry the timezone used to define each day.
+
 ---
 
 ## `[neighbors]` — neighbour-station features
@@ -255,11 +259,33 @@ missed poll usable. Every configured station gets its columns even without
 data, so adding or removing a station changes the feature signature (and
 invalidates releases) but a quiet neighbour does not.
 
+The receipt-timed store is `neighbor_obs_v2.parquet`. On upgrade, retain the
+original `neighbor_obs.parquet` as an archive and start collecting v2 receipts.
+Backtests and surrogate calibration use the new store.
+
 !!! warning "`serve_surrogate` is off by default, deliberately"
     The stand-in fills the station's issue-time reading, which anchoring and
     persistence trust. Enable it only after `scripts/evaluate_surrogate.py`
     shows a 0–6 h gain over two to three weeks of overlap. Changing it changes
     the config fingerprint, so time it with another deploy.
+
+---
+
+## `[precipitation.orographic_prior]`
+
+This optional table enables `orographic_equal_weight` for the configured
+station. The provider mean is the rain-amount fallback before the effective
+time and when the table is absent.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `scale` | finite float in `[0.5, 2.5]` | measured station-specific ratio of observed to forecast precipitation |
+| `effective_at` | timezone-aware TOML datetime or ISO 8601 string | earliest forecast issuance or backtest fold origin that can use the prior |
+
+Use the date the supporting analysis was available. The
+[Crestline study](../research/orographic-prior-2026-11-30.md) supports the
+example configuration for that site. Adding or changing a prior requires
+fresh backtests and compatible approvals.
 
 ---
 

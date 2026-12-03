@@ -467,6 +467,26 @@ def test_finalize_refuses_relabelled_held_source(shadow, frames, tmp_path):
         )
 
 
+SHADOW_CLOCK_BOOTSTRAP = """
+import runpy
+import sys
+from datetime import datetime
+from pathlib import Path
+
+instant, script = sys.argv[1:3]
+sys.argv = [script, *sys.argv[3:]]
+sys.path.insert(0, str(Path(script).parent))
+runner = runpy.run_path(script)
+
+class FixedClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.fromisoformat(instant)
+
+runner["main"].__globals__["datetime"] = FixedClock
+"""
+
+
 def make_prospective_record(shadow, frames, tmp_path, monkeypatch):
     capsule, _ = make_capsule(shadow, frames, tmp_path)
     origin, *_ = frames

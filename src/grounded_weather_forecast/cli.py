@@ -811,19 +811,23 @@ def _cmd_ingest_neighbors(config: Config) -> int:
         ingest_neighbors,
         neighbor_store_path,
     )
+    from grounded_weather_forecast.storage import locked_path  # noqa: PLC0415
 
     if not config.neighbors.stations:
         print("no [neighbors].stations configured; nothing to ingest")
         return 0
-    result = ingest_neighbors(config)
-    for station, reason in sorted(result.failures.items()):
-        print(f"neighbor {station} failed: {reason}")
     path = neighbor_store_path(config)
     try:
-        new_rows, total_rows = append_neighbor_obs(path, result.frame)
+        # Serializing polls preserves receipt order when consecutive duplicates
+        # are compacted, without holding the dataset or forecast publishing lock.
+        with locked_path(path.with_suffix(".poll")):
+            result = ingest_neighbors(config)
+            new_rows, total_rows = append_neighbor_obs(path, result.frame)
     except (OSError, ValueError) as exc:
         print(f"neighbor store write failed: {exc}")
         return 1
+    for station, reason in sorted(result.failures.items()):
+        print(f"neighbor {station} failed: {reason}")
     counts = result.frame.group_by("stid").len().sort("stid").iter_rows()
     print(", ".join(f"{station}: {rows}" for station, rows in counts) or "no reports")
     print(f"neighbor store: +{new_rows} new rows, {total_rows} total -> {path}")
@@ -1344,6 +1348,33 @@ def _fatal_backtest(result: BacktestResult, outcome: CommandOutcome) -> CommandO
     )
 
 
+def _backtest_targets(
+    config: Config, args: argparse.Namespace
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    from grounded_weather_forecast.blenders import available_methods  # noqa: PLC0415
+    from grounded_weather_forecast.blenders.orographic import (  # noqa: PLC0415
+        OROGRAPHIC_METHOD_ID,
+    )
+
+    registered = available_methods()
+    methods = registered if args.methods == "all" else _split_csv(args.methods)
+    if config.orographic_prior is None and OROGRAPHIC_METHOD_ID in methods:
+        if args.methods != "all":
+            raise ValueError(
+                "orographic_equal_weight requires [precipitation.orographic_prior]"
+            )
+        methods = tuple(method for method in methods if method != OROGRAPHIC_METHOD_ID)
+    products = _split_csv(args.products)
+    if (
+        not methods
+        or set(methods) - set(registered)
+        or not products
+        or set(products) - {"hourly", "daily", "minutely"}
+    ):
+        raise ValueError("invalid backtest methods or products")
+    return methods, products
+
+
 def _backtest_products(
     config: Config, args: argparse.Namespace, *, result: BacktestResult | None = None
 ) -> CommandOutcome:
@@ -1354,23 +1385,17 @@ def _backtest_products(
         ScoreCoordinationTimeout,
         cleanup_score_temporaries,
     )
-    from grounded_weather_forecast.blenders import available_methods  # noqa: PLC0415
 
     scores = config.dataset.dir / "scores"
     temporary = cleanup_score_temporaries(scores)
     _print_score_temporaries(scores, temporary.deleted, temporary.freed_mb)
     for note in temporary.skipped:
         print(f"skipped {note}")
-    methods = available_methods() if args.methods == "all" else _split_csv(args.methods)
-    products = _split_csv(args.products)
-    if (
-        not methods
-        or set(methods) - set(available_methods())
-        or not products
-        or set(products) - {"hourly", "daily", "minutely"}
-    ):
-        print("invalid backtest methods or products", file=sys.stderr)
-        return CommandOutcome(2)
+    try:
+        methods, products = _backtest_targets(config, args)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return CommandOutcome(2, error_detail=str(exc))
     try:
         variables = {
             product: _applicable_variables(args, product, methods)
