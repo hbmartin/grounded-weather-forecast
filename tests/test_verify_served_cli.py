@@ -4,7 +4,6 @@ import subprocess
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from types import SimpleNamespace
 
 import polars as pl
@@ -17,7 +16,8 @@ from conftest import (
 )
 from polars.testing import assert_frame_equal
 
-from grounded_weather_forecast import runs
+from grounded_weather_forecast import cli, runs
+from grounded_weather_forecast.backtest import scores as score_io
 from grounded_weather_forecast.backtest.engine import BacktestRequest, run_backtest
 from grounded_weather_forecast.backtest.scores import scores_path, write_scores
 from grounded_weather_forecast.cli import main
@@ -25,7 +25,10 @@ from grounded_weather_forecast.contracts import hourly_variable
 from grounded_weather_forecast.dashboard.zones.quality_history import (
     _served_promise_panel,
 )
-from grounded_weather_forecast.reports import evidence
+from grounded_weather_forecast.evaluation import ModelRelease, config_fingerprint
+from grounded_weather_forecast.reports import evidence, verification
+from grounded_weather_forecast.reports.served_comparison import BACKTEST_PROVENANCE
+from grounded_weather_forecast.serve.evidence import evaluation_contexts
 from grounded_weather_forecast.serve.history import HISTORY_SCHEMA
 from grounded_weather_forecast.storage import locked_path, pipeline_lock
 
@@ -129,7 +132,9 @@ def report_inputs(tmp_path):
     config, start = inputs(tmp_path)
     history = config.predict.history_path
     pl.read_parquet(history).with_columns(
-        pl.lit(100.0).alias("y_pred"), pl.lit("inst").alias("truth_semantics")
+        pl.lit(100.0).alias("y_pred"),
+        pl.lit("inst").alias("truth_semantics"),
+        pl.lit(None, dtype=pl.String()).alias("release_id"),
     ).write_parquet(history)
     backtest_config = replace(
         config, backtest=replace(config.backtest, initial_train_days=10, step_days=5)
@@ -142,8 +147,37 @@ def report_inputs(tmp_path):
         ),
         backtest_config,
     )
+    scores = scores.with_columns(
+        pl.lit(config_fingerprint(config)).alias("config_fingerprint"),
+        pl.lit("served-dataset").alias("dataset_fingerprint"),
+        pl.lit(start + timedelta(days=1)).alias("evaluation_created_at"),
+    )
     write_scores(scores, scores_path(config.dataset.dir / "scores", "hourly", "live"))
     return config, start
+
+
+def set_quality_clock(monkeypatch, now):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now().astimezone(tz)
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    monkeypatch.setattr(evidence, "datetime", Clock)
+
+
+def add_evaluation(config, scores, created_at, ident, window, mae):
+    frame = scores.with_columns(
+        pl.lit(ident).alias("evaluation_id"),
+        pl.lit(created_at).alias("evaluation_created_at"),
+        pl.lit(window).alias("window"),
+        (pl.col("y_true") + mae).alias("y_pred"),
+    )
+    write_scores(
+        frame,
+        scores_path(config.dataset.dir / "scores", "hourly", "live", window, ident),
+    )
+    return frame
 
 
 @pytest.mark.parametrize("first", ["verify-served", "report"])
@@ -151,11 +185,7 @@ def test_report_and_verify_share_the_first_daily_sample(
     tmp_path, report_inputs, capsys, monkeypatch, first
 ):
     config, start = report_inputs
-    monkeypatch.setattr(
-        evidence,
-        "record_served_quality",
-        partial(evidence.record_served_quality, now=start + timedelta(days=2)),
-    )
+    set_quality_clock(monkeypatch, lambda: start + timedelta(days=2))
     history = config.predict.history_path
     argv = ["--config", str(tmp_path / "config.toml")]
     ledger = evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
@@ -173,9 +203,10 @@ def test_report_and_verify_share_the_first_daily_sample(
     second = "report" if first == "verify-served" else "verify-served"
     assert main([*argv, second]) == 0
     completed = pl.read_parquet(ledger)
-    fields = ["backtest_mae", "mae_gap"]
+    fields = ["backtest_mae", "mae_gap", *BACKTEST_PROVENANCE.names()]
     assert_frame_equal(completed.drop(fields), original.drop(fields))
     assert completed["backtest_mae"].is_finite().item()
+    assert completed["backtest_evaluation_id"].item()
     assert completed["mae_gap"].item() == pytest.approx(
         completed["live_mae"].item() - completed["backtest_mae"].item()
     )
@@ -191,7 +222,7 @@ def test_report_and_verify_share_the_first_daily_sample(
     assert ledger.read_bytes() == previous_bytes
 
 
-def test_new_comparison_keeps_completed_and_nonmatching_cohorts(tmp_path):
+def test_new_comparison_keeps_completed_and_nonmatching_cohorts(tmp_path, monkeypatch):
     config, _ = inputs(tmp_path)
     now = datetime(2026, 12, 3, 15, tzinfo=UTC)
     served = pl.DataFrame(
@@ -217,10 +248,24 @@ def test_new_comparison_keeps_completed_and_nonmatching_cohorts(tmp_path):
         pl.lit(12).alias("n"),
         pl.lit(15.0).alias("live_mae"),
         pl.lit(1.0).alias("backtest_mae"),
-        pl.lit(14.0).alias("mae_gap"),
+        pl.lit("evaluation-1").alias("backtest_evaluation_id"),
+        pl.lit(now).alias("backtest_evaluation_created_at"),
+        pl.lit("score-dataset").alias("backtest_dataset_fingerprint"),
+        pl.lit("score-config").alias("backtest_config_fingerprint"),
+        pl.lit("score-code").alias("backtest_code_version"),
     )
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence, "code_identity", lambda: "new-recorder-build")
+        assert evidence.record_served_quality(config, later, now=now) == 0
+    different_config = replace(config, backtest=replace(config.backtest, step_days=8))
+    assert evidence.record_served_quality(different_config, later, now=now) == 0
+    ledger = evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
+    assert pl.read_parquet(ledger)["backtest_mae"].is_null().all()
     assert evidence.record_served_quality(config, later, now=now) == 0
-    different_comparison = later.with_columns(pl.lit(8.0).alias("backtest_mae"))
+    different_comparison = later.with_columns(
+        pl.lit(8.0).alias("backtest_mae"),
+        pl.lit("evaluation-2").alias("backtest_evaluation_id"),
+    )
     assert evidence.record_served_quality(config, different_comparison, now=now) == 0
     saved = pl.read_parquet(
         evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
@@ -231,6 +276,159 @@ def test_new_comparison_keeps_completed_and_nonmatching_cohorts(tmp_path):
         (6, 3.0, 1.0, 2.0),
         (7, 4.0, None, None),
     ]
+    assert saved["backtest_evaluation_id"].to_list() == [
+        None,
+        None,
+        "evaluation-1",
+        None,
+    ]
+
+
+def test_report_selects_newest_compatible_board_even_after_midnight(
+    tmp_path, report_inputs, monkeypatch
+):
+    config, start = report_inputs
+    midnight = (start + timedelta(days=2)).replace(hour=0)
+    clock = [midnight - timedelta(seconds=1)]
+    set_quality_clock(monkeypatch, lambda: clock[0])
+    directory = config.dataset.dir / "scores"
+    template = scores_path(directory, "hourly", "live")
+    scores = pl.read_parquet(template)
+    template.unlink()
+    add_evaluation(
+        config, scores, midnight - timedelta(days=2), "f" * 16, "expanding", 10.0
+    )
+    add_evaluation(
+        config, scores, midnight - timedelta(days=1), "0" * 16, "rolling", 1.0
+    )
+    for column, value, ident in (
+        ("dataset_fingerprint", "other-dataset", "1" * 16),
+        ("config_fingerprint", "other-config", "2" * 16),
+        ("code_version", "other-code", "3" * 16),
+    ):
+        add_evaluation(
+            config,
+            scores.with_columns(pl.lit(value).alias(column)),
+            midnight - timedelta(hours=2),
+            ident,
+            "rolling",
+            20.0,
+        )
+    argv = ["--config", str(tmp_path / "config.toml")]
+    assert main([*argv, "verify-served"]) == 0
+    verify_calls = []
+    verify = verification.verify_history
+    read = score_io.load_scores
+
+    def load(path, **kwargs):
+        clock[0] = midnight + timedelta(seconds=1)
+        return read(path, **kwargs)
+
+    def counted_verify(*args, **kwargs):
+        verify_calls.append(1)
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(score_io, "load_scores", load)
+    monkeypatch.setattr(verification, "verify_history", counted_verify)
+    assert main([*argv, "report"]) == 0
+    assert len(verify_calls) == 1
+    saved = pl.read_parquet(
+        evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
+    )
+    assert saved.select(
+        "as_of_date", "backtest_evaluation_id", "backtest_mae"
+    ).rows() == [
+        ((midnight - timedelta(days=1)).date(), "0" * 16, 1.0),
+    ]
+
+
+def test_released_cohort_requires_its_own_evaluation_and_exact_slice(
+    tmp_path, report_inputs, monkeypatch
+):
+    config, start = report_inputs
+    now = start + timedelta(days=3)
+    set_quality_clock(monkeypatch, lambda: now)
+    directory = config.dataset.dir / "scores"
+    template = scores_path(directory, "hourly", "live")
+    scores = pl.read_parquet(template)
+    template.unlink()
+    evaluation_id = "a" * 16
+    created_at = start + timedelta(days=1)
+    named = add_evaluation(config, scores, created_at, evaluation_id, "expanding", 4.0)
+    add_evaluation(config, scores, start + timedelta(days=2), "b" * 16, "rolling", 1.0)
+    config_id = config_fingerprint(config)
+    release = ModelRelease.create(
+        dataset="served-dataset",
+        configuration=config_id,
+        evaluation_ids=(evaluation_id,),
+        evaluation_contexts=evaluation_contexts((named,)),
+        training_cutoff=created_at,
+        promoted_at=created_at,
+        selections={
+            "hourly.temp_c.1-3h": {
+                "evaluation_id": evaluation_id,
+                "method_id": "equal_weight",
+                "truth_semantics": "inst",
+                "code_version": named["code_version"][0],
+                "dataset_fingerprint": "served-dataset",
+                "mae": 400.0,
+            }
+        },
+    )
+    release.write(config.artifacts_dir / "releases")
+    history = config.predict.history_path
+    rows = pl.read_parquet(history).with_columns(
+        pl.lit(release.release_id).alias("release_id")
+    )
+    rows.write_parquet(history)
+    argv = ["--config", str(tmp_path / "config.toml"), "report"]
+    ledger = evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
+    assert main(argv) == 0
+    assert pl.read_parquet(ledger).select(
+        "backtest_evaluation_id", "backtest_mae"
+    ).rows() == [
+        (evaluation_id, 4.0),
+    ]
+    ledger.unlink()
+    named.filter(pl.col("lead_bucket") != "1-3h").write_parquet(
+        scores_path(directory, "hourly", "live", "expanding", evaluation_id)
+    )
+    assert main(argv) == 0
+    assert pl.read_parquet(ledger)["backtest_mae"].is_null().item()
+
+
+def test_legacy_comparison_is_preserved_but_excluded_from_h3(
+    tmp_path, report_inputs, monkeypatch
+):
+    config, start = report_inputs
+    now = start + timedelta(days=2)
+    set_quality_clock(monkeypatch, lambda: now)
+    argv = ["--config", str(tmp_path / "config.toml")]
+    assert main([*argv, "verify-served"]) == 0
+    path = evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
+    legacy = (
+        pl.read_parquet(path)
+        .drop(BACKTEST_PROVENANCE.names())
+        .with_columns(
+            pl.lit(99.0).alias("backtest_mae"), pl.lit(-19.0).alias("mae_gap")
+        )
+    )
+    legacy.write_parquet(path)
+    before = path.read_bytes()
+    assert main([*argv, "report"]) == 0
+    assert path.read_bytes() == before
+    panel = _served_promise_panel(
+        SimpleNamespace(
+            config=config,
+            evidence_history={
+                "served_quality": evidence.load_ledger(
+                    path, evidence.SERVED_QUALITY_SCHEMA
+                ),
+            },
+        )
+    )
+    assert panel.status == "info"
+    assert panel.chart is None
 
 
 def test_corrupt_existing_quality_ledger_is_preserved_and_reported(tmp_path, capsys):
@@ -246,18 +444,27 @@ def test_corrupt_existing_quality_ledger_is_preserved_and_reported(tmp_path, cap
 def test_report_preserves_corrupt_served_quality_and_writes_outputs(
     tmp_path, report_inputs, capsys
 ):
-    config, _ = report_inputs
+    config, start = report_inputs
+    directory = config.dataset.dir / "scores"
+    scores = pl.read_parquet(scores_path(directory, "hourly", "live"))
+    add_evaluation(config, scores, start + timedelta(days=1), "9" * 16, "rolling", 5.0)
     path = evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
     path.parent.mkdir(parents=True)
     original = b"unreadable existing evidence"
     path.write_bytes(original)
 
     assert main(["--config", str(tmp_path / "config.toml"), "report"]) == 0
-    assert f"could not record served quality in {path}" in capsys.readouterr().err
+    assert (
+        capsys.readouterr().err.count(f"could not record served quality in {path}") == 1
+    )
     assert path.read_bytes() == original
     assert (config.reports_dir / "dashboard.html").is_file()
-    (report,) = config.reports_dir.glob("leaderboard_hourly_live*.md")
-    assert "Self-verification (served vs realized)" in report.read_text()
+    reports = list(config.reports_dir.glob("leaderboard_hourly_live*.md"))
+    assert len(reports) == 2
+    assert all(
+        "Self-verification (served vs realized)" in report.read_text()
+        for report in reports
+    )
 
 
 def test_quality_ledger_contention_is_retryable(tmp_path, capsys, monkeypatch):

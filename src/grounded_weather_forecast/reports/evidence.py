@@ -1,4 +1,4 @@
-"""Append-only quality-evidence ledgers under ``artifacts/history/``.
+"""Quality-evidence ledgers under ``artifacts/history/``.
 
 Every nightly ``report`` renders a point-in-time view and discards the
 trend; the ledgers keep it. The quality-side files record, per cycle: the
@@ -18,7 +18,8 @@ Contracts, all inherited from the ``runs.py`` run ledger:
 - **Idempotent**: appends anti-join on natural keys (``nulls_equal`` — a
   nullable ``release_id`` would otherwise duplicate forever), so re-running
   ``report`` — and the expanding backtest re-rendering old score files
-  every night — appends nothing.
+  every night — appends nothing. Served quality also fills missing same-day
+  comparisons while preserving the original live sample.
 - **Bounded**: wall-clock age horizon plus a row-count burst backstop.
 - **Forward-compatible**: older files load with missing columns null-filled.
 - **Harmless**: report handles recorder failures. Best-effort telemetry may
@@ -48,6 +49,7 @@ from grounded_weather_forecast.metrics.probabilistic import (
     crps_ensemble,
     empirical_coverage,
 )
+from grounded_weather_forecast.reports.served_comparison import BACKTEST_PROVENANCE
 from grounded_weather_forecast.serve.approvals import (
     ApprovalSnapshot,
     aware_timestamp,
@@ -224,6 +226,7 @@ SERVED_QUALITY_SCHEMA = pl.Schema(
         "live_bias": pl.Float64(),
         "backtest_mae": pl.Float64(),
         "mae_gap": pl.Float64(),
+        **BACKTEST_PROVENANCE,
         "code_version": pl.String(),
         "config_fingerprint": pl.String(),
     }
@@ -475,9 +478,8 @@ def append_ledger(
     spec: LedgerSpec,
     *,
     now: datetime | None = None,
-    strict: bool = False,
 ) -> None:
-    """Append novel rows; strict callers preserve/report unreadable ledgers."""
+    """Append novel rows to a best-effort ledger."""
     try:
         if fresh.is_empty():
             return
@@ -495,7 +497,7 @@ def append_ledger(
         )
         path.parent.mkdir(parents=True, exist_ok=True)
         with locked_path(path, timeout=_LOCK_TIMEOUT_SECONDS):
-            existing = (read_ledger if strict else load_ledger)(path, spec.schema)
+            existing = load_ledger(path, spec.schema)
             novel = fresh.join(
                 existing,
                 on=list(spec.dedupe_keys),
@@ -511,8 +513,6 @@ def append_ledger(
                 path,
             )
     except _RECORDER_ERRORS:
-        if strict:
-            raise
         return
 
 
@@ -976,6 +976,7 @@ def served_quality_rows(
         ("backtest_mae", pl.Float64()),
         ("mae_gap", pl.Float64()),
         ("latest_scored_issue_at", pl.Datetime("us", "UTC")),
+        *BACKTEST_PROVENANCE.items(),
     ):
         if column not in frame.columns:
             frame = frame.with_columns(pl.lit(None, dtype=dtype).alias(column))
@@ -1115,33 +1116,42 @@ def record_eprocess_wealth(
 def _complete_served_comparisons(
     existing: pl.DataFrame, fresh: pl.DataFrame, keys: list[str]
 ) -> pl.DataFrame:
-    expected = fresh.filter(pl.col("backtest_mae").is_finite()).select(
-        *keys, pl.col("backtest_mae").alias("_incoming_backtest_mae")
+    identity = [*keys, "config_fingerprint", "code_version"]
+    comparison = ("backtest_mae", *BACKTEST_PROVENANCE.names())
+    incoming = {name: f"_incoming_{name}" for name in comparison}
+    expected = (
+        fresh.filter(pl.col("backtest_mae").is_finite())
+        .select(*identity, *comparison)
+        .rename(incoming)
     )
     if expected.is_empty() or existing.is_empty():
         return existing
-    backtest = pl.coalesce("backtest_mae", "_incoming_backtest_mae")
     complete = (
         pl.col("_incoming_backtest_mae").is_not_null()
         & pl.col("live_mae").is_finite()
-        & backtest.is_finite()
-        & (pl.col("backtest_mae").is_null() | pl.col("mae_gap").is_null())
+        & ~pl.all_horizontal(
+            pl.col("backtest_mae", "mae_gap").is_finite().fill_null(value=False)
+        )
+        & (pl.col("live_mae") - pl.col("_incoming_backtest_mae")).is_finite()
     )
     return (
         existing.join(
-            expected, on=keys, how="left", nulls_equal=True, maintain_order="left"
+            expected, on=identity, how="left", nulls_equal=True, maintain_order="left"
         )
         .with_columns(
+            *(
+                pl.when(complete)
+                .then(pl.col(source))
+                .otherwise(pl.col(name))
+                .alias(name)
+                for name, source in incoming.items()
+            ),
             pl.when(complete)
-            .then(backtest)
-            .otherwise(pl.col("backtest_mae"))
-            .alias("backtest_mae"),
-            pl.when(complete)
-            .then(pl.col("live_mae") - backtest)
+            .then(pl.col("live_mae") - pl.col("_incoming_backtest_mae"))
             .otherwise(pl.col("mae_gap"))
             .alias("mae_gap"),
         )
-        .drop("_incoming_backtest_mae")
+        .drop(*incoming.values())
     )
 
 
@@ -1157,12 +1167,29 @@ def record_served_quality(
     moment = now or datetime.now(tz=UTC)
     spec = SERVED_QUALITY_LEDGER
     keys = list(spec.dedupe_keys)
-    fresh = served_quality_rows(
-        served,
-        config_fingerprint_value=config_fingerprint(config),
-        code_version=code_identity(),
-        now=moment,
-    ).unique(subset=keys, keep="first", maintain_order=True)
+    comparable = (
+        pl.all_horizontal(pl.col("live_mae", "backtest_mae").is_finite())
+        & pl.all_horizontal(pl.col(*BACKTEST_PROVENANCE.names()).is_not_null())
+        & (pl.col("live_mae") - pl.col("backtest_mae")).is_finite()
+    )
+    fresh = (
+        served_quality_rows(
+            served,
+            config_fingerprint_value=config_fingerprint(config),
+            code_version=code_identity(),
+            now=moment,
+        )
+        .unique(subset=keys, keep="first", maintain_order=True)
+        .with_columns(
+            *(
+                pl.when(comparable).then(pl.col(name)).alias(name)
+                for name in ("backtest_mae", *BACKTEST_PROVENANCE.names())
+            ),
+            pl.when(comparable)
+            .then(pl.col("live_mae") - pl.col("backtest_mae"))
+            .alias("mae_gap"),
+        )
+    )
     path = ledger_path(config, spec)
     with locked_path(path, timeout=_LOCK_TIMEOUT_SECONDS):
         existing = read_ledger(path, spec.schema)

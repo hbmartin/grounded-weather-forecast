@@ -145,6 +145,46 @@ class TestFetch:
 
 
 class TestStore:
+    def test_future_report_survives_compaction_and_resolves_receipt_ties(
+        self, tmp_path
+    ):
+        path = tmp_path / neighbor_obs.NEIGHBOR_STORE
+        observed = NOW + timedelta(minutes=2)
+        first = store(("E9934", observed, NOW, 9.0))
+        append_neighbor_obs(path, first)
+        polls = [NOW + timedelta(minutes=30 * i) for i in range(1, 4)]
+        for poll in polls:
+            assert append_neighbor_obs(path, store(("E9934", observed, poll, 9.0))) == (
+                0,
+                1,
+            )
+        persisted = load_neighbor_obs(path)
+        assert persisted["fetched_at"].to_list() == [NOW]
+        issues = pl.Series("issue_time", [NOW, observed, *polls])
+        features = neighbor_features(persisted, issues, ("E9934",), 90.0)
+        assert features[nbr_col("E9934", "temp_c")].to_list() == [
+            None,
+            9.0,
+            9.0,
+            9.0,
+            9.0,
+        ]
+        assert features[nbr_age_col("E9934")].to_list() == [None, 0.0, 28.0, 58.0, 88.0]
+
+        corrected = store(
+            ("E9934", observed, NOW + timedelta(minutes=1), 10.0),
+            ("E9934", NOW, observed, 8.0),
+        )
+        append_neighbor_obs(path, corrected)
+        features = neighbor_features(load_neighbor_obs(path), issues, ("E9934",), 90.0)
+        assert features[nbr_col("E9934", "temp_c")].to_list() == [
+            None,
+            10.0,
+            10.0,
+            10.0,
+            10.0,
+        ]
+
     def test_keeps_each_revision_at_its_first_fetch(self, tmp_path):
         path = tmp_path / neighbor_obs.NEIGHBOR_STORE
         payload = {"features": [report("2026-11-30T20:00:00Z", temp=9.0)]}

@@ -1,6 +1,6 @@
 """Zone H: quality over time, read from the artifacts/history ledgers.
 
-Every panel is a trend view over an append-only ledger the nightly report
+Every panel is a trend view over a ledger the nightly report
 maintains (``reports/evidence.py``); an empty ledger renders a "young
 history" placeholder, never an alarm — absence of history is a young
 deployment, not a fault (corrupt ledger files surface separately through
@@ -24,6 +24,7 @@ from grounded_weather_forecast.dashboard.model import (
     Zone,
 )
 from grounded_weather_forecast.dashboard.zones.common import empty_panel, fmt
+from grounded_weather_forecast.reports.served_comparison import BACKTEST_PROVENANCE
 
 _MAX_SERIES = 8
 _MAX_POINTS = 60
@@ -208,9 +209,12 @@ def _churn_panel(ctx: DashboardContext) -> Panel:
 def _served_promise_panel(ctx: DashboardContext) -> Panel:
     served = ctx.evidence_history.get("served_quality", pl.DataFrame())
     usable = (
-        served.drop_nulls(["backtest_mae", "live_mae", "n"])
-        if not served.is_empty()
-        else served
+        served.drop_nulls(BACKTEST_PROVENANCE.names()).filter(
+            pl.all_horizontal(pl.col("backtest_mae", "live_mae", "mae_gap").is_finite())
+            & (pl.col("n") > 0)
+        )
+        if set(BACKTEST_PROVENANCE.names()) <= set(served.columns)
+        else pl.DataFrame()
     )
     if usable.is_empty():
         return empty_panel(
@@ -218,7 +222,7 @@ def _served_promise_panel(ctx: DashboardContext) -> Panel:
             "h3",
             "Served MAE vs backtest promise",
             "info",
-            "young history — no served-vs-promise rows recorded yet",
+            "no served comparisons with verified backtest provenance yet",
         )
     pooled = (
         usable.group_by(["as_of_date", "product"])

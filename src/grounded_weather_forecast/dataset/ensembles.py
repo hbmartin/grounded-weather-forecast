@@ -527,6 +527,21 @@ def load_ensembles_daily(path: Path) -> pl.DataFrame:
     return _load_store(path, _DAILY_SCHEMA)
 
 
+def validate_ensemble_store_schema(
+    existing: pl.DataFrame, fresh: pl.DataFrame, path: Path
+) -> None:
+    """Reject conflicting shared types before joins or writes use the store."""
+    incoming = fresh.schema
+    conflicts = [
+        f"{name}: stored {dtype}, incoming {incoming[name]}"
+        for name, dtype in existing.schema.items()
+        if name in incoming and dtype != incoming[name]
+    ]
+    if conflicts:
+        detail = ", ".join(conflicts)
+        raise EnsembleError(f"incompatible ensemble store schema at {path}: {detail}")
+
+
 def _append_store(
     path: Path,
     fresh: pl.DataFrame,

@@ -906,11 +906,12 @@ atomic replacement. It does not change schedules or start automatically.
 Each cohort retains its served release, dataset, method, variable, truth
 semantics, product and lead bucket. At least five matched forecasts are
 required. Missing or insufficient truth remains unscored. Standalone verification
-initially leaves `backtest_mae` and `mae_gap` null. A later `report` on the same
-UTC day can complete the comparison for a matching cohort, using the originally
-recorded live MAE to compute the gap. The first write determines the cohort's live
-metrics and forecast count. Reruns print the number of forecasts verified and
-the number of new cohorts added. Later dates can record newly matured forecasts.
+initially leaves `backtest_mae` and `mae_gap` null. A later `report` can complete
+the comparison when its start time falls on the same UTC day and its recorder
+code and config fingerprints match the first sample. The first write
+determines the cohort's live metrics and forecast count. Reruns print the
+number of forecasts verified and the number of new cohorts added. Later dates
+can record newly matured forecasts.
 Invocation status is recorded in the runs ledger.
 
 Exit **0** covers completed verification and pending results. A pending result
@@ -920,9 +921,31 @@ Exit **75** means the ledger sidecar lock stayed busy. Exit **1** reports invali
 inputs or other read and write failures. An unreadable existing quality ledger
 is preserved and reported.
 
+### Recovering an unreadable served-quality ledger
+
+Use the path reported by `report`, under the configured artifacts directory.
+First rule out a temporary I/O or access problem. If the file is damaged,
+pause any concurrent `report` or
+`verify-served` writers and move the damaged Parquet to a dated recovery path.
+Restore a readable backup to the original path if one is available. Otherwise
+leave the original path absent so that the next successful `verify-served`
+creates a fresh ledger. Resume the writers after checking the ledger is readable.
+Keep the damaged copy for investigation. Old daily snapshots and comparison
+attribution cannot be recreated from a fresh verification run.
+
 ## `report`
 
 > render leaderboards and correlation reports from scores
+
+Each live score file retains its own self-verification section. For the
+dashboard ledger, `report` verifies served history once and uses one UTC start
+time for all products. A cohort with a release ID uses that release's recorded
+live evaluation and exact scored slice. A cohort without a release ID uses the
+latest live evaluation for its product and dataset with matching recorder code
+and config fingerprints. A missing exact score leaves the comparison pending.
+`report` records the backtest evaluation identity alongside the comparison,
+preserves the first live metrics, and warns once if it cannot update the ledger.
+Dashboard H3 uses comparisons with recorded evaluation provenance.
 
 Winner rows retain `decision_gate` and expose `board_minimum_ineligible` plus
 `evidence_scope` (`slice` or `pooled_D3-10`). `gate` preserves the causal
@@ -1139,12 +1162,16 @@ humidity, wind, gust and pressure in canonical units. Each distinct
 revision records its response page's receipt time. `build-dataset` joins
 the revisions available at each issue into `nbr__{station}__{variable}` and
 `nbr__{station}__age_min` features. Keep the original `neighbor_obs.parquet`
-as a legacy archive. [ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)
+as a legacy archive. Visibility begins at the later of receipt and observation
+time. [ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)
 
 It follows the API's pagination cursor (the endpoint caps a page at 500
-reports), and a failing station is reported without blocking the others.
-Exit `0` when at least one station was fetched or none is configured, `1`
-when every station failed or the store could not be written.
+reports). A failed page ends that station's poll and reports the station and
+page number. Successful pages keep their individual receipt times and are
+saved along with results from the other stations. Exit `0` when at least one
+station completed, usable partial rows were saved, or none is configured.
+Exit `1` when every station failed with no usable rows or the poll lock or
+store operation failed.
 
 The API keeps about seven days, so the first run captures that week and the
 history grows forward from there. Schedule it every 30 minutes

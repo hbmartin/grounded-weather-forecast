@@ -22,8 +22,10 @@ several fitted methods assume.
 
 1. **A forward-only store** (`ingest-neighbors`, `data/neighbor_obs_v2.parquet`)
    keeps report revisions with the receipt time of each page. Fields that
-   arrive on a later poll appear from that receipt forward. The original store
-   remains a legacy archive.
+   arrive on a later poll appear from that receipt forward once their
+   observation timestamp is reached. A later page failure preserves earlier
+   pages and their receipt times. The original store remains a legacy archive
+   because its poll-start clocks cannot establish page receipt.
 2. **Features, not observations.** Every configured station contributes
    `nbr__{station}__{variable}` and `nbr__{station}__age_min` columns to the
    hourly matrix, even when it has no data, so the feature signature does not
@@ -39,7 +41,9 @@ several fitted methods assume.
      `observation_at` stays `null`;
    - the history rows carry the label. A separate issue index preserves the
      exclusion across rollback writes. Live-gate verification uses the index
-     and the archived document to establish provenance.
+     and the archived document to establish provenance. Archive lookup
+     compares issue instants in UTC, accepts equivalent legacy timestamp
+     spellings, and excludes conflicting documents.
 
 ## Consequences
 

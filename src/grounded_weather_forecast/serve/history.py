@@ -7,6 +7,9 @@ to catch a live path that has quietly diverged from the backtested one.
 """
 
 import json
+import re
+from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -18,6 +21,8 @@ from grounded_weather_forecast.storage import (
     atomic_write_parquet,
     atomic_write_text,
     locked_path,
+    read_regular_bytes,
+    regular_signature,
 )
 from grounded_weather_forecast.timeutil import local_day_start_utc
 
@@ -43,6 +48,11 @@ HISTORY_SCHEMA: pl.Schema = pl.Schema(
 )
 
 _HOURS_PER_DAY = 24.0
+_ARCHIVE_STEM = re.compile(
+    r"(?P<date>\d{4}-\d{2}-\d{2})[Tt ]"
+    r"(?P<time>\d{2}(?:-\d{2}){0,2}(?:[.,]\d+)?)"
+    r"(?P<offset>Z|[_-]\d{2}(?:-\d{2}){0,2}(?:[.,]\d+)?)"
+)
 
 
 def forecast_to_rows(forecast: Forecast) -> pl.DataFrame:
@@ -169,20 +179,15 @@ def _quantiles_json(quantiles: dict[str, float] | None) -> str | None:
     return json.dumps(quantiles, sort_keys=True)
 
 
+def _archive_name(issue: str) -> str:
+    safe_issue = issue.replace(":", "-").replace("+", "_")
+    return f"{safe_issue}.json"
+
+
 def _archive_document(forecast: Forecast, history_path: Path) -> None:
     directory = history_path.parent / "served_forecasts"
-    safe_issue = forecast.issued_at.replace(":", "-").replace("+", "_")
-    destination = directory / f"{safe_issue}.json"
-    atomic_write_text(forecast.to_json(), destination)
-
-
-def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | None:
-    """Return the exact document served at an issue time, when archived."""
-    safe_issue = issued_at.replace(":", "-").replace("+", "_")
-    path = history_path.parent / "served_forecasts" / f"{safe_issue}.json"
-    if not path.exists():
-        return None
-    return Forecast.from_json(path.read_text(encoding="utf-8"))
+    name = _archive_name(_issue_key(forecast.issued_at))
+    atomic_write_text(forecast.to_json(), directory / name)
 
 
 def _surrogate_index(path: Path) -> Path:
@@ -196,10 +201,62 @@ def _issue_key(issued_at: str) -> str:
     return instant.astimezone(UTC).isoformat()
 
 
+def _archived_issue(path: Path) -> str | None:
+    match = _ARCHIVE_STEM.fullmatch(path.stem)
+    if match is None:
+        return None
+    day, clock, offset = match.groups()
+    if offset != "Z":
+        sign = "+" if offset[0] == "_" else "-"
+        offset = sign + offset[1:].replace("-", ":")
+    try:
+        return _issue_key(f"{day}T{clock.replace('-', ':')}{offset}")
+    except (ValueError, OverflowError):
+        return None
+
+
+def _archive_paths(history_path: Path) -> dict[str, list[Path]]:
+    paths: dict[str, list[Path]] = {}
+    directory = history_path.parent / "served_forecasts"
+    try:
+        for path in directory.iterdir():
+            if path.suffix == ".json" and (issue := _archived_issue(path)) is not None:
+                paths.setdefault(issue, []).append(path)
+    except (FileNotFoundError,):  # noqa: B013 -- no issuance has been archived
+        pass
+    return paths
+
+
+def _archived_forecast(paths: Mapping[str, list[Path]], issue: str) -> Forecast | None:
+    name = _archive_name(issue)
+    chosen: Forecast | None = None
+    for path in sorted(
+        paths.get(issue, ()), key=lambda item: (item.name != name, item.name)
+    ):
+        signature = regular_signature(path)
+        if signature is None:
+            raise OSError(f"expected a regular archived forecast at {path}")
+        forecast = Forecast.from_json(
+            read_regular_bytes(path, signature).decode("utf-8")
+        )
+        if _issue_key(forecast.issued_at) != issue:
+            raise ValueError(f"archived forecast issue does not match {path}")
+        if chosen is None:
+            chosen = forecast
+        elif replace(chosen, issued_at=issue) != replace(forecast, issued_at=issue):
+            raise ValueError(f"conflicting archived forecasts for {issue}")
+    return chosen
+
+
+def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | None:
+    """Return the exact served document for an unambiguous archived instant."""
+    return _archived_forecast(_archive_paths(history_path), _issue_key(issued_at))
+
+
 def _surrogate_issues(path: Path) -> set[str] | None:
     try:
         raw = _surrogate_index(path).read_text(encoding="utf-8")
-    except FileNotFoundError:
+    except (FileNotFoundError,):  # noqa: B013 -- the index has not been initialized
         return None
     values = json.loads(raw)
     if not isinstance(values, list) or any(
@@ -250,6 +307,7 @@ def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
         return history
     try:
         excluded = _surrogate_issues(path) or set()
+        archives = _archive_paths(path)
     except (OSError, ValueError):
         return history.clear()
     excluded.update(
@@ -266,7 +324,7 @@ def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
         if issue in excluded:
             continue
         try:
-            archive = load_archived_forecast(path, issue)
+            archive = _archived_forecast(archives, issue)
             if archive is None or archive.observation_source is not None:
                 continue
             expected = forecast_to_rows(archive)

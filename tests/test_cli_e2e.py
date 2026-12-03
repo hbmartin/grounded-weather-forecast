@@ -1157,7 +1157,7 @@ class TestIngestNeighbors:
         monkeypatch.setattr(neighbor_obs, "nws_http_fetcher", self.payload)
         assert main(self.configure(tmp_path)) == 0
         output = capsys.readouterr().out
-        assert "neighbor F0025 failed: OSError: timed out" in output
+        assert "neighbor F0025 failed: page 1: OSError: timed out" in output
         assert "+1 new rows" in output
         stored = pl.read_parquet(tmp_path / "data" / neighbor_obs.NEIGHBOR_STORE)
         assert stored["stid"].to_list() == ["E9934"]
@@ -1167,6 +1167,34 @@ class TestIngestNeighbors:
 
         monkeypatch.setattr(neighbor_obs, "nws_http_fetcher", self.payload)
         assert main(self.configure(tmp_path, stations=('"F0025"',))) == 1
+
+    @pytest.mark.parametrize("write_fails", [False, True])
+    def test_later_page_failure_keeps_rows_and_reports_both_errors(
+        self, tmp_path, monkeypatch, capsys, write_fails
+    ):
+        from grounded_weather_forecast.dataset import neighbor_obs
+
+        next_page = "https://api.weather.gov/fixture-page2"
+
+        def fetch(url):
+            if url == next_page:
+                raise OSError("fixture page failed")
+            return self.payload(url) | {"pagination": {"next": next_page}}
+
+        def fail_write(*_args):
+            raise OSError("fixture write failed")
+
+        monkeypatch.setattr(neighbor_obs, "nws_http_fetcher", fetch)
+        if write_fails:
+            monkeypatch.setattr(neighbor_obs, "append_neighbor_obs", fail_write)
+        assert main(self.configure(tmp_path, stations=('"E9934"',))) == int(write_fails)
+        output = capsys.readouterr().out
+        assert "neighbor E9934 failed: page 2: OSError: fixture page failed" in output
+        if write_fails:
+            assert "neighbor store write failed: fixture write failed" in output
+        else:
+            store = tmp_path / "data" / neighbor_obs.NEIGHBOR_STORE
+            assert neighbor_obs.load_neighbor_obs(store)["stid"].to_list() == ["E9934"]
 
     def test_unconfigured_is_a_quiet_no_op(self, tmp_path, capsys):
         write_config(tmp_path)

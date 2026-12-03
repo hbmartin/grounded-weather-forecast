@@ -801,7 +801,7 @@ cover the clock, stream, and atomic-publication mechanisms.
 ## 8. Self-verification
 
 *Implemented in: `cli.py::_cmd_verify_served`, `reports/verification.py`,
-`reports/evidence.py::served_quality_rows` and `record_served_quality`*
+`reports/served_comparison.py`, and `reports/evidence.py::record_served_quality`*
 
 The backtest can only measure the backtest. Serving has its own code path,
 its own snapshot construction, and its own failure modes, so the system scores
@@ -816,13 +816,21 @@ forecasts do not advance it. This metadata changes neither the cohort nor its
 metrics or live gates. The served-quality ledger deduplicates by UTC day,
 dataset, and release cohort, keeping the first sample's live metrics and its
 500,000-row cap. `verify-served` may record a cohort before `report`, initially
-with null `backtest_mae` and `mae_gap`. A same-day report can complete an existing
-cohort's comparison using the saved live MAE and the matching backtest MAE.
-`compare_to_backtest` places
+with null `backtest_mae` and `mae_gap`. One UTC report-start time determines the
+day for every product. A same-day report with matching recorder code and config
+can complete a pending comparison. A released cohort uses the release's
+identified evaluation and exact score slice, including product, variable,
+truth semantics, lead bucket, and method. A cohort without a release uses the
+latest live evaluation with matching product, dataset, config, and code.
+Creation time orders these evaluations, with evaluation ID breaking ties.
+Missing or incompatible evidence leaves a pending comparison. Each completed
+comparison records its own evaluation identity and uses the original live
+MAE. H3 uses attributed comparisons only. The [operational references](bibliography.md#3-operational-analogues)
+describe the recording policy. The gap is
 
 $$\text{mae\_gap} = \text{live\_mae} - \text{backtest\_mae}$$
 
-(n-weighted) beside it. A persistent positive gap is serving-path drift — a bug
+(n-weighted when pooled). A persistent positive gap is serving-path drift — a bug
 no backtest can find, because the backtest is not the thing that is broken.
 The gap also drives the [live demotion gate](model-selection.md#6-the-live-demotion-gate).
 

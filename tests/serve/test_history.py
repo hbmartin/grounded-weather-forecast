@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, timedelta, timezone
 from threading import Barrier
 
 import polars as pl
@@ -17,6 +17,7 @@ from grounded_weather_forecast.serve.history import (
     forecast_to_rows,
     load_archived_forecast,
     load_history,
+    station_history,
 )
 from grounded_weather_forecast.serve.schema import (
     DailyPoint,
@@ -57,6 +58,60 @@ def make_forecast(temp=20.0):
         ],
         timezone="America/Los_Angeles",
     )
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["2026-03-22T10:00:00-07:00", "2026-03-22T22:30:00+05:30", "2026-03-22T17:00:00Z"],
+)
+def test_archive_lookup_accepts_legacy_spellings(tmp_path, spelling):
+    path = tmp_path / "history.parquet"
+    forecast = replace(make_forecast(), issued_at=spelling)
+    append_history(forecast, path)
+    directory = tmp_path / "served_forecasts"
+    (canonical,) = directory.glob("*.json")
+    assert canonical.name == "2026-03-22T17-00-00_00-00.json"
+    assert load_archived_forecast(path, spelling).issued_at == spelling
+    legacy = directory / (spelling.replace(":", "-").replace("+", "_") + ".json")
+    canonical.rename(legacy)
+    assert load_archived_forecast(path, ISSUED.isoformat()).issued_at == spelling
+    stored = load_history(path)
+    assert station_history(stored, path).height == stored.height
+
+
+@pytest.mark.parametrize(
+    "problem", ["conflict", "wrong-issue", "unreadable", "surrogate"]
+)
+def test_archive_aliases_fail_closed_for_the_live_gate(tmp_path, problem):
+    path = tmp_path / "history.parquet"
+    original = make_forecast()
+    append_history(original, path)
+    offset = ISSUED.astimezone(timezone(timedelta(hours=-7))).isoformat()
+    alternate = tmp_path / "served_forecasts" / "2026-03-22T10-00-00-07-00.json"
+    duplicate = replace(original, issued_at=offset)
+    alternate.write_text(duplicate.to_json())
+    stored = load_history(path)
+    assert station_history(stored, path).height == stored.height
+
+    match problem:
+        case "conflict":
+            alternate.write_text(
+                replace(make_forecast(temp=25.0), issued_at=offset).to_json()
+            )
+        case "wrong-issue":
+            alternate.write_text(
+                replace(
+                    original, issued_at=(ISSUED + timedelta(hours=1)).isoformat()
+                ).to_json()
+            )
+        case "unreadable":
+            alternate.write_text("{")
+        case "surrogate":
+            alternate.write_text(
+                replace(duplicate, observation_source="neighbor:E9934").to_json()
+            )
+    assert station_history(stored, path).is_empty()
+    assert load_history(path).height == stored.height
 
 
 class TestHistory:

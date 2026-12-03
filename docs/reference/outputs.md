@@ -129,7 +129,7 @@ when a read fault persists.
 | `releases/approvals/*.json` | `backtest` | committed sequence, actual `approved_at`, and nullable historical `visible_at` floor |
 | `active_release.json` | `predict`, `publish` | atomic record of the local output: `release_ids` (possibly empty) and `output_path`; older `release_id` pointers remain readable |
 | `eprocess/{product}_{kind}.json` | `report` | accumulated betting wealth per candidate/reference pair |
-| `history/*.parquet` | `report` | eleven append-only ledgers (below) |
+| `history/*.parquet` | `report` | eleven bounded evidence ledgers (below) |
 | `alignment.json` | `alignment` | measured truth semantics per provider |
 | `truth_qc.json` | `truth-qc` | neighbour verdicts, shield fit, and optional UTC ISO `generated_at` refresh timestamp (schema v3) |
 | `drift.json` | `report` | provider drift alarms |
@@ -203,12 +203,15 @@ these scratch defaults without replacing the committed evidence. See
 
 ### The history ledgers
 
-`artifacts/history/` holds eleven append-only parquet ledgers driving dashboard zones
+`artifacts/history/` holds eleven Parquet ledgers driving dashboard zones
 F and H: `quality`, `churn`, `verdicts`, `served_quality`, `eprocess_wealth`,
 `pipeline`, `provider_health`, `build_funnel`, `changes`, `evaluations`, `live_gate`.
 
-Append-only is the point — they record what was true *at the time*, so a
-regression is visible as a trend rather than only as a current value.
+The ledgers preserve point-in-time samples within their retention limits.
+`served_quality` allows a later same-day report to complete a pending
+comparison with its evaluation ID, timestamp, and dataset, config, and code
+fingerprints. The original live metrics and count stay fixed. Older comparisons
+with unknown backtest provenance remain on disk and are excluded from H3.
 
 !!! danger "Preserve irreplaceable evidence in `artifacts/`"
     **`eprocess/`** — a betting e-process is a sequential accumulation. A bet,
@@ -217,7 +220,7 @@ regression is visible as a trend rather than only as a current value.
     scratch. (It resets deliberately on a config or code-version change, because
     a different implementation is a different null hypothesis — but *only* then.)
 
-    **`history/`** — append-only ledgers. Deleting them erases the past.
+    **`history/`** — bounded evidence ledgers. Deleting them erases the past.
 
     `releases/` contains immutable content and append-only approval history;
     keep it for historical replay. `active_release.json` describes the locally

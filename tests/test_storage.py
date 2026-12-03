@@ -41,11 +41,12 @@ def test_atomic_replacement_preserves_existing_mode(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode semantics")
-def test_read_only_destination_is_replaced_and_keeps_mode(tmp_path):
+@pytest.mark.parametrize("durable", [False, True])
+def test_read_only_destination_is_replaced_and_keeps_mode(tmp_path, durable):
     path = tmp_path / "read-only.json"
     path.write_text("old", encoding="utf-8")
     path.chmod(0o444)
-    atomic_write_text("new", path)
+    atomic_write_text("new", path, durable=durable)
     assert path.read_text(encoding="utf-8") == "new"
     assert stat.S_IMODE(path.stat().st_mode) == 0o444
 
@@ -54,7 +55,21 @@ def test_interrupted_stage_cleans_temporary_file(tmp_path, monkeypatch):
     def interrupted(*_args, **_kwargs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(type(tmp_path), "write_text", interrupted)
+    monkeypatch.setattr(type(tmp_path), "open", interrupted)
     with pytest.raises(KeyboardInterrupt):
         stage_text("new", tmp_path / "state.json")
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_durable_write_preserves_original_if_file_sync_fails(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    path.write_text("original")
+
+    def fail_sync(_descriptor):
+        raise OSError("fixture sync failure")
+
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="fixture sync failure"):
+        atomic_write_text("new", path, durable=True)
+    assert path.read_text() == "original"
+    assert list(tmp_path.iterdir()) == [path]

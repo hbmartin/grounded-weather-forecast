@@ -197,12 +197,16 @@ def stage_parquet(frame: pl.DataFrame, path: Path) -> Path:
     return temporary
 
 
-def stage_text(text: str, path: Path) -> Path:
+def stage_text(text: str, path: Path, *, durable: bool = False) -> Path:
     """Write text to a uniquely named sibling without replacing ``path``."""
     temporary = temporary_sibling(path)
     try:
-        temporary.write_text(text, encoding="utf-8")
-        _preserve_mode(temporary, path)
+        with temporary.open("w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            _preserve_mode(temporary, path)
+            if durable:
+                os.fsync(stream.fileno())
     except (Exception, KeyboardInterrupt):
         temporary.unlink(missing_ok=True)
         raise
@@ -226,11 +230,8 @@ def publish_parquet(temporary: Path, path: Path) -> None:
 
 def atomic_write_text(text: str, path: Path, *, durable: bool = False) -> None:
     """Write text beside its destination, then replace it atomically."""
-    temporary = stage_text(text, path)
+    temporary = stage_text(text, path, durable=durable)
     try:
-        if durable:
-            with temporary.open("r+b") as stream:
-                os.fsync(stream.fileno())
         temporary.replace(path)
         if durable and os.name == "posix":
             directory = os.open(path.parent, os.O_RDONLY)

@@ -151,6 +151,38 @@ def daily_frame():
     )
 
 
+@pytest.mark.parametrize(
+    "field, wrong_type", [("model", pl.Int64), ("fetched_at", pl.String)]
+)
+def test_backfill_reports_store_path_for_pretrim_type_conflict(
+    tmp_path, monkeypatch, capsys, field, wrong_type
+):
+    config = write_config(tmp_path)
+    store = ensembles.ensembles_path(config)
+    store.parent.mkdir(parents=True)
+    fresh = legacy_frame()
+    fresh.with_columns(pl.lit(7).cast(wrong_type).alias(field)).write_parquet(store)
+    before = store.read_bytes()
+    monkeypatch.setattr(ensembles, "backfill_ensembles", lambda *_a, **_kw: fresh)
+    args = [
+        "--config",
+        str(tmp_path / "config.toml"),
+        "backfill",
+        "--provider",
+        "open_meteo_ensemble",
+        "--start",
+        "2026-12-01",
+        "--end",
+        "2026-12-02",
+    ]
+    assert main(args) == 1
+    assert (
+        f"incompatible ensemble store schema at {store}: {field}"
+        in capsys.readouterr().out
+    )
+    assert store.read_bytes() == before
+
+
 def test_ingest_cli_reports_daily_store_type_conflict(tmp_path, monkeypatch, capsys):
     config = write_config(tmp_path)
     daily_store = ensembles.ensembles_daily_path(config)

@@ -152,10 +152,11 @@ class TestChurnPanel:
 def served_rows(days=7, live=2.0, backtest=1.0):
     rows = []
     for day in range(days):
+        recorded_at = NOW - timedelta(days=days - day)
         rows.append(
             {
-                "recorded_at": NOW - timedelta(days=days - day),
-                "as_of_date": (NOW - timedelta(days=days - day)).date(),
+                "recorded_at": recorded_at,
+                "as_of_date": recorded_at.date(),
                 "product": "hourly",
                 "variable": "temp_c",
                 "truth_semantics": "mean",
@@ -169,6 +170,11 @@ def served_rows(days=7, live=2.0, backtest=1.0):
                 "live_bias": 0.0,
                 "backtest_mae": backtest,
                 "mae_gap": live - backtest,
+                "backtest_evaluation_id": "eval1",
+                "backtest_evaluation_created_at": NOW - timedelta(days=days + 1),
+                "backtest_dataset_fingerprint": "ds1",
+                "backtest_code_version": "code1",
+                "backtest_config_fingerprint": "cfg1",
                 "code_version": "code1",
                 "config_fingerprint": "cfg1",
             }
