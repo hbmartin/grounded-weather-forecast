@@ -800,7 +800,8 @@ cover the clock, stream, and atomic-publication mechanisms.
 
 ## 8. Self-verification
 
-*Implemented in: `reports/verification.py`, `reports/evidence.py::served_quality_rows`*
+*Implemented in: `cli.py::_cmd_verify_served`, `reports/verification.py`,
+`reports/evidence.py::served_quality_rows` and `record_served_quality`*
 
 The backtest can only measure the backtest. Serving has its own code path,
 its own snapshot construction, and its own failure modes, so the system scores
@@ -812,8 +813,11 @@ computes `live_mae`, `live_rmse`, `live_bias` per
 release id), with `_MIN_SCORED = 5`. Each qualifying cohort records the maximum `issued_at`
 among its truth-matched scored rows as `latest_scored_issue_at`; unmatched newer
 forecasts do not advance it. This metadata changes neither the cohort nor its
-metrics or live gates. The served-quality ledger deduplicates daily per dataset
-and release cohort, preserving first-write behavior and its 500,000-row cap.
+metrics or live gates. The served-quality ledger deduplicates by UTC day,
+dataset, and release cohort, keeping the first sample's live metrics and its
+500,000-row cap. `verify-served` may record a cohort before `report`, initially
+with null `backtest_mae` and `mae_gap`. A same-day report can complete an existing
+cohort's comparison using the saved live MAE and the matching backtest MAE.
 `compare_to_backtest` places
 
 $$\text{mae\_gap} = \text{live\_mae} - \text{backtest\_mae}$$
