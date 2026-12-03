@@ -181,6 +181,11 @@ def build_parser() -> argparse.ArgumentParser:
         "report", help="render leaderboards and correlation reports from scores"
     )
     subparsers.add_parser(
+        "verify-served",
+        help="refresh realized forecast quality from history and station truth"
+        " without waiting for backtests",
+    )
+    subparsers.add_parser(
         "alignment",
         help="study truth semantics per provider; write alignment artifact",
     )
@@ -1612,6 +1617,40 @@ def _explain_no_folds(config: Config, matrix: pl.DataFrame, product: str) -> Non
     )
 
 
+def _cmd_verify_served(config: Config) -> int:
+    import sqlite3  # noqa: PLC0415
+
+    from grounded_weather_forecast.dataset.matrix import build_truth  # noqa: PLC0415
+    from grounded_weather_forecast.reports.evidence import (  # noqa: PLC0415
+        SERVED_QUALITY_LEDGER,
+        ledger_path,
+        record_served_quality,
+    )
+    from grounded_weather_forecast.reports.verification import (  # noqa: PLC0415
+        verify_history,
+    )
+
+    try:
+        minute, hourly, daily = build_truth(config)
+        served = verify_history(config.predict.history_path, hourly, minute, daily)
+        if served.is_empty():
+            print(
+                "served verification pending: no cohort has five matched "
+                "forecasts; quality ledger unchanged"
+            )
+            return 0
+        record_served_quality(config, served, strict=True)
+    except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as exc:
+        print(f"served verification failed: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"verified {served.height} served cohorts "
+        f"({served['n'].sum()} matched forecasts) -> "
+        f"{ledger_path(config, SERVED_QUALITY_LEDGER)}"
+    )
+    return 0
+
+
 def _cmd_report(config: Config) -> int:
     from grounded_weather_forecast.backtest.scores import load_scores  # noqa: PLC0415
     from grounded_weather_forecast.contracts import (  # noqa: PLC0415
@@ -2195,6 +2234,8 @@ def _cmd_recover(config: Config, args: argparse.Namespace) -> int | CommandOutco
 # `ingest-ensembles` is excluded: its store has its own sidecar lock and
 # atomic replace, and the coarse lock would make its 6-hourly launchd fire
 # lose an API snapshot whenever the maintain chain is running.
+# `verify-served` reads station/history snapshots and uses the quality ledger's
+# own lock; it neither reads nor mutates backtest scores or model approvals.
 _LOCKED_COMMANDS = frozenset(
     {
         "build-dataset",
@@ -2248,6 +2289,8 @@ def _run_command(
             return _cmd_maintain(config, args)
         case "report":
             return _cmd_report(config)
+        case "verify-served":
+            return _cmd_verify_served(config)
         case "alignment":
             return _cmd_alignment(config)
         case "backfill":
