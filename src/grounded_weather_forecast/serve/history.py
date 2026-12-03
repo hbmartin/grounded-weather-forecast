@@ -6,7 +6,8 @@ history is what turns that estimate into a measurement, and it is the only way
 to catch a live path that has quietly diverged from the backtested one.
 """
 
-from datetime import date
+import json
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import polars as pl
@@ -165,8 +166,6 @@ def forecast_to_rows(forecast: Forecast) -> pl.DataFrame:
 def _quantiles_json(quantiles: dict[str, float] | None) -> str | None:
     if not quantiles:
         return None
-    import json  # noqa: PLC0415
-
     return json.dumps(quantiles, sort_keys=True)
 
 
@@ -186,6 +185,106 @@ def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | Non
     return Forecast.from_json(path.read_text(encoding="utf-8"))
 
 
+def _surrogate_index(path: Path) -> Path:
+    return path.with_suffix(".surrogate-issues.json")
+
+
+def _issue_key(issued_at: str) -> str:
+    instant = datetime.fromisoformat(issued_at)
+    if instant.utcoffset() is None:
+        raise ValueError("forecast issue must have a timezone")
+    return instant.astimezone(UTC).isoformat()
+
+
+def _surrogate_issues(path: Path) -> set[str] | None:
+    try:
+        raw = _surrogate_index(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    values = json.loads(raw)
+    if not isinstance(values, list) or any(
+        not isinstance(item, str) for item in values
+    ):
+        raise ValueError("invalid surrogate issue index")
+    return {_issue_key(item) for item in values}
+
+
+def _archived_surrogate_issues(path: Path) -> set[str]:
+    issues: set[str] = set()
+    for archive in (path.parent / "served_forecasts").glob("*.json"):
+        try:
+            document = json.loads(archive.read_text(encoding="utf-8"))
+            if isinstance(document, dict) and document.get("observation_source"):
+                issues.add(_issue_key(document["issued_at"]))
+        except (OSError, TypeError, ValueError, KeyError):
+            continue
+    return issues
+
+
+def _record_surrogate_issue(
+    path: Path, existing: pl.DataFrame, forecast: Forecast
+) -> None:
+    issues = _surrogate_issues(path)
+    if issues is None:
+        issues = _archived_surrogate_issues(path)
+        issues.update(
+            issue.isoformat()
+            for issue in existing.filter(pl.col("observation_source").is_not_null())[
+                "issued_at"
+            ]
+            .drop_nulls()
+            .unique()
+        )
+    elif (
+        forecast.observation_source is None or _issue_key(forecast.issued_at) in issues
+    ):
+        return
+    if forecast.observation_source is not None:
+        issues.add(_issue_key(forecast.issued_at))
+    atomic_write_text(json.dumps(sorted(issues)), _surrogate_index(path), durable=True)
+
+
+def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
+    """Keep only issues whose archived forecasts corroborate station provenance."""
+    if history.is_empty():
+        return history
+    try:
+        excluded = _surrogate_issues(path) or set()
+    except (OSError, ValueError):
+        return history.clear()
+    excluded.update(
+        issue.isoformat()
+        for issue in history.filter(pl.col("observation_source").is_not_null())[
+            "issued_at"
+        ]
+        .drop_nulls()
+        .unique()
+    )
+    confirmed: list[pl.DataFrame] = []
+    for (issued_at,), rows in history.drop_nulls("issued_at").group_by("issued_at"):
+        issue = issued_at.isoformat()
+        if issue in excluded:
+            continue
+        try:
+            archive = load_archived_forecast(path, issue)
+            if archive is None or archive.observation_source is not None:
+                continue
+            expected = forecast_to_rows(archive)
+        except (
+            OSError,
+            TypeError,
+            ValueError,
+            KeyError,
+            AttributeError,
+            pl.exceptions.PolarsError,
+        ):
+            continue
+        confirmed.append(
+            rows.join(expected, on=HISTORY_SCHEMA.names(), how="semi", nulls_equal=True)
+        )
+    return pl.concat(confirmed) if confirmed else history.clear()
+
+
 def append_history(forecast: Forecast, path: Path) -> int:
     """Append an emitted forecast; returns the number of rows added."""
     fresh = forecast_to_rows(forecast)
@@ -193,7 +292,9 @@ def append_history(forecast: Forecast, path: Path) -> int:
         return 0
     path.parent.mkdir(parents=True, exist_ok=True)
     with locked_path(path):
-        combined = pl.concat([load_history(path), fresh]) if path.exists() else fresh
+        existing = load_history(path)
+        _record_surrogate_issue(path, existing, forecast)
+        combined = pl.concat([existing, fresh])
         atomic_write_parquet(combined, path)
         _archive_document(forecast, path)
     return fresh.height

@@ -109,6 +109,7 @@ from grounded_weather_forecast.serve.score_pool import PoolContext
 from grounded_weather_forecast.serve.selection import (
     DEGRADED_METHODS,
     FALLBACK_METHOD,
+    RAIN_AMOUNT_METHOD,
     Selection,
     SelectionMap,
     degraded_method_for,
@@ -117,7 +118,10 @@ from grounded_weather_forecast.serve.selection import (
     no_evidence_reason,
 )
 from grounded_weather_forecast.serve.shadow_capture import capture_issue
-from grounded_weather_forecast.serve.surrogate import fill_from_neighbors
+from grounded_weather_forecast.serve.surrogate import (
+    SURROGATE_VARIABLES,
+    fill_from_neighbors,
+)
 
 MINUTELY_HORIZON_MINUTES = 60
 HOURLY_HORIZON_HOURS = 96
@@ -180,9 +184,12 @@ def _latest_observation(
     values = {
         key: float(value)
         for key, value in row.items()
-        if key != "ts" and isinstance(value, float) and not math.isnan(value)
+        if isinstance(value, float) and math.isfinite(value)
     }
-    return values, row["ts"]
+    observation_at = (
+        row["ts"] if any(name in values for name in SURROGATE_VARIABLES) else None
+    )
+    return values, observation_at
 
 
 def build_snapshot(
@@ -376,6 +383,17 @@ def _fit_methods(
             blender = _stateful_blender(
                 method_id, slice_, config, product, variable.name
             )
+        elif method_id == RAIN_AMOUNT_METHOD:
+            from grounded_weather_forecast.blenders.orographic import (  # noqa: PLC0415
+                OrographicEqualWeight,
+            )
+
+            prior = (
+                config.orographic_prior_at(issue_time) if config is not None else None
+            )
+            blender = OrographicEqualWeight(
+                prior_scale=prior.scale if prior is not None else None
+            ).fit(slice_)
         else:
             blender = get_factory(method_id)().fit(slice_)
         if config is not None and issue_time is not None:
@@ -413,6 +431,7 @@ def _validated_selection(
     variable: VariableSpec,
     *,
     explicit: bool,
+    rain_prior_available: bool,
 ) -> Selection:
     """Validate registration and compatibility before fitting a method."""
     try:
@@ -421,8 +440,19 @@ def _validated_selection(
         if explicit:
             raise UnsupportedMethodError(str(exc.args[0])) from exc
         return Selection(
-            degraded_method_for(variable.name),
+            degraded_method_for(
+                variable.name, rain_prior_available=rain_prior_available
+            ),
             reason=f"degraded stale selection: unknown method {selection.method_id}",
+            degraded=True,
+        )
+    if selection.method_id == RAIN_AMOUNT_METHOD and not rain_prior_available:
+        if explicit:
+            msg = "orographic_equal_weight requires a [precipitation.orographic_prior] effective by the issue time"
+            raise UnsupportedMethodError(msg)
+        return Selection(
+            degraded_method_for(variable.name),
+            reason="degraded stale selection: orographic prior is unavailable at issue time",
             degraded=True,
         )
     if supports_product(selection.method_id, product, variable):
@@ -434,7 +464,7 @@ def _validated_selection(
         )
         raise UnsupportedMethodError(msg)
     return Selection(
-        degraded_method_for(variable.name),
+        degraded_method_for(variable.name, rain_prior_available=rain_prior_available),
         reason=(
             f"degraded stale selection: {selection.method_id} does not "
             f"support {product.value}.{variable.name}"
@@ -451,22 +481,32 @@ def _row_selections(
     *,
     daily: bool,
     force_method: str | None,
+    issue_time: datetime | None,
 ) -> list[Selection]:
     """The validated method choice for every row, by its lead bucket."""
     product = "daily" if daily else "hourly"
     product_kind = Product.DAILY if daily else Product.HOURLY
     buckets = _lead_buckets(predict_frame, daily=daily)
+    rain_prior_available = config.orographic_prior_at(issue_time) is not None
     return [
         _validated_selection(
             selection,
             product_kind,
             variable,
             explicit=force_method is not None or selection.pinned,
+            rain_prior_available=rain_prior_available,
         )
         for selection in (
             Selection(force_method, reason="forced by --method")
             if force_method
-            else method_for(selections, product, variable.name, bucket, config)
+            else method_for(
+                selections,
+                product,
+                variable.name,
+                bucket,
+                config,
+                issue_time=issue_time,
+            )
             for bucket in buckets
         )
     ]
@@ -521,6 +561,7 @@ def _rainfall_choices(
     *,
     daily: bool,
     force_method: str | None,
+    rain_prior_available: bool,
 ) -> tuple[list[Selection], tuple[str | None, ...]]:
     if variable.name not in RAIN_VARIABLES or force_method is not None:
         return chosen, ()
@@ -531,6 +572,7 @@ def _rainfall_choices(
         daily=daily,
         timezone=config.station.timezone,
         variable=variable.name,
+        rain_prior_available=rain_prior_available,
     )
     removed = tuple(
         before.release_id if after.release_id is None else None
@@ -685,6 +727,7 @@ def _blend_variable(
     fit_diagnostics: FitDiagnostics | None = None,
 ) -> VariableBlend | None:
     """Per row: the prediction of the method selected for that row's bucket."""
+    rain_prior_available = config.orographic_prior_at(issue_time) is not None
     chosen = _row_selections(
         predict_frame,
         variable,
@@ -692,6 +735,7 @@ def _blend_variable(
         config,
         daily=daily,
         force_method=force_method,
+        issue_time=issue_time,
     )
     chosen = [
         _selection_for_semantics(
@@ -699,6 +743,7 @@ def _blend_variable(
             semantics,
             variable,
             explicit=force_method is not None or selection.pinned,
+            rain_prior_available=rain_prior_available,
         )
         for selection in chosen
     ]
@@ -711,6 +756,7 @@ def _blend_variable(
         config,
         daily=daily,
         force_method=force_method,
+        rain_prior_available=rain_prior_available,
     )
     fitted = _fit_methods(
         train,
@@ -744,7 +790,7 @@ def _blend_variable(
         chosen = _with_fallbacks(
             results,
             chosen,
-            fallback_chain(variable.name),
+            fallback_chain(variable.name, rain_prior_available=rain_prior_available),
             lambda method_id: _fit_fallback(
                 train,
                 predict_frame,
@@ -818,6 +864,7 @@ def _selection_for_semantics(
     variable: VariableSpec,
     *,
     explicit: bool,
+    rain_prior_available: bool,
 ) -> Selection:
     """Prevent release provenance from crossing truth-target identities."""
     if selection.release_id is None or selection.truth_semantics == semantics.value:
@@ -833,7 +880,7 @@ def _selection_for_semantics(
             truth_semantics=semantics.value,
         )
     return Selection(
-        degraded_method_for(variable.name),
+        degraded_method_for(variable.name, rain_prior_available=rain_prior_available),
         reason=(
             "degraded stale selection: release was evaluated with "
             f"{selection.truth_semantics} truth, requested {semantics.value}"

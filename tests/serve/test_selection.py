@@ -442,14 +442,36 @@ class TestMethodFor:
     def test_rain_amounts_fall_back_to_the_orographic_scale(
         self, tmp_path, product, variable
     ):
-        config = write_config(tmp_path)
-        chosen = method_for({}, product, variable, "0-1h", config)
+        plain = write_config(tmp_path)
+        config = write_config(
+            tmp_path,
+            extra_toml="[precipitation.orographic_prior]\nscale = 1.24\neffective_at = 2026-12-01T08:00:00Z\n",
+        )
+        effective = datetime.fromisoformat("2026-12-01T08:00:00Z")
+        before = effective - timedelta(seconds=1)
+        assert (
+            method_for(
+                {}, product, variable, "0-1h", plain, issue_time=effective
+            ).method_id
+            == FALLBACK_METHOD
+        )
+        assert (
+            method_for(
+                {}, product, variable, "0-1h", config, issue_time=before
+            ).method_id
+            == FALLBACK_METHOD
+        )
+        chosen = method_for({}, product, variable, "0-1h", config, issue_time=effective)
         assert chosen.method_id == RAIN_AMOUNT_METHOD == "orographic_equal_weight"
         assert chosen.release_id is None
 
     def test_fallback_chain_ends_at_the_fit_free_mean(self):
         assert fallback_chain("pressure_sea_hpa") == (DEGRADED_METHOD, FALLBACK_METHOD)
-        assert fallback_chain("precip_mm") == (RAIN_AMOUNT_METHOD, FALLBACK_METHOD)
+        assert fallback_chain("precip_mm") == (FALLBACK_METHOD,)
+        assert fallback_chain("precip_mm", rain_prior_available=True) == (
+            RAIN_AMOUNT_METHOD,
+            FALLBACK_METHOD,
+        )
         assert fallback_chain("pop") == (FALLBACK_METHOD,)
         assert degraded_method_for("temp_max_c") == DEGRADED_METHOD
 

@@ -26,10 +26,16 @@ from grounded_weather_forecast.dataset.ensembles import (
     append_ensembles_daily,
     ensemble_daily_features,
     ensemble_features,
+    ensembles_daily_path,
+    ensembles_path,
     ingest_ensembles,
     load_ensembles,
     parse_ensemble,
     parse_ensemble_daily,
+)
+from grounded_weather_forecast.dataset.matrix import (
+    active_ensembles,
+    active_ensembles_daily,
 )
 
 TZ = "America/Los_Angeles"
@@ -113,6 +119,31 @@ class TestHourlyExceedance:
 
 
 class TestDailyMemberSums:
+    def test_rejects_non_hour_aligned_days_and_duplicate_hours(self):
+        start = datetime(2026, 12, 1, 0, tzinfo=UTC)
+        whole = hourly_payload(start, 49, [[1.0] * 49])
+        assert parse_ensemble_daily(
+            whole,
+            "gefs",
+            FETCHED,
+            timezone_name="Asia/Kolkata",
+            pop_threshold_mm=THRESHOLD,
+        ).is_empty()
+        duplicate = hourly_payload(start + timedelta(hours=1), 24, [[1.0] * 24])
+        duplicate["hourly"]["time"][1] = duplicate["hourly"]["time"][0]
+        assert parse_ensemble_daily(
+            duplicate, "gefs", FETCHED, timezone_name="UTC", pop_threshold_mm=THRESHOLD
+        ).is_empty()
+
+    def test_spring_forward_day_uses_its_23_intervals(self):
+        start = datetime(2026, 3, 8, 9, tzinfo=UTC)
+        payload = hourly_payload(start, 23, [[1.0] * 23])
+        result = parse_ensemble_daily(
+            payload, "gefs", FETCHED, timezone_name=TZ, pop_threshold_mm=THRESHOLD
+        )
+        assert result["forecast_date"].to_list() == [date(2026, 3, 8)]
+        assert result["mean"].to_list() == [23.0]
+
     def test_only_fully_covered_local_days_are_kept(self):
         # 2026-12-02 PST runs 08:00Z..08:00Z; precipitation at t covers the
         # hour ending at t, so the day's rows are 09:00Z..08:00Z next day.
@@ -269,6 +300,26 @@ class TestExceedanceBlenders:
         assert blender.predict(x).point == pytest.approx([0.3] * 4)
         assert blender.to_state()["input"] == "mean ens__*__pexc"
 
+    def test_sparse_bucket_has_exact_identity_even_with_a_global_fit(self):
+        feature = "ens__gefs__precip_mm__pexc"
+        x = matrix(
+            Product.HOURLY,
+            {feature: [None] * 100 + [0.8] * 50},
+            [0.5] * 100 + [6.0] * 50,
+        )
+        train = SupervisedSlice(
+            x=x,
+            y=np.array([0.0] * 100 + [1.0] * 10 + [0.0] * 40),
+            variable=hourly_variable("pop"),
+            source_kind=SourceKind.LIVE,
+        )
+        inputs = matrix(
+            Product.HOURLY, {feature: [0.0, 0.8, 1.0, 0.8]}, [0.5] * 3 + [6.0]
+        )
+        point = EnsembleExceedancePlatt().fit(train).predict(inputs).point
+        np.testing.assert_array_equal(point[:3], [0.0, 0.8, 1.0])
+        assert point[3] == pytest.approx(0.2, abs=0.01)
+
     def test_registered_for_pop_on_both_products(self):
         assert daily_variable("pop").name == "pop"
         for method_id in ("ens_exceedance_pop", "ens_exceedance_platt"):
@@ -297,3 +348,37 @@ def test_daily_matrix_rows_gain_the_as_of_member_sum_features(tmp_path):
     assert joined.height == 3
     assert joined["ens__gefs__precip_sum_mm__pexc"].to_list() == [0.5, 0.5, None]
     assert _join_daily_ensembles(wide, None, snapshots(issue), config).equals(wide)
+
+
+def test_active_stores_filter_unverifiable_event_metadata(tmp_path):
+    config = write_config(
+        tmp_path,
+        extra_toml='[ensembles]\nenabled = true\nmodels = ["gefs"]\nvariables = ["precip_mm"]\n',
+    )
+    start = datetime(2026, 12, 1, 0, tzinfo=UTC)
+    payload = hourly_payload(start, 72, [[0.5] * 72])
+    for offset, threshold in enumerate((1.0, THRESHOLD, THRESHOLD)):
+        fetched = FETCHED + timedelta(hours=offset)
+        hourly = parse_ensemble(
+            payload, "gefs", fetched, ("precip_mm",), pop_threshold_mm=threshold
+        )
+        if offset == 2:
+            hourly = hourly.drop("pexc_threshold_mm")
+        append_ensembles(ensembles_path(config), hourly)
+        daily = parse_ensemble_daily(
+            payload,
+            "gefs",
+            fetched,
+            timezone_name=TZ if offset < 2 else "UTC",
+            pop_threshold_mm=threshold,
+        )
+        append_ensembles_daily(ensembles_daily_path(config), daily)
+    hourly = active_ensembles(config)
+    assert hourly is not None
+    assert hourly["mean"].null_count() == 0
+    assert hourly["pexc"].drop_nulls().to_list() == [1.0] * 72
+    daily = active_ensembles_daily(config)
+    assert daily is not None
+    assert daily["aggregation_timezone"].unique().to_list() == [TZ]
+    assert daily["pexc"].null_count() == 2
+    assert daily["pexc"].drop_nulls().to_list() == [1.0, 1.0]

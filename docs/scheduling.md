@@ -13,7 +13,7 @@ systemd timer or crontab line; the cadence rationale is identical.
 |---|---|---|
 | `poll` — the upstream `omni-weather` collector | **hourly** | Every missed hour of provider vintages is unrecoverable. Hourly catches every provider's update cycle while staying inside free-tier quotas (the upstream quota tracker enforces per-provider caps). If quotas pinch, drop to per-run-cycle (6-hourly) for the slow-refresh providers via the upstream config, not by slowing this job. |
 | `ingest-ensembles` | **every 6 h** (`StartInterval` 21600) | Ensemble models run on 00/06/12/18 UTC cycles and Open-Meteo retains only the latest run's members — a missed cycle's spread is gone forever. A fixed 6-hour interval catches every cycle regardless of publication lag; the as-of join tolerates any offset. |
-| `ingest-neighbors` | **every 30 min** (`StartInterval` 1800) | Only with `[neighbors].stations` set. api.weather.gov keeps about seven days, and a report only becomes a feature from the moment it was first fetched, so the poll interval bounds how stale `nbr__` features are at issue time. |
+| `ingest-neighbors` | **every 30 min** (`StartInterval` 1800) | With `[neighbors].stations` set, each poll records newly received revisions. The poll interval contributes to the age of `nbr__` features. |
 | `publish` (the `predict` launchd job) | **every 10 min** (`StartInterval` 600) | Matches the 10-minute snapshot grid, so each accepted serve sees at most one new snapshot. Ready forecasts replace the published document and enter self-verification history; a degraded candidate holds the last ready document without polluting history. Widen to 15–30 min if the machine is battery-constrained; the cost is coarser verification history, not correctness. |
 | `maintain` — `build-dataset` → `backtest --source live` → `truth-qc` → `report` | **daily, 02:15 local** | The retrain loop: refreshed truth and ensemble features, refreshed evidence, re-promoted winners in the release ledger, and the neighbor/shield sensor checks. Schedule it after the latest successful ensemble ingest: ensemble rows become model features only when `build-dataset` rematerializes the matrix. Daily is the right floor — truth accrues by the hour but promotion decisions move on days. As the archive and method count grow, backtest runtime grows too; if the nightly run gets slow, pass a curated `--methods` subset nightly and run the full sweep weekly. Follow with `prune-scores` periodically (or append it to the chain): superseded scores files accumulate at nightly cadence. |
 
@@ -24,7 +24,7 @@ backtesting or serving methods that consume ensemble features.
 
 ## Installing
 
-1. Install the shared launcher on the internal disk, then copy the four plist
+1. Install the shared launcher on the internal disk, then copy the five plist
    templates into `~/Library/LaunchAgents/`. Fill their `__PLACEHOLDERS__`
    (including the absolute `__LAUNCHER__` and `__UV__` paths for `maintain`
    and `predict`, repository paths, log directory, coordinates, output path,

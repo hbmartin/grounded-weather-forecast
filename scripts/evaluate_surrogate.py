@@ -3,27 +3,24 @@
 Run this once two or three weeks of station/neighbour overlap exist, before
 turning on ``[neighbors].serve_surrogate``. It reads the live hourly matrix
 (never writes under the dataset directory, never promotes) and backtests the
-observation-reading methods on three evaluation-only variants of the issues
-where a calibrated neighbour fill exists:
+observation-reading methods on three evaluation-only variants of an outage:
 
 - ``station``: the matrix as built, the station reporting (the ceiling);
 - ``surrogate``: ``obs__`` replaced by the neighbour fill serving would use,
-  calibrated each day only from earlier overlap (causal);
+  calibrated from overlap available before the outage;
 - ``blind``: ``obs__`` nulled, what an outage serves without the flag.
 
 Training is a single fold ending where the evaluation issues begin, so every
-fit sees only the station's own readings, exactly as serving does. The report
-is MAE per method, variable and lead bucket inside 6 h, with coverage.
+fit sees the same station history. The report shows paired MAE per method,
+variable and lead bucket inside 6 h, with coverage over the outage.
 
     uv run python scripts/evaluate_surrogate.py --config config.toml [--out report.json]
 """
 
 import argparse
 import json
-import math
 import sys
-from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -33,9 +30,15 @@ from grounded_weather_forecast.backtest.engine import (
     run_backtest,
     variables_from_names,
 )
+from grounded_weather_forecast.backtest.splits import (
+    holdout_fold,
+    hourly_truth_known_at,
+)
+from grounded_weather_forecast.blenders import available_methods
 from grounded_weather_forecast.config import Config, load_config
 from grounded_weather_forecast.contracts import HOURLY_VARIABLES, TruthSemantics
 from grounded_weather_forecast.dataset.matrix import matrix_path, obs_col
+from grounded_weather_forecast.dataset.neighbor_obs import nbr_col
 from grounded_weather_forecast.serve.surrogate import (
     SURROGATE_VARIABLES,
     calibrate,
@@ -53,14 +56,14 @@ METHODS = (
     "grounded_equal_weight",  # reads no observation: the floor every variant shares
 )
 SHORT_LEAD_HOURS = 6.0
-_DAY = timedelta(days=1)
+_CASE = ["issue_time", "valid_time", "variable", "method_id", "lead_bucket"]
 
 
 def _blinded(rows: pl.DataFrame) -> pl.DataFrame:
     return rows.with_columns(
-        pl.lit(None, dtype=pl.Float64).alias(obs_col(variable))
-        for variable in SURROGATE_VARIABLES
-        if obs_col(variable) in rows.columns
+        pl.lit(None, dtype=dtype).alias(column)
+        for column, dtype in rows.schema.items()
+        if column.startswith("obs__")
     )
 
 
@@ -70,77 +73,80 @@ def surrogate_variants(
     timezone_name: str,
     start: datetime,
 ) -> tuple[pl.DataFrame, pl.DataFrame, list[datetime]]:
-    """(surrogate, blind, filled issue times) for issues on or after ``start``.
-
-    Each day's offsets come only from issues before that day, so no fill
-    uses a station reading from its own day or later.
-    """
+    """Build outage variants using offsets frozen at the holdout boundary."""
     history = matrix.filter(pl.col("issue_time") < start)
-    surrogate, blind = [history], [history]
+    fold = holdout_fold(matrix["issue_time"], hourly_truth_known_at(matrix), start)
+    if fold is None:
+        raise ValueError("evaluation needs resolved training rows and outage issues")
+    offsets = calibrate(matrix[fold.train_rows], stations, timezone_name)
+    surrogate = [history]
     filled: list[datetime] = []
-    late = matrix.filter(pl.col("issue_time") >= start)
-    days = late["issue_time"].dt.truncate("1d").unique().sort().to_list()
-    for day in days:
-        offsets = calibrate(
-            matrix.filter(pl.col("issue_time") < day), stations, timezone_name
-        )
-        rows_today = late.filter(
-            (pl.col("issue_time") >= day) & (pl.col("issue_time") < day + _DAY)
-        )
-        for (issue,), rows in sorted(
-            rows_today.partition_by("issue_time", as_dict=True).items()
-        ):
-            blinded = _blinded(rows)
-            blind.append(blinded)
-            fill = fill_with_offsets(blinded, offsets, stations, timezone_name, issue)
-            surrogate.append(fill.hourly if fill is not None else blinded)
-            if fill is not None:
-                filled.append(issue)
-    return pl.concat(surrogate), pl.concat(blind), filled
+    blind = _blinded(matrix[fold.test_rows])
+    for (issue,), rows in blind.group_by("issue_time", maintain_order=True):
+        fill = fill_with_offsets(rows, offsets, stations, timezone_name, issue)
+        surrogate.append(fill.hourly if fill is not None else rows)
+        if fill is not None:
+            filled.append(issue)
+    return pl.concat(surrogate), pl.concat([history, blind]), filled
 
 
-def _single_fold(config: Config, matrix: pl.DataFrame, start: datetime) -> Config:
-    """Train on everything before ``start`` and test everything after it."""
-    first = matrix["issue_time"].min()
-    last = matrix["issue_time"].max()
-    if not isinstance(first, datetime) or not isinstance(last, datetime):
-        msg = "matrix has no issue times"
-        raise ValueError(msg)
-    train_days = max(1, math.ceil((start - first) / _DAY))
-    test_days = max(1, math.ceil((last - start) / _DAY) + 1)
-    return replace(
-        config,
-        backtest=replace(
-            config.backtest, initial_train_days=train_days, step_days=test_days
-        ),
-    )
-
-
-def _score(
-    variant: pl.DataFrame, config: Config, filled: list[datetime], name: str
-) -> pl.DataFrame:
+def _score(variant: pl.DataFrame, config: Config, start: datetime) -> pl.DataFrame:
     names = [spec.name for spec in HOURLY_VARIABLES if spec.name in SURROGATE_VARIABLES]
     request = BacktestRequest(
         variables=variables_from_names(names, HOURLY_VARIABLES),
-        methods=METHODS,
+        methods=tuple(method for method in METHODS if method in available_methods()),
         semantics=TruthSemantics.INSTANTANEOUS,
+        holdout_start=start,
     )
     scores = run_backtest(variant, request, config)
-    return (
-        scores.filter(
-            pl.col("issue_time").is_in(pl.Series(filled).implode()),
-            pl.col("lead_hours") < SHORT_LEAD_HOURS,
-            pl.col("y_true").is_not_null(),
-        )
-        .with_columns(pl.col("y_pred").fill_nan(None))
-        .group_by("variable", "lead_bucket", "method_id")
-        .agg(
-            (pl.col("y_pred") - pl.col("y_true")).abs().mean().alias("mae"),
-            pl.col("y_pred").is_not_null().mean().alias("coverage"),
-            pl.len().alias("n"),
-        )
-        .with_columns(pl.lit(name).alias("variant"))
+    return scores.filter(
+        pl.col("lead_hours") < SHORT_LEAD_HOURS, pl.col("y_true").is_finite()
+    ).select(
+        *_CASE,
+        pl.when(pl.col("y_pred").is_finite())
+        .then((pl.col("y_pred") - pl.col("y_true")).abs())
+        .alias("abs_error"),
     )
+
+
+def _paired(
+    surrogate: pl.DataFrame, reference: pl.DataFrame, name: str
+) -> pl.DataFrame:
+    joined = surrogate.rename({"abs_error": "surrogate_error"}).join(
+        reference.rename({"abs_error": "reference_error"}),
+        on=_CASE,
+        how="full",
+        coalesce=True,
+        validate="1:1",
+    )
+    stand_in = pl.col("surrogate_error")
+    baseline = pl.col("reference_error")
+    paired = stand_in.is_not_null() & baseline.is_not_null()
+    return (
+        joined.group_by("variable", "lead_bucket", "method_id")
+        .agg(
+            pl.len().alias("eligible_n"),
+            paired.sum().alias("paired_n"),
+            stand_in.is_not_null().mean().alias("surrogate_coverage"),
+            baseline.is_not_null().mean().alias("reference_coverage"),
+            stand_in.filter(paired).mean().alias("surrogate_mae"),
+            baseline.filter(paired).mean().alias("reference_mae"),
+            (stand_in - baseline).mean().alias("mae_delta"),
+        )
+        .with_columns(pl.lit(name).alias("reference"))
+    )
+
+
+def _fill_coverage(surrogate: pl.DataFrame, start: datetime) -> dict[str, float | None]:
+    issues = surrogate.filter(
+        pl.col("issue_time") >= start, pl.col("lead_hours") < SHORT_LEAD_HOURS
+    ).unique(subset="issue_time")
+    return {
+        name: issues[obs_col(name)].is_finite().fill_null(False).mean()
+        if obs_col(name) in issues.columns
+        else (0.0 if issues.height else None)
+        for name in SURROGATE_VARIABLES
+    }
 
 
 def evaluate(config: Config, start: datetime | None) -> pl.DataFrame:
@@ -151,37 +157,52 @@ def evaluate(config: Config, start: datetime | None) -> pl.DataFrame:
     matrix = pl.read_parquet(matrix_path(config.dataset.dir, "hourly", "live"))
     if start is None:
         start = _first_overlap(matrix, stations) + timedelta(days=21)
+    elif start.utcoffset() is None:
+        raise ValueError("--start must be a timezone-aware ISO timestamp")
+    start = start.astimezone(UTC)
     surrogate, blind, filled = surrogate_variants(
         matrix, stations, config.station.timezone, start
     )
     if not filled:
         msg = f"no calibrated neighbour fill on or after {start.isoformat()}"
         raise ValueError(msg)
-    fold = _single_fold(config, matrix, start)
-    return pl.concat(
-        _score(frame, fold, filled, name)
-        for name, frame in (
-            ("station", matrix),
-            ("surrogate", surrogate),
-            ("blind", blind),
+    stand_in = _score(surrogate, config, start)
+    if stand_in.is_empty():
+        raise ValueError("no resolved short-lead station truth in the holdout")
+    return (
+        pl.concat(
+            _paired(stand_in, _score(frame, config, start), name)
+            for name, frame in (("station", matrix), ("blind", blind))
         )
-    ).sort("variable", "lead_bucket", "method_id", "variant")
+        .with_columns(
+            pl.col("variable")
+            .replace_strict(_fill_coverage(surrogate, start), return_dtype=pl.Float64)
+            .alias("fill_coverage")
+        )
+        .sort("variable", "lead_bucket", "method_id", "reference")
+    )
 
 
 def _first_overlap(matrix: pl.DataFrame, stations: tuple[str, ...]) -> datetime:
-    prefixes = tuple(f"nbr__{station}__" for station in stations)
-    readings = [
-        column
-        for column in matrix.columns
-        if column.startswith(prefixes) and not column.endswith("__age_min")
+    neighbors = [
+        (obs_col(variable), nbr_col(station, variable))
+        for station in stations
+        for variable in SURROGATE_VARIABLES
+        if nbr_col(station, variable) in matrix.columns
     ]
-    if not readings:
+    if not neighbors:
         msg = "the live matrix has no nbr__ columns; rerun build-dataset"
         raise ValueError(msg)
-    present = pl.any_horizontal(pl.col(column).is_not_null() for column in readings)
-    first = matrix.filter(present)["issue_time"].min()
+    pairs = [
+        pl.col(station).is_finite() & pl.col(neighbor).is_finite()
+        for station, neighbor in neighbors
+        if station in matrix.columns
+    ]
+    first = (
+        matrix.filter(pl.any_horizontal(pairs))["issue_time"].min() if pairs else None
+    )
     if not isinstance(first, datetime):
-        msg = "no neighbour reports in the live matrix yet; run ingest-neighbors"
+        msg = "no station and neighbour overlap in the live matrix yet"
         raise ValueError(msg)
     return first
 
@@ -193,24 +214,18 @@ def main(argv: list[str] | None = None) -> int:
         "--start",
         type=datetime.fromisoformat,
         default=None,
-        help="first evaluated issue (UTC ISO 8601; default: 21 days after "
-        "the first neighbour report, enough to calibrate every bin)",
+        help="first evaluated issue (aware ISO 8601; default: 21 days after "
+        "the first station and neighbour overlap)",
     )
     parser.add_argument("--out", type=Path, default=None, help="write JSON here")
     args = parser.parse_args(argv)
     try:
         report = evaluate(load_config(args.config), args.start)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
         print(f"surrogate evaluation unavailable: {exc}", file=sys.stderr)
         return 2
-    with pl.Config(tbl_rows=-1, tbl_cols=-1):
-        print(
-            report.pivot(
-                on="variant",
-                index=["variable", "lead_bucket", "method_id"],
-                values="mae",
-            )
-        )
+    with pl.Config(tbl_rows=-1, tbl_cols=-1, tbl_width_chars=220):
+        print(report)
     if args.out is not None:
         args.out.write_text(json.dumps(report.to_dicts(), indent=2, default=str))
     return 0

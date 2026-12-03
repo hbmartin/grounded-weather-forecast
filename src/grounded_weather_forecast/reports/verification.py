@@ -23,7 +23,7 @@ from grounded_weather_forecast.leads import (
     minutely_bucket_expr,
 )
 from grounded_weather_forecast.metrics.deterministic import bias, mae, rmse
-from grounded_weather_forecast.serve.history import load_history
+from grounded_weather_forecast.serve.history import load_history, station_history
 
 _MIN_SCORED = 5
 _IDENTITY_COLUMNS = (
@@ -80,12 +80,12 @@ def verify_history(
     neighbour stand-in: they are reported, but never gate evidence (ADR 0006).
     """
     history = load_history(history_path)
-    if station_anchored_only:
-        history = history.filter(pl.col("observation_source").is_null())
     if issued_after is not None:
         history = history.filter(pl.col("issued_at") >= issued_after)
     if issued_before is not None:
         history = history.filter(pl.col("issued_at") <= issued_before)
+    if station_anchored_only:
+        history = station_history(history, history_path)
     history = history.with_columns(
         pl.col("truth_semantics")
         .fill_null(TruthSemantics.INSTANTANEOUS.value)

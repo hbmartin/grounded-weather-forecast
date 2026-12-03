@@ -31,11 +31,12 @@ Written by `build-dataset` unless noted.
 | `hourly_matrix_live.parquet` | the supervised hourly matrix, **live** provenance |
 | `hourly_matrix_synthetic.parquet` | the supervised hourly matrix, **backfilled** |
 | `daily_matrix_live.parquet` / `_synthetic.parquet` | supervised daily matrices |
-| `ensembles.parquet` | written by `ingest-ensembles`; ensemble spread features, with member exceedance `pexc` for precipitation |
-| `ensembles_daily.parquet` | written by `ingest-ensembles` when `precip_mm` is ingested; member local-day precipitation totals reduced to mean and `pexc` per (model, date) |
-| `neighbor_obs.parquet` | written by `ingest-neighbors`; neighbour reports with their first-fetch instant, joined as-of into `nbr__*` features ([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)) |
+| `ensembles.parquet` | ensemble spread statistics and threshold-labelled member precipitation exceedance |
+| `ensembles_daily.parquet` | mean and threshold-labelled exceedance of member precipitation totals for the recorded local-day timezone |
+| `neighbor_obs_v2.parquet` | receipt-timed neighbour report revisions joined as-of into `nbr__*` features ([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)) |
 | `manifest.json` | per-file SHA-256 plus the **dataset fingerprint** |
 | `predict_history.parquet` | written by `predict` and `publish`; every accepted served forecast |
+| `predict_history.surrogate-issues.json` | durable index of issues that used a neighbour stand-in, retained across history rewrites by older publishers |
 | `runs.parquet` | parsed command invocations and maintenance/recovery child stages (`record_kind`, `parent_run_id`, `failure_kind`, nullable `failure_details_json` component diagnostics); older ledgers remain readable; pruned to 90 days / 50k rows |
 | `scores/` | written by `backtest` |
 | `served_forecasts/` | archived served documents |

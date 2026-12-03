@@ -22,6 +22,7 @@ COLUMN_SEPARATOR = "__"
 # Precipitation variables: the wet-evidence guard (serve/rainfall.py) owns their
 # fallback policy, so serving-side degradation must never bypass it.
 RAIN_VARIABLES: frozenset[str] = frozenset({"pop", "precip_mm", "precip_sum_mm"})
+OROGRAPHIC_SCALE_BOUNDS = (0.5, 2.5)
 
 # Deterministic context features (functions of the valid instant and the fixed
 # site only — leakage-safe by construction). One shared tuple so the matrix

@@ -25,6 +25,16 @@ change invalidates implementation-specific evidence: regenerate compatible
 backtests and approval through the normal workflow. Do not force a method,
 disable a gate, re-label old evidence or copy an old release into a new identity.
 
+For the precipitation and neighbour storage upgrade, preserve the original
+observation, ensemble, served-history, and served-document archives. Keep
+`predict_history.surrogate-issues.json` with the history through rollback.
+Start `ingest-neighbors` under the new runtime to collect v2 receipts. Run a
+fresh ensemble ingest to populate threshold and timezone metadata, then
+rebuild matrices, backtest and produce compatible approvals before switching
+normal publication. Confirm a ready forecast and successful public publish.
+Keep the neighbour stand-in disabled until the paired 0–6 h outage evaluation
+shows a gain with adequate coverage.
+
 Use the operator's actual configured paths in the reviewed commands below.
 These are preparation instructions, not an instruction to execute them now:
 

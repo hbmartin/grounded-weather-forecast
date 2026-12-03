@@ -7,14 +7,14 @@ api.weather.gov) are still reporting. This module keeps an append-only store of
 their reports and exposes them, as-of each issue time, as ``nbr__{station}__*``
 features — never as truth, and never as ``obs__`` (ADR 0006).
 
-The NWS API keeps only about seven days, so history is forward-only. Each row
-records the instant it was first fetched; the store keeps that first fetch, and
-the as-of view only shows a report once it had actually been retrieved, so a
-backtest never sees a neighbour reading the live system could not have had.
+The NWS API keeps only about seven days, so history is forward-only. Each
+distinct report revision carries its receipt time, including revisions that add
+fields after quality control. The as-of view only shows revisions received by
+the issue time.
 """
 
-import urllib.parse
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,7 +31,7 @@ from grounded_weather_forecast.dataset.neighbors import (
 )
 from grounded_weather_forecast.storage import atomic_write_parquet, locked_path
 
-NEIGHBOR_STORE = "neighbor_obs.parquet"
+NEIGHBOR_STORE = "neighbor_obs_v2.parquet"
 NWS_API_PREFIX = "https://api.weather.gov/"
 HISTORY_HOURS = 7 * 24
 MAX_PAGES = 12
@@ -85,7 +85,9 @@ def _quantity(properties: Mapping[str, Any], names: Sequence[str]) -> float | No
     for name in names:
         match properties.get(name):
             case {"value": int() | float() as value, "unitCode": str() as unit} if (
-                not isinstance(value, bool) and (scale := _UNIT_SCALE.get(unit))
+                not isinstance(value, bool)
+                and math.isfinite(value)
+                and (scale := _UNIT_SCALE.get(unit))
             ):
                 return float(value) * scale
             case _:
@@ -139,7 +141,12 @@ def _next_page(payload: Mapping[str, Any]) -> str | None:
 
 
 def fetch_station(
-    station: str, fetcher: Fetcher, now: datetime, hours: int = HISTORY_HOURS
+    station: str,
+    fetcher: Fetcher,
+    now: datetime,
+    hours: int = HISTORY_HOURS,
+    *,
+    receipt_clock: Callable[[], datetime] | None = None,
 ) -> pl.DataFrame:
     """Every report the API still holds for ``station``, following the cursor."""
     url: str | None = build_station_observations_url(station, hours, now)
@@ -148,10 +155,8 @@ def fetch_station(
         if url is None:
             break
         payload = fetcher(url)
-        page = parse_observations(payload, station, now)
-        if page.is_empty():
-            break
-        pages.append(page)
+        received = receipt_clock() if receipt_clock is not None else now
+        pages.append(parse_observations(payload, station, received))
         url = _next_page(payload)
     return pl.concat(pages) if pages else empty_neighbor_obs()
 
@@ -168,14 +173,21 @@ def ingest_neighbors(
     now: datetime | None = None,
 ) -> NeighborIngest:
     """Fetch every configured station; one failing station never blocks others."""
-    fetched_at = (now or datetime.now(tz=UTC)).replace(microsecond=0)
+
+    def receipt_clock() -> datetime:
+        return now or datetime.now(tz=UTC)
+
+    request_cutoff = receipt_clock()
     fetch = fetcher or nws_http_fetcher
     frames: list[pl.DataFrame] = []
     failures: dict[str, str] = {}
     for station in config.neighbors.stations:
-        quoted = urllib.parse.quote(station, safe="")
         try:
-            frames.append(fetch_station(quoted, fetch, fetched_at))
+            frames.append(
+                fetch_station(
+                    station, fetch, request_cutoff, receipt_clock=receipt_clock
+                )
+            )
         except (OSError, ValueError, NeighborError) as exc:
             failures[station] = f"{type(exc).__name__}: {exc}"
     frame = pl.concat(frames) if frames else empty_neighbor_obs()
@@ -189,13 +201,20 @@ def load_neighbor_obs(path: Path) -> pl.DataFrame:
 
 
 def append_neighbor_obs(path: Path, fresh: pl.DataFrame) -> tuple[int, int]:
-    """Append-dedupe keeping each report's *first* fetch; (new_rows, total)."""
+    """Retain the first receipt of each consecutive report revision."""
     with locked_path(path):
         existing = load_neighbor_obs(path)
-        combined = (
+        ordered = (
             pl.concat([existing, fresh.select(existing.columns)], how="vertical")
-            .unique(subset=list(_KEY), keep="first", maintain_order=True)
-            .sort(list(_KEY))
+            .sort(*_KEY, "fetched_at", *NEIGHBOR_VARIABLES)
+            .unique(subset=[*_KEY, "fetched_at"], keep="last", maintain_order=True)
+        )
+        combined = ordered.filter(
+            pl.col("fetched_at").shift().over(*_KEY).is_null()
+            | pl.any_horizontal(
+                pl.col(variable).ne_missing(pl.col(variable).shift().over(*_KEY))
+                for variable in NEIGHBOR_VARIABLES
+            )
         )
         atomic_write_parquet(combined, path)
         return combined.height - existing.height, combined.height
@@ -215,7 +234,9 @@ def _frontier(reports: pl.DataFrame) -> pl.DataFrame:
     A report that arrives after a newer one was already known never advances
     what the system could see, so it is dropped from the as-of view.
     """
-    ordered = reports.sort("fetched_at", "observed_at")
+    ordered = reports.filter(pl.col("observed_at") <= pl.col("fetched_at")).sort(
+        "fetched_at", "observed_at"
+    )
     return (
         ordered.filter(pl.col("observed_at") == pl.col("observed_at").cum_max())
         .unique(subset="fetched_at", keep="last", maintain_order=True)

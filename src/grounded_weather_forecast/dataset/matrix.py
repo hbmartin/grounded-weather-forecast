@@ -40,6 +40,9 @@ from grounded_weather_forecast.contracts import (
     truth_col,
 )
 from grounded_weather_forecast.dataset.ensembles import (
+    AGGREGATION_TIMEZONE,
+    EXCEEDANCE_STAT,
+    EXCEEDANCE_THRESHOLD,
     ensemble_daily_features,
     ensemble_features,
     ensembles_daily_path,
@@ -842,6 +845,15 @@ def active_ensembles(config: Config) -> pl.DataFrame | None:
     return stored.filter(
         pl.col("model").is_in(config.ensembles.models),
         pl.col("variable").is_in(config.ensembles.variables),
+    ).with_columns(_compatible_exceedance(config))
+
+
+def _compatible_exceedance(config: Config) -> pl.Expr:
+    return (
+        pl.when(pl.col(EXCEEDANCE_THRESHOLD) == config.dataset.pop_threshold_mm)
+        .then(pl.col(EXCEEDANCE_STAT))
+        .otherwise(None)
+        .alias(EXCEEDANCE_STAT)
     )
 
 
@@ -852,7 +864,10 @@ def active_ensembles_daily(config: Config) -> pl.DataFrame | None:
     stored = load_ensembles_daily(ensembles_daily_path(config))
     if stored.is_empty():
         return stored
-    return stored.filter(pl.col("model").is_in(config.ensembles.models))
+    return stored.filter(
+        pl.col("model").is_in(config.ensembles.models),
+        pl.col(AGGREGATION_TIMEZONE) == config.station.timezone,
+    ).with_columns(_compatible_exceedance(config))
 
 
 def write_dataset(config: Config) -> DatasetManifest:

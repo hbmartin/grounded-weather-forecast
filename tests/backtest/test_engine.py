@@ -1,4 +1,6 @@
 import json
+from dataclasses import replace
+from datetime import timedelta
 
 import polars as pl
 import pytest
@@ -16,6 +18,11 @@ from grounded_weather_forecast.backtest.scores import (
     scores_path,
     write_scores,
 )
+from grounded_weather_forecast.backtest.splits import (
+    holdout_fold,
+    hourly_truth_known_at,
+)
+from grounded_weather_forecast.config import OrographicPrior
 from grounded_weather_forecast.contracts import (
     HOURLY_VARIABLES,
     MixedProvenanceError,
@@ -37,6 +44,36 @@ def matrix():
 
 
 class TestRunBacktest:
+    def test_exact_holdout_train_and_test_boundaries(self, matrix):
+        issues = matrix["issue_time"]
+        known = hourly_truth_known_at(matrix)
+        start = issues.min() + timedelta(hours=12)
+        fold = holdout_fold(issues, known, start)
+        assert fold is not None
+        assert fold.origin == start
+        assert (issues.gather(fold.train_rows) < start).all()
+        assert (known.gather(fold.train_rows) <= start).all()
+        assert issues.gather(fold.test_rows).min() == start
+
+    def test_folds_use_only_an_effective_orographic_prior(self, config, matrix):
+        effective = matrix["issue_time"].min() + timedelta(days=15)
+        config = replace(config, orographic_prior=OrographicPrior(1.24, effective))
+        rain = matrix.with_columns(
+            pl.lit(0.0).alias("t__precip_mm"), pl.lit(2.0).alias("fx__alpha__precip_mm")
+        )
+        request = BacktestRequest(
+            variables=(hourly_variable("precip_mm"),),
+            methods=("orographic_equal_weight",),
+        )
+        scores = run_backtest(rain, request, config)
+        before = scores.filter(pl.col("fold_origin") < effective)
+        after = scores.filter(pl.col("fold_origin") >= effective)
+        assert (
+            before.height > 0
+            and (before["y_pred"].is_nan() | before["y_pred"].is_null()).all()
+        )
+        assert after.height > 0 and after["y_pred"].is_finite().all()
+
     def test_scores_frame(self, config, matrix):
         request = BacktestRequest(
             variables=(hourly_variable("temp_c"),),

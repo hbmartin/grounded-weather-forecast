@@ -18,6 +18,7 @@ training rows keep the station's own nulls, the document names the neighbour in
 ``observation_source``, and those history rows never count as live evidence.
 """
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -73,9 +74,7 @@ def _station_offsets(
     observed, neighbor = obs_col(variable), nbr_col(station, variable)
     if neighbor not in issues.columns or observed not in issues.columns:
         return {}
-    overlap = issues.filter(
-        pl.col(observed).is_not_null() & pl.col(neighbor).is_not_null()
-    )
+    overlap = issues.filter(pl.col(observed).is_finite() & pl.col(neighbor).is_finite())
     if overlap.is_empty():
         return {}
     latest = overlap["issue_time"].max()
@@ -133,8 +132,12 @@ def calibrate(
 def _first_value(frame: pl.DataFrame, column: str) -> float | None:
     if column not in frame.columns or frame.is_empty():
         return None
-    value = frame[column].drop_nulls().first()
-    return float(value) if isinstance(value, (int, float)) else None
+    value = frame[column].filter(frame[column].is_finite()).first()
+    return (
+        float(value)
+        if isinstance(value, (int, float)) and math.isfinite(value)
+        else None
+    )
 
 
 def _best_fill(

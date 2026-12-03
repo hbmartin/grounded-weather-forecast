@@ -41,6 +41,7 @@ from grounded_weather_forecast.contracts import (
     TargetKind,
     VariableSpec,
 )
+from grounded_weather_forecast.leads import buckets_for_product
 
 _EPS = 1e-4
 _MAX_COEF = 8.0  # separation guard: a one-class window cannot run away
@@ -132,19 +133,30 @@ class PopCalibrator:
     """Per-bucket logistic recalibration of the provider-mean PoP."""
 
     method_id: str
+    require_bucket_support: bool = field(default=False, kw_only=True)
     _variable: VariableSpec | None = None
     _fitted: FittedBuckets[FloatArray] | None = field(default=None, repr=False)
+    _qualified: frozenset[str] = field(default_factory=frozenset, init=False)
 
     def fit(self, train: SupervisedSlice) -> Self:
         self._variable = train.variable
         base = masked_average(train.x.values, train.x.availability)
         y = train.y
         usable = np.isfinite(base) & np.isfinite(y)
+        leads = train.x.lead_hours
+        if self.require_bucket_support:
+            base, y, leads = base[usable], y[usable], leads[usable]
+            wet = y > _WET_THRESHOLD
+            self._qualified = frozenset(
+                bucket.label
+                for bucket in buckets_for_product(train.x.product)
+                if _has_bucket_support(wet[(leads >= bucket.lo) & (leads < bucket.hi)])
+            )
         features_fn = _FEATURES[self.method_id]
         identity = _IDENTITY[self.method_id]
 
         def fit_one(rows: np.ndarray) -> FloatArray:
-            selected = rows[usable[rows]]
+            selected = rows if self.require_bucket_support else rows[usable[rows]]
             if selected.shape[0] == 0:
                 return identity.copy()
             return _fit_logistic(
@@ -153,7 +165,7 @@ class PopCalibrator:
                 identity,
             )
 
-        self._fitted = fit_shrunk_buckets(train.x.product, train.x.lead_hours, fit_one)
+        self._fitted = fit_shrunk_buckets(train.x.product, leads, fit_one)
         return self
 
     def predict(self, x: ForecastMatrix) -> BlendResult:
@@ -166,6 +178,15 @@ class PopCalibrator:
             return BlendResult(
                 point=finalize_point(base, TargetKind.PROBABILITY, self._variable)
             )
+        if self.require_bucket_support:
+            qualified = np.zeros(x.n_rows, dtype=bool)
+            for bucket in fitted.buckets:
+                if bucket.label in self._qualified:
+                    qualified |= (x.lead_hours >= bucket.lo) & (
+                        x.lead_hours < bucket.hi
+                    )
+            valid &= qualified
+            point = base.copy()
 
         def use(coefficients: FloatArray, rows: np.ndarray) -> None:
             selected = rows[valid[rows]]
@@ -183,6 +204,11 @@ class PopCalibrator:
         fitted = self._fitted
         return {
             "schema_version": 1,
+            **(
+                {"qualified_buckets": sorted(self._qualified)}
+                if self.require_bucket_support
+                else {}
+            ),
             "coefficients": {
                 "global": None
                 if fitted is None
@@ -195,6 +221,11 @@ class PopCalibrator:
                 },
             },
         }
+
+
+def _has_bucket_support(wet: np.ndarray) -> bool:
+    count = int(wet.sum())
+    return count >= _MIN_EACH_CLASS and wet.size - count >= _MIN_EACH_CLASS
 
 
 def _pop_platt() -> Blender:
