@@ -211,7 +211,8 @@ def _served_promise_panel(ctx: DashboardContext) -> Panel:
     intro = (
         "Comparisons paused this run. "
         + " | ".join(
-            f"{fault.product} ({fault.filename}): {fault.reason}" for fault in failures
+            f"{fault.product} (dataset/scores/{fault.filename}): {fault.reason}"
+            for fault in failures
         )
         if failures
         else None
@@ -506,10 +507,16 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
 
 
 def build(ctx: DashboardContext, derived: Derived) -> Zone:  # noqa: ARG001
+    intro = ZONE_INTROS["H"]
+    if ctx.invalid_score_boards:
+        labels = ", ".join(
+            f"dataset/scores/{name}" for name in ctx.invalid_score_boards
+        )
+        intro += f" Invalid score boards skipped this run: {labels}."
     return Zone(
         zone_id="H",
         title="Quality over time",
-        intro=ZONE_INTROS["H"],
+        intro=intro,
         panels=(
             _backtest_trend_panel(ctx),
             _churn_panel(ctx),

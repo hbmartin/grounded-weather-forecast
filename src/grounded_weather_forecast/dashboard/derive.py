@@ -75,7 +75,9 @@ def derive(ctx: DashboardContext) -> Derived:
         if summary.winners is not None
     }
     live_stem = next((stem for stem in boards if "_live" in stem), None)
-    live_unusable = any("_live" in stem for stem in ctx.unreadable_scores) or any(
+    live_unusable = any(
+        "_live" in stem for stem in (*ctx.unreadable_scores, *ctx.invalid_score_boards)
+    ) or any(
         "_live" in stem and summary.unusable
         for stem, summary in ctx.score_summaries.items()
     )

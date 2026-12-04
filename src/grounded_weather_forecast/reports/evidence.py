@@ -32,7 +32,6 @@ e-process ``resets`` era) ride on every row so trends stay segmentable
 across fingerprint resets instead of silently mixing incomparable eras.
 """
 
-import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -49,6 +48,7 @@ from grounded_weather_forecast.metrics.probabilistic import (
     crps_ensemble,
     empirical_coverage,
 )
+from grounded_weather_forecast.reports.score_quantiles import decode_score_quantiles
 from grounded_weather_forecast.reports.served_comparison import BACKTEST_PROVENANCE
 from grounded_weather_forecast.serve.approvals import (
     ApprovalSnapshot,
@@ -523,7 +523,7 @@ def _first(scores: pl.DataFrame, column: str) -> object:
 def _interval_coverage(
     y: np.ndarray,
     grids: np.ndarray,
-    levels: list[float],
+    levels: tuple[float, ...],
     lower: float,
     upper: float,
 ) -> float | None:
@@ -567,17 +567,12 @@ def _recent_quantile_metrics(
     rows: list[dict[str, object]] = []
     group_keys = ["product", "variable", "semantics", "lead_bucket", "method_id"]
     for key, group in recent.group_by(group_keys):
-        levels = [
-            float(level) for level in json.loads(group["quantile_levels_json"][0])
-        ]
+        levels, grids = decode_score_quantiles(
+            group["quantile_levels_json"].unique().to_list(),
+            group["quantiles_json"].to_list(),
+        )
         if not levels:
             continue
-        grids = np.asarray(
-            [
-                [np.nan if value is None else float(value) for value in json.loads(row)]
-                for row in group["quantiles_json"].to_list()
-            ]
-        )
         y = group["y_true"].to_numpy().astype(np.float64)
         usable = np.isfinite(grids).all(axis=1) & np.isfinite(y)
         if int(usable.sum()) < _MIN_RECENT_QUANTILE_ROWS:

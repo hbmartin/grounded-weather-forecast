@@ -406,7 +406,10 @@ def test_report_skips_a_product_with_failed_aggregation_and_keeps_outputs(
     output = capsys.readouterr()
     assert f"served-quality comparison skipped for {broken}" in output.err
     dashboard = (config.reports_dir / "dashboard.html").read_text()
-    assert f"Comparisons paused this run. hourly ({broken.name})" in dashboard
+    assert (
+        f"Comparisons paused this run. hourly (dataset/scores/{broken.name})"
+        in dashboard
+    )
     assert len(list(config.reports_dir.glob("leaderboard_*_live*.md"))) == 3
     ledger = evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
     assert pl.read_parquet(ledger).sort("product").select(
@@ -421,9 +424,14 @@ def test_report_skips_a_product_with_failed_aggregation_and_keeps_outputs(
         ("vanished", 0, True),
         ("dataset_fingerprint", 0, True),
         ("evaluation_created_at", 0, True),
+        ("evaluation_id", 0, True),
         ("y_true", 1, True),
+        ("legacy", 0, False),
         ("empty", 0, False),
         ("synthetic", 1, False),
+        ("invalid-json", 1, True),
+        ("null-levels", 1, True),
+        ("short-grid", 1, True),
     ],
 )
 def test_report_only_completes_comparison_once_live_scores_are_available(
@@ -443,6 +451,11 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
         config, scores, start + timedelta(days=2), newer_id, "rolling", 1.0
     )
     path = scores_path(directory, "hourly", "live", "rolling", newer_id)
+    malformed = {
+        "invalid-json": ("[0.1,0.5,0.9]", "{"),
+        "null-levels": ("null", "[0,1,2]"),
+        "short-grid": ("[0.1,0.5,0.9]", "[0]"),
+    }
     if fault == "synthetic":
         path.unlink()
         scores_path(directory, "hourly", "synthetic", "rolling", newer_id).write_bytes(
@@ -461,6 +474,17 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
         monkeypatch.setattr(score_io, "load_scores", vanish)
     elif fault == "empty":
         latest.clear().drop("dataset_fingerprint").write_parquet(path)
+    elif fault == "legacy":
+        path.unlink()
+        latest.drop("evaluation_id").write_parquet(
+            scores_path(directory, "hourly", "live", "rolling")
+        )
+    elif fault in malformed:
+        levels, grid = malformed[fault]
+        latest.with_columns(
+            pl.lit(levels).alias("quantile_levels_json"),
+            pl.lit(grid).alias("quantiles_json"),
+        ).write_parquet(path)
     else:
         latest.drop(fault).write_parquet(path)
     argv = ["--config", str(tmp_path / "config.toml"), "report"]
@@ -473,9 +497,25 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
     assert initial.select(*fields).rows() == (
         [(None, None)] if paused else [(older_id, 4.0)]
     )
+    rendered = dashboard.read_text()
     assert (
-        f"Comparisons paused this run. hourly ({path.name})" in dashboard.read_text()
+        f"Comparisons paused this run. hourly (dataset/scores/{path.name})" in rendered
     ) is paused
+    if fault == "legacy":
+        assert (config.reports_dir / "leaderboard_hourly_live_rolling.md").is_file()
+    if fault in malformed:
+        h3 = rendered.split('id="panel-h3"', maxsplit=1)[1].split(
+            "</section>", maxsplit=1
+        )[0]
+        assert "invalid score board" in h3
+        assert str(directory) not in h3
+        assert (
+            f"Invalid score boards skipped this run: dataset/scores/{path.name}"
+            in rendered
+        )
+        assert (
+            config.reports_dir / f"leaderboard_hourly_live_expanding_{older_id}.md"
+        ).is_file()
     if paused:
         if fault == "vanished":
             monkeypatch.setattr(score_io, "load_scores", loader)

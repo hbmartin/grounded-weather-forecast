@@ -7,7 +7,6 @@ consumer-style percent-within-tolerance / PoP hit rate. The leaderboard never
 pools live and synthetic scores.
 """
 
-import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -35,6 +34,10 @@ from grounded_weather_forecast.metrics.probabilistic import (
     empirical_coverage,
     pinball_loss,
     pit_from_quantiles,
+)
+from grounded_weather_forecast.reports.score_quantiles import (
+    InvalidScoreQuantilesError,
+    decode_score_quantiles,
 )
 
 # The safety class: a candidate serves only by excluding every reference
@@ -152,7 +155,9 @@ def _interval_metrics(
     return coverage, sharpness
 
 
-def _probabilistic_columns(method_scores: pl.DataFrame) -> dict[str, float | None]:
+def _probabilistic_columns(
+    method_scores: pl.DataFrame, *, strict_quantiles: bool
+) -> dict[str, float | None]:
     """CRPS/pinball/coverage/PIT/sharpness from stored quantile grids.
 
     Null for point-only methods. Wired per the improvement program: the
@@ -165,15 +170,17 @@ def _probabilistic_columns(method_scores: pl.DataFrame) -> dict[str, float | Non
     with_quantiles = method_scores.drop_nulls("quantiles_json")
     if with_quantiles.is_empty():
         return empty
-    levels = tuple(json.loads(with_quantiles["quantile_levels_json"][0]))
+    try:
+        levels, grids = decode_score_quantiles(
+            with_quantiles["quantile_levels_json"].unique().to_list(),
+            with_quantiles["quantiles_json"].to_list(),
+        )
+    except (InvalidScoreQuantilesError,):  # noqa: B013 -- standalone dashboard keeps point scores
+        if strict_quantiles:
+            raise
+        return empty
     if not levels:
         return empty
-    grids = np.asarray(
-        [
-            [np.nan if value is None else float(value) for value in json.loads(row)]
-            for row in with_quantiles["quantiles_json"].to_list()
-        ]
-    )
     y = with_quantiles["y_true"].to_numpy().astype(np.float64)
     usable = np.isfinite(grids).all(axis=1) & np.isfinite(y)
     if int(usable.sum()) < _MIN_DM_SAMPLES:
@@ -289,6 +296,8 @@ def _dm_columns(
 def leaderboard(
     scores: pl.DataFrame,
     references: tuple[str, ...] = DEFAULT_REFERENCES,
+    *,
+    strict_quantiles: bool = True,
 ) -> pl.DataFrame:
     """Per (product, variable, lead bucket, method): every reported view."""
     columns = (
@@ -375,7 +384,9 @@ def leaderboard(
                 if tolerance is not None
                 else None,
                 "brier": brier(pred, y) if variable == "pop" else None,
-                **_probabilistic_columns(method_scores),
+                **_probabilistic_columns(
+                    method_scores, strict_quantiles=strict_quantiles
+                ),
             }
             for reference in references:
                 skill, p_value = (

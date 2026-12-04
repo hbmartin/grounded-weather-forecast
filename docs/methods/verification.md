@@ -820,10 +820,16 @@ with null `backtest_mae` and `mae_gap`. One UTC report-start time determines the
 day for every product. A same-day report with matching recorder code and config
 can complete a pending comparison. A released cohort uses the release's
 identified evaluation and exact score slice, including product, variable,
-truth semantics, lead bucket, and method. A cohort without a release uses the
+truth semantics, lead bucket, and method. For reporting, the evaluation dataset
+is resolved from the selection, its matching recorded evaluation context, then
+the release. Explicit malformed fingerprints make the selection ineligible
+for attribution. A cohort without a release uses the
 latest live evaluation with matching product, dataset, config, and code.
 Creation time orders these evaluations, with evaluation ID breaking ties.
-Missing or incompatible evidence leaves a pending comparison. Each completed
+Missing or incompatible evidence leaves a pending comparison. A failed live
+score input pauses new comparisons for its entire product for that run. Readable
+legacy boards without an evaluation ID and valid empty boards provide no
+comparison evidence. Each completed
 comparison records its own evaluation identity and uses the original live
 MAE. H3 uses attributed comparisons only. The [operational references](bibliography.md#3-operational-analogues)
 describe the recording policy. The gap is

@@ -20,7 +20,6 @@ expanding windows re-score overlapping folds, so pooling across evaluations
 double-counts cases (the ``serve.dressing`` rule).
 """
 
-import json
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -32,6 +31,7 @@ from grounded_weather_forecast.metrics.probabilistic import (
     pinball_loss,
     pit_from_quantiles,
 )
+from grounded_weather_forecast.reports.score_quantiles import decode_score_quantiles
 from grounded_weather_forecast.serve.dressing import corrected_error_quantiles
 
 MIN_FIT_ROWS = 50
@@ -66,19 +66,17 @@ class QuantileCase:
     levels: tuple[float, ...]
 
 
-def _parse_grids(rows: list[str]) -> FloatArray:
-    return np.asarray(
-        [
-            [np.nan if value is None else float(value) for value in json.loads(row)]
-            for row in rows
-        ]
-    )
-
-
 def newest_evaluation(scores: pl.DataFrame) -> pl.DataFrame:
     if scores.is_empty() or "evaluation_id" not in scores.columns:
         return scores
     if "evaluation_created_at" not in scores.columns:
+        ids = scores["evaluation_id"].unique()
+        if (
+            len(ids) == 1
+            and isinstance(value := ids.item(), str)
+            and value not in {"", "unknown"}
+        ):
+            return scores
         return scores.clear()
     newest = scores.select(
         pl.col("evaluation_id").sort_by("evaluation_created_at").last()
@@ -98,10 +96,12 @@ def quantile_cases(scores: pl.DataFrame) -> Iterator[QuantileCase]:
     for keys, group in frame.sort("valid_time").group_by(
         list(_CASE_KEYS), maintain_order=True
     ):
-        levels = tuple(json.loads(group["quantile_levels_json"][0]))
+        levels, grids = decode_score_quantiles(
+            group["quantile_levels_json"].unique().to_list(),
+            group["quantiles_json"].to_list(),
+        )
         if not levels:
             continue
-        grids = _parse_grids(group["quantiles_json"].to_list())
         y = group["y_true"].to_numpy().astype(np.float64)
         usable = np.isfinite(grids).all(axis=1) & np.isfinite(y)
         if not usable.any():

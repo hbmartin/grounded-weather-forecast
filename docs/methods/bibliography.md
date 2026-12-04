@@ -176,9 +176,11 @@ immutable live reads or write sidecars/private disk snapshots. See
 The [served-quality comparisons](verification.md#8-self-verification) in
 `reports/served_comparison.py` and `reports/evidence.py` use a shared UTC
 report cutoff, immutable release references, and separately attributed
-backtest metadata. The [release provenance contract](../adr/0005-promoted-model-releases-are-the-serving-boundary.md)
+backtest metadata. Comparisons pause per product when a live score input fails.
+Released comparisons resolve the dataset from the selection, its recorded
+evaluation, or the release, in that order. The [release provenance contract](../adr/0005-promoted-model-releases-are-the-serving-boundary.md)
 and [Python aware datetime rules](https://docs.python.org/3/library/datetime.html#determining-if-an-object-is-aware-or-naive)
-underlie this operational policy.
+underlie these operational policies.
 
 The shadow evidence helpers implement operational consistency policies: atomic
 enrollment publication, process-owned publication guards, schema validation before

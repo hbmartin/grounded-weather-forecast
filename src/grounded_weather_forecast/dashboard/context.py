@@ -80,6 +80,7 @@ class DashboardContext:
     evidence_history: Mapping[str, pl.DataFrame] = field(default_factory=dict)
     compatibility_notices: tuple[CompatibilityNotice, ...] | None = None
     served_comparison_failures: tuple[ComparisonFault, ...] = ()
+    invalid_score_boards: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.compatibility_notices is not None:
@@ -124,13 +125,15 @@ def _try_json(
 
 
 def _score_summaries(
-    config: Config, failures: list[str]
+    config: Config, failures: list[str], invalid_score_boards: tuple[str, ...] = ()
 ) -> tuple[Mapping[str, ScoreSummary], tuple[str, ...]]:
     """Decode each evaluation once and retain only small dashboard summaries."""
     summaries: dict[str, ScoreSummary] = {}
     unreadable: list[str] = []
     stores: dict[str, EProcessStore] = {}
     for path in sorted((config.dataset.dir / "scores").glob("scores_*.parquet")):
+        if path.name in invalid_score_boards:
+            continue
         try:
             frame = load_scores(path, compact=True)
         except (FileNotFoundError,):  # noqa: B013 -- project convention
@@ -349,6 +352,7 @@ def collect_context(
     now: datetime | None = None,
     score_summaries: Mapping[str, ScoreSummary] | None = None,
     score_read_failures: tuple[str, ...] = (),
+    invalid_score_boards: tuple[str, ...] = (),
     served_comparison_failures: tuple[ComparisonFault, ...] = (),
 ) -> DashboardContext:
     """Collect artifacts, or reuse a complete supplied score-summary snapshot."""
@@ -360,7 +364,9 @@ def collect_context(
     compatibility_notices: list[CompatibilityNotice] = []
     unreadable_scores: tuple[str, ...] = ()
     if score_summaries is None:
-        score_summaries, unreadable_scores = _score_summaries(config, unreadable)
+        score_summaries, unreadable_scores = _score_summaries(
+            config, unreadable, invalid_score_boards
+        )
     else:
         score_summaries = dict(score_summaries)
     unreadable_scores = tuple(
@@ -405,6 +411,7 @@ def collect_context(
         ),
         score_summaries=score_summaries,
         unreadable_scores=unreadable_scores,
+        invalid_score_boards=invalid_score_boards,
         history=_history(config, unreadable),
         latest_forecast=_latest_forecast(config, unreadable),
         latest_publish_attempt=_try_json(

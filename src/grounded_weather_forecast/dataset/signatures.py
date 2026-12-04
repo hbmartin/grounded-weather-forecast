@@ -38,7 +38,8 @@ def product_signatures(
             path = matrix_path(config.dataset.dir, product, "live")
             if path.exists():
                 try:
-                    frame = pl.DataFrame(schema=pl.read_parquet_schema(path))
+                    with path.open("rb") as handle:
+                        frame = pl.DataFrame(schema=pl.read_parquet_schema(handle))
                 except (OSError, pl.exceptions.PolarsError):
                     signatures[product] = (frozenset(), ())
                     continue

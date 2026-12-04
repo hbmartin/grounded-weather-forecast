@@ -396,7 +396,7 @@ def scan_score_file(path: Path, *, compact: bool = True) -> pl.LazyFrame:
     defaults to compact storage; ``load_scores`` defaults to stored types for
     compatibility with existing joins and concatenations.
     """
-    scan = pl.scan_parquet(path, parallel="none", low_memory=True)
+    scan = pl.scan_parquet(path, parallel="none", low_memory=True, glob=False)
     if not compact:
         return scan
     categorical = [

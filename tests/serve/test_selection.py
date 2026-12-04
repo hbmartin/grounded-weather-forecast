@@ -117,6 +117,43 @@ def test_dataset_fingerprint_fallbacks_do_not_broaden_serving_approval():
     assert not selection_provenance(release, key).valid_context
 
 
+@pytest.mark.parametrize("malformed", [False, 0, 123, {}, []])
+def test_explicit_non_string_dataset_never_authorizes_serving_or_attribution(malformed):
+    key = "hourly.temp_c.1-3h"
+    selection = {
+        "method_id": "equal_weight",
+        "reason": "qualified",
+        "evaluation_id": "evaluation-1",
+        "dataset_fingerprint": malformed,
+        "code_version": "fixture-code",
+        "truth_semantics": "inst",
+    }
+    release = {
+        "release_id": "release",
+        "dataset_fingerprint": "release-dataset",
+        "config_fingerprint": "config",
+        "evaluation_contexts": [
+            {
+                "evaluation_id": "evaluation-1",
+                "config_fingerprint": "config",
+                "source_kind": "live",
+                "source_set_json": '["nws"]',
+                "feature_set_json": "[]",
+                "code_version": "fixture-code",
+                "semantics": {"temp_c": "inst"},
+            }
+        ],
+        "selections": {key: selection},
+    }
+    assert selection_dataset_fingerprint(release, selection) is None
+    assert selection_module._selections_from_release(release) == {}
+    assert not selection_provenance(release, key).valid_context
+    selection["dataset_fingerprint"] = None
+    assert selection_dataset_fingerprint(release, selection) == "release-dataset"
+    assert selection_provenance(release, key).valid_context
+    assert selection_module._selections_from_release(release) != {}
+
+
 class TestEvaluationContexts:
     @pytest.mark.parametrize("frames", [[], [empty_scores()], [empty_scores()] * 2])
     def test_empty_inputs(self, frames):

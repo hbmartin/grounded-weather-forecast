@@ -125,7 +125,11 @@ def summarize_scores(
         return ScoreSummary(source_kinds=kinds, fold_origins=folds)
     try:
         if board is None:
-            board = leaderboard(scores, references=union_references(config.promotion))
+            board = leaderboard(
+                scores,
+                references=union_references(config.promotion),
+                strict_quantiles=False,
+            )
         if winners is None:
             winners = winner_curse_adjusted(
                 slice_winners(
