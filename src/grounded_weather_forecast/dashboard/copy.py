@@ -47,7 +47,7 @@ ZONE_INTROS: Mapping[str, str] = {
     ),
     "H": (
         "Is the system getting better or worse? Every nightly report "
-        "appends compact snapshots to append-only ledgers under "
+        "records compact snapshots in history ledgers under "
         "artifacts/history — backtest skill, selection churn, "
         "served-vs-promise gaps, A/B verdicts, and e-process wealth — so "
         "trends survive fingerprint resets instead of living only in "

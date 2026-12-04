@@ -391,14 +391,17 @@ tuning, or the loss of ability to A/B test the pieces.
 
 ### Neighbour stand-in for a silent station
 
-*Implemented in: `dataset/neighbor_obs.py::neighbor_features`,
+*Implemented in: `dataset/neighbor_obs.py::_frontier`,
+`dataset/neighbor_obs.py::neighbor_features`,
 `serve/surrogate.py::calibrate`, `serve/surrogate.py::fill_with_offsets`*
 
 Anchoring needs $\text{obs}(t_0)$; while the station is down there is none and
 every anchored method collapses to its base. Configured neighbours
 (`[neighbors].stations`) reach the hourly matrix as features
-$n_{s,v}(t_0)$ (`nbr__{s}__{v}`), as of each revision's receipt and nulled
-beyond `max_age_minutes` (default 90). With `serve_surrogate` on and every
+$n_{s,v}(t_0)$ (`nbr__{s}__{v}`). A revision becomes visible at
+`max(fetched_at, observed_at)`. Age is measured from `observed_at`, and
+values are nulled beyond `max_age_minutes` (default 90).
+With `serve_surrogate` on and every
 stand-in channel unavailable after station QC, serving fills the predict
 rows' observation from a neighbour, never the matrix
 ([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)):

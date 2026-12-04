@@ -17,6 +17,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -166,7 +167,7 @@ def fetch_station(
             payload = fetcher(url)
             received = receipt_clock() if receipt_clock is not None else now
             pages.append(parse_observations(payload, station, received))
-        except (OSError, ValueError, NeighborError) as exc:
+        except (OSError, ValueError, NeighborError, HTTPException) as exc:
             raise _StationPageError(page, exc, pages) from exc
         url = _next_page(payload)
     return pl.concat(pages) if pages else empty_neighbor_obs()
