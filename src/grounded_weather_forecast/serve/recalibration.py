@@ -17,7 +17,6 @@ or schema failure disables the transform for the run — recalibration can
 never fail ``predict``.
 """
 
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +37,10 @@ from grounded_weather_forecast.reports.recalibration import (
     apply_pit_levels,
     fit_cqr_margins,
     fit_pit_levels,
+)
+from grounded_weather_forecast.reports.score_quantiles import (
+    InvalidScoreQuantilesError,
+    decode_score_quantiles,
 )
 from grounded_weather_forecast.serve.row_mask import normalize_eligible_rows
 from grounded_weather_forecast.serve.score_pool import PoolContext, collect_live_pool
@@ -182,15 +185,15 @@ def _calibration_cases(
 ) -> tuple[FloatArray, FloatArray, tuple[float, ...]] | None:
     if rows.is_empty():
         return None
-    levels = tuple(json.loads(rows["quantile_levels_json"][0]))
+    try:
+        levels, grids = decode_score_quantiles(
+            rows["quantile_levels_json"].unique().to_list(),
+            rows["quantiles_json"].to_list(),
+        )
+    except (InvalidScoreQuantilesError,):  # noqa: B013 -- unusable calibration pool
+        return None
     if not levels:
         return None
-    grids = np.asarray(
-        [
-            [np.nan if value is None else float(value) for value in json.loads(row)]
-            for row in rows["quantiles_json"].to_list()
-        ]
-    )
     y = rows["y_true"].to_numpy().astype(np.float64)
     usable = np.isfinite(grids).all(axis=1) & np.isfinite(y)
     if not usable.any():

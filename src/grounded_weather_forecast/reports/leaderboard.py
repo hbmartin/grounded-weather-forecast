@@ -569,7 +569,12 @@ def _pooled_daily_gate(
     pooled_scores = pooled_scores.with_columns(
         pl.lit(_POOLED_GATE.removeprefix("pooled_")).alias("lead_bucket")
     )
-    pooled_board = leaderboard(pooled_scores, references=references)
+    # The pooled decision uses point losses. Fine buckets may legitimately
+    # have different quantile levels even when each bucket is valid.
+    pooled_board = leaderboard(
+        pooled_scores.drop("quantiles_json", "quantile_levels_json", strict=False),
+        references=references,
+    )
     if pooled_board.is_empty():
         return None
     eligible = eligible_board_rows(pooled_board)

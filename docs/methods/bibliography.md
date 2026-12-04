@@ -75,8 +75,8 @@ Three sections, kept deliberately separate:
 |---|---|
 | Angelopoulos, A., Candès, E. & Tibshirani, R. (2023). Conformal PID control for time series prediction. *NeurIPS*. | `blenders/conformal.py::_CellState.update` / `effective_radius` |
 | Chernozhukov, V., Wüthrich, K. & Zhu, Y. (2021). Distributional conformal prediction. *PNAS* 118(48). | `blenders/idr.py::dcp_adjusted_levels`, `IdrBucketDcp` |
-| Kuleshov, V., Fenner, N. & Ermon, S. (2018). Accurate uncertainties for deep learning using calibrated regression. *ICML*. | `reports/recalibration.py::fit_pit_levels` |
-| Romano, Y., Patterson, E. & Candès, E. (2019). Conformalized quantile regression. *NeurIPS*. | `reports/recalibration.py::fit_cqr_margins` — **a variant**, see [calibration §6](calibration.md#6-post-hoc-quantile-recalibration) |
+| Kuleshov, V., Fenner, N. & Ermon, S. (2018). Accurate uncertainties for deep learning using calibrated regression. *ICML*. | `reports/recalibration.py::fit_pit_levels`. The offline A/B chooses an evaluation with `newest_evaluation`. |
+| Romano, Y., Patterson, E. & Candès, E. (2019). Conformalized quantile regression. *NeurIPS*. | `reports/recalibration.py::fit_cqr_margins` — **a variant**. PIT and CQR fits validate stored grids with `reports/score_quantiles.py::decode_score_quantiles`. See [calibration §6](calibration.md#6-post-hoc-quantile-recalibration). |
 
 ### Verification, testing, and selection
 
@@ -86,7 +86,7 @@ Three sections, kept deliberately separate:
 | Diebold, F. X. & Mariano, R. S. (1995). Comparing predictive accuracy. *JBES* 13(3), 253–263. | `metrics/dm.py::diebold_mariano` |
 | Harvey, D., Leybourne, S. & Newbold, P. (1997). Testing the equality of prediction mean squared errors. *IJF* 13(2), 281–291. | `metrics/dm.py::_hln_factor` |
 | Tashman, L. J. (2000). Out-of-sample tests of forecasting accuracy: an analysis and review. *IJF* 16(4), 437–450. | `backtest/splits.py`; planner/producer outcome diagnostics in `backtest/outcomes.py`, `backtest/engine.py`, and `backtest/minutely.py` preserve this protocol. Observation-read snapshot clocks, eligible-slice pending classification, compatible approval retention in `serve/selection.py`, and typed evaluation/promotion failure aggregation are operational policies; scientific fold plans and promotion constants are unchanged. |
-| Hansen, P. R., Lunde, A. & Nason, J. M. (2011). The model confidence set. *Econometrica* 79(2), 453–497. | `reports/mcs.py::model_confidence_set` |
+| Hansen, P. R., Lunde, A. & Nason, J. M. (2011). The model confidence set. *Econometrica* 79(2), 453–497. | `reports/mcs.py::model_confidence_set`. The daily promotion gate pools point losses in `reports/leaderboard.py::_pooled_daily_gate`. |
 | Künsch, H. R. (1989); Politis, D. N. & Romano, J. P. (1992). Moving/circular block bootstrap. | `reports/mcs.py::_block_indices`; `scripts/temperature_shadow.py::interval` uses random-start calendar circular blocks, with missing dates retained. |
 | Ville, J. (1939). *Étude critique de la notion de collectif.* | `reports/eprocess.py`; `leaderboard._seq_gate`; `product_eprocess_store` centralizes read-only loading while callers retain rule policy. |
 | Waudby-Smith, I. & Ramdas, A. Estimating means of bounded random variables by betting. *JRSS-B*. | `reports/eprocess.py::EProcessStore.update_pair` |

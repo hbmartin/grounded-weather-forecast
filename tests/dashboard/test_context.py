@@ -1,8 +1,10 @@
 import json
 import weakref
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import polars as pl
+import pytest
 from conftest import (
     make_forecast_db,
     make_station_db,
@@ -77,6 +79,24 @@ def test_populated_context_loads_matrix_and_manifest(tmp_path):
     assert ctx.hourly_matrix.height == matrix.height
     assert ctx.manifest is not None
     assert ctx.manifest["fingerprint"] == "abc"
+
+
+@pytest.mark.parametrize("with_decoy", [False, True])
+def test_dashboard_reads_literal_matrix_path(tmp_path, with_decoy):
+    config = write_config(tmp_path)
+    literal = tmp_path / "data[1]"
+    config = replace(config, dataset=replace(config.dataset, dir=literal))
+    matrix = synthetic_hourly_matrix(days=2)
+    literal.mkdir()
+    matrix.write_parquet(matrix_path(literal, "hourly", "live"))
+    if with_decoy:
+        decoy = tmp_path / "data1"
+        decoy.mkdir()
+        matrix.head(1).write_parquet(matrix_path(decoy, "hourly", "live"))
+
+    ctx = collect_context(config, now=NOW)
+    assert ctx.hourly_matrix.equals(matrix)
+    assert "dataset/hourly_matrix_live.parquet" not in ctx.unreadable_artifacts
 
 
 def test_context_reads_actual_archive_location(tmp_path):

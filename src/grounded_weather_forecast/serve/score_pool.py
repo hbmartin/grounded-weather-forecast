@@ -129,7 +129,7 @@ def _collect_fragment(
         if _file_stat(fragment.path) != fragment.stat:
             return None
         frame = (
-            pl.scan_parquet(fragment.path)
+            pl.scan_parquet(fragment.path, glob=False)
             .filter(
                 predicate
                 & (pl.col("evaluation_id") == fragment.evaluation_id)
@@ -180,7 +180,7 @@ def _compatible_file(
 ) -> list[_EvaluationFile]:
     try:
         stat = _file_stat(path)
-        lazy = pl.scan_parquet(path)
+        lazy = pl.scan_parquet(path, glob=False)
         names = set(lazy.collect_schema().names())
         required = required_columns | set(_IDENTITY_COLUMNS)
         if context is not None and context.historical:

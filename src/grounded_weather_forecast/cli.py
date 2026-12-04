@@ -1822,7 +1822,7 @@ def _read_report_score_board(
     catalog: "ServedComparisonCatalog",
     read_failures: list[str],
     invalid_boards: list[str],
-) -> tuple[str, pl.DataFrame, pl.DataFrame, pl.DataFrame | None] | None:
+) -> tuple[str, bool, pl.DataFrame, pl.DataFrame] | None:
     from grounded_weather_forecast.backtest.scores import load_scores  # noqa: PLC0415
     from grounded_weather_forecast.contracts import (  # noqa: PLC0415
         MixedProvenanceError,
@@ -1830,8 +1830,8 @@ def _read_report_score_board(
     from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
         leaderboard,
     )
-    from grounded_weather_forecast.reports.recalibration import (  # noqa: PLC0415
-        recalibration_report,
+    from grounded_weather_forecast.reports.score_quantiles import (  # noqa: PLC0415
+        InvalidScoreQuantilesError,
     )
 
     parts = path.stem.split("_", maxsplit=3)
@@ -1856,17 +1856,28 @@ def _read_report_score_board(
         live_candidate = is_live
         try:
             board = leaderboard(scores, references=references)
-            recalib = recalibration_report(scores) if is_live else None
-        except (OSError, ValueError, TypeError, pl.exceptions.PolarsError) as exc:
+        except (InvalidScoreQuantilesError, pl.exceptions.PolarsError) as exc:
             reason = "invalid score board"
             detail = f"{reason}: {exc}"
             invalid_boards.append(path.name)
         else:
-            return product, scores, board, recalib
+            return product, is_live, scores, board
     print(f"skipping {path.name}: {detail}", file=sys.stderr)
     if live_candidate:
         catalog.mark_incomplete(product, path.name, reason)
     return None
+
+
+def _report_recalibration(path: Path, scores: pl.DataFrame) -> pl.DataFrame | None:
+    from grounded_weather_forecast.reports.recalibration import (  # noqa: PLC0415
+        recalibration_report,
+    )
+
+    try:
+        return recalibration_report(scores)
+    except (TypeError, ValueError, pl.exceptions.PolarsError) as exc:
+        print(f"recalibration failed for {path.name}: {exc}", file=sys.stderr)
+        return None
 
 
 def _record_report_served_quality(
@@ -1998,6 +2009,7 @@ def _cmd_report(config: Config) -> int:
     written: list[Path] = []
     score_read_failures: list[str] = []
     invalid_score_boards: list[str] = []
+    recalibration_failed = False
     catalog_rows: list[dict[str, object]] = []
     gap_threshold = config.promotion.report_gap_threshold
     references = union_references(config.promotion)
@@ -2011,9 +2023,8 @@ def _cmd_report(config: Config) -> int:
         )
         if loaded is None:
             continue
-        product, scores, raw_board, recalib = loaded
+        product, is_live, scores, raw_board = loaded
         del loaded
-        is_live = recalib is not None
         catalog_rows.append(operations.evaluation_catalog_row(path, scores))
         board = bh_adjusted(raw_board)
         evidence.record_quality(config, scores, board)
@@ -2021,7 +2032,7 @@ def _cmd_report(config: Config) -> int:
         if is_live:
             eprocess_store = product_eprocess_store(config, product, eprocess_stores)
         live_sections: list[tuple[str, pl.DataFrame]] = []
-        if recalib is not None and eprocess_store is not None:
+        if eprocess_store is not None:
             # Both promotion rules run every report so the operator can watch
             # them disagree before switching [promotion].rule; this is also
             # the single writer that persists the e-process wealth.
@@ -2037,6 +2048,8 @@ def _cmd_report(config: Config) -> int:
             # e-BH reads the wealth just banked: the mutually exclusive
             # multiplicity correction beside the DM p-value BH family.
             board = ebh_adjusted(board, eprocess_store, alpha=config.promotion.alpha)
+            recalib = _report_recalibration(path, scores)
+            recalibration_failed |= recalib is None
             evidence.record_verdicts(
                 config,
                 product,
@@ -2048,11 +2061,14 @@ def _cmd_report(config: Config) -> int:
             )
             live_sections = [
                 ("Promotion rule comparison (mcs vs seq_mcs)", comparison),
-                (
-                    "Quantile recalibration (offline holdout: raw vs pit vs cqr)",
-                    recalib,
-                ),
             ]
+            if recalib is not None:
+                live_sections.append(
+                    (
+                        "Quantile recalibration (offline holdout: raw vs pit vs cqr)",
+                        recalib,
+                    )
+                )
         winners = slice_winners(
             board,
             scores=scores,
@@ -2133,7 +2149,14 @@ def _cmd_report(config: Config) -> int:
     )
     for path in written:
         print(f"wrote {path}")
-    return 1 if score_read_failures or invalid_score_boards or not catalog_rows else 0
+    return (
+        1
+        if score_read_failures
+        or invalid_score_boards
+        or recalibration_failed
+        or not catalog_rows
+        else 0
+    )
 
 
 def _report_evidence_tail(config: Config, written: list[Path]) -> None:
