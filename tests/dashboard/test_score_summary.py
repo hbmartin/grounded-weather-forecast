@@ -22,7 +22,7 @@ from grounded_weather_forecast.dashboard import (
 from grounded_weather_forecast.dashboard.derive import derive
 from grounded_weather_forecast.dashboard.zones import data_trust, evaluation, readiness
 from grounded_weather_forecast.dataset.matrix import matrix_path
-from grounded_weather_forecast.reports import render
+from grounded_weather_forecast.reports import render, score_quantiles
 
 
 def assert_same_summary(actual, expected):
@@ -171,23 +171,39 @@ def test_ragged_calibration_keeps_valid_point_scores_and_reliability(tmp_path):
     assert summary.board.height == 4
     assert summary.winners is not None
     assert not summary.unusable
-    assert summary.pit_unusable
+    assert not summary.pit_unusable
+    assert summary.pit_rows == 21
     assert summary.reliability == ((1.0, 0.0, 28),)
     assert not summary.reliability_unusable
     derived = derive(collected)
     assert not derived.live_scores_unusable
     assert paths[0].stem in derived.boards
     text = writer.write_dashboard(config).read_text()
-    assert "PIT calibration could not be calculated from this score file." in text
+    assert "PIT calibration could not be calculated from this score file." not in text
     assert "Leaderboard — hourly_live_expanding_eval0" in text
 
 
-def test_nested_pit_payload_keeps_the_point_board(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("column", "damaged_rows"),
+    [("quantiles_json", 1), ("quantile_levels_json", 23), ("quantiles_json", 32)],
+)
+def test_nested_pit_payload_keeps_healthy_rows_and_the_point_board(
+    tmp_path, monkeypatch, column, damaged_rows
+):
     config, paths = score_archive(tmp_path, count=1)
     nested = "[" * 200 + "1" + "]" * 200
-    frame = scores().with_columns(
-        pl.lit(nested).alias("quantiles_json"),
-        pl.lit("[0.5]").alias("quantile_levels_json"),
+    frame = (
+        scores()
+        .with_columns(
+            pl.lit("[1.0]").alias("quantiles_json"),
+            pl.lit("[0.5]").alias("quantile_levels_json"),
+        )
+        .with_columns(
+            pl.when(pl.int_range(pl.len()) < damaged_rows)
+            .then(pl.lit(nested))
+            .otherwise(pl.col(column))
+            .alias(column)
+        )
     )
     write_scores(frame, paths[0])
 
@@ -196,9 +212,11 @@ def test_nested_pit_payload_keeps_the_point_board(tmp_path, monkeypatch):
             raise RecursionError("nested score payload")
         return json.loads(payload)
 
-    monkeypatch.setattr(score_summary, "json", SimpleNamespace(loads=loads))
+    monkeypatch.setattr(score_quantiles, "json", SimpleNamespace(loads=loads))
     summary = context.collect_context(config).score_summaries[paths[0].stem]
-    assert summary.pit_unusable
+    assert summary.pit_rows == 32 - damaged_rows
+    assert sum(summary.pit_counts) == summary.pit_rows
+    assert summary.pit_unusable == (damaged_rows == 32)
     assert not summary.unusable
     assert summary.board["mae"].to_list() == [1.0] * 4
 

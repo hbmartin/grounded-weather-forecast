@@ -553,6 +553,9 @@ def test_report_recalibration_failure_keeps_point_evidence(
         ("nan-lead", 1, True),
         ("infinite-lead", 1, True),
         ("text-prediction", 1, True),
+        ("nan-prediction", 1, True),
+        ("positive-infinite-prediction", 1, True),
+        ("negative-infinite-prediction", 1, True),
     ],
 )
 def test_report_only_completes_comparison_once_live_scores_are_available(
@@ -572,13 +575,23 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
     scores = pl.read_parquet(template)
     template.unlink()
     older_id, newer_id = "a" * 16, "b" * 16
+    bad_prediction = {
+        "nan-prediction": float("nan"),
+        "positive-infinite-prediction": float("inf"),
+        "negative-infinite-prediction": float("-inf"),
+    }
+    older_window, newer_window = (
+        ("rolling", "expanding")
+        if fault in bad_prediction
+        else ("expanding", "rolling")
+    )
     add_evaluation(
-        config, scores, start + timedelta(days=1), older_id, "expanding", 4.0
+        config, scores, start + timedelta(days=1), older_id, older_window, 4.0
     )
     latest = add_evaluation(
-        config, scores, start + timedelta(days=2), newer_id, "rolling", 1.0
+        config, scores, start + timedelta(days=2), newer_id, newer_window, 1.0
     )
-    path = scores_path(directory, "hourly", "live", "rolling", newer_id)
+    path = scores_path(directory, "hourly", "live", newer_window, newer_id)
     malformed = {
         "invalid-json": ("[0.1,0.5,0.9]", "{"),
         "nested-json": ("[0.5]", nested_score_json),
@@ -626,6 +639,13 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
         ).write_parquet(path)
     elif fault == "text-prediction":
         latest.with_columns(pl.col("y_pred").cast(pl.String)).write_parquet(path)
+    elif fault in bad_prediction:
+        latest.with_columns(
+            pl.when(pl.int_range(pl.len()) == 0)
+            .then(pl.lit(bad_prediction[fault]))
+            .otherwise(pl.col("y_pred"))
+            .alias("y_pred")
+        ).write_parquet(path)
     else:
         latest.drop(fault).write_parquet(path)
     argv = ["--config", str(tmp_path / "config.toml"), "report"]
@@ -644,7 +664,12 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
     ) is paused
     if fault == "legacy":
         assert (config.reports_dir / "leaderboard_hourly_live_rolling.md").is_file()
-    if fault in malformed or fault in bad_lead or fault == "text-prediction":
+    if (
+        fault in malformed
+        or fault in bad_lead
+        or fault in bad_prediction
+        or fault == "text-prediction"
+    ):
         h3 = rendered.split('id="panel-h3"', maxsplit=1)[1].split(
             "</section>", maxsplit=1
         )[0]
@@ -655,13 +680,25 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
             in rendered
         )
         assert (
-            config.reports_dir / f"leaderboard_hourly_live_expanding_{older_id}.md"
+            config.reports_dir / f"leaderboard_hourly_live_{older_window}_{older_id}.md"
         ).is_file()
+        assert (
+            "In score paths, dataset/ denotes the configured dataset root ([dataset].dir)."
+            in rendered
+        )
         stderr = capsys.readouterr().err
         if fault in bad_lead:
             assert "invalid score board: lead_hours must be finite" in stderr
         if fault == "text-prediction":
             assert "invalid score board: y_pred must be numeric or null" in stderr
+        if fault in bad_prediction:
+            assert "invalid score board: y_pred must be finite or null" in stderr
+            latest = latest.with_columns(
+                pl.when(pl.int_range(pl.len()) == 0)
+                .then(None)
+                .otherwise(pl.col("y_pred"))
+                .alias("y_pred")
+            )
     if paused:
         if fault == "vanished":
             monkeypatch.setattr(score_io, "load_scores", loader)

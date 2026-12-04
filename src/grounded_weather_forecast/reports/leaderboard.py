@@ -310,6 +310,10 @@ def _validate_point_scores(scores: pl.DataFrame) -> None:
         prediction_type != pl.Null and not prediction_type.is_numeric()
     ):
         raise InvalidScoreBoardError("y_pred must be numeric or null")
+    if prediction_type.is_float():
+        valid_predictions = pl.col("y_pred").is_finite().fill_null(value=True)
+        if not scores.select(valid_predictions.all()).item():
+            raise InvalidScoreBoardError("y_pred must be finite or null")
 
 
 def leaderboard(

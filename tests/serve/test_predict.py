@@ -2746,6 +2746,60 @@ def _temperature_blend(config, selections, *, null_obs, force_method=None):
     ), future
 
 
+def test_predict_keeps_native_and_dressed_bands_when_recalibration_fails(
+    config, monkeypatch
+):
+    import grounded_weather_forecast.serve.predict as module
+    from grounded_weather_forecast.contracts import hourly_variable
+    from grounded_weather_forecast.serve.recalibration import QuantileRecalibrator
+
+    frame = (
+        build_snapshot(config, NOW)
+        .hourly.head(3)
+        .with_columns(
+            pl.Series("lead_hours", [2.0, 5.0, 18.0]),
+            pl.Series("lead_bucket", ["1-3h", "3-6h", "12-24h"]),
+        )
+    )
+    quantiles = [{"0.1": 9.0, "0.5": 10.0, "0.9": 11.0}] * 3
+    sources = (None, "dressed_bucket", None)
+    monkeypatch.setattr(
+        module, "_blended_rows", lambda *_: (np.full(3, 10.0), quantiles.copy())
+    )
+    monkeypatch.setattr(module, "dress_variable", lambda *_, **__: sources)
+    recalibrator = QuantileRecalibrator(
+        config.dataset.dir / "scores", "hourly", config, "cqr"
+    )
+    attempted = []
+
+    def fitted(_variable, _semantics, _methods, _method, bucket, levels):
+        attempted.append(bucket)
+        if bucket == "12-24h":
+            raise ValueError("late fit failure")
+        return levels, np.full(len(levels), 2.0), "bucket"
+
+    monkeypatch.setattr(recalibrator, "fitted_for", fitted)
+    train = module._training_matrix(
+        config, "hourly", NOW, frame=grounded_temperature_training()
+    )
+    blend = module._blend_variable(
+        train,
+        frame,
+        hourly_variable("temp_c"),
+        {},
+        config,
+        daily=False,
+        semantics=TruthSemantics.INSTANTANEOUS,
+        force_method="equal_weight",
+        dresser=object(),
+        recalibrator=recalibrator,
+    )
+    assert attempted == ["1-3h", "12-24h"]
+    assert blend is not None
+    assert blend.quantiles == quantiles
+    assert blend.quantile_sources == sources
+
+
 class TestStationFrameDegradation:
     def test_future_scores_cannot_move_a_reconstructed_point(self, config):
         import json

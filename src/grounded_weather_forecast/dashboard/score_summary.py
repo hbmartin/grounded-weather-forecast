@@ -1,7 +1,7 @@
 """Small dashboard score summaries; full frames live only during collection."""
 
-import json
 from dataclasses import dataclass
+from math import isfinite
 
 import numpy as np
 import polars as pl
@@ -19,6 +19,11 @@ from grounded_weather_forecast.reports.leaderboard import (
     leaderboard,
     slice_winners,
     union_references,
+)
+from grounded_weather_forecast.reports.score_quantiles import (
+    InvalidScoreQuantilesError,
+    decode_score_grid,
+    decode_score_levels,
 )
 from grounded_weather_forecast.reports.winner_curse import winner_curse_adjusted
 
@@ -51,33 +56,43 @@ def pit_values(scores: pl.DataFrame) -> np.ndarray:
     needed = {"quantiles_json", "quantile_levels_json", "y_true"}
     if not needed <= set(scores.columns):
         return np.empty(0)
-    usable = scores.filter(
-        pl.col("quantiles_json").is_not_null() & pl.col("y_true").is_not_null()
+    usable = scores.select(sorted(needed)).filter(
+        pl.col("quantiles_json").is_not_null() & pl.col("y_true").is_finite()
     )
-    if usable.is_empty():
-        return np.empty(0)
-    groups: dict[str, list[tuple[list[float], float]]] = {}
-    for row in usable.iter_rows(named=True):
+    best_levels: tuple[float, ...] = ()
+    best_rows: list[tuple[list[float], float]] = []
+    malformed = False
+    for (level_payload,), group in usable.partition_by(
+        "quantile_levels_json", as_dict=True
+    ).items():
+        if group.height <= len(best_rows):
+            continue
         try:
-            quantiles = json.loads(row["quantiles_json"])
-        except (TypeError, ValueError):
+            levels = decode_score_levels(level_payload)
+        except (InvalidScoreQuantilesError,):  # noqa: B013 -- keep other level groups
+            malformed = True
             continue
-        if not isinstance(quantiles, list) or any(q is None for q in quantiles):
+        if not levels:
             continue
-        key = str(row["quantile_levels_json"])
-        groups.setdefault(key, []).append((quantiles, float(row["y_true"])))
-    if not groups:
+        rows: list[tuple[list[float], float]] = []
+        for payload, truth in group.select("quantiles_json", "y_true").iter_rows():
+            try:
+                grid = decode_score_grid(payload, len(levels))
+            except (InvalidScoreQuantilesError,):  # noqa: B013 -- keep healthy PIT rows
+                malformed = True
+                continue
+            if all(map(isfinite, grid)):
+                rows.append((grid, truth))
+        if len(rows) > len(best_rows):
+            best_levels, best_rows = levels, rows
+    if not best_rows:
+        if malformed:
+            raise InvalidScoreQuantilesError(
+                "no usable PIT rows in malformed score data"
+            )
         return np.empty(0)
-    key, entries = max(groups.items(), key=lambda item: len(item[1]))
-    try:
-        levels = tuple(float(level) for level in json.loads(key))
-    except (TypeError, ValueError):
-        return np.empty(0)
-    quantile_matrix = np.asarray([entry[0] for entry in entries], dtype=np.float64)
-    truths = np.asarray([entry[1] for entry in entries], dtype=np.float64)
-    if quantile_matrix.shape[1] != len(levels):
-        return np.empty(0)
-    return pit_from_quantiles(truths, quantile_matrix, levels)
+    quantiles, truths = zip(*best_rows, strict=True)
+    return pit_from_quantiles(np.asarray(truths), np.asarray(quantiles), best_levels)
 
 
 def reliability_summary(scores: pl.DataFrame) -> tuple[tuple[float, float, int], ...]:
