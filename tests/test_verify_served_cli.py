@@ -27,7 +27,10 @@ from grounded_weather_forecast.dashboard.zones.quality_history import (
 )
 from grounded_weather_forecast.evaluation import ModelRelease, config_fingerprint
 from grounded_weather_forecast.reports import evidence, verification
-from grounded_weather_forecast.reports.served_comparison import BACKTEST_PROVENANCE
+from grounded_weather_forecast.reports.served_comparison import (
+    BACKTEST_PROVENANCE,
+    ServedComparisonCatalog,
+)
 from grounded_weather_forecast.serve.evidence import evaluation_contexts
 from grounded_weather_forecast.serve.history import HISTORY_SCHEMA
 from grounded_weather_forecast.storage import locked_path, pipeline_lock
@@ -342,8 +345,131 @@ def test_report_selects_newest_compatible_board_even_after_midnight(
     ]
 
 
+def test_report_skips_a_product_with_failed_aggregation_and_keeps_outputs(
+    tmp_path, report_inputs, monkeypatch, capsys
+):
+    config, start = report_inputs
+    now = start + timedelta(days=3)
+    set_quality_clock(monkeypatch, lambda: now)
+    directory = config.dataset.dir / "scores"
+    template = scores_path(directory, "hourly", "live")
+    scores = pl.read_parquet(template)
+    template.unlink()
+    add_evaluation(
+        config, scores, start + timedelta(days=1), "a" * 16, "expanding", 4.0
+    )
+    broken = scores_path(directory, "hourly", "live", "rolling", "b" * 16)
+    write_scores(
+        scores.with_columns(
+            pl.lit(42).alias("evaluation_id"),
+            pl.lit(start + timedelta(days=2)).alias("evaluation_created_at"),
+        ),
+        broken,
+    )
+    daily_slice = {
+        "product": "daily",
+        "variable": "temp_max_c",
+        "lead_bucket": "D1",
+    }
+    daily_id = "c" * 16
+    write_scores(
+        scores.filter(pl.col("lead_bucket") == "1-3h").with_columns(
+            *(pl.lit(value).alias(name) for name, value in daily_slice.items()),
+            pl.lit(daily_id).alias("evaluation_id"),
+            (pl.col("y_true") + 2.0).alias("y_pred"),
+        ),
+        scores_path(directory, "daily", "live", "expanding", daily_id),
+    )
+    hourly = cli._report_verified_history(config)
+    assert hourly is not None
+    assert hourly.height > 0
+    daily = hourly.with_columns(
+        pl.lit(value).alias(name) for name, value in daily_slice.items()
+    )
+    monkeypatch.setattr(
+        cli, "_report_verified_history", lambda _: pl.concat([hourly, daily])
+    )
+    assert main(["--config", str(tmp_path / "config.toml"), "report"]) == 0
+    output = capsys.readouterr()
+    assert f"served-quality comparison skipped for {broken}" in output.err
+    assert (config.reports_dir / "dashboard.html").is_file()
+    assert len(list(config.reports_dir.glob("leaderboard_*_live*.md"))) == 3
+    ledger = evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
+    assert pl.read_parquet(ledger).sort("product").select(
+        "product", "n", "backtest_evaluation_id", "backtest_mae"
+    ).rows() == [("daily", 6, daily_id, 2.0), ("hourly", 6, None, None)]
+
+
+def test_failed_aggregation_leaves_no_partial_evaluation(report_inputs, monkeypatch):
+    config, start = report_inputs
+    now = start + timedelta(days=3)
+    scores = pl.read_parquet(
+        scores_path(config.dataset.dir / "scores", "hourly", "live")
+    )
+    older_id, newer_id = "a" * 16, "b" * 16
+    previous = add_evaluation(config, scores, start, older_id, "expanding", 4.0)
+    next_scores = add_evaluation(
+        config, scores, start + timedelta(days=1), newer_id, "rolling", 2.0
+    )
+    served = cli._report_verified_history(config)
+    assert served is not None
+    assert served.height > 0
+    catalog = ServedComparisonCatalog()
+    catalog.add_live_scores("hourly", previous)
+    group_by = pl.DataFrame.group_by
+
+    def fail_on_slice_aggregation(frame, *by, **kwargs):
+        if by == ("evaluation_id", "variable", "semantics", "lead_bucket", "method_id"):
+            raise pl.exceptions.ComputeError("fixture aggregation failure")
+        return group_by(frame, *by, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pl.DataFrame, "group_by", fail_on_slice_aggregation)
+        with pytest.raises(pl.exceptions.ComputeError, match="fixture aggregation"):
+            catalog.add_live_scores("hourly", next_scores)
+    fields = ("backtest_evaluation_id", "backtest_mae")
+    assert catalog.compare(config, served, now).select(*fields).rows() == [
+        (older_id, 4.0)
+    ]
+    catalog.add_live_scores("hourly", next_scores)
+    assert catalog.compare(config, served, now).select(*fields).rows() == [
+        (newer_id, 2.0)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("selection_changes", "missing_context", "expected_mae"),
+    [
+        pytest.param({}, None, 4.0, id="inline"),
+        pytest.param({"dataset_fingerprint": None}, None, 4.0, id="dataset-fallback"),
+        pytest.param({"code_version": None}, None, 4.0, id="code-fallback"),
+        pytest.param({"truth_semantics": None}, None, 4.0, id="semantics-fallback"),
+        pytest.param(
+            {"dataset_fingerprint": "different"}, None, None, id="dataset-conflict"
+        ),
+        pytest.param({"code_version": "different"}, None, None, id="code-conflict"),
+        pytest.param({"truth_semantics": "mean"}, None, None, id="semantics-conflict"),
+        pytest.param(
+            {"dataset_fingerprint": None},
+            "evaluation_created_at",
+            None,
+            id="missing-clock",
+        ),
+        pytest.param(
+            {"dataset_fingerprint": None},
+            "dataset_fingerprint",
+            None,
+            id="missing-context-dataset",
+        ),
+    ],
+)
 def test_released_cohort_requires_its_own_evaluation_and_exact_slice(
-    tmp_path, report_inputs, monkeypatch
+    tmp_path,
+    report_inputs,
+    monkeypatch,
+    selection_changes,
+    missing_context,
+    expected_mae,
 ):
     config, start = report_inputs
     now = start + timedelta(days=3)
@@ -357,23 +483,30 @@ def test_released_cohort_requires_its_own_evaluation_and_exact_slice(
     named = add_evaluation(config, scores, created_at, evaluation_id, "expanding", 4.0)
     add_evaluation(config, scores, start + timedelta(days=2), "b" * 16, "rolling", 1.0)
     config_id = config_fingerprint(config)
+    selection = {
+        "evaluation_id": evaluation_id,
+        "method_id": "equal_weight",
+        "truth_semantics": "inst",
+        "code_version": named["code_version"][0],
+        "dataset_fingerprint": "served-dataset",
+        "mae": 400.0,
+    }
+    for name, value in selection_changes.items():
+        if value is None:
+            del selection[name]
+        else:
+            selection[name] = value
+    contexts = evaluation_contexts((named,))
+    if missing_context is not None:
+        del contexts[0][missing_context]
     release = ModelRelease.create(
         dataset="served-dataset",
         configuration=config_id,
         evaluation_ids=(evaluation_id,),
-        evaluation_contexts=evaluation_contexts((named,)),
+        evaluation_contexts=contexts,
         training_cutoff=created_at,
         promoted_at=created_at,
-        selections={
-            "hourly.temp_c.1-3h": {
-                "evaluation_id": evaluation_id,
-                "method_id": "equal_weight",
-                "truth_semantics": "inst",
-                "code_version": named["code_version"][0],
-                "dataset_fingerprint": "served-dataset",
-                "mae": 400.0,
-            }
-        },
+        selections={"hourly.temp_c.1-3h": selection},
     )
     release.write(config.artifacts_dir / "releases")
     history = config.predict.history_path
@@ -387,8 +520,10 @@ def test_released_cohort_requires_its_own_evaluation_and_exact_slice(
     assert pl.read_parquet(ledger).select(
         "backtest_evaluation_id", "backtest_mae"
     ).rows() == [
-        (evaluation_id, 4.0),
+        (evaluation_id if expected_mae is not None else None, expected_mae),
     ]
+    if selection_changes:
+        return
     ledger.unlink()
     named.filter(pl.col("lead_bucket") != "1-3h").write_parquet(
         scores_path(directory, "hourly", "live", "expanding", evaluation_id)

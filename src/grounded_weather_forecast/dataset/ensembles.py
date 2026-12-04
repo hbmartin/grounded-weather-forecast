@@ -26,7 +26,7 @@ gone after the next cycle, so both are forward-only.
 """
 
 import urllib.parse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -528,18 +528,30 @@ def load_ensembles_daily(path: Path) -> pl.DataFrame:
 
 
 def validate_ensemble_store_schema(
-    existing: pl.DataFrame, fresh: pl.DataFrame, path: Path
+    existing: Mapping[str, pl.DataType], incoming: Mapping[str, pl.DataType], path: Path
 ) -> None:
     """Reject conflicting shared types before joins or writes use the store."""
-    incoming = fresh.schema
     conflicts = [
         f"{name}: stored {dtype}, incoming {incoming[name]}"
-        for name, dtype in existing.schema.items()
+        for name, dtype in existing.items()
         if name in incoming and dtype != incoming[name]
     ]
     if conflicts:
         detail = ", ".join(conflicts)
         raise EnsembleError(f"incompatible ensemble store schema at {path}: {detail}")
+
+
+def preflight_ensemble_backfill_store(path: Path) -> None:
+    """Reject an incompatible hourly store before fetching backfill pages."""
+    try:
+        schema = pl.read_parquet_schema(path)
+    except (FileNotFoundError,):  # noqa: B013 -- backfill can create the store
+        return
+    except (OSError, pl.exceptions.PolarsError) as exc:
+        raise EnsembleError(
+            f"could not read ensemble store schema at {path}: {exc}"
+        ) from exc
+    validate_ensemble_store_schema(schema, _SCHEMA, path)
 
 
 def _append_store(

@@ -18,6 +18,11 @@ from grounded_weather_forecast.serve.evidence import (
     CONTEXT_COLUMNS,
     ContextAccumulator,
 )
+from grounded_weather_forecast.serve.provenance import (
+    selection_code_version,
+    selection_dataset_fingerprint,
+    selection_truth_semantics,
+)
 
 if TYPE_CHECKING:
     from grounded_weather_forecast.config import Config
@@ -119,17 +124,19 @@ def _release_evaluation(
         or not isinstance(ids, list)
     ):
         return None
-    selected = selections.get(f"{product}.{variable}.{bucket}")
+    raw_selection = selections.get(f"{product}.{variable}.{bucket}")
+    if not isinstance(raw_selection, dict):
+        return None
+    selected = cast(Mapping[str, object], raw_selection)
     if (
-        not isinstance(selected, dict)
-        or selected.get("method_id") != method
-        or selected.get("truth_semantics") != semantics
+        selected.get("method_id") != method
         or selected.get("legacy_context_missing") is True
         or not isinstance(evaluation_id := selected.get("evaluation_id"), str)
         or evaluation_id not in ids
         or (evaluation := evaluations.get((product, evaluation_id))) is None
-        or selected.get("dataset_fingerprint") != evaluation.dataset
-        or selected.get("code_version") != evaluation.code
+        or selection_truth_semantics(release, selected, variable) != semantics
+        or selection_dataset_fingerprint(release, selected) != evaluation.dataset
+        or selection_code_version(release, selected) != evaluation.code
         or release.get("config_fingerprint") != evaluation.configuration
     ):
         return None
@@ -151,10 +158,16 @@ class ServedComparisonCatalog:
     """Keep only evaluation metadata and per-slice loss sums during reporting."""
 
     products: set[str] = field(default_factory=set)
+    _incomplete_products: set[str] = field(default_factory=set)
     _contexts: ContextAccumulator = field(default_factory=ContextAccumulator)
     _metrics: dict[EvaluationKey, dict[Slice, tuple[float, int]]] = field(
         default_factory=dict
     )
+
+    def mark_incomplete(self, product: str) -> None:
+        """Record realized metrics even when the available backtests are uncertain."""
+        self.products.add(product)
+        self._incomplete_products.add(product)
 
     def add_live_scores(self, product: str, scores: pl.DataFrame) -> None:
         self.products.add(product)
@@ -170,10 +183,11 @@ class ServedComparisonCatalog:
             )
             .with_columns(pl.col("semantics").fill_null("inst"))
         )
-        self._contexts.add(scores)
         # Register newer boards even if a requested method or bucket is absent.
-        for evaluation_id in scores["evaluation_id"].unique():
-            self._metrics.setdefault((product, evaluation_id), {})
+        staged: dict[EvaluationKey, dict[Slice, tuple[float, int]]] = {
+            (product, evaluation_id): {}
+            for evaluation_id in scores["evaluation_id"].unique()
+        }
         sums = (
             scores.filter(pl.col("y_true").is_finite() & pl.col("y_pred").is_not_null())
             .drop_nulls(_SLICE)
@@ -192,10 +206,16 @@ class ServedComparisonCatalog:
             loss,
             count,
         ) in sums.iter_rows():
-            metrics = self._metrics[(product, evaluation_id)]
-            key = (variable, semantics, bucket, method)
-            prior_loss, prior_count = metrics.get(key, (0.0, 0))
-            metrics[key] = (prior_loss + loss, prior_count + count)
+            key = (product, evaluation_id)
+            slice_key = (variable, semantics, bucket, method)
+            prior_loss, prior_count = self._metrics.get(key, {}).get(
+                slice_key, (0.0, 0)
+            )
+            staged[key][slice_key] = (prior_loss + loss, prior_count + count)
+        # Complete the file's Polars operations before committing its metrics.
+        self._contexts.add(scores)
+        for key, metrics in staged.items():
+            self._metrics.setdefault(key, {}).update(metrics)
 
     def _evaluations(self, now: datetime) -> dict[EvaluationKey, _Evaluation]:
         contexts = {
@@ -251,6 +271,9 @@ class ServedComparisonCatalog:
             "dataset_fingerprint",
             "release_id",
         ).iter_rows():
+            if product in self._incomplete_products:
+                comparisons.append({})
+                continue
             slice_key = (variable, semantics, bucket, method)
             evaluation_id = (
                 newest.get((product, dataset))

@@ -103,14 +103,18 @@ class ContextAccumulator:
         identity_columns = [
             name for name in _CONTEXT_IDENTITY_COLUMNS if name in frame.columns
         ]
-        compact = frame.select(
-            "evaluation_id",
-            *CONTEXT_COLUMNS,
-            *identity_columns,
-            "variable",
-            "semantics",
-        ).unique(maintain_order=True)
-        for row in compact.iter_rows(named=True):
+        compact = (
+            frame.select(
+                "evaluation_id",
+                *CONTEXT_COLUMNS,
+                *identity_columns,
+                "variable",
+                "semantics",
+            )
+            .unique(maintain_order=True)
+            .rows(named=True)
+        )
+        for row in compact:
             evaluation_id = str(row["evaluation_id"])
             if evaluation_id in self.invalid:
                 continue

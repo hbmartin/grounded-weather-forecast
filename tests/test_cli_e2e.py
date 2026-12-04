@@ -8,6 +8,7 @@ import os
 import sqlite3
 from contextlib import closing
 from datetime import timedelta
+from http.client import BadStatusLine, IncompleteRead
 from pathlib import Path
 
 import polars as pl
@@ -15,6 +16,7 @@ import pytest
 from conftest import make_forecast_db, make_station_db, utc, write_config
 
 from grounded_weather_forecast.cli import main
+from grounded_weather_forecast.dataset import neighbor_obs
 
 DAYS = 15
 START = utc(2026, 2, 1)
@@ -1167,6 +1169,32 @@ class TestIngestNeighbors:
 
         monkeypatch.setattr(neighbor_obs, "nws_http_fetcher", self.payload)
         assert main(self.configure(tmp_path, stations=('"F0025"',))) == 1
+
+    @pytest.mark.parametrize("error_type", [IncompleteRead, BadStatusLine])
+    def test_truncated_page_preserves_results_and_continues_polling(
+        self, tmp_path, monkeypatch, capsys, error_type
+    ):
+        cursor = "https://api.weather.gov/fixture-page2"
+
+        def fetch(url):
+            if url == cursor:
+                raise error_type(b"truncated")
+            payload = self.payload(url)
+            return (
+                payload | {"pagination": {"next": cursor}}
+                if "E9934" in url
+                else payload
+            )
+
+        monkeypatch.setattr(neighbor_obs, "nws_http_fetcher", fetch)
+        assert main(self.configure(tmp_path, stations=('"E9934"', '"KSBD"'))) == 0
+        output = capsys.readouterr().out
+        assert f"neighbor E9934 failed: page 2: {error_type.__name__}:" in output
+        store = tmp_path / "data" / neighbor_obs.NEIGHBOR_STORE
+        assert neighbor_obs.load_neighbor_obs(store)["stid"].to_list() == [
+            "E9934",
+            "KSBD",
+        ]
 
     @pytest.mark.parametrize("write_fails", [False, True])
     def test_later_page_failure_keeps_rows_and_reports_both_errors(

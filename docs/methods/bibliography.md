@@ -45,6 +45,7 @@ Three sections, kept deliberately separate:
 | Schuhen, N., Thorarinsdottir, T. L. & Lenkoski, A. (2020). Rapid adjustment and post-processing of temperature forecast trajectories. | `blenders/raft.py::RaftGrounded` |
 | Dabernig, M. & Atencia, A. (2024). Seamless multimodel postprocessing. | `blenders/seamless.py::SeamlessRegression` |
 | Peduto, et al. (2026). Observation-driven correction of NWP for marine winds. *JGR: Machine Learning and Computation*, doi:10.1029/2025JH001174; arXiv:2512.03606. | `serve/surrogate.py` — a calibrated neighbour observation standing in for the station's issue-time reading ([ADR 0006](../adr/0006-neighbour-observations-are-features-not-truth.md)) |
+| [ADR 0006: Neighbour observations are features, never truth](../adr/0006-neighbour-observations-are-features-not-truth.md) | `dataset/neighbor_obs.py::_frontier` — a report revision enters the issue-time feature history once both its receipt and observation time have passed. |
 | Monhart, S. et al. (2018). Skill of subseasonal forecasts in Europe: effect of bias correction and downscaling using surface observations. | `blenders/damped.py::DampedBlend` |
 | Meng, X. & Taylor, J. W. (2022). Comparing probabilistic forecasts of the daily minimum and maximum temperature. | `blenders/daily_heads.py::DailyMarginalEmos` |
 | Schefzik, R. Ensemble copula coupling. | `blenders/daily_heads.py::DailyPathExtreme` (collapsed to the scalar extreme) |

@@ -520,6 +520,7 @@ def _cmd_backfill_ensembles(config: Config, args: argparse.Namespace, end: date)
         backfill_ensembles,
         ensembles_path,
         load_ensembles,
+        preflight_ensemble_backfill_store,
         trim_backfill_to_live,
         validate_ensemble_store_schema,
     )
@@ -532,11 +533,12 @@ def _cmd_backfill_ensembles(config: Config, args: argparse.Namespace, end: date)
     models = tuple(_split_csv(args.models)) or None
     store = ensembles_path(config)
     try:
+        preflight_ensemble_backfill_store(store)
         frame = backfill_ensembles(
             config, start, end, chunk_days=args.chunk_days, models=models
         )
         existing = load_ensembles(store)
-        validate_ensemble_store_schema(existing, frame, store)
+        validate_ensemble_store_schema(existing.schema, frame.schema, store)
         frame = trim_backfill_to_live(frame, existing)
         new_rows, total_rows = append_ensembles(store, frame)
     except (EnsembleError, OSError, ValueError, pl.exceptions.PolarsError) as exc:
@@ -910,7 +912,10 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int:
     from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
         activate_served_document,
     )
-    from grounded_weather_forecast.serve.history import append_history  # noqa: PLC0415
+    from grounded_weather_forecast.serve.history import (  # noqa: PLC0415
+        ForecastArchiveConflictError,
+        append_history,
+    )
     from grounded_weather_forecast.serve.predict import (  # noqa: PLC0415
         NoForecastDataError,
         UnsupportedMethodError,
@@ -930,6 +935,9 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int:
         )
     except (NoForecastDataError, UnsupportedMethodError) as exc:
         print(f"cannot predict: {exc}")
+        return 1
+    except (ForecastArchiveConflictError,) as exc:  # noqa: B013 -- preserve JSON stdout
+        print(f"cannot predict: {exc}", file=sys.stderr)
         return 1
     except Timeout:
         print(
@@ -1783,6 +1791,19 @@ def _report_file_comparison(
         return None
 
 
+def _add_report_live_scores(
+    catalog: "ServedComparisonCatalog", product: str, scores: pl.DataFrame, path: Path
+) -> None:
+    try:
+        catalog.add_live_scores(product, scores)
+    except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+        catalog.mark_incomplete(product)
+        print(
+            f"warning: served-quality comparison skipped for {path}: {exc}",
+            file=sys.stderr,
+        )
+
+
 def _record_report_served_quality(
     config: Config,
     served: pl.DataFrame,
@@ -2039,7 +2060,7 @@ def _cmd_report(config: Config) -> int:
                         ("Self-verification (served vs realized)", comparison)
                     )
                 if not live.is_empty():
-                    comparisons.add_live_scores(product, scores)
+                    _add_report_live_scores(comparisons, product, scores, path)
         report_name = path.stem.replace("scores_", "leaderboard_")
         written.append(
             write_markdown_report(

@@ -83,6 +83,14 @@ def selection_code_version(
     )
 
 
+def selection_dataset_fingerprint(
+    release: Mapping[str, object], selection: Mapping[str, object]
+) -> str:
+    return str(
+        selection.get("dataset_fingerprint") or release.get("dataset_fingerprint")
+    )
+
+
 def selection_truth_semantics(
     release: Mapping[str, object], selection: Mapping[str, object], variable: str
 ) -> str | None:

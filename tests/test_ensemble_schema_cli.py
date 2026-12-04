@@ -34,6 +34,20 @@ def legacy_frame():
     )
 
 
+def backfill_args(tmp_path):
+    return [
+        "--config",
+        str(tmp_path / "config.toml"),
+        "backfill",
+        "--provider",
+        "open_meteo_ensemble",
+        "--start",
+        "2026-12-01",
+        "--end",
+        "2026-12-02",
+    ]
+
+
 def test_ingest_cli_preserves_statistics_written_by_newer_runtime(
     tmp_path, monkeypatch, capsys
 ):
@@ -118,16 +132,7 @@ def test_cli_reports_shared_column_type_conflict(
     args = ["--config", str(tmp_path / "config.toml"), command]
     if command == "backfill":
         monkeypatch.setattr(ensembles, "backfill_ensembles", lambda *_a, **_kw: fresh)
-        args.extend(
-            [
-                "--provider",
-                "open_meteo_ensemble",
-                "--start",
-                "2026-12-01",
-                "--end",
-                "2026-12-02",
-            ]
-        )
+        args = backfill_args(tmp_path)
     else:
         polled = ensembles.EnsembleIngest(hourly=fresh, daily=daily_frame().clear())
         monkeypatch.setattr(ensembles, "ingest_ensembles", lambda _config: polled)
@@ -152,35 +157,51 @@ def daily_frame():
 
 
 @pytest.mark.parametrize(
-    "field, wrong_type", [("model", pl.Int64), ("fetched_at", pl.String)]
+    ("field", "wrong_type"), [("model", pl.Int64), ("fetched_at", pl.String)]
 )
+@pytest.mark.parametrize("change_during_fetch", [False, True])
 def test_backfill_reports_store_path_for_pretrim_type_conflict(
-    tmp_path, monkeypatch, capsys, field, wrong_type
+    tmp_path, monkeypatch, capsys, field, wrong_type, change_during_fetch
 ):
     config = write_config(tmp_path)
     store = ensembles.ensembles_path(config)
     store.parent.mkdir(parents=True)
     fresh = legacy_frame()
-    fresh.with_columns(pl.lit(7).cast(wrong_type).alias(field)).write_parquet(store)
-    before = store.read_bytes()
-    monkeypatch.setattr(ensembles, "backfill_ensembles", lambda *_a, **_kw: fresh)
-    args = [
-        "--config",
-        str(tmp_path / "config.toml"),
-        "backfill",
-        "--provider",
-        "open_meteo_ensemble",
-        "--start",
-        "2026-12-01",
-        "--end",
-        "2026-12-02",
-    ]
-    assert main(args) == 1
+    incompatible = fresh.with_columns(pl.lit(7).cast(wrong_type).alias(field))
+    (fresh if change_during_fetch else incompatible).write_parquet(store)
+    fetches = []
+
+    def download(*_args, **_kwargs):
+        fetches.append(1)
+        if change_during_fetch:
+            incompatible.write_parquet(store)
+        return fresh
+
+    monkeypatch.setattr(ensembles, "backfill_ensembles", download)
+    assert main(backfill_args(tmp_path)) == 1
+    assert len(fetches) == int(change_during_fetch)
     assert (
         f"incompatible ensemble store schema at {store}: {field}"
         in capsys.readouterr().out
     )
-    assert store.read_bytes() == before
+    assert_frame_equal(pl.read_parquet(store), incompatible)
+
+
+def test_backfill_preflight_allows_additive_columns(tmp_path, monkeypatch):
+    config = write_config(tmp_path)
+    store = ensembles.ensembles_path(config)
+    store.parent.mkdir(parents=True)
+    existing = legacy_frame()
+    existing.drop("pexc").with_columns(pl.lit(0.125).alias("p05")).write_parquet(store)
+    fresh = existing.with_columns(
+        pl.col("fetched_at") - timedelta(days=1),
+        pl.lit(None, dtype=pl.Int32).alias("n_members"),
+    )
+    monkeypatch.setattr(ensembles, "backfill_ensembles", lambda *_a, **_kw: fresh)
+    assert main(backfill_args(tmp_path)) == 0
+    saved = pl.read_parquet(store).sort("fetched_at")
+    assert saved["p05"].to_list() == [None, 0.125]
+    assert saved["pexc"].is_null().all()
 
 
 def test_ingest_cli_reports_daily_store_type_conflict(tmp_path, monkeypatch, capsys):

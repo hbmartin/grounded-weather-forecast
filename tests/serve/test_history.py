@@ -5,8 +5,9 @@ from threading import Barrier
 
 import polars as pl
 import pytest
-from conftest import utc
+from conftest import utc, write_config
 
+from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.reports.verification import (
     compare_to_backtest,
     verify_history,
@@ -77,6 +78,41 @@ def test_archive_lookup_accepts_legacy_spellings(tmp_path, spelling):
     assert load_archived_forecast(path, ISSUED.isoformat()).issued_at == spelling
     stored = load_history(path)
     assert station_history(stored, path).height == stored.height
+
+
+def test_predict_now_reports_conflicting_archive_paths(tmp_path, capsys):
+    history = tmp_path / "history.parquet"
+    write_config(tmp_path, extra_toml=f'[predict]\nhistory_path = "{history}"\n')
+    original = make_forecast()
+    append_history(original, history)
+    directory = tmp_path / "served_forecasts"
+    (canonical,) = directory.glob("*.json")
+    alternate = directory / "2026-03-22T10-00-00-07-00.json"
+    offset = "2026-03-22T10:00:00-07:00"
+    alternate.write_text(replace(original, issued_at=offset).to_json())
+    args = [
+        "--config",
+        str(tmp_path / "config.toml"),
+        "predict",
+        "--now",
+        ISSUED.isoformat(),
+        "--out",
+        "-",
+    ]
+    assert main([*args, "--no-history"]) == 0
+    assert Forecast.from_json(capsys.readouterr().out) == original
+
+    alternate.write_text(replace(make_forecast(temp=25.0), issued_at=offset).to_json())
+    archived = {path: path.read_bytes() for path in (history, canonical, alternate)}
+    assert main(args) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "cannot predict: conflicting archived forecasts" in output.err
+    assert all(
+        value in output.err
+        for value in (ISSUED.isoformat(), str(canonical), str(alternate))
+    )
+    assert {path: path.read_bytes() for path in archived} == archived
 
 
 @pytest.mark.parametrize(

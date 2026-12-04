@@ -81,6 +81,9 @@ from grounded_weather_forecast.serve.provenance import (
     selection_code_version as _release_selection_code_version,
 )
 from grounded_weather_forecast.serve.provenance import (
+    selection_dataset_fingerprint as _release_selection_dataset_fingerprint,
+)
+from grounded_weather_forecast.serve.provenance import (
     selection_truth_semantics as _release_selection_truth_semantics,
 )
 from grounded_weather_forecast.storage import locked_path
@@ -477,8 +480,8 @@ def _selections_from_release(release: Mapping[str, object]) -> SelectionMap | No
             if selection_mapping.get("evaluation_id")
             and selection_mapping["evaluation_id"] != "unknown"
             else None,
-            dataset_fingerprint=str(
-                selection_mapping.get("dataset_fingerprint") or dataset
+            dataset_fingerprint=_release_selection_dataset_fingerprint(
+                release, selection_mapping
             ),
             release_id=release_id,
             code_version=_release_selection_code_version(release, selection_mapping),

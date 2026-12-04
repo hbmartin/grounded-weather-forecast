@@ -947,6 +947,11 @@ and config fingerprints. A missing exact score leaves the comparison pending.
 preserves the first live metrics, and warns once if it cannot update the ledger.
 Dashboard H3 uses comparisons with recorded evaluation provenance.
 
+If a readable live score file fails during comparison aggregation, `report`
+warns with the file path and leaves that product's backtest comparisons pending
+for the run. It still records realized quality and writes the leaderboards and
+dashboard. An isolated comparison failure leaves the command's exit status at 0.
+
 Winner rows retain `decision_gate` and expose `board_minimum_ineligible` plus
 `evidence_scope` (`slice` or `pooled_D3-10`). `gate` preserves the causal
 statistical rejection; eligibility is inferred only without a statistical gate.
@@ -1078,8 +1083,9 @@ Providers differ in what they can give you:
   (`uv sync --extra backfill`).
 - **`open_meteo_ensemble`** — archived ensemble mean and spread into the `ens__`
   feature store. Backfilled vintages carry `mean` and `sd` only; percentiles stay
-  null rather than being synthesized from a normal assumption. Incompatible
-  shared column types return exit 1 and preserve the existing ensemble store.
+  null rather than being synthesized from a normal assumption. The command
+  checks shared column types in the existing store before downloading.
+  Incompatible types return exit 1 and preserve the existing ensemble store.
 
 Everything written here is tagged `synthetic` and can never be pooled with live
 data. Read [Limitations §3](../limitations.md#3-what-the-synthetic-backfill-can-and-cannot-tell-you)
@@ -1244,7 +1250,10 @@ controlled experiments; native minute interpolation and coverage fallback still
 apply. See [Rainfall coherence](../methods/precipitation.md#6-coherence).
 
 **`--now` is the reproducibility flag.** It reissues a forecast from an archived
-document when one exists. A reconstruction can use residual dressing or
+document when one exists. Timestamp spellings with different UTC offsets can
+refer to the same issue. If two documents for that instant conflict, `predict`
+prints both archive paths to stderr and exits 1 before writing a forecast.
+A reconstruction can use residual dressing or
 recalibration only from a verified score publication by the requested issuance,
 with truth that was already available by that cutoff.
 

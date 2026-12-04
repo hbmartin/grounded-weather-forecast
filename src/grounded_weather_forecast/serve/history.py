@@ -55,6 +55,10 @@ _ARCHIVE_STEM = re.compile(
 )
 
 
+class ForecastArchiveConflictError(ValueError):
+    """Different archived forecasts claim the same issue instant."""
+
+
 def forecast_to_rows(forecast: Forecast) -> pl.DataFrame:
     """Flatten an emitted document into scoreable rows."""
     rows: list[dict[str, object]] = []
@@ -229,7 +233,7 @@ def _archive_paths(history_path: Path) -> dict[str, list[Path]]:
 
 def _archived_forecast(paths: Mapping[str, list[Path]], issue: str) -> Forecast | None:
     name = _archive_name(issue)
-    chosen: Forecast | None = None
+    chosen: tuple[Path, Forecast] | None = None
     for path in sorted(
         paths.get(issue, ()), key=lambda item: (item.name != name, item.name)
     ):
@@ -242,10 +246,12 @@ def _archived_forecast(paths: Mapping[str, list[Path]], issue: str) -> Forecast 
         if _issue_key(forecast.issued_at) != issue:
             raise ValueError(f"archived forecast issue does not match {path}")
         if chosen is None:
-            chosen = forecast
-        elif replace(chosen, issued_at=issue) != replace(forecast, issued_at=issue):
-            raise ValueError(f"conflicting archived forecasts for {issue}")
-    return chosen
+            chosen = (path, forecast)
+        elif replace(chosen[1], issued_at=issue) != replace(forecast, issued_at=issue):
+            raise ForecastArchiveConflictError(
+                f"conflicting archived forecasts for {issue}: {chosen[0]} and {path}"
+            )
+    return chosen[1] if chosen is not None else None
 
 
 def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | None:
