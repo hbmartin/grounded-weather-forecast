@@ -21,6 +21,10 @@ from grounded_weather_forecast.evaluation import ModelRelease
 from grounded_weather_forecast.serve.evidence import (
     evaluation_contexts as _evaluation_contexts,
 )
+from grounded_weather_forecast.serve.provenance import (
+    selection_dataset_fingerprint,
+    selection_provenance,
+)
 from grounded_weather_forecast.serve.selection import (
     DEGRADED_METHOD,
     FALLBACK_METHOD,
@@ -56,6 +60,61 @@ def scored_config(tmp_path, extra=""):
     )
     write_scores(scores, scores_path(config.dataset.dir / "scores", "hourly", "live"))
     return config
+
+
+def test_dataset_fingerprint_fallbacks_do_not_broaden_serving_approval():
+    key = "hourly.temp_c.1-3h"
+    selection = {
+        "method_id": "equal_weight",
+        "reason": "qualified",
+        "evaluation_id": "evaluation-1",
+    }
+    recorded = {
+        "evaluation_id": "evaluation-1",
+        "dataset_fingerprint": "evaluation-dataset",
+        "config_fingerprint": "config",
+        "source_kind": "live",
+        "source_set_json": '["nws"]',
+        "feature_set_json": "[]",
+        "code_version": "fixture-code",
+        "semantics": {"temp_c": "inst"},
+    }
+    release = {
+        "release_id": "release",
+        "dataset_fingerprint": "release-dataset",
+        "config_fingerprint": "config",
+        "evaluation_contexts": [recorded],
+        "selections": {key: selection},
+    }
+    assert selection_dataset_fingerprint({}, {}) is None
+    assert selection_dataset_fingerprint(release, selection) == "evaluation-dataset"
+    assert (
+        selection_provenance(release, key).dataset_fingerprint == "evaluation-dataset"
+    )
+    assert selection_provenance(release, key).valid_context
+    serving = selection_module._selections_from_release(release)
+    assert serving is not None
+    selected = serving[("hourly", "temp_c", "1-3h")]
+    assert selected.dataset_fingerprint == "release-dataset"
+    assert not selection_module._approved_context_matches(
+        recorded, selected, ("hourly", "temp_c", "1-3h"), "config", "fixture-code"
+    )
+    assert (
+        selection_dataset_fingerprint(
+            release
+            | {
+                "evaluation_contexts": [
+                    recorded,
+                    recorded | {"dataset_fingerprint": "other"},
+                ]
+            },
+            selection,
+        )
+        == "release-dataset"
+    )
+    selection["dataset_fingerprint"] = "explicit-dataset"
+    assert selection_dataset_fingerprint(release, selection) == "explicit-dataset"
+    assert not selection_provenance(release, key).valid_context
 
 
 class TestEvaluationContexts:

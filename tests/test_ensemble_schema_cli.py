@@ -204,6 +204,53 @@ def test_backfill_preflight_allows_additive_columns(tmp_path, monkeypatch):
     assert saved["pexc"].is_null().all()
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_backfill_treats_bracketed_store_path_as_literal(
+    tmp_path, monkeypatch, existing
+):
+    config = write_config(tmp_path)
+    path = tmp_path / "config.toml"
+    bracketed = tmp_path / "data[1]"
+    path.write_text(path.read_text().replace(str(config.dataset.dir), str(bracketed)))
+    store = bracketed / "ensembles.parquet"
+    decoy = tmp_path / "data1" / store.name
+    decoy.parent.mkdir()
+    pl.DataFrame({"model": [123]}).write_parquet(decoy)
+    before = decoy.read_bytes()
+    fresh = legacy_frame().with_columns(pl.lit(None, dtype=pl.Int32).alias("n_members"))
+    if existing:
+        store.parent.mkdir()
+        old = fresh.with_columns(pl.col("fetched_at") - timedelta(days=1))
+        old.write_parquet(store)
+    monkeypatch.setattr(ensembles, "backfill_ensembles", lambda *_a, **_kw: fresh)
+    assert main(backfill_args(tmp_path)) == 0
+    assert pl.read_parquet(store, glob=False)["model"].to_list() == ["gefs"] * (
+        1 + existing
+    )
+    assert decoy.read_bytes() == before
+
+
+@pytest.mark.parametrize("command", ["ingest-ensembles", "backfill"])
+def test_ensemble_cli_handles_truncated_response(
+    tmp_path, capsys, truncated_http_response, command
+):
+    config = write_config(tmp_path)
+    store = ensembles.ensembles_path(config)
+    store.parent.mkdir(parents=True)
+    legacy_frame().write_parquet(store)
+    before = store.read_bytes()
+    args = (
+        backfill_args(tmp_path)
+        if command == "backfill"
+        else ["--config", str(tmp_path / "config.toml"), command]
+    )
+    assert main([*args, "--models", "gefs"]) == 1
+    assert len(truncated_http_response) == 1
+    assert "failed: HTTP response failed: IncompleteRead" in capsys.readouterr().out
+    assert store.read_bytes() == before
+    assert not ensembles.ensembles_daily_path(config).exists()
+
+
 def test_ingest_cli_reports_daily_store_type_conflict(tmp_path, monkeypatch, capsys):
     config = write_config(tmp_path)
     daily_store = ensembles.ensembles_daily_path(config)

@@ -27,6 +27,7 @@ from grounded_weather_forecast.dataset.matrix import DatasetPaths, matrix_path
 from grounded_weather_forecast.dataset.providers import read_latest_archive_location
 from grounded_weather_forecast.evaluation import active_release_path
 from grounded_weather_forecast.reports.eprocess import EProcessStore
+from grounded_weather_forecast.reports.served_comparison import ComparisonFault
 from grounded_weather_forecast.runs import RUNS_SCHEMA, read_runs, runs_path
 from grounded_weather_forecast.serve.approvals import (
     ApprovalSnapshot,
@@ -78,6 +79,7 @@ class DashboardContext:
     # evidence.LEDGERS is always present (empty typed frame when absent).
     evidence_history: Mapping[str, pl.DataFrame] = field(default_factory=dict)
     compatibility_notices: tuple[CompatibilityNotice, ...] | None = None
+    served_comparison_failures: tuple[ComparisonFault, ...] = ()
 
     def __post_init__(self) -> None:
         if self.compatibility_notices is not None:
@@ -347,6 +349,7 @@ def collect_context(
     now: datetime | None = None,
     score_summaries: Mapping[str, ScoreSummary] | None = None,
     score_read_failures: tuple[str, ...] = (),
+    served_comparison_failures: tuple[ComparisonFault, ...] = (),
 ) -> DashboardContext:
     """Collect artifacts, or reuse a complete supplied score-summary snapshot."""
     paths = DatasetPaths.in_dir(config.dataset.dir)
@@ -440,4 +443,5 @@ def collect_context(
         ),
         unreadable_artifacts=tuple(sorted(set(unreadable))),
         compatibility_notices=tuple(compatibility_notices),
+        served_comparison_failures=served_comparison_failures,
     )

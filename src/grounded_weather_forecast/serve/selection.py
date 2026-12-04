@@ -481,7 +481,7 @@ def _selections_from_release(release: Mapping[str, object]) -> SelectionMap | No
             and selection_mapping["evaluation_id"] != "unknown"
             else None,
             dataset_fingerprint=_release_selection_dataset_fingerprint(
-                release, selection_mapping
+                release, selection_mapping, use_evaluation_context=False
             ),
             release_id=release_id,
             code_version=_release_selection_code_version(release, selection_mapping),

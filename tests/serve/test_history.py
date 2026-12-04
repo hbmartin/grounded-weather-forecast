@@ -116,6 +116,48 @@ def test_predict_now_reports_conflicting_archive_paths(tmp_path, capsys):
 
 
 @pytest.mark.parametrize(
+    "problem", ["truncated", "missing-field", "wrong-shape", "wrong-issue", "directory"]
+)
+def test_predict_now_reports_bad_archive_without_outputs(tmp_path, capsys, problem):
+    history = tmp_path / "history.parquet"
+    write_config(tmp_path, extra_toml=f'[predict]\nhistory_path = "{history}"\n')
+    forecast = make_forecast()
+    append_history(forecast, history)
+    (archive,) = (tmp_path / "served_forecasts").glob("*.json")
+    match problem:
+        case "truncated":
+            archive.write_text("{")
+        case "missing-field":
+            archive.write_text("{}")
+        case "wrong-shape":
+            archive.write_text("[]")
+        case "wrong-issue":
+            archive.write_text(
+                replace(
+                    forecast, issued_at=(ISSUED + timedelta(minutes=1)).isoformat()
+                ).to_json()
+            )
+        case "directory":
+            archive.unlink()
+            archive.mkdir()
+    original_history = history.read_bytes()
+    args = [
+        "--config",
+        str(tmp_path / "config.toml"),
+        "predict",
+        "--now",
+        ISSUED.isoformat(),
+        "--out",
+        "-",
+    ]
+    assert main(args) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert f"cannot predict: invalid archived forecast at {archive}" in result.err
+    assert history.read_bytes() == original_history
+
+
+@pytest.mark.parametrize(
     "problem", ["conflict", "wrong-issue", "unreadable", "surrogate"]
 )
 def test_archive_aliases_fail_closed_for_the_live_gate(tmp_path, problem):

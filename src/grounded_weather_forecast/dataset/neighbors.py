@@ -27,7 +27,6 @@ The fetcher is injected so tests never touch the network, mirroring the
 backfill modules.
 """
 
-import json as _json
 import math
 import os
 import urllib.parse
@@ -41,7 +40,11 @@ import numpy as np
 import polars as pl
 
 from grounded_weather_forecast.config import Config
-from grounded_weather_forecast.dataset.backfill import Fetcher, http_fetcher
+from grounded_weather_forecast.dataset.backfill import (
+    Fetcher,
+    http_fetcher,
+    read_http_json,
+)
 
 SYNOPTIC_URL = "https://api.synopticdata.com/v2/stations/timeseries"
 NWS_POINTS_URL = "https://api.weather.gov/points"
@@ -99,10 +102,7 @@ def resolve_token(raw: str) -> str:
 def nws_http_fetcher(url: str) -> Mapping[str, Any]:  # pragma: no cover - network
     """GET with the User-Agent api.weather.gov requires."""
     request = urllib.request.Request(url, headers=dict(_NWS_HEADERS))  # noqa: S310
-    with urllib.request.urlopen(  # noqa: S310
-        request, timeout=_HTTP_TIMEOUT_SECONDS
-    ) as response:
-        payload = _json.loads(response.read().decode("utf-8"))
+    payload = read_http_json(request, timeout=_HTTP_TIMEOUT_SECONDS)
     if not isinstance(payload, dict):
         msg = f"unexpected NWS payload type: {type(payload).__name__}"
         raise NeighborError(msg)

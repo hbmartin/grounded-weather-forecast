@@ -4,7 +4,6 @@ import subprocess
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 
 import polars as pl
 import pytest
@@ -22,6 +21,7 @@ from grounded_weather_forecast.backtest.engine import BacktestRequest, run_backt
 from grounded_weather_forecast.backtest.scores import scores_path, write_scores
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.contracts import hourly_variable
+from grounded_weather_forecast.dashboard.context import DashboardContext
 from grounded_weather_forecast.dashboard.zones.quality_history import (
     _served_promise_panel,
 )
@@ -29,6 +29,7 @@ from grounded_weather_forecast.evaluation import ModelRelease, config_fingerprin
 from grounded_weather_forecast.reports import evidence, verification
 from grounded_weather_forecast.reports.served_comparison import (
     BACKTEST_PROVENANCE,
+    ComparisonFault,
     ServedComparisonCatalog,
 )
 from grounded_weather_forecast.serve.evidence import evaluation_contexts
@@ -213,10 +214,22 @@ def test_report_and_verify_share_the_first_daily_sample(
     assert completed["mae_gap"].item() == pytest.approx(
         completed["live_mae"].item() - completed["backtest_mae"].item()
     )
-    panel = _served_promise_panel(
-        SimpleNamespace(config=config, evidence_history={"served_quality": completed})
+    context = DashboardContext(
+        config, start, evidence_history={"served_quality": completed}
+    )
+    panel = _served_promise_panel(context)
+    warned = _served_promise_panel(
+        replace(
+            context,
+            served_comparison_failures=(
+                ComparisonFault("hourly", "scores_bad.parquet", "unreadable"),
+            ),
+        )
     )
     assert panel.status == "red"
+    assert warned.status == "red"
+    assert warned.chart == panel.chart
+    assert "scores_bad.parquet" in warned.intro
 
     capsys.readouterr()
     previous_bytes = ledger.read_bytes()
@@ -392,12 +405,84 @@ def test_report_skips_a_product_with_failed_aggregation_and_keeps_outputs(
     assert main(["--config", str(tmp_path / "config.toml"), "report"]) == 0
     output = capsys.readouterr()
     assert f"served-quality comparison skipped for {broken}" in output.err
-    assert (config.reports_dir / "dashboard.html").is_file()
+    dashboard = (config.reports_dir / "dashboard.html").read_text()
+    assert f"Comparisons paused this run. hourly ({broken.name})" in dashboard
     assert len(list(config.reports_dir.glob("leaderboard_*_live*.md"))) == 3
     ledger = evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
     assert pl.read_parquet(ledger).sort("product").select(
         "product", "n", "backtest_evaluation_id", "backtest_mae"
     ).rows() == [("daily", 6, daily_id, 2.0), ("hourly", 6, None, None)]
+
+
+@pytest.mark.parametrize(
+    ("fault", "first_status", "paused"),
+    [
+        ("corrupt", 1, True),
+        ("vanished", 0, True),
+        ("dataset_fingerprint", 0, True),
+        ("evaluation_created_at", 0, True),
+        ("y_true", 1, True),
+        ("empty", 0, False),
+        ("synthetic", 1, False),
+    ],
+)
+def test_report_only_completes_comparison_once_live_scores_are_available(
+    tmp_path, report_inputs, monkeypatch, fault, first_status, paused
+):
+    config, start = report_inputs
+    set_quality_clock(monkeypatch, lambda: start + timedelta(days=3))
+    directory = config.dataset.dir / "scores"
+    template = scores_path(directory, "hourly", "live")
+    scores = pl.read_parquet(template)
+    template.unlink()
+    older_id, newer_id = "a" * 16, "b" * 16
+    add_evaluation(
+        config, scores, start + timedelta(days=1), older_id, "expanding", 4.0
+    )
+    latest = add_evaluation(
+        config, scores, start + timedelta(days=2), newer_id, "rolling", 1.0
+    )
+    path = scores_path(directory, "hourly", "live", "rolling", newer_id)
+    if fault == "synthetic":
+        path.unlink()
+        scores_path(directory, "hourly", "synthetic", "rolling", newer_id).write_bytes(
+            b"broken"
+        )
+    elif fault == "corrupt":
+        path.write_bytes(b"broken")
+    elif fault == "vanished":
+        loader = score_io.load_scores
+
+        def vanish(candidate, **kwargs):
+            if candidate == path:
+                candidate.unlink()
+            return loader(candidate, **kwargs)
+
+        monkeypatch.setattr(score_io, "load_scores", vanish)
+    elif fault == "empty":
+        latest.clear().drop("dataset_fingerprint").write_parquet(path)
+    else:
+        latest.drop(fault).write_parquet(path)
+    argv = ["--config", str(tmp_path / "config.toml"), "report"]
+    ledger = evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
+    dashboard = config.reports_dir / "dashboard.html"
+    fields = ("backtest_evaluation_id", "backtest_mae")
+    assert main(argv) == first_status
+    initial = pl.read_parquet(ledger)
+    assert initial["n"].to_list() == [6]
+    assert initial.select(*fields).rows() == (
+        [(None, None)] if paused else [(older_id, 4.0)]
+    )
+    assert (
+        f"Comparisons paused this run. hourly ({path.name})" in dashboard.read_text()
+    ) is paused
+    if paused:
+        if fault == "vanished":
+            monkeypatch.setattr(score_io, "load_scores", loader)
+        latest.write_parquet(path)
+        assert main(argv) == 0
+        assert pl.read_parquet(ledger).select(*fields).rows() == [(newer_id, 1.0)]
+        assert "Comparisons paused this run." not in dashboard.read_text()
 
 
 def test_failed_aggregation_leaves_no_partial_evaluation(report_inputs, monkeypatch):
@@ -500,7 +585,10 @@ def test_released_cohort_requires_its_own_evaluation_and_exact_slice(
     if missing_context is not None:
         del contexts[0][missing_context]
     release = ModelRelease.create(
-        dataset="served-dataset",
+        dataset="release-dataset"
+        if selection_changes == {"dataset_fingerprint": None}
+        and missing_context is None
+        else "served-dataset",
         configuration=config_id,
         evaluation_ids=(evaluation_id,),
         evaluation_contexts=contexts,
@@ -553,8 +641,9 @@ def test_legacy_comparison_is_preserved_but_excluded_from_h3(
     assert main([*argv, "report"]) == 0
     assert path.read_bytes() == before
     panel = _served_promise_panel(
-        SimpleNamespace(
+        DashboardContext(
             config=config,
+            now=start,
             evidence_history={
                 "served_quality": evidence.load_ledger(
                     path, evidence.SERVED_QUALITY_SCHEMA

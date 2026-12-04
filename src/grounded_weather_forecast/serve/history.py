@@ -55,7 +55,11 @@ _ARCHIVE_STEM = re.compile(
 )
 
 
-class ForecastArchiveConflictError(ValueError):
+class ForecastArchiveError(ValueError):
+    """An archive could not safely supply a stored forecast."""
+
+
+class ForecastArchiveConflictError(ForecastArchiveError):
     """Different archived forecasts claim the same issue instant."""
 
 
@@ -228,7 +232,28 @@ def _archive_paths(history_path: Path) -> dict[str, list[Path]]:
                 paths.setdefault(issue, []).append(path)
     except (FileNotFoundError,):  # noqa: B013 -- no issuance has been archived
         pass
+    except (OSError,) as exc:  # noqa: B013 -- identify the archive directory
+        raise ForecastArchiveError(
+            f"could not list forecast archives at {directory}: {exc}"
+        ) from exc
     return paths
+
+
+def _read_archived_forecast(path: Path, issue: str) -> Forecast:
+    try:
+        signature = regular_signature(path)
+        if signature is None:
+            raise ValueError("expected a regular archived forecast")
+        forecast = Forecast.from_json(
+            read_regular_bytes(path, signature).decode("utf-8")
+        )
+        if _issue_key(forecast.issued_at) != issue:
+            raise ValueError(f"archived forecast issue does not match {issue}")
+    except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+        raise ForecastArchiveError(
+            f"invalid archived forecast at {path}: {exc}"
+        ) from exc
+    return forecast
 
 
 def _archived_forecast(paths: Mapping[str, list[Path]], issue: str) -> Forecast | None:
@@ -237,14 +262,7 @@ def _archived_forecast(paths: Mapping[str, list[Path]], issue: str) -> Forecast 
     for path in sorted(
         paths.get(issue, ()), key=lambda item: (item.name != name, item.name)
     ):
-        signature = regular_signature(path)
-        if signature is None:
-            raise OSError(f"expected a regular archived forecast at {path}")
-        forecast = Forecast.from_json(
-            read_regular_bytes(path, signature).decode("utf-8")
-        )
-        if _issue_key(forecast.issued_at) != issue:
-            raise ValueError(f"archived forecast issue does not match {path}")
+        forecast = _read_archived_forecast(path, issue)
         if chosen is None:
             chosen = (path, forecast)
         elif replace(chosen[1], issued_at=issue) != replace(forecast, issued_at=issue):

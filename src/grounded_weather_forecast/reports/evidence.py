@@ -1050,6 +1050,8 @@ def _append_verdicts(
     if not verdicts or scores.is_empty():
         return
     newest = newest_evaluation(scores)
+    if newest.is_empty():
+        return
     rows = [
         {
             "recorded_at": moment,

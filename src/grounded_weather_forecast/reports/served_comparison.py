@@ -153,26 +153,37 @@ def _release_evaluation(
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class ComparisonFault:
+    product: str
+    filename: str
+    reason: str
+
+
 @dataclass(slots=True)
 class ServedComparisonCatalog:
     """Keep only evaluation metadata and per-slice loss sums during reporting."""
 
     products: set[str] = field(default_factory=set)
-    _incomplete_products: set[str] = field(default_factory=set)
+    failures: list[ComparisonFault] = field(default_factory=list)
     _contexts: ContextAccumulator = field(default_factory=ContextAccumulator)
     _metrics: dict[EvaluationKey, dict[Slice, tuple[float, int]]] = field(
         default_factory=dict
     )
 
-    def mark_incomplete(self, product: str) -> None:
+    def mark_incomplete(self, product: str, filename: str, reason: str) -> None:
         """Record realized metrics even when the available backtests are uncertain."""
         self.products.add(product)
-        self._incomplete_products.add(product)
+        self.failures.append(ComparisonFault(product, filename, reason))
 
     def add_live_scores(self, product: str, scores: pl.DataFrame) -> None:
         self.products.add(product)
-        if scores.is_empty() or not _SCORE_COLUMNS.issubset(scores.columns):
+        if scores.is_empty():
             return
+        if missing := _SCORE_COLUMNS.difference(scores.columns):
+            raise ValueError(
+                f"missing comparison columns: {', '.join(sorted(missing))}"
+            )
         scores = (
             scores.select(sorted(_SCORE_COLUMNS))
             .filter(
@@ -253,6 +264,7 @@ class ServedComparisonCatalog:
                 # A daily report may cover several historical served datasets.
                 newest[(product, evaluation.dataset)] = evaluation_id
 
+        incomplete_products = {fault.product for fault in self.failures}
         comparisons: list[dict[str, object]] = []
         for (
             product,
@@ -271,7 +283,7 @@ class ServedComparisonCatalog:
             "dataset_fingerprint",
             "release_id",
         ).iter_rows():
-            if product in self._incomplete_products:
+            if product in incomplete_products:
                 comparisons.append({})
                 continue
             slice_key = (variable, semantics, bucket, method)

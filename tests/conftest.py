@@ -4,6 +4,8 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
+from http.client import IncompleteRead
+from io import BytesIO
 from pathlib import Path
 
 # isort: split
@@ -103,6 +105,22 @@ dir = "{tmp_path / "artifacts"}"
     path = tmp_path / "config.toml"
     path.write_text(text, encoding="utf-8")
     return load_config(path)
+
+
+@pytest.fixture
+def truncated_http_response(monkeypatch):
+    requests = []
+
+    class TruncatedResponse(BytesIO):
+        def read(self, *_args):
+            raise IncompleteRead(b'{"partial"', 120)
+
+    def fetch(request, **_kwargs):
+        requests.append(getattr(request, "full_url", request))
+        return TruncatedResponse()
+
+    monkeypatch.setattr("urllib.request.urlopen", fetch)
+    return requests
 
 
 @pytest.fixture

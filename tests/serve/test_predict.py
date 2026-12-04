@@ -1763,7 +1763,9 @@ class TestPredictCli:
             ]
         )
         assert code == 1
-        assert "cannot predict" in capsys.readouterr().out
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "cannot predict" in captured.err
 
     def test_stdout_is_json_only(self, tmp_path, capsys):
         build_fixture(tmp_path)
@@ -1798,9 +1800,10 @@ class TestPredictCli:
             ]
         )
         assert code == 1
-        output = capsys.readouterr().out
-        assert "cannot predict" in output
-        assert "does not support hourly.precip_mm" in output
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "cannot predict" in captured.err
+        assert "does not support hourly.precip_mm" in captured.err
 
     def test_unknown_forced_method_is_an_actionable_cli_error(self, tmp_path, capsys):
         build_fixture(tmp_path)
@@ -1817,9 +1820,10 @@ class TestPredictCli:
             ]
         )
         assert code == 1
-        output = capsys.readouterr().out
-        assert "cannot predict" in output
-        assert "unknown method 'retired_method'" in output
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "cannot predict" in captured.err
+        assert "unknown method 'retired_method'" in captured.err
 
 
 class TestMinutelySinglePass:
