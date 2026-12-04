@@ -506,7 +506,7 @@ def _read_store(path: Path, schema: dict[str, pl.DataType]) -> pl.DataFrame:
     """The store exactly as written, or an empty frame in ``schema``."""
     if not path.exists():
         return pl.DataFrame(schema=schema)
-    return pl.read_parquet(path)
+    return pl.read_parquet(path, glob=False)
 
 
 def _load_store(path: Path, schema: dict[str, pl.DataType]) -> pl.DataFrame:
@@ -544,7 +544,8 @@ def validate_ensemble_store_schema(
 def preflight_ensemble_backfill_store(path: Path) -> None:
     """Reject an incompatible hourly store before fetching backfill pages."""
     try:
-        schema = pl.read_parquet_schema(path)
+        with path.open("rb") as handle:
+            schema = pl.read_parquet_schema(handle)
     except (FileNotFoundError,):  # noqa: B013 -- backfill can create the store
         return
     except (OSError, pl.exceptions.PolarsError) as exc:

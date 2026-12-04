@@ -245,6 +245,27 @@ class TestQcCommand:
         assert "no check is evaluable yet" in output
 
 
+@pytest.mark.parametrize("synoptic", [False, True])
+def test_truth_qc_handles_truncated_response(
+    tmp_path, capsys, truncated_http_response, synoptic
+):
+    extra = '[truth_qc]\nsynoptic_token = "fixture-token"\n' if synoptic else ""
+    config = write_config(tmp_path, extra_toml=extra)
+    make_station_db(
+        config.station.db_path, [("2026-07-13 19:21:03", {"outTemp": 70.0})]
+    )
+    config.artifacts_dir.mkdir()
+    artifact = config.artifacts_dir / "truth_qc.json"
+    artifact.write_text("previous truth QC")
+    assert main(["--config", str(tmp_path / "config.toml"), "truth-qc"]) == 1
+    (url,) = truncated_http_response
+    assert ("api.synopticdata.com" in url) is synoptic
+    captured = capsys.readouterr()
+    assert "truth-qc failed: HTTP response failed: IncompleteRead" in captured.out
+    assert "fixture-token" not in captured.out
+    assert artifact.read_text() == "previous truth QC"
+
+
 def test_predict_reports_unsupported_method_without_traceback(
     tmp_path, capsys, monkeypatch
 ):
@@ -272,7 +293,9 @@ def test_predict_reports_unsupported_method_without_traceback(
     )
 
     assert code == 1
-    assert "cannot predict: method 'persistence'" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "cannot predict: method 'persistence'" in captured.err
 
 
 def test_ensemble_store_failure_is_an_actionable_cli_error(

@@ -947,10 +947,14 @@ and config fingerprints. A missing exact score leaves the comparison pending.
 preserves the first live metrics, and warns once if it cannot update the ledger.
 Dashboard H3 uses comparisons with recorded evaluation provenance.
 
-If a readable live score file fails during comparison aggregation, `report`
-warns with the file path and leaves that product's backtest comparisons pending
-for the run. It still records realized quality and writes the leaderboards and
-dashboard. An isolated comparison failure leaves the command's exit status at 0.
+When a live score file is unreadable, disappears after listing, lacks required
+comparison columns, or fails comparison aggregation, `report` leaves new
+backtest comparisons for that product pending for the run. H3 shows the
+affected product, score filename, and reason. Realized quality, unaffected
+comparisons, and available leaderboards can still be written. A successful
+same-day retry can complete the pending rows. Files that disappear after listing
+are skipped. An unreadable or unusable score board returns exit 1 after partial
+output. A comparison-only failure warns and allows exit 0.
 
 Winner rows retain `decision_gate` and expose `board_minimum_ineligible` plus
 `evidence_scope` (`slice` or `pooled_D3-10`). `gate` preserves the causal
@@ -1085,7 +1089,8 @@ Providers differ in what they can give you:
   feature store. Backfilled vintages carry `mean` and `sd` only; percentiles stay
   null rather than being synthesized from a normal assumption. The command
   checks shared column types in the existing store before downloading.
-  Incompatible types return exit 1 and preserve the existing ensemble store.
+  Incompatible types and interrupted HTTP responses return exit 1 and preserve
+  the existing ensemble store.
 
 Everything written here is tagged `synthetic` and can never be pooled with live
 data. Read [Limitations §3](../limitations.md#3-what-the-synthetic-backfill-can-and-cannot-tell-you)
@@ -1114,8 +1119,9 @@ filesystem mtime does not establish freshness. These warnings do not alter
 quarantine or the drift latch. The same assessment supplies one central amber
 alert combining stale, unknown-age, and failed-refresh warnings. Verdict chips
 retain the drift verdict’s color; age and refresh-time chips use their own conditions.
-A failed attempt does not make a fresh age amber. Handled neighbor-fetch failures preserve the
-previous artifact and return failure; unexpected exceptions still propagate.
+A failed attempt does not make a fresh age amber. Handled neighbour-fetch
+failures, including interrupted HTTP responses, return exit 1 and preserve the
+previous artifact.
 
 The drift verdict is **latched**: three consecutive days above threshold are
 required before quarantine. Rejects `--days <= 0`; returns `0` with no evaluable
@@ -1150,7 +1156,8 @@ threshold differs. These become the daily matrix's
 only, because Open-Meteo keeps members for the latest run alone.
 
 Incompatible shared column types in either store return exit 1 with an error
-naming that store. That store's existing parquet is preserved.
+naming that store. That store's existing parquet is preserved. An interrupted
+HTTP response returns exit 1 before either store is written.
 
 These are features, not sources: adding 51 members as 51 sources would inflate
 apparent diversity without adding information.
@@ -1251,9 +1258,10 @@ apply. See [Rainfall coherence](../methods/precipitation.md#6-coherence).
 
 **`--now` is the reproducibility flag.** It reissues a forecast from an archived
 document when one exists. Timestamp spellings with different UTC offsets can
-refer to the same issue. If two documents for that instant conflict, `predict`
-prints both archive paths to stderr and exits 1 before writing a forecast.
-A reconstruction can use residual dressing or
+refer to the same issue. A damaged, unreadable, or non-regular archive makes
+`predict` print its path to stderr and exit 1 before writing a forecast.
+Conflicting documents for the same instant are reported with both paths.
+When no archive exists, a reconstruction can use residual dressing or
 recalibration only from a verified score publication by the requested issuance,
 with truth that was already available by that cutoff.
 
@@ -1262,9 +1270,11 @@ ad-hoc or experimental runs, because self-verification scores whatever is in tha
 file — polluting it with `--method` experiments makes the live-versus-backtest
 gap meaningless.
 
-Degraded status is printed to **stderr**, so a `--out -` pipeline gets clean JSON
-on stdout. `status: "degraded"` means no finite hourly/daily value retains a
-promoted release compatible with current code, configuration, sources, features,
+Degraded status and handled prediction errors, including unavailable forecast
+data and unsupported methods, print to **stderr**. With `--out -`, stdout
+contains only the forecast JSON on success. `status: "degraded"` means no finite
+hourly/daily value retains a promoted release compatible with current code,
+configuration, sources, features,
 and truth semantics, including when automatic
 rain safeguards remove the last served attribution.
 Rainfall reasons apply only when they actually remove release attribution from

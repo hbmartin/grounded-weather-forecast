@@ -323,8 +323,15 @@ def test_report_reuses_equivalent_summaries_and_releases_each_frame(
         decoded.append(weakref.ref(frame))
         return frame
 
-    def dashboard(config, *, score_summaries, score_read_failures=()):
+    def dashboard(
+        config,
+        *,
+        score_summaries,
+        score_read_failures=(),
+        served_comparison_failures=(),
+    ):
         assert score_read_failures == ()
+        assert served_comparison_failures == ()
         snapshots.append(score_summaries)
         return writer.write_dashboard(
             config, now=utc(2026, 8, 5), score_summaries=score_summaries
@@ -406,8 +413,15 @@ def test_sequential_report_dashboard_uses_final_persisted_wealth(tmp_path, monke
                 report_winners[name] = frame
         return real_report(directory, name, title, sections)
 
-    def dashboard(config, *, score_summaries, score_read_failures=()):
+    def dashboard(
+        config,
+        *,
+        score_summaries,
+        score_read_failures=(),
+        served_comparison_failures=(),
+    ):
         assert score_read_failures == ()
+        assert served_comparison_failures == ()
         snapshots.append(score_summaries)
         return writer.write_dashboard(config, score_summaries=score_summaries)
 
@@ -488,19 +502,26 @@ def test_report_preserves_skipped_score_faults_in_dashboard(
             raise PermissionError(f"permission denied: {path}")
         return load_scores(path, **kwargs)
 
-    def dashboard(config, *, score_summaries, score_read_failures):
+    def dashboard(
+        config, *, score_summaries, score_read_failures, served_comparison_failures
+    ):
         assert score_read_failures == (paths[0].name,)
+        assert [fault.filename for fault in served_comparison_failures] == [
+            paths[0].name
+        ]
         collected.append(
             context.collect_context(
                 config,
                 score_summaries=score_summaries,
                 score_read_failures=score_read_failures,
+                served_comparison_failures=served_comparison_failures,
             )
         )
         return writer.write_dashboard(
             config,
             score_summaries=score_summaries,
             score_read_failures=score_read_failures,
+            served_comparison_failures=served_comparison_failures,
         )
 
     monkeypatch.setattr(score_module, "load_scores", load)
@@ -560,8 +581,13 @@ def test_report_vanished_scores_are_absent(tmp_path, monkeypatch, rule, all_miss
             path.unlink()
         return load_scores(path, **kwargs)
 
-    def dashboard(config, *, score_summaries, score_read_failures):
+    def dashboard(
+        config, *, score_summaries, score_read_failures, served_comparison_failures
+    ):
         assert score_read_failures == ()
+        assert [fault.reason for fault in served_comparison_failures] == [
+            "deleted since listing"
+        ]
         snapshots.append(
             context.collect_context(config, score_summaries=score_summaries)
         )

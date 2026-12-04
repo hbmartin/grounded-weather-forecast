@@ -913,7 +913,7 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int:
         activate_served_document,
     )
     from grounded_weather_forecast.serve.history import (  # noqa: PLC0415
-        ForecastArchiveConflictError,
+        ForecastArchiveError,
         append_history,
     )
     from grounded_weather_forecast.serve.predict import (  # noqa: PLC0415
@@ -933,10 +933,7 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int:
             now=args.now,
             shadow_capture=args.shadow_capture,
         )
-    except (NoForecastDataError, UnsupportedMethodError) as exc:
-        print(f"cannot predict: {exc}")
-        return 1
-    except (ForecastArchiveConflictError,) as exc:  # noqa: B013 -- preserve JSON stdout
+    except (NoForecastDataError, UnsupportedMethodError, ForecastArchiveError) as exc:
         print(f"cannot predict: {exc}", file=sys.stderr)
         return 1
     except Timeout:
@@ -1797,11 +1794,50 @@ def _add_report_live_scores(
     try:
         catalog.add_live_scores(product, scores)
     except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
-        catalog.mark_incomplete(product)
+        catalog.mark_incomplete(product, path.name, str(exc))
         print(
             f"warning: served-quality comparison skipped for {path}: {exc}",
             file=sys.stderr,
         )
+
+
+def _read_report_score_board(
+    path: Path,
+    references: tuple[str, ...],
+    catalog: "ServedComparisonCatalog",
+    read_failures: list[str],
+) -> tuple[str, bool, pl.DataFrame, pl.DataFrame] | None:
+    from grounded_weather_forecast.backtest.scores import load_scores  # noqa: PLC0415
+    from grounded_weather_forecast.contracts import (  # noqa: PLC0415
+        MixedProvenanceError,
+    )
+    from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
+        leaderboard,
+    )
+
+    parts = path.stem.split("_", maxsplit=3)
+    product = parts[1]
+    filename_is_live = len(parts) >= 3 and parts[2] == "live"
+    live_candidate = filename_is_live and product in {"hourly", "daily", "minutely"}
+    try:
+        scores = load_scores(path, compact=True)
+        # Only empty boards use the filename to establish provenance.
+        is_live = (
+            filename_is_live
+            if scores.is_empty()
+            else set(scores["source_kind"].unique()) == {"live"}
+        )
+        live_candidate = is_live
+        return product, is_live, scores, leaderboard(scores, references=references)
+    except (FileNotFoundError,):  # noqa: B013 -- deleted outside the pipeline lock
+        reason = "deleted since listing"
+    except (OSError, MixedProvenanceError, pl.exceptions.PolarsError) as exc:
+        reason = f"could not load score board: {exc}"
+        read_failures.append(path.name)
+    print(f"skipping {path.name}: {reason}", file=sys.stderr)
+    if live_candidate:
+        catalog.mark_incomplete(product, path.name, reason)
+    return None
 
 
 def _record_report_served_quality(
@@ -1886,10 +1922,6 @@ def _report_matrix_evidence(config: Config, written: list[Path]) -> None:
 
 
 def _cmd_report(config: Config) -> int:
-    from grounded_weather_forecast.backtest.scores import load_scores  # noqa: PLC0415
-    from grounded_weather_forecast.contracts import (  # noqa: PLC0415
-        MixedProvenanceError,
-    )
     from grounded_weather_forecast.dashboard import write_dashboard  # noqa: PLC0415
     from grounded_weather_forecast.dashboard.score_summary import (  # noqa: PLC0415
         ScoreSummary,
@@ -1909,7 +1941,6 @@ def _cmd_report(config: Config) -> int:
         bh_adjusted,
         blocked_promotions,
         ebh_adjusted,
-        leaderboard,
         slice_winners,
         union_references,
     )
@@ -1948,33 +1979,16 @@ def _cmd_report(config: Config) -> int:
     live: pl.DataFrame | None = None
     history_checked = False
     for path in score_files:
-        try:
-            scores = load_scores(path, compact=True)
-        except (FileNotFoundError,):  # noqa: B013 -- project convention
-            # The pipeline lock keeps prune out of a running report; this
-            # guard covers deletion by anything outside that lock's scope.
-            print(f"skipping {path.name}: deleted since listing", file=sys.stderr)
+        loaded = _read_report_score_board(
+            path, references, comparisons, score_read_failures
+        )
+        if loaded is None:
             continue
-        except (OSError, MixedProvenanceError, pl.exceptions.PolarsError) as error:
-            print(f"skipping {path.name}: {error}", file=sys.stderr)
-            score_read_failures.append(path.name)
-            continue
+        product, is_live, scores, raw_board = loaded
+        del loaded
         catalog_rows.append(operations.evaluation_catalog_row(path, scores))
-        raw_board = leaderboard(scores, references=references)
         board = bh_adjusted(raw_board)
         evidence.record_quality(config, scores, board)
-        # Serving runs on the live provider set, so its realized skill may only
-        # be compared with a leaderboard built from the same provenance — a
-        # synthetic board describes different sources entirely. The provenance
-        # comes from the filename, since an empty scores frame (a young archive
-        # with no folds yet) carries no rows to read it from.
-        product = path.stem.split("_")[1]
-        filename_kind = path.stem.split("_")[2]
-        is_live = (
-            filename_kind == "live"
-            if scores.is_empty()
-            else set(scores["source_kind"].unique()) == {"live"}
-        )
         eprocess_store: EProcessStore | None = None
         if is_live:
             eprocess_store = product_eprocess_store(config, product, eprocess_stores)
@@ -2072,6 +2086,12 @@ def _cmd_report(config: Config) -> int:
         if not blocked.is_empty():
             print_summary(f"blocked promotions ({path.stem})", blocked)
         del scores
+    if (
+        not history_checked
+        and comparisons.failures
+        and config.predict.history_path.exists()
+    ):
+        live = _report_verified_history(config)
     if live is not None and not live.is_empty():
         _record_report_served_quality(config, live, comparisons, now)
     _report_matrix_evidence(config, written)
@@ -2082,6 +2102,7 @@ def _cmd_report(config: Config) -> int:
             config,
             score_summaries=summaries,
             score_read_failures=tuple(score_read_failures),
+            served_comparison_failures=tuple(comparisons.failures),
         )
     )
     for path in written:

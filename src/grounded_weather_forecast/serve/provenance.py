@@ -84,11 +84,21 @@ def selection_code_version(
 
 
 def selection_dataset_fingerprint(
-    release: Mapping[str, object], selection: Mapping[str, object]
-) -> str:
-    return str(
-        selection.get("dataset_fingerprint") or release.get("dataset_fingerprint")
-    )
+    release: Mapping[str, object],
+    selection: Mapping[str, object],
+    *,
+    use_evaluation_context: bool = True,
+) -> str | None:
+    direct = selection.get("dataset_fingerprint")
+    if direct:
+        return _string(direct)
+    if (
+        use_evaluation_context
+        and evaluation_id(selection.get("evaluation_id"))
+        and (dataset := _context_values(release, selection, "dataset_fingerprint"))
+    ):
+        return dataset
+    return _string(release.get("dataset_fingerprint"))
 
 
 def selection_truth_semantics(
@@ -175,11 +185,7 @@ def selection_provenance(
     )
     variable = key.split(".", maxsplit=2)[1]
     context = selection_context(release, selection)
-    dataset = (
-        selection.get("dataset_fingerprint")
-        or (context or {}).get("dataset_fingerprint")
-        or release.get("dataset_fingerprint")
-    )
+    dataset = selection_dataset_fingerprint(release, selection)
     code = selection_code_version(release, selection)
     semantics = selection_truth_semantics(release, selection, variable)
     signature = evaluation_compatibility(context, variable)
@@ -193,7 +199,7 @@ def selection_provenance(
     return SelectionProvenance(
         _string(selection.get("method_id")),
         evaluation_id(selection.get("evaluation_id")),
-        _string(dataset),
+        dataset,
         _string(release.get("config_fingerprint")),
         code,
         semantics,

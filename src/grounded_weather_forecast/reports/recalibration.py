@@ -78,6 +78,8 @@ def _parse_grids(rows: list[str]) -> FloatArray:
 def newest_evaluation(scores: pl.DataFrame) -> pl.DataFrame:
     if scores.is_empty() or "evaluation_id" not in scores.columns:
         return scores
+    if "evaluation_created_at" not in scores.columns:
+        return scores.clear()
     newest = scores.select(
         pl.col("evaluation_id").sort_by("evaluation_created_at").last()
     ).item()

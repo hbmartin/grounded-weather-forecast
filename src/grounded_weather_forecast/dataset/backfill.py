@@ -29,6 +29,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta
+from http.client import HTTPException
 from typing import Any
 
 import polars as pl
@@ -58,9 +59,17 @@ _SECONDS_PER_HOUR = 3600.0
 _HTTP_TIMEOUT_SECONDS = 60
 
 
+def read_http_json(request: str | urllib.request.Request, *, timeout: int) -> Any:
+    """Decode a urllib response, treating protocol failures as transport errors."""
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+            return json.loads(response.read().decode("utf-8"))
+    except (HTTPException,) as exc:  # noqa: B013 -- urllib body reads can raise this
+        raise OSError(f"HTTP response failed: {type(exc).__name__}: {exc}") from exc
+
+
 def http_fetcher(url: str) -> Mapping[str, Any]:  # pragma: no cover - network
-    with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT_SECONDS) as response:  # noqa: S310
-        payload = json.loads(response.read().decode("utf-8"))
+    payload = read_http_json(url, timeout=_HTTP_TIMEOUT_SECONDS)
     if not isinstance(payload, dict):
         msg = f"unexpected Previous Runs payload type: {type(payload).__name__}"
         raise ValueError(msg)

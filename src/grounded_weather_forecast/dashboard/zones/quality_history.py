@@ -207,6 +207,15 @@ def _churn_panel(ctx: DashboardContext) -> Panel:
 
 
 def _served_promise_panel(ctx: DashboardContext) -> Panel:
+    failures = ctx.served_comparison_failures
+    intro = (
+        "Comparisons paused this run. "
+        + " | ".join(
+            f"{fault.product} ({fault.filename}): {fault.reason}" for fault in failures
+        )
+        if failures
+        else None
+    )
     served = ctx.evidence_history.get("served_quality", pl.DataFrame())
     usable = (
         served.drop_nulls(BACKTEST_PROVENANCE.names()).filter(
@@ -217,12 +226,13 @@ def _served_promise_panel(ctx: DashboardContext) -> Panel:
         else pl.DataFrame()
     )
     if usable.is_empty():
-        return empty_panel(
-            "h3",
-            "h3",
-            "Served MAE vs backtest promise",
-            "info",
-            "no served comparisons with verified backtest provenance yet",
+        return Panel(
+            panel_id="h3",
+            title="Served MAE vs backtest promise",
+            status="amber" if failures else "info",
+            copy=PANEL_COPY["h3"],
+            intro=intro,
+            empty_reason="no served comparisons with verified backtest provenance yet",
         )
     pooled = (
         usable.group_by(["as_of_date", "product"])
@@ -269,8 +279,9 @@ def _served_promise_panel(ctx: DashboardContext) -> Panel:
     return Panel(
         panel_id="h3",
         title="Served MAE vs backtest promise",
-        status=status,
+        status="amber" if failures and status != "red" else status,
         copy=PANEL_COPY["h3"],
+        intro=intro,
         stats=tuple(stats),
         chart=line_chart(labels, series, y_label="MAE"),
     )
