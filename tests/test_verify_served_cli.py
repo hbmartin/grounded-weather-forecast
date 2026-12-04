@@ -1,5 +1,6 @@
 """Realized-quality evaluation must not depend on a completed backtest."""
 
+import json
 import subprocess
 import sys
 from dataclasses import replace
@@ -26,7 +27,7 @@ from grounded_weather_forecast.dashboard.zones.quality_history import (
     _served_promise_panel,
 )
 from grounded_weather_forecast.evaluation import ModelRelease, config_fingerprint
-from grounded_weather_forecast.reports import evidence, verification
+from grounded_weather_forecast.reports import evidence, recalibration, verification
 from grounded_weather_forecast.reports.served_comparison import (
     BACKTEST_PROVENANCE,
     ComparisonFault,
@@ -417,6 +418,79 @@ def test_report_skips_a_product_with_failed_aggregation_and_keeps_outputs(
     ).rows() == [("daily", 6, daily_id, 2.0), ("hourly", 6, None, None)]
 
 
+def test_report_recalibration_failure_keeps_point_evidence(
+    tmp_path, report_inputs, monkeypatch, capsys
+):
+    config, start = report_inputs
+    set_quality_clock(monkeypatch, lambda: start + timedelta(days=3))
+    directory = config.dataset.dir / "scores"
+    template = scores_path(directory, "hourly", "live")
+    scores = pl.read_parquet(template)
+    template.unlink()
+    reference = scores.filter(pl.col("method_id") == "equal_weight")
+    evaluation_id = "a" * 16
+    evaluation = add_evaluation(
+        config,
+        pl.concat(
+            [
+                scores,
+                reference.with_columns(
+                    pl.lit("damped_grounded_equal_weight").alias("method_id")
+                ),
+                reference.with_columns(pl.lit("challenger").alias("method_id")),
+            ]
+        ),
+        start + timedelta(days=2),
+        evaluation_id,
+        "expanding",
+        2.0,
+    )
+    path = scores_path(directory, "hourly", "live", "expanding", evaluation_id)
+    write_scores(
+        evaluation.with_columns(
+            pl.when(pl.col("method_id") == "challenger")
+            .then(pl.col("y_true") + 0.5)
+            .otherwise(pl.col("y_pred"))
+            .alias("y_pred")
+        ),
+        path,
+    )
+
+    def fail(_scores):
+        raise TypeError("injected A/B failure")
+
+    monkeypatch.setattr(recalibration, "recalibration_report", fail)
+    argv = ["--config", str(tmp_path / "config.toml")]
+    assert main([*argv, "verify-served"]) == 0
+    ledger = evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
+    assert pl.read_parquet(ledger)["backtest_mae"].to_list() == [None]
+    assert main([*argv, "report"]) == 1
+    stderr = capsys.readouterr().err
+    assert f"recalibration failed for {path.name}: injected A/B failure" in stderr
+    assert "invalid score board" not in stderr
+
+    dashboard = (config.reports_dir / "dashboard.html").read_text()
+    assert "Comparisons paused this run." not in dashboard
+    assert "Leaderboard — hourly_live_expanding_" in dashboard
+    markdown = (
+        config.reports_dir / f"leaderboard_hourly_live_expanding_{evaluation_id}.md"
+    ).read_text()
+    assert "Per-slice leaderboard" in markdown
+    assert "Promotion rule comparison" in markdown
+    assert "Quantile recalibration" not in markdown
+    store = config.artifacts_dir / "eprocess" / "hourly_live.json"
+    assert any(
+        entry["t"] > 0 for entry in json.loads(store.read_text())["entries"].values()
+    )
+    assert evidence.ledger_path(config, evidence.EPROCESS_WEALTH_LEDGER).is_file()
+    verdicts = pl.read_parquet(evidence.ledger_path(config, evidence.VERDICTS_LEDGER))
+    assert "gate_agree_rate" in verdicts["name"]
+    assert not verdicts["name"].str.starts_with("recalib_").any()
+    assert pl.read_parquet(ledger).select(
+        "n", "backtest_evaluation_id", "backtest_mae"
+    ).rows() == [(6, evaluation_id, 2.0)]
+
+
 @pytest.mark.parametrize(
     ("fault", "first_status", "paused"),
     [
@@ -430,6 +504,7 @@ def test_report_skips_a_product_with_failed_aggregation_and_keeps_outputs(
         ("empty", 0, False),
         ("synthetic", 1, False),
         ("invalid-json", 1, True),
+        ("oversized-json-number", 1, True),
         ("null-levels", 1, True),
         ("short-grid", 1, True),
     ],
@@ -453,6 +528,7 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
     path = scores_path(directory, "hourly", "live", "rolling", newer_id)
     malformed = {
         "invalid-json": ("[0.1,0.5,0.9]", "{"),
+        "oversized-json-number": ("[0.1,0.5,0.9]", f"[{'9' * 5000},1,2]"),
         "null-levels": ("null", "[0,1,2]"),
         "short-grid": ("[0.1,0.5,0.9]", "[0]"),
     }

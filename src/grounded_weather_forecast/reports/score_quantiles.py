@@ -18,7 +18,7 @@ def _decode_array(payload: object, name: str) -> list[object]:
         raise InvalidScoreQuantilesError(f"{name} must contain a JSON array")
     try:
         values = json.loads(payload)
-    except (json.JSONDecodeError,) as exc:  # noqa: B013 -- identify the score field
+    except (ValueError,) as exc:  # noqa: B013 -- JSON decoding can also reject oversized integers
         raise InvalidScoreQuantilesError(f"invalid JSON in {name}: {exc}") from exc
     if not isinstance(values, list):
         raise InvalidScoreQuantilesError(f"{name} must contain a JSON array")

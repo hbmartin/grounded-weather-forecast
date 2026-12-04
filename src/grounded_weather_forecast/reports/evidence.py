@@ -1073,7 +1073,7 @@ def record_verdicts(
     config: Config,
     product: str,
     scores: pl.DataFrame,
-    recalib: pl.DataFrame,
+    recalib: pl.DataFrame | None,
     comparison: pl.DataFrame,
     *,
     board: pl.DataFrame | None = None,
@@ -1082,7 +1082,9 @@ def record_verdicts(
 ) -> None:
     try:
         moment = now or datetime.now(tz=UTC)
-        verdicts = {**recalibration_verdicts(recalib), **gate_verdicts(comparison)}
+        verdicts = gate_verdicts(comparison)
+        if recalib is not None:
+            verdicts.update(recalibration_verdicts(recalib))
         if board is not None:
             verdicts.update(discovery_verdicts(board, alpha=alpha))
         _append_verdicts(config, product, scores, verdicts, moment)

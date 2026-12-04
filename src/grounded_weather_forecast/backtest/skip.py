@@ -108,11 +108,11 @@ def _verified_matrix(
     path = matrix_path(config.dataset.dir, product, "live")
     if _file_hash(path)[:16] != _manifest_digest(files, f"{product}_matrix"):
         raise ValueError(f"{product} matrix differs from its published manifest")
-    return pl.scan_parquet(path)
+    return pl.scan_parquet(path, glob=False)
 
 
 def _last_scoreable_minute(config: Config) -> datetime:
-    minute = pl.read_parquet(config.dataset.dir / "truth_minute.parquet")
+    minute = pl.read_parquet(config.dataset.dir / "truth_minute.parquet", glob=False)
     grid = truth_minute_grid(minute, MINUTELY_SCORE_VARIABLES)
     if grid.is_empty():
         raise ValueError("minute truth grid is empty")

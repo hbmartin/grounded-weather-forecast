@@ -958,6 +958,11 @@ provide no comparison evidence. An unreadable file and a readable board with
 invalid score contents have distinct diagnostics. Both return exit 1 after
 partial output. A comparison-only failure warns and allows exit 0.
 
+A recalibration A/B failure names the score file on stderr, omits that file's
+A/B section and verdicts, and returns exit 1 after writing the available
+leaderboards, promotion comparisons, e-process updates, served comparisons,
+and dashboard.
+
 Winner rows retain `decision_gate` and expose `board_minimum_ineligible` plus
 `evidence_scope` (`slice` or `pooled_D3-10`). `gate` preserves the causal
 statistical rejection; eligibility is inferred only without a statistical gate.
@@ -1269,6 +1274,11 @@ Conflicting documents for the same instant are reported with both paths.
 When no archive exists, a reconstruction can use residual dressing or
 recalibration only from a verified score publication by the requested issuance,
 with truth that was already available by that cutoff.
+
+Serving recalibration treats malformed or inconsistent quantile grids as an
+unavailable fit for the affected pool. A compatible variable-wide fit can
+still be used after a bucket fit fails. The forecast retains its native
+quantiles when both fits are unavailable.
 
 **`--no-history`** suppresses the append to `predict_history.parquet`. Use it for
 ad-hoc or experimental runs, because self-verification scores whatever is in that

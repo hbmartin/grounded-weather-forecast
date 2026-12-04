@@ -181,6 +181,60 @@ def test_ragged_calibration_keeps_valid_point_scores_and_reliability(tmp_path):
     assert "Leaderboard — hourly_live_expanding_eval0" in text
 
 
+@pytest.mark.parametrize("grid", ["malformed", "bucket-specific"])
+def test_pooled_daily_gate_keeps_point_results_with_unusable_pooled_quantiles(
+    tmp_path, grid
+):
+    config = write_config(tmp_path)
+    config = replace(config, promotion=replace(config.promotion, rule="seq_mcs"))
+    path = config.dataset.dir / "scores" / "scores_daily_live_expanding_eval.parquet"
+    frame = scores().with_columns(
+        pl.lit("daily").alias("product"),
+        pl.lit("temp_max_c").alias("variable"),
+        pl.when(pl.col("valid_time").dt.hour() <= 4)
+        .then(pl.lit("D3-4"))
+        .otherwise(pl.lit("D5-7"))
+        .alias("lead_bucket"),
+        pl.when(pl.col("method_id") == "equal_weight")
+        .then(0.5)
+        .otherwise(1.0)
+        .alias("y_pred"),
+        pl.lit("[0.1, 0.5, 0.9]").alias("quantile_levels_json"),
+        pl.lit("[0.0, 1.0, 2.0]").alias("quantiles_json"),
+    )
+    if grid == "malformed":
+        frame = frame.with_columns(
+            pl.when(pl.col("method_id") == "challenger")
+            .then(pl.lit("{"))
+            .otherwise(pl.col("quantiles_json"))
+            .alias("quantiles_json")
+        )
+    else:
+        frame = frame.with_columns(
+            pl.when(pl.col("lead_bucket") == "D5-7")
+            .then(pl.lit("[0.2, 0.5, 0.8]"))
+            .otherwise(pl.col("quantile_levels_json"))
+            .alias("quantile_levels_json")
+        )
+    write_scores(frame, path)
+    summary = context.collect_context(config).score_summaries[path.stem]
+    assert not summary.unusable
+    assert summary.board.height == 8
+    assert summary.board["n_valid_times"].max() == 4
+    assert summary.board.filter(pl.col("method_id") == "challenger")[
+        "mae"
+    ].to_list() == [1.0, 1.0]
+    assert summary.winners.select("method_id", "evidence_scope", "mae").rows() == [
+        ("equal_weight", "pooled_D3-10", 0.5),
+        ("equal_weight", "pooled_D3-10", 0.5),
+    ]
+    if grid == "bucket-specific":
+        assert _cmd_report(config) == 0
+        assert (config.reports_dir / "dashboard.html").is_file()
+        report = config.reports_dir / "leaderboard_daily_live_expanding_eval.md"
+        assert "pooled_D3-10" in report.read_text()
+
+
 @pytest.mark.parametrize(
     "failed",
     [("pit_values",), ("reliability_summary",), ("pit_values", "reliability_summary")],

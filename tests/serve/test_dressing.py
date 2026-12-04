@@ -177,6 +177,21 @@ def dress_one(
     return quantiles[0], sources[0]
 
 
+@pytest.mark.parametrize("with_decoy", [False, True])
+def test_dressing_score_pool_reads_brackets_literally(env, tmp_path, with_decoy):
+    config, _ = env
+    literal = tmp_path / "data[1]"
+    config = replace(config, dataset=replace(config.dataset, dir=literal))
+    filename = "scores_hourly_live_expanding_eval.parquet"
+    write_scores(make_scores(bias=-5.0), literal / "scores" / filename)
+    if with_decoy:
+        write_scores(make_scores(bias=12.0), tmp_path / "data1" / "scores" / filename)
+
+    quantiles, label = dress_one(config, literal / "scores")
+    assert label == "dressed_bucket"
+    assert list(quantiles.values()) == pytest.approx([45.0] * len(DRESSING_LEVELS))
+
+
 @pytest.mark.parametrize("eligible", [(False, True), (False, False)])
 def test_dressing_does_not_request_pools_for_excluded_rows(eligible):
     calls = []

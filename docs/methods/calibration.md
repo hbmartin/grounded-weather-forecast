@@ -275,7 +275,9 @@ rain exists.
 
 ## 6. Post-hoc quantile recalibration
 
-*Implemented in: `reports/recalibration.py` (fit and A/B), `serve/recalibration.py` (apply)*
+*Implemented in: `reports/recalibration.py` (fit and A/B),
+`reports/recalibration.py::newest_evaluation` (evaluation selection),
+`serve/recalibration.py` (apply), and `reports/score_quantiles.py::decode_score_quantiles` (grid validation)*
 
 Two mutually exclusive repairs, fitted and scored **from stored scores alone** —
 no backtest re-run — so the A/B is cheap enough to run every night.
@@ -315,8 +317,10 @@ under-dispersion needs.
 Both are fitted under a strict chronological split on unique `valid_time`,
 `_FIT_FRACTION = 0.7`, `MIN_FIT_ROWS = 50`, `_MIN_EVAL_ROWS = 20`. The
 variable-global fallback pool still strictly precedes the bucket's evaluation
-era. Only the **newest evaluation** is used, because expanding folds re-score
-overlapping cases and pooling them would count the same case repeatedly.
+era. The offline A/B selects the **newest evaluation** by creation time because
+expanding folds re-score overlapping cases. When a board has an `evaluation_id`
+column but lacks `evaluation_created_at`, the A/B and its verdicts require a
+single distinct ID. The ID must be a nonempty string other than `unknown`.
 
 At serve time `QuantileRecalibrator` applies the configured mode, routed **per
 product** — this deployment runs `hourly="none"`, `daily="cqr"`,
@@ -336,6 +340,11 @@ Historical reconstruction also requires a matching publication receipt by
 issuance and applies the existing label-availability cutoff. Legacy score files
 without receipts can contribute to current forecasts on an exact dataset match.
 An IO or schema failure disables the affected calibration path for that forecast.
+Fit rows in each bucket or variable-wide pool must share one strictly increasing
+quantile level vector within (0, 1), with one stored value per level in each
+row's grid. A malformed or inconsistent pool is unavailable. Serving applies a
+fit from a valid bucket or variable-wide pool with at least 50 usable rows,
+otherwise it keeps the native quantiles.
 
 `reports/evidence.py::recalibration_verdicts` scores the three-way A/B: per cell
 the winner minimizes $|\text{coverage}_{80} - 0.8|$ with pinball loss as

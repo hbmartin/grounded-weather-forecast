@@ -178,14 +178,49 @@ class TestTransformApplication:
         assert label == "recalibrated_pit_bucket"
         assert max(transformed.values()) <= native["0.95"] + 1e-9
 
-    def test_thin_bucket_borrows_the_variable_pool(self, env):
+    @pytest.mark.parametrize("mode", ["pit", "cqr"])
+    def test_thin_bucket_borrows_the_variable_pool(self, env, mode):
         config, scores_dir = env
         write_scores(
             pl.concat([make_scores(n=30), make_scores(n=60, bucket="24-48h")]),
             scores_dir / "scores_hourly_live_a.parquet",
         )
-        _, label = recalibrate_one(config, scores_dir)
-        assert label == "recalibrated_cqr_variable"
+        _, label = recalibrate_one(config, scores_dir, mode=mode)
+        assert label == f"recalibrated_{mode}_variable"
+
+
+@pytest.mark.parametrize("mode", ["pit", "cqr"])
+@pytest.mark.parametrize(
+    ("column", "payload"),
+    [
+        ("quantile_levels_json", "[0.04, 0.11, 0.24, 0.76, 0.89, 0.96]"),
+        ("quantiles_json", "{"),
+    ],
+)
+def test_invalid_quantile_pool_keeps_native_bands_and_clean_bucket(
+    env, mode, column, payload
+):
+    config, directory = env
+    dirty = (
+        make_scores()
+        .with_row_index()
+        .with_columns(
+            pl.when(pl.col("index") == 1)
+            .then(pl.lit(payload))
+            .otherwise(pl.col(column))
+            .alias(column)
+        )
+        .drop("index")
+    )
+    write_scores(
+        pl.concat([dirty, make_scores(bucket="24-48h")]),
+        directory / "scores_hourly_live_a.parquet",
+    )
+
+    assert recalibrate_one(config, directory, mode=mode) == (native_row(), None)
+    quantiles, label = recalibrate_one(config, directory, mode=mode, bucket="24-48h")
+    assert label == f"recalibrated_{mode}_bucket"
+    assert quantiles != native_row()
 
 
 class TestGuards:

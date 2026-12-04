@@ -99,7 +99,7 @@ def _try_parquet(
     if not path.exists():
         return None
     try:
-        return pl.read_parquet(path)
+        return pl.read_parquet(path, glob=False)
     except (OSError, pl.exceptions.PolarsError):
         if failures is not None:
             failures.append(label or path.name)

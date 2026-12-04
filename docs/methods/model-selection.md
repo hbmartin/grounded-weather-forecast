@@ -240,7 +240,8 @@ would silently change the sample the headline number refers to.
 
 ## 5. Promotion gates
 
-*Implemented in: `reports/leaderboard.py::slice_winners`*
+*Implemented in: `reports/leaderboard.py::slice_winners`,
+`reports/leaderboard.py::_pooled_daily_gate`*
 
 **Eligibility** — all three required, before any rule runs:
 
@@ -262,6 +263,8 @@ than an unproven winner**, which is the entire point of having a gate.
 
 `_DAILY_GATE_POOL` pools `D3-4` / `D5-7` / `D8-10` **for the gate only** —
 scoring and selection stay per fine bucket — labeled `gate = "pooled_D3-10"`.
+The gate ranks the pool by point MAE, checks coverage and sample counts, and
+uses paired point losses. Quantile grids are evaluated within each fine bucket.
 Long daily leads individually have too few valid times to clear $n \ge 8$, and
 pooling for the *decision* while keeping the fine buckets for the *estimate* is
 the honest compromise.
