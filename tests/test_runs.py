@@ -126,7 +126,9 @@ def test_load_normalization_failure_returns_empty_schema_frame(tmp_path, monkeyp
 
     path = tmp_path / "runs.parquet"
     path.touch()
-    monkeypatch.setattr(runs_module.pl, "read_parquet", lambda _path: BrokenFrame())
+    monkeypatch.setattr(
+        runs_module.pl, "read_parquet", lambda _path, *, glob: BrokenFrame()
+    )
 
     frame = load_runs(path)
 

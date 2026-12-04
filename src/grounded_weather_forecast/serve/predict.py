@@ -1441,7 +1441,9 @@ def _fitted_minutely_predictor(
         return None
     try:
         truth = (
-            minute_truth if minute_truth is not None else pl.read_parquet(truth_file)
+            minute_truth
+            if minute_truth is not None
+            else pl.read_parquet(truth_file, glob=False)
         )
         grid = truth_minute_grid(truth, [variable_name])
         scored = hourly_train.filter(pl.col(truth_column).is_not_null())
@@ -1704,7 +1706,7 @@ def _raw_training_matrix(
     if frame is not None:
         return frame
     path = matrix_path(config.dataset.dir, product, "live")
-    return pl.read_parquet(path) if path.exists() else pl.DataFrame()
+    return pl.read_parquet(path, glob=False) if path.exists() else pl.DataFrame()
 
 
 def _training_matrix(

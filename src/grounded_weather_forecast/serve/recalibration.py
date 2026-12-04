@@ -19,9 +19,11 @@ never fail ``predict``.
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
 import polars as pl
 
 from grounded_weather_forecast.blenders.protocol import finalize_quantiles
@@ -40,7 +42,8 @@ from grounded_weather_forecast.reports.recalibration import (
 )
 from grounded_weather_forecast.reports.score_quantiles import (
     InvalidScoreQuantilesError,
-    decode_score_quantiles,
+    decode_score_grid,
+    decode_score_levels,
 )
 from grounded_weather_forecast.serve.row_mask import normalize_eligible_rows
 from grounded_weather_forecast.serve.score_pool import PoolContext, collect_live_pool
@@ -74,7 +77,18 @@ _POOL_COLUMNS = (
 )
 
 # fitted transform: (levels, per-level parameter vector, fit scope)
-_Fitted = tuple[tuple[float, ...], FloatArray, str]
+type _Levels = tuple[float, ...]
+type _Fitted = tuple[_Levels, FloatArray, str]
+
+
+@dataclass(frozen=True)
+class _CalibrationCases:
+    buckets: npt.NDArray[np.object_]
+    y: FloatArray
+    grids: FloatArray
+
+
+type _CalibrationPool = dict[str, dict[_Levels, _CalibrationCases]]
 
 
 @dataclass
@@ -86,12 +100,12 @@ class QuantileRecalibrator:
     config: Config
     mode: str
     context: PoolContext | None = None
-    _pools: dict[tuple[str, str, frozenset[str]], pl.DataFrame | None] = field(
+    _pools: dict[tuple[str, str, frozenset[str]], _CalibrationPool] = field(
         default_factory=dict
     )
-    _fits: dict[tuple[str, str, str, str | None], _Fitted | None] = field(
-        default_factory=dict
-    )
+    _fits: dict[
+        tuple[str, str, frozenset[str], str, str | None, _Levels], _Fitted | None
+    ] = field(default_factory=dict)
     _disabled: bool = False
 
     def fitted_for(
@@ -101,13 +115,21 @@ class QuantileRecalibrator:
         method_ids: frozenset[str],
         method_id: str,
         lead_bucket: str | None,
+        levels: _Levels,
     ) -> _Fitted | None:
         if self._disabled:
             return None
-        key = (variable.name, semantics.value, method_id, lead_bucket)
+        key = (
+            variable.name,
+            semantics.value,
+            method_ids,
+            method_id,
+            lead_bucket,
+            levels,
+        )
         if key not in self._fits:
             self._fits[key] = self._fit(
-                variable, semantics, method_ids, method_id, lead_bucket
+                variable, semantics, method_ids, method_id, lead_bucket, levels
             )
         return self._fits[key]
 
@@ -118,24 +140,20 @@ class QuantileRecalibrator:
         method_ids: frozenset[str],
         method_id: str,
         lead_bucket: str | None,
+        expected_levels: _Levels,
     ) -> _Fitted | None:
-        frame = self._pool(variable, semantics, method_ids)
-        if frame is None or frame.is_empty():
+        cases_by_level = self._pool(variable, semantics, method_ids).get(method_id, {})
+        levels = _matching_levels(expected_levels, cases_by_level)
+        if levels is None:
             return None
-        subset = frame.filter(pl.col("method_id") == method_id)
-        scope = "bucket"
-        rows = (
-            subset.filter(pl.col("lead_bucket") == lead_bucket)
-            if lead_bucket is not None
-            else subset
-        )
-        cases = _calibration_cases(rows)
-        if cases is None or cases[0].shape[0] < MIN_FIT_ROWS:
-            scope = "variable"
-            cases = _calibration_cases(subset)
-        if cases is None or cases[0].shape[0] < MIN_FIT_ROWS:
+        cases = cases_by_level[levels]
+        if cases.y.size < MIN_FIT_ROWS:
             return None
-        y, grids, levels = cases
+        bucket = cases.buckets == lead_bucket
+        if lead_bucket is not None and np.count_nonzero(bucket) >= MIN_FIT_ROWS:
+            y, grids, scope = cases.y[bucket], cases.grids[bucket], "bucket"
+        else:
+            y, grids, scope = cases.y, cases.grids, "variable"
         parameters = (
             fit_pit_levels(y, grids, levels)
             if self.mode == "pit"
@@ -148,14 +166,15 @@ class QuantileRecalibrator:
         variable: VariableSpec,
         semantics: TruthSemantics,
         method_ids: frozenset[str],
-    ) -> pl.DataFrame | None:
+    ) -> _CalibrationPool:
         key = (variable.name, semantics.value, method_ids)
         if key not in self._pools:
             try:
-                self._pools[key] = self._collect(variable, semantics, method_ids)
+                frame = self._collect(variable, semantics, method_ids)
+                self._pools[key] = _calibration_cases(frame)
             except (OSError, ValueError, pl.exceptions.PolarsError):
                 self._disabled = True
-                self._pools[key] = None
+                self._pools[key] = {}
         return self._pools[key]
 
     def _collect(
@@ -180,25 +199,53 @@ class QuantileRecalibrator:
         )
 
 
-def _calibration_cases(
-    rows: pl.DataFrame,
-) -> tuple[FloatArray, FloatArray, tuple[float, ...]] | None:
-    if rows.is_empty():
-        return None
-    try:
-        levels, grids = decode_score_quantiles(
-            rows["quantile_levels_json"].unique().to_list(),
-            rows["quantiles_json"].to_list(),
+def _calibration_cases(scores: pl.DataFrame | None) -> _CalibrationPool:
+    """Collect finite rows by method and decoded grid, isolating malformed rows."""
+    if scores is None or scores.is_empty():
+        return {}
+    grouped: dict[tuple[str, _Levels], list[tuple[str | None, float, list[float]]]] = {}
+    for (method, payload), scores_for_levels in scores.partition_by(
+        "method_id", "quantile_levels_json", as_dict=True
+    ).items():
+        try:
+            levels = decode_score_levels(payload)
+        except (InvalidScoreQuantilesError,):  # noqa: B013 -- reject only this payload
+            continue
+        if not levels:
+            continue
+        for bucket, truth, grid_payload in scores_for_levels.select(
+            "lead_bucket", "y_true", "quantiles_json"
+        ).iter_rows():
+            try:
+                grid = decode_score_grid(grid_payload, len(levels))
+            except (InvalidScoreQuantilesError,):  # noqa: B013 -- keep other fit rows
+                continue
+            if isfinite(truth) and all(map(isfinite, grid)):
+                grouped.setdefault((method, levels), []).append((bucket, truth, grid))
+
+    pool: _CalibrationPool = {}
+    for (method, levels), rows in grouped.items():
+        buckets, truths, grids = zip(*rows, strict=True)
+        pool.setdefault(method, {})[levels] = _CalibrationCases(
+            buckets=np.asarray(buckets, dtype=object),
+            y=np.asarray(truths, dtype=np.float64),
+            grids=np.asarray(grids, dtype=np.float64),
         )
-    except (InvalidScoreQuantilesError,):  # noqa: B013 -- unusable calibration pool
-        return None
-    if not levels:
-        return None
-    y = rows["y_true"].to_numpy().astype(np.float64)
-    usable = np.isfinite(grids).all(axis=1) & np.isfinite(y)
-    if not usable.any():
-        return None
-    return y[usable], grids[usable], levels
+    return pool
+
+
+def _matching_levels(
+    expected: _Levels, cases: dict[_Levels, _CalibrationCases]
+) -> _Levels | None:
+    if expected in cases:
+        return expected
+    compatible = [
+        levels
+        for levels in cases
+        if len(levels) == len(expected)
+        and np.allclose(levels, expected, rtol=1e-5, atol=1e-8)
+    ]
+    return compatible[0] if len(compatible) == 1 else None
 
 
 def _row_levels(quantiles: dict[str, float]) -> tuple[float, ...]:
@@ -233,15 +280,13 @@ def recalibrate_variable(
     for row, (selection, bucket) in enumerate(zip(chosen, lead_buckets, strict=True)):
         if not eligible[row] or labels[row] is not None or not quantiles[row]:
             continue
+        row_levels = _row_levels(quantiles[row])
         fitted = recalibrator.fitted_for(
-            variable, semantics, method_ids, selection.method_id, bucket
+            variable, semantics, method_ids, selection.method_id, bucket, row_levels
         )
         if fitted is None:
             continue
         levels, parameters, scope = fitted
-        row_levels = _row_levels(quantiles[row])
-        if len(row_levels) != len(levels) or not np.allclose(row_levels, levels):
-            continue
         values = np.asarray([quantiles[row][str(level)] for level in row_levels])[
             np.newaxis, :
         ]

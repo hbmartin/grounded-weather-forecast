@@ -476,6 +476,7 @@ class TestResidualDressing:
                 frozenset({"equal_weight"}),
                 "equal_weight",
                 "168-240h",
+                (0.1, 0.9),
             )
 
         historical = replace(context, historical=True)

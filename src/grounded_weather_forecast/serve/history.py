@@ -473,7 +473,7 @@ def append_history(forecast: Forecast, path: Path) -> int:
 def load_history(path: Path) -> pl.DataFrame:
     if not path.exists():
         return pl.DataFrame(schema=HISTORY_SCHEMA)
-    frame = pl.read_parquet(path)
+    frame = pl.read_parquet(path, glob=False)
     missing = [
         pl.lit(None, dtype=dtype).alias(column)
         for column, dtype in HISTORY_SCHEMA.items()

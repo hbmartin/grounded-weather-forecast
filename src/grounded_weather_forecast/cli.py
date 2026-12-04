@@ -466,7 +466,7 @@ def _cmd_alignment(config: Config) -> int:
     if not matrix_file.exists():
         print(f"missing {matrix_file}; run build-dataset first")
         return 1
-    matrix = pl.read_parquet(matrix_file)
+    matrix = pl.read_parquet(matrix_file, glob=False)
     study = alignment_study(matrix)
     if study.is_empty():
         print("not enough overlapping data for an alignment study yet")
@@ -1101,8 +1101,10 @@ def _run_minutely_backtest(
         if not required.exists():
             print(f"missing {required}; run {hint} first")
             return ProductBacktestOutcome("minutely", "failed")
-    matrix = pl.read_parquet(matrix_file)
-    grid = truth_minute_grid(pl.read_parquet(truth_file), MINUTELY_SCORE_VARIABLES)
+    matrix = pl.read_parquet(matrix_file, glob=False)
+    grid = truth_minute_grid(
+        pl.read_parquet(truth_file, glob=False), MINUTELY_SCORE_VARIABLES
+    )
     if (
         not _valid_product_matrix(matrix, daily=False)
         or matrix["source_kind"].unique().to_list() != ["live"]
@@ -1248,7 +1250,7 @@ def _run_matrix_backtest(
         source_hint = "backfill" if args.source == "synthetic" else "build-dataset"
         print(f"missing {matrix_file}; run {source_hint} first")
         return ProductBacktestOutcome(product, "failed")
-    matrix = pl.read_parquet(matrix_file)
+    matrix = pl.read_parquet(matrix_file, glob=False)
     if not _valid_product_matrix(matrix, daily=daily):
         print(f"{product}: matrix is empty or has invalid forecast schema")
         return ProductBacktestOutcome(product, "failed")
@@ -1828,6 +1830,7 @@ def _read_report_score_board(
         MixedProvenanceError,
     )
     from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
+        InvalidScoreBoardError,
         leaderboard,
     )
     from grounded_weather_forecast.reports.score_quantiles import (  # noqa: PLC0415
@@ -1856,7 +1859,11 @@ def _read_report_score_board(
         live_candidate = is_live
         try:
             board = leaderboard(scores, references=references)
-        except (InvalidScoreQuantilesError, pl.exceptions.PolarsError) as exc:
+        except (
+            InvalidScoreBoardError,
+            InvalidScoreQuantilesError,
+            pl.exceptions.PolarsError,
+        ) as exc:
             reason = "invalid score board"
             detail = f"{reason}: {exc}"
             invalid_boards.append(path.name)
@@ -1916,7 +1923,7 @@ def _report_matrix_evidence(config: Config, written: list[Path]) -> None:
 
     matrix_file = _live_hourly_matrix_path(config)
     if matrix_file.exists():
-        matrix = pl.read_parquet(matrix_file)
+        matrix = pl.read_parquet(matrix_file, glob=False)
         if not matrix.is_empty():
             from grounded_weather_forecast.reports.drift import (  # noqa: PLC0415
                 drift_report,
@@ -2009,7 +2016,7 @@ def _cmd_report(config: Config) -> int:
     written: list[Path] = []
     score_read_failures: list[str] = []
     invalid_score_boards: list[str] = []
-    recalibration_failed = False
+    recalibration_failures: list[str] = []
     catalog_rows: list[dict[str, object]] = []
     gap_threshold = config.promotion.report_gap_threshold
     references = union_references(config.promotion)
@@ -2049,7 +2056,6 @@ def _cmd_report(config: Config) -> int:
             # multiplicity correction beside the DM p-value BH family.
             board = ebh_adjusted(board, eprocess_store, alpha=config.promotion.alpha)
             recalib = _report_recalibration(path, scores)
-            recalibration_failed |= recalib is None
             evidence.record_verdicts(
                 config,
                 product,
@@ -2062,7 +2068,9 @@ def _cmd_report(config: Config) -> int:
             live_sections = [
                 ("Promotion rule comparison (mcs vs seq_mcs)", comparison),
             ]
-            if recalib is not None:
+            if recalib is None:
+                recalibration_failures.append(path.name)
+            else:
                 live_sections.append(
                     (
                         "Quantile recalibration (offline holdout: raw vs pit vs cqr)",
@@ -2144,6 +2152,7 @@ def _cmd_report(config: Config) -> int:
             score_summaries=summaries,
             score_read_failures=tuple(score_read_failures),
             invalid_score_boards=tuple(invalid_score_boards),
+            recalibration_failures=tuple(recalibration_failures),
             served_comparison_failures=tuple(comparisons.failures),
         )
     )
@@ -2153,7 +2162,7 @@ def _cmd_report(config: Config) -> int:
         1
         if score_read_failures
         or invalid_score_boards
-        or recalibration_failed
+        or recalibration_failures
         or not catalog_rows
         else 0
     )

@@ -53,6 +53,10 @@ DEFAULT_REFERENCES: tuple[str, ...] = (
 )
 
 
+class InvalidScoreBoardError(ValueError):
+    """Score rows contain invalid point-score inputs."""
+
+
 def gate_references(
     variable: str,
     promotion: "PromotionConfig | None",
@@ -288,9 +292,24 @@ def _dm_columns(
             lead_steps = lead_lo * 60.0
         case _:
             lead_steps = lead_lo
-    horizon_steps = max(1, min(int(lead_steps) + 1, 48, loss_method.shape[0] - 1))
+    horizon_steps = int(max(0, min(lead_steps, 47, loss_method.shape[0] - 2))) + 1
     result = diebold_mariano(loss_method, loss_reference, horizon_steps)
     return skill, result.p_value
+
+
+def _validate_point_scores(scores: pl.DataFrame) -> None:
+    schema = scores.schema
+    lead_type = schema.get("lead_hours")
+    if lead_type is None or not lead_type.is_numeric():
+        raise InvalidScoreBoardError("lead_hours must be numeric")
+    valid_leads = pl.col("lead_hours").is_finite().fill_null(value=False)
+    if not scores.select(valid_leads.all()).item():
+        raise InvalidScoreBoardError("lead_hours must be finite")
+    prediction_type = schema.get("y_pred")
+    if prediction_type is None or (
+        prediction_type != pl.Null and not prediction_type.is_numeric()
+    ):
+        raise InvalidScoreBoardError("y_pred must be numeric or null")
 
 
 def leaderboard(
@@ -326,6 +345,9 @@ def leaderboard(
         # (14-16-day provider dailies before the matrix-level filter landed);
         # a null-bucket slice can never serve and only pollutes the board.
         scores = scores.filter(pl.col("lead_bucket").is_not_null())
+    if scores.is_empty():
+        return pl.DataFrame()
+    _validate_point_scores(scores)
     rows: list[dict[str, object]] = []
     # Semantics joins the slice identity so a concatenated frame cannot pool
     # two truth targets into one row; per-evaluation frames are unaffected.

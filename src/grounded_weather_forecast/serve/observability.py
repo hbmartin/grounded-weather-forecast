@@ -166,7 +166,7 @@ def _append_history(
 
 
 def _read_history(path: Path) -> pl.DataFrame:
-    frame = pl.read_parquet(path)
+    frame = pl.read_parquet(path, glob=False)
     missing = [
         pl.lit(None, dtype=dtype).alias(column)
         for column, dtype in OBSERVABILITY_HISTORY_SCHEMA.items()

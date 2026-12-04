@@ -1011,7 +1011,7 @@ def merged_synthetic_long(config: Config, synthetic_long: pl.DataFrame) -> pl.Da
     existing_path = config.dataset.dir / "forecasts_long_synthetic.parquet"
     if not existing_path.exists():
         return synthetic_long
-    existing = pl.read_parquet(existing_path)
+    existing = pl.read_parquet(existing_path, glob=False)
     return (
         pl.concat([existing, synthetic_long], how="diagonal_relaxed")
         .unique(subset=["source", "fetched_at", "valid_time"], keep="last")

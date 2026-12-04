@@ -958,7 +958,8 @@ provide no comparison evidence. An unreadable file and a readable board with
 invalid score contents have distinct diagnostics. Both return exit 1 after
 partial output. A comparison-only failure warns and allows exit 0.
 
-A recalibration A/B failure names the score file on stderr, omits that file's
+A recalibration A/B failure names the score file on stderr and in dashboard H4,
+omits that file's
 A/B section and verdicts, and returns exit 1 after writing the available
 leaderboards, promotion comparisons, e-process updates, served comparisons,
 and dashboard.
@@ -1275,10 +1276,11 @@ When no archive exists, a reconstruction can use residual dressing or
 recalibration only from a verified score publication by the requested issuance,
 with truth that was already available by that cutoff.
 
-Serving recalibration treats malformed or inconsistent quantile grids as an
-unavailable fit for the affected pool. A compatible variable-wide fit can
-still be used after a bucket fit fails. The forecast retains its native
-quantiles when both fits are unavailable.
+Serving recalibration uses valid rows with matching quantile levels. It tries
+the bucket first, then compatible rows across buckets from the same evaluation.
+Malformed rows are excluded individually. The forecast retains its native
+quantiles when fewer than 50 usable rows match. The offline A/B continues to
+validate its input strictly.
 
 **`--no-history`** suppresses the append to `predict_history.parquet`. Use it for
 ad-hoc or experimental runs, because self-verification scores whatever is in that

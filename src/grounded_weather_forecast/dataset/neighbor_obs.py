@@ -212,7 +212,7 @@ def ingest_neighbors(
 def load_neighbor_obs(path: Path) -> pl.DataFrame:
     if not path.exists():
         return empty_neighbor_obs()
-    return pl.read_parquet(path)
+    return pl.read_parquet(path, glob=False)
 
 
 def append_neighbor_obs(path: Path, fresh: pl.DataFrame) -> tuple[int, int]:

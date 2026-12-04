@@ -190,6 +190,7 @@ def write_dashboard(
     score_summaries: Mapping[str, ScoreSummary] | None = None,
     score_read_failures: tuple[str, ...] = (),
     invalid_score_boards: tuple[str, ...] = (),
+    recalibration_failures: tuple[str, ...] = (),
     served_comparison_failures: tuple[ComparisonFault, ...] = (),
 ) -> Path:
     """Write dashboard.html, optionally reusing a complete score-summary snapshot."""
@@ -199,6 +200,7 @@ def write_dashboard(
         score_summaries=score_summaries,
         score_read_failures=score_read_failures,
         invalid_score_boards=invalid_score_boards,
+        recalibration_failures=recalibration_failures,
         served_comparison_failures=served_comparison_failures,
     )
     derived = derive(ctx)
