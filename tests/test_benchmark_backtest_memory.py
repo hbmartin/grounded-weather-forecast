@@ -38,6 +38,33 @@ def test_value_digest_checks_values_nulls_order_and_schema(tmp_path, benchmark):
         assert benchmark.value_digest(second, ["category"]) != expected
 
 
+def test_benchmark_readers_use_literal_fixture_path(tmp_path, benchmark):
+    reader = importlib.import_module("benchmark_score_readers")
+    dataset = tmp_path / "data[1]"
+    intended = dataset / "many_evaluations" / "scores.parquet"
+    decoy = tmp_path / "data1" / "many_evaluations" / intended.name
+    intended.parent.mkdir(parents=True)
+    decoy.parent.mkdir(parents=True)
+    frame = pl.DataFrame(
+        {
+            "method_id": ["reference"],
+            "variable": ["temp_c"],
+            "y_pred": [17.0],
+            "y_true": [17.0],
+        }
+    )
+    frame.write_parquet(intended)
+    pl.DataFrame({"wrong_schema": [99]}).write_parquet(decoy)
+    plain = tmp_path / "plain.parquet"
+    frame.write_parquet(plain)
+    assert benchmark.value_digest(intended, ["method_id"]) == benchmark.value_digest(
+        plain, ["method_id"]
+    )
+    reader.prepare_reporting(dataset)
+    output = pl.read_parquet(dataset / "reporting" / intended.name, glob=False)
+    assert output["y_pred"].to_list() == [17.0, 0.5]
+
+
 @pytest.mark.parametrize("values", [[None] * 8, [None] * 4 + ["a", None, "b", ""]])
 def test_null_only_dictionary_groups(tmp_path, benchmark, values):
     frame = pl.DataFrame({"category": pl.Series(values, dtype=pl.String)})

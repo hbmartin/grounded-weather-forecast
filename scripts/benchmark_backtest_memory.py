@@ -181,7 +181,7 @@ def value_digest(path: Path, categorical_columns: Sequence[str]) -> str:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    schema = pl.scan_parquet(path).collect_schema()
+    schema = pl.scan_parquet(path, glob=False).collect_schema()
     digests = [(hashlib.sha256(), hashlib.sha256()) for _ in schema]
     parquet = pq.ParquetFile(path, read_dictionary=list(categorical_columns))
     for batch in parquet.iter_batches(batch_size=4096):

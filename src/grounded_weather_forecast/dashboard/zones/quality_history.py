@@ -516,6 +516,12 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
 
 def build(ctx: DashboardContext, derived: Derived) -> Zone:  # noqa: ARG001
     intro = ZONE_INTROS["H"]
+    if (
+        ctx.served_comparison_failures
+        or ctx.recalibration_failures
+        or ctx.invalid_score_boards
+    ):
+        intro += " In score paths, dataset/ denotes the configured dataset root ([dataset].dir)."
     if ctx.invalid_score_boards:
         labels = ", ".join(
             f"dataset/scores/{name}" for name in ctx.invalid_score_boards

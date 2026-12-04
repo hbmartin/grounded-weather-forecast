@@ -964,6 +964,11 @@ A/B section and verdicts, and returns exit 1 after writing the available
 leaderboards, promotion comparisons, e-process updates, served comparisons,
 and dashboard.
 
+Scorable rows accept finite point predictions or nulls. A null prediction
+counts as missing. NaN or infinity makes the file an invalid score board.
+In the quality history section, `dataset/` in a score path refers to
+`[dataset].dir` in the active configuration.
+
 Winner rows retain `decision_gate` and expose `board_minimum_ineligible` plus
 `evidence_scope` (`slice` or `pooled_D3-10`). `gate` preserves the causal
 statistical rejection; eligibility is inferred only without a statistical gate.
@@ -1276,11 +1281,12 @@ When no archive exists, a reconstruction can use residual dressing or
 recalibration only from a verified score publication by the requested issuance,
 with truth that was already available by that cutoff.
 
-Serving recalibration uses valid rows with matching quantile levels. It tries
-the bucket first, then compatible rows across buckets from the same evaluation.
-Malformed rows are excluded individually. The forecast retains its native
-quantiles when fewer than 50 usable rows match. The offline A/B continues to
-validate its input strictly.
+Serving recalibration decodes valid rows with matching quantile levels on demand.
+It tries the bucket first and fits across buckets from the same evaluation if
+needed. Malformed rows are excluded individually. The forecast retains its
+native quantiles when fewer than 50 usable rows match. If fitting or applying
+recalibration fails after processing begins, the variable keeps its original
+quantiles and source labels. The offline A/B validates its input strictly.
 
 **`--no-history`** suppresses the append to `predict_history.parquet`. Use it for
 ad-hoc or experimental runs, because self-verification scores whatever is in that

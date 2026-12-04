@@ -82,7 +82,7 @@ Three sections, kept deliberately separate:
 
 | Reference | Implemented in |
 |---|---|
-| Gneiting, T. & Raftery, A. E. (2007). Strictly proper scoring rules, prediction, and estimation. *JASA* 102(477), 359–378. | `metrics/probabilistic.py`; `dashboard/score_summary.py` derives independently guarded PIT and reliability views. |
+| Gneiting, T. & Raftery, A. E. (2007). Strictly proper scoring rules, prediction, and estimation. *JASA* 102(477), 359–378. | `metrics/probabilistic.py`; `dashboard/score_summary.py::pit_values` summarizes the largest usable level group. See [calibration §6](calibration.md#6-post-hoc-quantile-recalibration). |
 | Diebold, F. X. & Mariano, R. S. (1995). Comparing predictive accuracy. *JBES* 13(3), 253–263. | `metrics/dm.py::diebold_mariano` |
 | Harvey, D., Leybourne, S. & Newbold, P. (1997). Testing the equality of prediction mean squared errors. *IJF* 13(2), 281–291. | `metrics/dm.py::_hln_factor` |
 | Tashman, L. J. (2000). Out-of-sample tests of forecasting accuracy: an analysis and review. *IJF* 16(4), 437–450. | `backtest/splits.py`; planner/producer outcome diagnostics in `backtest/outcomes.py`, `backtest/engine.py`, and `backtest/minutely.py` preserve this protocol. Observation-read snapshot clocks, eligible-slice pending classification, compatible approval retention in `serve/selection.py`, and typed evaluation/promotion failure aggregation are operational policies; scientific fold plans and promotion constants are unchanged. |

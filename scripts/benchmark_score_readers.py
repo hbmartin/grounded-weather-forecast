@@ -53,7 +53,7 @@ def prepare_reporting(fixtures: Path) -> None:
     target = fixtures / "reporting"
     target.mkdir()
     for path in sorted((fixtures / "many_evaluations").glob("*.parquet")):
-        scores = pl.read_parquet(path)
+        scores = pl.read_parquet(path, glob=False)
         alternating = (
             pl.when(pl.int_range(pl.len()) % 2 == 0).then(0.25).otherwise(-0.25)
         )

@@ -348,8 +348,16 @@ vector takes precedence. With no exact match, one stored vector can match within
 `rtol=1e-5` and `atol=1e-8`. Serving tries the lead bucket, then pools matching
 rows across buckets from the same evaluation. Both fits require
 `MIN_FIT_ROWS = 50` usable rows. If neither fit qualifies, serving keeps the
-native quantiles. The offline A/B validates each input slice and borrows only
+native quantiles. Serving decodes requested buckets on demand and caches the
+variable-wide fit when a bucket needs donors. It applies transformed bands and
+their source labels together after the whole variable succeeds. The offline A/B
+validates each input slice and borrows only
 from buckets with the same decoded levels before the chronological cutoff.
+
+The dashboard PIT histogram (`dashboard/score_summary.py::pit_values`) uses
+the largest level group by count of usable rows. It skips malformed levels,
+wrong-width grids, and non-finite values. If malformed input leaves no usable
+group, the PIT panel shows a warning.
 
 `reports/evidence.py::recalibration_verdicts` scores the three-way A/B: per cell
 the winner minimizes $|\text{coverage}_{80} - 0.8|$ with pinball loss as

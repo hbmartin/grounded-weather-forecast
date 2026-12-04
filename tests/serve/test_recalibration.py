@@ -8,6 +8,7 @@ import polars as pl
 import pytest
 from conftest import write_config
 
+import grounded_weather_forecast.serve.recalibration as recalibration
 import grounded_weather_forecast.serve.score_pool as score_pool_module
 from grounded_weather_forecast.backtest.scores import SCORES_SCHEMA, write_scores
 from grounded_weather_forecast.contracts import TruthSemantics, hourly_variable
@@ -256,6 +257,92 @@ def test_recalibration_fit_cache_keeps_grids_separate(env):
     assert first[2] == second[2] == "bucket"
 
 
+def test_supported_bucket_decodes_only_requested_method_bucket_and_grid(
+    env, monkeypatch
+):
+    config, directory = env
+    target = make_scores(n=50)
+    unrelated = pl.concat(
+        [
+            make_scores(n=51, bucket="24-48h", bias=-5.0),
+            make_scores(n=51, method_id="emos", bias=-5.0),
+            make_scores(n=51, bias=-5.0).with_columns(
+                pl.lit("[0.04,0.11,0.24,0.76,0.89,0.96]").alias("quantile_levels_json")
+            ),
+        ]
+    )
+    write_scores(
+        pl.concat([target, unrelated]), directory / "scores_hourly_live_a.parquet"
+    )
+    decoder = recalibration.decode_score_grid
+    decoded = []
+
+    def decode(payload, size):
+        decoded.append(payload)
+        return decoder(payload, size)
+
+    monkeypatch.setattr(recalibration, "decode_score_grid", decode)
+    calibrator = QuantileRecalibrator(directory, "hourly", config, "cqr")
+    args = (TEMP, TruthSemantics.INSTANTANEOUS, frozenset({"idr", "emos"}), "idr")
+    fitted = calibrator.fitted_for(*args, "12-24h", LEVELS)
+    assert fitted is not None and fitted[2] == "bucket"
+    assert calibrator.fitted_for(*args, "12-24h", LEVELS) is fitted
+    assert decoded == target["quantiles_json"].to_list()
+
+
+def test_thin_buckets_reuse_variable_fit_and_thick_bucket_keeps_local_fit(
+    env, monkeypatch
+):
+    config, directory = env
+    rows = pl.concat(
+        [
+            make_scores(n=20),
+            make_scores(n=20, bucket="6-12h", bias=-4.0),
+            make_scores(n=60, bucket="24-48h", bias=2.0),
+        ]
+    )
+    write_scores(rows, directory / "scores_hourly_live_a.parquet")
+    decoder = recalibration.decode_score_grid
+    decoded = 0
+
+    def decode(payload, size):
+        nonlocal decoded
+        decoded += 1
+        return decoder(payload, size)
+
+    monkeypatch.setattr(recalibration, "decode_score_grid", decode)
+    calibrator = QuantileRecalibrator(directory, "hourly", config, "cqr")
+    args = (TEMP, TruthSemantics.INSTANTANEOUS, frozenset({"idr"}), "idr")
+    first = calibrator.fitted_for(*args, "12-24h", LEVELS)
+    second = calibrator.fitted_for(*args, "6-12h", LEVELS)
+    assert first is not None and second is not None
+    assert first[2] == second[2] == "variable"
+    assert first[1] is second[1]
+    assert decoded == 100
+    thick = calibrator.fitted_for(*args, "24-48h", LEVELS)
+    assert thick is not None and thick[2] == "bucket"
+    assert decoded == 160
+
+
+@pytest.mark.parametrize("exact_grid", ["malformed", "usable"])
+def test_exact_grid_in_another_bucket_has_priority_only_when_usable(env, exact_grid):
+    config, directory = env
+    near = (LEVELS[0] + 1e-8, *LEVELS[1:])
+    exact = make_scores(n=1, bucket="24-48h")
+    if exact_grid == "malformed":
+        exact = exact.with_columns(pl.lit("{").alias("quantiles_json"))
+    close = make_scores(n=60).with_columns(
+        pl.lit(json.dumps(near)).alias("quantile_levels_json")
+    )
+    write_scores(pl.concat([exact, close]), directory / "scores_hourly_live_a.parquet")
+    calibrated, label = recalibrate_one(config, directory)
+    if exact_grid == "usable":
+        assert (calibrated, label) == (native_row(), None)
+    else:
+        assert label == "recalibrated_cqr_bucket"
+        assert calibrated != native_row()
+
+
 @pytest.mark.parametrize("grid_count", [1, 2, 3])
 def test_recalibration_prefers_exact_levels_and_requires_unique_near_match(
     env, grid_count
@@ -265,10 +352,10 @@ def test_recalibration_prefers_exact_levels_and_requires_unique_near_match(
     write_scores(
         pl.concat(
             [
-                make_scores().with_columns(
+                make_scores(bucket="24-48h" if index == 1 else "12-24h").with_columns(
                     pl.lit(json.dumps(levels)).alias("quantile_levels_json")
                 )
-                for levels in stored[:grid_count]
+                for index, levels in enumerate(stored[:grid_count])
             ]
         ),
         directory / "scores_hourly_live_a.parquet",
