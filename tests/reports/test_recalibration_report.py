@@ -110,6 +110,15 @@ class TestSplitAndLadder:
         rows = by_transform(report, "12-24h")
         assert rows["cqr"]["fit_scope"] == "variable"
         assert rows["cqr"]["n_fit"] > 70
+        different_grid = make_scores(
+            lead_bucket="6-12h", n=200, bias=10.0
+        ).with_columns(
+            pl.lit("[0.04,0.11,0.24,0.76,0.89,0.96]").alias("quantile_levels_json")
+        )
+        with_different_grid = recalibration_report(
+            pl.concat([wide, thin, different_grid])
+        )
+        assert by_transform(with_different_grid, "12-24h") == rows
 
     def test_thin_everything_is_skipped(self):
         report = recalibration_report(make_scores(n=70, start_hour=0))

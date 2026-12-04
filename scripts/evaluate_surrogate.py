@@ -154,7 +154,9 @@ def evaluate(config: Config, start: datetime | None) -> pl.DataFrame:
     if not stations:
         msg = "no [neighbors].stations configured"
         raise ValueError(msg)
-    matrix = pl.read_parquet(matrix_path(config.dataset.dir, "hourly", "live"))
+    matrix = pl.read_parquet(
+        matrix_path(config.dataset.dir, "hourly", "live"), glob=False
+    )
     if start is None:
         start = _first_overlap(matrix, stations) + timedelta(days=21)
     elif start.utcoffset() is None:

@@ -5,6 +5,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
@@ -27,7 +28,12 @@ from grounded_weather_forecast.dashboard.zones.quality_history import (
     _served_promise_panel,
 )
 from grounded_weather_forecast.evaluation import ModelRelease, config_fingerprint
-from grounded_weather_forecast.reports import evidence, recalibration, verification
+from grounded_weather_forecast.reports import (
+    evidence,
+    recalibration,
+    score_quantiles,
+    verification,
+)
 from grounded_weather_forecast.reports.served_comparison import (
     BACKTEST_PROVENANCE,
     ComparisonFault,
@@ -418,8 +424,22 @@ def test_report_skips_a_product_with_failed_aggregation_and_keeps_outputs(
     ).rows() == [("daily", 6, daily_id, 2.0), ("hourly", 6, None, None)]
 
 
+@pytest.fixture
+def nested_score_json(monkeypatch):
+    payload = "[" * 200 + "1" + "]" * 200
+
+    def loads(value):
+        if value == payload:
+            raise RecursionError("nested score payload")
+        return json.loads(value)
+
+    monkeypatch.setattr(score_quantiles, "json", SimpleNamespace(loads=loads))
+    return payload
+
+
+@pytest.mark.parametrize("fault", ["type-error", "nested-json"])
 def test_report_recalibration_failure_keeps_point_evidence(
-    tmp_path, report_inputs, monkeypatch, capsys
+    tmp_path, report_inputs, monkeypatch, capsys, nested_score_json, fault
 ):
     config, start = report_inputs
     set_quality_clock(monkeypatch, lambda: start + timedelta(days=3))
@@ -446,30 +466,51 @@ def test_report_recalibration_failure_keeps_point_evidence(
         2.0,
     )
     path = scores_path(directory, "hourly", "live", "expanding", evaluation_id)
-    write_scores(
-        evaluation.with_columns(
-            pl.when(pl.col("method_id") == "challenger")
-            .then(pl.col("y_true") + 0.5)
-            .otherwise(pl.col("y_pred"))
-            .alias("y_pred")
-        ),
-        path,
+    evaluation = evaluation.with_columns(
+        pl.when(pl.col("method_id") == "challenger")
+        .then(pl.col("y_true") + 0.5)
+        .otherwise(pl.col("y_pred"))
+        .alias("y_pred")
     )
+    message = "injected A/B failure"
+    if fault == "nested-json":
+        # This old row has no point prediction, so only the A/B reads its grid.
+        older_than_recent = evaluation["valid_time"].min() - timedelta(days=30)
+        evaluation = pl.concat(
+            [
+                evaluation,
+                evaluation.head(1).with_columns(
+                    pl.lit(older_than_recent).alias("valid_time"),
+                    pl.lit(None, dtype=pl.Float64).alias("y_pred"),
+                    pl.lit("[0.5]").alias("quantile_levels_json"),
+                    pl.lit(nested_score_json).alias("quantiles_json"),
+                ),
+            ]
+        )
+        message = "invalid JSON in quantiles_json: nested score payload"
+    else:
 
-    def fail(_scores):
-        raise TypeError("injected A/B failure")
+        def fail(_scores):
+            raise TypeError(message)
 
-    monkeypatch.setattr(recalibration, "recalibration_report", fail)
+        monkeypatch.setattr(recalibration, "recalibration_report", fail)
+
+    write_scores(evaluation, path)
     argv = ["--config", str(tmp_path / "config.toml")]
     assert main([*argv, "verify-served"]) == 0
     ledger = evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
     assert pl.read_parquet(ledger)["backtest_mae"].to_list() == [None]
     assert main([*argv, "report"]) == 1
     stderr = capsys.readouterr().err
-    assert f"recalibration failed for {path.name}: injected A/B failure" in stderr
+    assert f"recalibration failed for {path.name}: {message}" in stderr
     assert "invalid score board" not in stderr
 
     dashboard = (config.reports_dir / "dashboard.html").read_text()
+    h4 = dashboard.split('id="panel-h4"', maxsplit=1)[1].split(
+        "</section>", maxsplit=1
+    )[0]
+    assert f"Recalibration A/B failed this run: dataset/scores/{path.name}." in h4
+    assert str(directory) not in h4
     assert "Comparisons paused this run." not in dashboard
     assert "Leaderboard — hourly_live_expanding_" in dashboard
     markdown = (
@@ -504,13 +545,25 @@ def test_report_recalibration_failure_keeps_point_evidence(
         ("empty", 0, False),
         ("synthetic", 1, False),
         ("invalid-json", 1, True),
+        ("nested-json", 1, True),
         ("oversized-json-number", 1, True),
         ("null-levels", 1, True),
         ("short-grid", 1, True),
+        ("null-lead", 1, True),
+        ("nan-lead", 1, True),
+        ("infinite-lead", 1, True),
+        ("text-prediction", 1, True),
     ],
 )
 def test_report_only_completes_comparison_once_live_scores_are_available(
-    tmp_path, report_inputs, monkeypatch, fault, first_status, paused
+    tmp_path,
+    report_inputs,
+    monkeypatch,
+    capsys,
+    nested_score_json,
+    fault,
+    first_status,
+    paused,
 ):
     config, start = report_inputs
     set_quality_clock(monkeypatch, lambda: start + timedelta(days=3))
@@ -528,9 +581,15 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
     path = scores_path(directory, "hourly", "live", "rolling", newer_id)
     malformed = {
         "invalid-json": ("[0.1,0.5,0.9]", "{"),
+        "nested-json": ("[0.5]", nested_score_json),
         "oversized-json-number": ("[0.1,0.5,0.9]", f"[{'9' * 5000},1,2]"),
         "null-levels": ("null", "[0,1,2]"),
         "short-grid": ("[0.1,0.5,0.9]", "[0]"),
+    }
+    bad_lead = {
+        "null-lead": None,
+        "nan-lead": float("nan"),
+        "infinite-lead": float("inf"),
     }
     if fault == "synthetic":
         path.unlink()
@@ -561,6 +620,12 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
             pl.lit(levels).alias("quantile_levels_json"),
             pl.lit(grid).alias("quantiles_json"),
         ).write_parquet(path)
+    elif fault in bad_lead:
+        latest.with_columns(
+            pl.lit(bad_lead[fault], dtype=pl.Float64).alias("lead_hours")
+        ).write_parquet(path)
+    elif fault == "text-prediction":
+        latest.with_columns(pl.col("y_pred").cast(pl.String)).write_parquet(path)
     else:
         latest.drop(fault).write_parquet(path)
     argv = ["--config", str(tmp_path / "config.toml"), "report"]
@@ -579,7 +644,7 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
     ) is paused
     if fault == "legacy":
         assert (config.reports_dir / "leaderboard_hourly_live_rolling.md").is_file()
-    if fault in malformed:
+    if fault in malformed or fault in bad_lead or fault == "text-prediction":
         h3 = rendered.split('id="panel-h3"', maxsplit=1)[1].split(
             "</section>", maxsplit=1
         )[0]
@@ -592,6 +657,11 @@ def test_report_only_completes_comparison_once_live_scores_are_available(
         assert (
             config.reports_dir / f"leaderboard_hourly_live_expanding_{older_id}.md"
         ).is_file()
+        stderr = capsys.readouterr().err
+        if fault in bad_lead:
+            assert "invalid score board: lead_hours must be finite" in stderr
+        if fault == "text-prediction":
+            assert "invalid score board: y_pred must be numeric or null" in stderr
     if paused:
         if fault == "vanished":
             monkeypatch.setattr(score_io, "load_scores", loader)

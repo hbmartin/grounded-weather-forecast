@@ -3,6 +3,7 @@ import re
 import weakref
 from dataclasses import fields, replace
 from datetime import timedelta
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
@@ -179,6 +180,27 @@ def test_ragged_calibration_keeps_valid_point_scores_and_reliability(tmp_path):
     text = writer.write_dashboard(config).read_text()
     assert "PIT calibration could not be calculated from this score file." in text
     assert "Leaderboard — hourly_live_expanding_eval0" in text
+
+
+def test_nested_pit_payload_keeps_the_point_board(tmp_path, monkeypatch):
+    config, paths = score_archive(tmp_path, count=1)
+    nested = "[" * 200 + "1" + "]" * 200
+    frame = scores().with_columns(
+        pl.lit(nested).alias("quantiles_json"),
+        pl.lit("[0.5]").alias("quantile_levels_json"),
+    )
+    write_scores(frame, paths[0])
+
+    def loads(payload):
+        if payload == nested:
+            raise RecursionError("nested score payload")
+        return json.loads(payload)
+
+    monkeypatch.setattr(score_summary, "json", SimpleNamespace(loads=loads))
+    summary = context.collect_context(config).score_summaries[paths[0].stem]
+    assert summary.pit_unusable
+    assert not summary.unusable
+    assert summary.board["mae"].to_list() == [1.0] * 4
 
 
 @pytest.mark.parametrize("grid", ["malformed", "bucket-specific"])
@@ -383,10 +405,12 @@ def test_report_reuses_equivalent_summaries_and_releases_each_frame(
         score_summaries,
         score_read_failures=(),
         invalid_score_boards=(),
+        recalibration_failures=(),
         served_comparison_failures=(),
     ):
         assert score_read_failures == ()
         assert invalid_score_boards == ()
+        assert recalibration_failures == ()
         assert served_comparison_failures == ()
         snapshots.append(score_summaries)
         return writer.write_dashboard(
@@ -475,10 +499,12 @@ def test_sequential_report_dashboard_uses_final_persisted_wealth(tmp_path, monke
         score_summaries,
         score_read_failures=(),
         invalid_score_boards=(),
+        recalibration_failures=(),
         served_comparison_failures=(),
     ):
         assert score_read_failures == ()
         assert invalid_score_boards == ()
+        assert recalibration_failures == ()
         assert served_comparison_failures == ()
         snapshots.append(score_summaries)
         return writer.write_dashboard(config, score_summaries=score_summaries)
@@ -566,10 +592,12 @@ def test_report_preserves_skipped_score_faults_in_dashboard(
         score_summaries,
         score_read_failures,
         invalid_score_boards,
+        recalibration_failures,
         served_comparison_failures,
     ):
         assert score_read_failures == (paths[0].name,)
         assert invalid_score_boards == ()
+        assert recalibration_failures == ()
         assert [fault.filename for fault in served_comparison_failures] == [
             paths[0].name
         ]
@@ -651,10 +679,12 @@ def test_report_vanished_scores_are_absent(tmp_path, monkeypatch, rule, all_miss
         score_summaries,
         score_read_failures,
         invalid_score_boards,
+        recalibration_failures,
         served_comparison_failures,
     ):
         assert score_read_failures == ()
         assert invalid_score_boards == ()
+        assert recalibration_failures == ()
         assert [fault.reason for fault in served_comparison_failures] == [
             "deleted since listing"
         ]

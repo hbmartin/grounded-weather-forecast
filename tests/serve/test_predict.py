@@ -634,8 +634,9 @@ def test_training_diagnostics_load_once_and_release_frames(config, monkeypatch):
     real_read = pl.read_parquet
     reads, references = [], []
 
-    def read_once(path):
-        frame = real_read(path)
+    def read_once(path, *, glob):
+        assert glob is False
+        frame = real_read(path, glob=glob)
         reads.append(path)
         references.append(weakref.ref(frame))
         return frame
@@ -1461,7 +1462,7 @@ def test_wet_guard_skips_diagnostics_only_for_guarded_rows(
     class Recalibrator:
         mode = "cqr"
 
-        def fitted_for(self, _variable, _semantics, _methods, _method, bucket):
+        def fitted_for(self, _variable, _semantics, _methods, _method, bucket, _levels):
             fits.append(bucket)
             return None
 

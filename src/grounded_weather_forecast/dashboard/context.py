@@ -81,6 +81,7 @@ class DashboardContext:
     compatibility_notices: tuple[CompatibilityNotice, ...] | None = None
     served_comparison_failures: tuple[ComparisonFault, ...] = ()
     invalid_score_boards: tuple[str, ...] = ()
+    recalibration_failures: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.compatibility_notices is not None:
@@ -353,6 +354,7 @@ def collect_context(
     score_summaries: Mapping[str, ScoreSummary] | None = None,
     score_read_failures: tuple[str, ...] = (),
     invalid_score_boards: tuple[str, ...] = (),
+    recalibration_failures: tuple[str, ...] = (),
     served_comparison_failures: tuple[ComparisonFault, ...] = (),
 ) -> DashboardContext:
     """Collect artifacts, or reuse a complete supplied score-summary snapshot."""
@@ -412,6 +414,7 @@ def collect_context(
         score_summaries=score_summaries,
         unreadable_scores=unreadable_scores,
         invalid_score_boards=invalid_score_boards,
+        recalibration_failures=recalibration_failures,
         history=_history(config, unreadable),
         latest_forecast=_latest_forecast(config, unreadable),
         latest_publish_attempt=_try_json(

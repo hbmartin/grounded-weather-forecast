@@ -159,7 +159,7 @@ def summarize_scores(
             else ()
         )
         pit_rows = int(pit.size)
-    except (OSError, ValueError, pl.exceptions.PolarsError):
+    except (OSError, ValueError, RecursionError, pl.exceptions.PolarsError):
         pit_unusable = True
     reliability_unusable = False
     reliability: tuple[tuple[float, float, int], ...] = ()

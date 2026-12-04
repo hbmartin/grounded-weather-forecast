@@ -205,7 +205,9 @@ def _collector_freshness(
 def _parquet_max(path: Path, column: str) -> datetime | None:
     if not path.exists():
         return None
-    value = pl.scan_parquet(path).select(pl.col(column).max()).collect().item()
+    value = (
+        pl.scan_parquet(path, glob=False).select(pl.col(column).max()).collect().item()
+    )
     return cast("datetime | None", value)
 
 
@@ -567,7 +569,7 @@ def _long_funnel_layer(config: Config, *, now: datetime) -> pl.DataFrame:
     hourly_path = config.dataset.dir / "forecasts_long.parquet"
     if hourly_path.exists():
         layers.append(
-            pl.scan_parquet(hourly_path)
+            pl.scan_parquet(hourly_path, glob=False)
             .filter(pl.col("fetched_at") >= start)
             .group_by("source")
             .agg(
@@ -580,7 +582,7 @@ def _long_funnel_layer(config: Config, *, now: datetime) -> pl.DataFrame:
     daily_path = config.dataset.dir / "daily_long.parquet"
     if daily_path.exists():
         layers.append(
-            pl.scan_parquet(daily_path)
+            pl.scan_parquet(daily_path, glob=False)
             .filter(pl.col("fetched_at") >= start)
             .group_by("source")
             .agg(
@@ -680,10 +682,12 @@ def _matrix_funnel_layer(config: Config, *, now: datetime) -> pl.DataFrame:
     layers: list[pl.DataFrame] = []
     hourly_path = config.dataset.dir / "hourly_matrix_live.parquet"
     if hourly_path.exists():
-        layers.append(_hourly_matrix_layer(pl.read_parquet(hourly_path), now))
+        layers.append(
+            _hourly_matrix_layer(pl.read_parquet(hourly_path, glob=False), now)
+        )
     daily_path = config.dataset.dir / "daily_matrix_live.parquet"
     if daily_path.exists():
-        layers.append(_daily_matrix_layer(pl.read_parquet(daily_path), now))
+        layers.append(_daily_matrix_layer(pl.read_parquet(daily_path, glob=False), now))
     layers = [layer for layer in layers if not layer.is_empty()]
     if not layers:
         return pl.DataFrame(

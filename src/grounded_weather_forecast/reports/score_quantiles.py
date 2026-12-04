@@ -18,7 +18,7 @@ def _decode_array(payload: object, name: str) -> list[object]:
         raise InvalidScoreQuantilesError(f"{name} must contain a JSON array")
     try:
         values = json.loads(payload)
-    except (ValueError,) as exc:  # noqa: B013 -- JSON decoding can also reject oversized integers
+    except (ValueError, RecursionError) as exc:
         raise InvalidScoreQuantilesError(f"invalid JSON in {name}: {exc}") from exc
     if not isinstance(values, list):
         raise InvalidScoreQuantilesError(f"{name} must contain a JSON array")
@@ -36,7 +36,8 @@ def _number(value: object, name: str) -> float:
         ) from exc
 
 
-def _decode_levels(payload: object) -> tuple[float, ...]:
+def decode_score_levels(payload: object) -> tuple[float, ...]:
+    """Decode one score row's quantile levels."""
     name = "quantile_levels_json"
     levels = tuple(_number(value, name) for value in _decode_array(payload, name))
     if not all(0 < level < 1 for level in levels) or not all(
@@ -48,7 +49,8 @@ def _decode_levels(payload: object) -> tuple[float, ...]:
     return levels
 
 
-def _decode_grid(payload: object, size: int) -> list[float]:
+def decode_score_grid(payload: object, size: int) -> list[float]:
+    """Decode one score row's grid for a level vector of the given size."""
     name = "quantiles_json"
     values = _decode_array(payload, name)
     if len(values) != size:
@@ -62,12 +64,12 @@ def decode_score_quantiles(
     level_payloads: Sequence[object], grid_payloads: Sequence[object]
 ) -> tuple[tuple[float, ...], FloatArray]:
     """Return one common level vector and its aligned per-row grids."""
-    levels = _decode_levels(level_payloads[0])
+    levels = decode_score_levels(level_payloads[0])
     for payload in level_payloads:
-        if payload != level_payloads[0] and _decode_levels(payload) != levels:
+        if payload != level_payloads[0] and decode_score_levels(payload) != levels:
             raise InvalidScoreQuantilesError(
                 "score slice uses inconsistent quantile levels"
             )
     return levels, np.asarray(
-        [_decode_grid(payload, len(levels)) for payload in grid_payloads]
+        [decode_score_grid(payload, len(levels)) for payload in grid_payloads]
     )

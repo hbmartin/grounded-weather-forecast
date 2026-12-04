@@ -496,7 +496,8 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
         ),
         thresholds=(
             "Wins judged by coverage80 closest to 0.8 (pinball breaks "
-            "ties); amber when the latest gate agree rate drops below 0.8."
+            "ties). Amber when recalibration A/B fails or the latest gate "
+            "agree rate drops below 0.8."
         ),
     ),
     "h5": PanelCopy(

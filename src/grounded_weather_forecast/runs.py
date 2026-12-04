@@ -135,7 +135,7 @@ def read_runs(path: Path) -> pl.DataFrame:
     """Read and normalize the ledger, raising when an existing file is unusable."""
     if not path.exists():
         return pl.DataFrame(schema=RUNS_SCHEMA)
-    frame = pl.read_parquet(path)
+    frame = pl.read_parquet(path, glob=False)
     missing = [
         pl.lit(None, dtype=dtype).alias(column)
         for column, dtype in RUNS_SCHEMA.items()

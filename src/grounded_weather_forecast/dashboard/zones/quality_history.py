@@ -289,14 +289,21 @@ def _served_promise_panel(ctx: DashboardContext) -> Panel:
 
 
 def _verdicts_panel(ctx: DashboardContext) -> Panel:
+    failed_files = ", ".join(
+        f"dataset/scores/{name}" for name in ctx.recalibration_failures
+    )
+    failure_note = (
+        f"Recalibration A/B failed this run: {failed_files}." if failed_files else ""
+    )
     verdicts = ctx.evidence_history.get("verdicts", pl.DataFrame())
     if verdicts.is_empty():
         return empty_panel(
             "h4",
             "h4",
             "A/B verdicts over time",
-            "info",
-            "young history — no recalibration or gate verdicts recorded yet",
+            "amber" if failure_note else "info",
+            failure_note
+            or "young history — no recalibration or gate verdicts recorded yet",
         )
     daily = (
         verdicts.with_columns(
@@ -339,7 +346,7 @@ def _verdicts_panel(ctx: DashboardContext) -> Panel:
                 latest_agree = newest
             if name == "recalib_win_share_cqr" and newest is not None:
                 latest_cqr = newest
-    status: PanelStatus = (
+    agreement_status: PanelStatus = (
         "amber"
         if latest_agree is not None and latest_agree < _AGREE_AMBER
         else "info"
@@ -349,14 +356,15 @@ def _verdicts_panel(ctx: DashboardContext) -> Panel:
     return Panel(
         panel_id="h4",
         title="A/B verdicts over time",
-        status=status,
+        status="amber" if failure_note else agreement_status,
         copy=PANEL_COPY["h4"],
+        intro=failure_note,
         stats=(
             Stat("cqr win share", fmt(latest_cqr)),
             Stat(
                 "gate agree",
                 fmt(latest_agree),
-                "amber" if status == "amber" else "ok",
+                "amber" if agreement_status == "amber" else "ok",
             ),
         ),
         chart=line_chart(labels, series, y_label="share / rate"),

@@ -1,6 +1,7 @@
 """Zone H: quality-over-time panels reading the evidence ledgers."""
 
 import math
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import polars as pl
@@ -230,6 +231,17 @@ class TestVerdictsPanel:
     def test_healthy_agreement_is_ok(self, tmp_path):
         ctx = context_with(tmp_path, VERDICTS_LEDGER, verdict_rows(agree=1.0))
         assert build_zone(ctx).panels[3].status == "ok"
+
+    def test_calibration_failure_preserves_verdicts_chart_and_stats(self, tmp_path):
+        ctx = context_with(tmp_path, VERDICTS_LEDGER, verdict_rows(agree=1.0))
+        original = build_zone(ctx).panels[3]
+        panel = build_zone(
+            replace(ctx, recalibration_failures=("scores_hourly_live.parquet",))
+        ).panels[3]
+        assert panel.status == "amber"
+        assert "dataset/scores/scores_hourly_live.parquet" in panel.intro
+        assert panel.chart == original.chart
+        assert panel.stats == original.stats
 
 
 def wealth_rows_fixture(pairs=10, resets=0):

@@ -1,6 +1,7 @@
 """Serve-side quantile recalibration: provenance-guarded, never-fail."""
 
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import polars as pl
@@ -10,6 +11,7 @@ from conftest import write_config
 import grounded_weather_forecast.serve.score_pool as score_pool_module
 from grounded_weather_forecast.backtest.scores import SCORES_SCHEMA, write_scores
 from grounded_weather_forecast.contracts import TruthSemantics, hourly_variable
+from grounded_weather_forecast.reports import score_quantiles
 from grounded_weather_forecast.serve.recalibration import (
     QuantileRecalibrator,
     recalibrate_variable,
@@ -117,9 +119,9 @@ def test_recalibration_skips_excluded_native_grids_and_keeps_eligible_results(
     calls = []
     real = QuantileRecalibrator.fitted_for
 
-    def fitted(self, variable, semantics, method_ids, method_id, bucket):
+    def fitted(self, variable, semantics, method_ids, method_id, bucket, levels):
         calls.append((method_ids, method_id))
-        return real(self, variable, semantics, method_ids, method_id, bucket)
+        return real(self, variable, semantics, method_ids, method_id, bucket, levels)
 
     monkeypatch.setattr(QuantileRecalibrator, "fitted_for", fitted)
     native = native_row()
@@ -191,36 +193,92 @@ class TestTransformApplication:
 
 @pytest.mark.parametrize("mode", ["pit", "cqr"])
 @pytest.mark.parametrize(
-    ("column", "payload"),
-    [
-        ("quantile_levels_json", "[0.04, 0.11, 0.24, 0.76, 0.89, 0.96]"),
-        ("quantiles_json", "{"),
-    ],
+    "payload",
+    ["{", "[NaN, 1, 2, 3, 4, 5]", "[[[too deep]]]"],
 )
-def test_invalid_quantile_pool_keeps_native_bands_and_clean_bucket(
-    env, mode, column, payload
+@pytest.mark.parametrize("donor_count", [20, 21])
+def test_thin_bucket_uses_valid_rows_from_matching_donors(
+    env, monkeypatch, mode, payload, donor_count
 ):
     config, directory = env
-    dirty = (
-        make_scores()
-        .with_row_index()
-        .with_columns(
-            pl.when(pl.col("index") == 1)
-            .then(pl.lit(payload))
-            .otherwise(pl.col(column))
-            .alias(column)
-        )
-        .drop("index")
+    if payload == "[[[too deep]]]":
+
+        def loads(value):
+            if value == payload:
+                raise RecursionError("nested score payload")
+            return json.loads(value)
+
+        monkeypatch.setattr(score_quantiles, "json", SimpleNamespace(loads=loads))
+
+    path = directory / "scores_hourly_live_a.parquet"
+    target = make_scores(n=30, bias=0.6)
+    donor = make_scores(n=donor_count, bias=0.9, bucket="24-48h").with_columns(
+        pl.lit(json.dumps(LEVELS, separators=(",", ":"))).alias("quantile_levels_json")
     )
+    clean_rows = donor.slice(1)
+    damaged_row = donor.head(1).with_columns(pl.lit(payload).alias("quantiles_json"))
+    other_grid = make_scores(n=75, bias=-10.0, bucket="6-12h").with_columns(
+        pl.lit("[0.04,0.11,0.24,0.76,0.89,0.96]").alias("quantile_levels_json")
+    )
+    write_scores(pl.concat([target, clean_rows]), path)
+    expected = recalibrate_one(config, directory, mode=mode)
+    write_scores(pl.concat([target, damaged_row, clean_rows, other_grid]), path)
+
+    assert recalibrate_one(config, directory, mode=mode) == expected
+    if donor_count == 20:
+        assert expected == (native_row(), None)
+    else:
+        assert expected[1] == f"recalibrated_{mode}_variable"
+        assert expected[0] != native_row()
+
+
+def test_recalibration_fit_cache_keeps_grids_separate(env):
+    config, directory = env
+    other_levels = (0.04, 0.11, 0.24, 0.76, 0.89, 0.96)
     write_scores(
-        pl.concat([dirty, make_scores(bucket="24-48h")]),
+        pl.concat(
+            [
+                make_scores(bias=5.0),
+                make_scores(bias=10.0).with_columns(
+                    pl.lit(json.dumps(other_levels)).alias("quantile_levels_json")
+                ),
+            ]
+        ),
         directory / "scores_hourly_live_a.parquet",
     )
+    calibrator = QuantileRecalibrator(directory, "hourly", config, "cqr")
+    args = (TEMP, TruthSemantics.INSTANTANEOUS, frozenset({"idr"}), "idr", "12-24h")
+    first = calibrator.fitted_for(*args, LEVELS)
+    second = calibrator.fitted_for(*args, other_levels)
+    assert first[0] == LEVELS
+    assert second[0] == other_levels
+    assert np.allclose(second[1] - first[1], 5.0)
+    assert first[2] == second[2] == "bucket"
 
-    assert recalibrate_one(config, directory, mode=mode) == (native_row(), None)
-    quantiles, label = recalibrate_one(config, directory, mode=mode, bucket="24-48h")
-    assert label == f"recalibrated_{mode}_bucket"
-    assert quantiles != native_row()
+
+@pytest.mark.parametrize("grid_count", [1, 2, 3])
+def test_recalibration_prefers_exact_levels_and_requires_unique_near_match(
+    env, grid_count
+):
+    config, directory = env
+    stored = [(LEVELS[0] + offset, *LEVELS[1:]) for offset in (1e-8, 2e-8, 0.0)]
+    write_scores(
+        pl.concat(
+            [
+                make_scores().with_columns(
+                    pl.lit(json.dumps(levels)).alias("quantile_levels_json")
+                )
+                for levels in stored[:grid_count]
+            ]
+        ),
+        directory / "scores_hourly_live_a.parquet",
+    )
+    calibrated, label = recalibrate_one(config, directory)
+    if grid_count == 2:
+        assert (calibrated, label) == (native_row(), None)
+    else:
+        assert label == "recalibrated_cqr_bucket"
+        assert calibrated != native_row()
 
 
 class TestGuards:

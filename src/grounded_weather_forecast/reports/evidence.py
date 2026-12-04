@@ -441,7 +441,7 @@ def read_ledger(path: Path, schema: pl.Schema) -> pl.DataFrame:
         path.lstat()
     except (FileNotFoundError,):  # noqa: B013 -- other stat errors are read failures
         return pl.DataFrame(schema=schema)
-    frame = pl.read_parquet(path)
+    frame = pl.read_parquet(path, glob=False)
     missing = [
         pl.lit(None, dtype=dtype).alias(column)
         for column, dtype in schema.items()

@@ -76,7 +76,7 @@ Three sections, kept deliberately separate:
 | Angelopoulos, A., Candès, E. & Tibshirani, R. (2023). Conformal PID control for time series prediction. *NeurIPS*. | `blenders/conformal.py::_CellState.update` / `effective_radius` |
 | Chernozhukov, V., Wüthrich, K. & Zhu, Y. (2021). Distributional conformal prediction. *PNAS* 118(48). | `blenders/idr.py::dcp_adjusted_levels`, `IdrBucketDcp` |
 | Kuleshov, V., Fenner, N. & Ermon, S. (2018). Accurate uncertainties for deep learning using calibrated regression. *ICML*. | `reports/recalibration.py::fit_pit_levels`. The offline A/B chooses an evaluation with `newest_evaluation`. |
-| Romano, Y., Patterson, E. & Candès, E. (2019). Conformalized quantile regression. *NeurIPS*. | `reports/recalibration.py::fit_cqr_margins` — **a variant**. PIT and CQR fits validate stored grids with `reports/score_quantiles.py::decode_score_quantiles`. See [calibration §6](calibration.md#6-post-hoc-quantile-recalibration). |
+| Romano, Y., Patterson, E. & Candès, E. (2019). Conformalized quantile regression. *NeurIPS*. | `reports/recalibration.py::fit_cqr_margins` — **a variant**. `serve/recalibration.py` validates rows with the shared score decoder and pools compatible grids for both PIT and CQR. See [calibration §6](calibration.md#6-post-hoc-quantile-recalibration). |
 
 ### Verification, testing, and selection
 

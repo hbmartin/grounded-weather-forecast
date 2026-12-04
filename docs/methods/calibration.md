@@ -277,7 +277,8 @@ rain exists.
 
 *Implemented in: `reports/recalibration.py` (fit and A/B),
 `reports/recalibration.py::newest_evaluation` (evaluation selection),
-`serve/recalibration.py` (apply), and `reports/score_quantiles.py::decode_score_quantiles` (grid validation)*
+`serve/recalibration.py` (serve-time pools and application), and
+`reports/score_quantiles.py` (level and grid validation)*
 
 Two mutually exclusive repairs, fitted and scored **from stored scores alone** —
 no backtest re-run — so the A/B is cheap enough to run every night.
@@ -340,11 +341,15 @@ Historical reconstruction also requires a matching publication receipt by
 issuance and applies the existing label-availability cutoff. Legacy score files
 without receipts can contribute to current forecasts on an exact dataset match.
 An IO or schema failure disables the affected calibration path for that forecast.
-Fit rows in each bucket or variable-wide pool must share one strictly increasing
-quantile level vector within (0, 1), with one stored value per level in each
-row's grid. A malformed or inconsistent pool is unavailable. Serving applies a
-fit from a valid bucket or variable-wide pool with at least 50 usable rows,
-otherwise it keeps the native quantiles.
+Serving excludes individual rows with malformed levels or grids, missing grid
+values, or nonfinite values. It groups the remaining rows by their decoded
+strictly increasing quantile levels within (0, 1). The forecast's exact level
+vector takes precedence. With no exact match, one stored vector can match within
+`rtol=1e-5` and `atol=1e-8`. Serving tries the lead bucket, then pools matching
+rows across buckets from the same evaluation. Both fits require
+`MIN_FIT_ROWS = 50` usable rows. If neither fit qualifies, serving keeps the
+native quantiles. The offline A/B validates each input slice and borrows only
+from buckets with the same decoded levels before the chronological cutoff.
 
 `reports/evidence.py::recalibration_verdicts` scores the three-way A/B: per cell
 the winner minimizes $|\text{coverage}_{80} - 0.8|$ with pinball loss as
