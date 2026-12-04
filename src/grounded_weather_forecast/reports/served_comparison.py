@@ -160,6 +160,21 @@ class ComparisonFault:
     reason: str
 
 
+class InvalidScoreComparisonError(ValueError):
+    """A live score board cannot safely identify or supply comparisons."""
+
+
+def _has_evaluation_identity(scores: pl.DataFrame) -> bool:
+    if "evaluation_id" not in scores.columns:
+        return False
+    ids = scores["evaluation_id"].drop_nulls()
+    if ids.is_empty():
+        return False
+    if ids.dtype.base_type() not in {pl.String, pl.Categorical, pl.Enum}:
+        raise InvalidScoreComparisonError("evaluation_id must contain strings")
+    return not ids.is_in(["", "unknown"]).all()
+
+
 @dataclass(slots=True)
 class ServedComparisonCatalog:
     """Keep only evaluation metadata and per-slice loss sums during reporting."""
@@ -176,12 +191,22 @@ class ServedComparisonCatalog:
         self.products.add(product)
         self.failures.append(ComparisonFault(product, filename, reason))
 
-    def add_live_scores(self, product: str, scores: pl.DataFrame) -> None:
+    def add_live_scores(
+        self,
+        product: str,
+        scores: pl.DataFrame,
+        *,
+        allow_unidentified_legacy: bool = False,
+    ) -> None:
         self.products.add(product)
         if scores.is_empty():
             return
+        if not _has_evaluation_identity(scores):
+            if allow_unidentified_legacy:
+                return
+            raise InvalidScoreComparisonError("missing evaluation_id")
         if missing := _SCORE_COLUMNS.difference(scores.columns):
-            raise ValueError(
+            raise InvalidScoreComparisonError(
                 f"missing comparison columns: {', '.join(sorted(missing))}"
             )
         scores = (
@@ -190,7 +215,7 @@ class ServedComparisonCatalog:
                 (pl.col("product") == product)
                 & (pl.col("source_kind") == "live")
                 & pl.col("evaluation_id").is_not_null()
-                & (pl.col("evaluation_id") != "")
+                & ~pl.col("evaluation_id").is_in(["", "unknown"])
             )
             .with_columns(pl.col("semantics").fill_null("inst"))
         )

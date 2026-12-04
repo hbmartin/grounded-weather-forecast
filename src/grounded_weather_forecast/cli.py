@@ -1791,10 +1791,25 @@ def _report_file_comparison(
 def _add_report_live_scores(
     catalog: "ServedComparisonCatalog", product: str, scores: pl.DataFrame, path: Path
 ) -> None:
+    from grounded_weather_forecast.reports.served_comparison import (  # noqa: PLC0415
+        InvalidScoreComparisonError,
+    )
+
+    stem = f"scores_{product}_live"
     try:
-        catalog.add_live_scores(product, scores)
+        catalog.add_live_scores(
+            product,
+            scores,
+            allow_unidentified_legacy=path.stem
+            in {stem, f"{stem}_expanding", f"{stem}_rolling"},
+        )
     except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
-        catalog.mark_incomplete(product, path.name, str(exc))
+        reason = (
+            "comparison metadata is incomplete or invalid"
+            if isinstance(exc, InvalidScoreComparisonError)
+            else "comparison aggregation failed"
+        )
+        catalog.mark_incomplete(product, path.name, reason)
         print(
             f"warning: served-quality comparison skipped for {path}: {exc}",
             file=sys.stderr,
@@ -1806,13 +1821,17 @@ def _read_report_score_board(
     references: tuple[str, ...],
     catalog: "ServedComparisonCatalog",
     read_failures: list[str],
-) -> tuple[str, bool, pl.DataFrame, pl.DataFrame] | None:
+    invalid_boards: list[str],
+) -> tuple[str, pl.DataFrame, pl.DataFrame, pl.DataFrame | None] | None:
     from grounded_weather_forecast.backtest.scores import load_scores  # noqa: PLC0415
     from grounded_weather_forecast.contracts import (  # noqa: PLC0415
         MixedProvenanceError,
     )
     from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
         leaderboard,
+    )
+    from grounded_weather_forecast.reports.recalibration import (  # noqa: PLC0415
+        recalibration_report,
     )
 
     parts = path.stem.split("_", maxsplit=3)
@@ -1821,6 +1840,13 @@ def _read_report_score_board(
     live_candidate = filename_is_live and product in {"hourly", "daily", "minutely"}
     try:
         scores = load_scores(path, compact=True)
+    except (FileNotFoundError,):  # noqa: B013 -- deleted outside the pipeline lock
+        reason = detail = "deleted since listing"
+    except (OSError, MixedProvenanceError, pl.exceptions.PolarsError) as exc:
+        reason = "could not read score file"
+        detail = f"{reason}: {exc}"
+        read_failures.append(path.name)
+    else:
         # Only empty boards use the filename to establish provenance.
         is_live = (
             filename_is_live
@@ -1828,13 +1854,16 @@ def _read_report_score_board(
             else set(scores["source_kind"].unique()) == {"live"}
         )
         live_candidate = is_live
-        return product, is_live, scores, leaderboard(scores, references=references)
-    except (FileNotFoundError,):  # noqa: B013 -- deleted outside the pipeline lock
-        reason = "deleted since listing"
-    except (OSError, MixedProvenanceError, pl.exceptions.PolarsError) as exc:
-        reason = f"could not load score board: {exc}"
-        read_failures.append(path.name)
-    print(f"skipping {path.name}: {reason}", file=sys.stderr)
+        try:
+            board = leaderboard(scores, references=references)
+            recalib = recalibration_report(scores) if is_live else None
+        except (OSError, ValueError, TypeError, pl.exceptions.PolarsError) as exc:
+            reason = "invalid score board"
+            detail = f"{reason}: {exc}"
+            invalid_boards.append(path.name)
+        else:
+            return product, scores, board, recalib
+    print(f"skipping {path.name}: {detail}", file=sys.stderr)
     if live_candidate:
         catalog.mark_incomplete(product, path.name, reason)
     return None
@@ -1944,9 +1973,6 @@ def _cmd_report(config: Config) -> int:
         slice_winners,
         union_references,
     )
-    from grounded_weather_forecast.reports.recalibration import (  # noqa: PLC0415
-        recalibration_report,
-    )
     from grounded_weather_forecast.reports.render import (  # noqa: PLC0415
         print_summary,
         write_markdown_report,
@@ -1971,6 +1997,7 @@ def _cmd_report(config: Config) -> int:
         return 1
     written: list[Path] = []
     score_read_failures: list[str] = []
+    invalid_score_boards: list[str] = []
     catalog_rows: list[dict[str, object]] = []
     gap_threshold = config.promotion.report_gap_threshold
     references = union_references(config.promotion)
@@ -1980,12 +2007,13 @@ def _cmd_report(config: Config) -> int:
     history_checked = False
     for path in score_files:
         loaded = _read_report_score_board(
-            path, references, comparisons, score_read_failures
+            path, references, comparisons, score_read_failures, invalid_score_boards
         )
         if loaded is None:
             continue
-        product, is_live, scores, raw_board = loaded
+        product, scores, raw_board, recalib = loaded
         del loaded
+        is_live = recalib is not None
         catalog_rows.append(operations.evaluation_catalog_row(path, scores))
         board = bh_adjusted(raw_board)
         evidence.record_quality(config, scores, board)
@@ -1993,7 +2021,7 @@ def _cmd_report(config: Config) -> int:
         if is_live:
             eprocess_store = product_eprocess_store(config, product, eprocess_stores)
         live_sections: list[tuple[str, pl.DataFrame]] = []
-        if is_live and eprocess_store is not None:
+        if recalib is not None and eprocess_store is not None:
             # Both promotion rules run every report so the operator can watch
             # them disagree before switching [promotion].rule; this is also
             # the single writer that persists the e-process wealth.
@@ -2009,9 +2037,6 @@ def _cmd_report(config: Config) -> int:
             # e-BH reads the wealth just banked: the mutually exclusive
             # multiplicity correction beside the DM p-value BH family.
             board = ebh_adjusted(board, eprocess_store, alpha=config.promotion.alpha)
-            # Offline A/B of the two mutually exclusive post-hoc quantile
-            # repairs; [predict.quantile_recalibration] serves the winner.
-            recalib = recalibration_report(scores)
             evidence.record_verdicts(
                 config,
                 product,
@@ -2102,12 +2127,13 @@ def _cmd_report(config: Config) -> int:
             config,
             score_summaries=summaries,
             score_read_failures=tuple(score_read_failures),
+            invalid_score_boards=tuple(invalid_score_boards),
             served_comparison_failures=tuple(comparisons.failures),
         )
     )
     for path in written:
         print(f"wrote {path}")
-    return 1 if score_read_failures or not catalog_rows else 0
+    return 1 if score_read_failures or invalid_score_boards or not catalog_rows else 0
 
 
 def _report_evidence_tail(config: Config, written: list[Path]) -> None:

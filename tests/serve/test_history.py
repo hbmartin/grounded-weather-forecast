@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, timedelta, timezone
@@ -8,6 +9,7 @@ import pytest
 from conftest import utc, write_config
 
 from grounded_weather_forecast.cli import main
+from grounded_weather_forecast.evaluation import activate_served_document
 from grounded_weather_forecast.reports.verification import (
     compare_to_backtest,
     verify_history,
@@ -155,6 +157,57 @@ def test_predict_now_reports_bad_archive_without_outputs(tmp_path, capsys, probl
     assert result.out == ""
     assert f"cannot predict: invalid archived forecast at {archive}" in result.err
     assert history.read_bytes() == original_history
+
+
+@pytest.mark.parametrize("no_history", [False, True])
+@pytest.mark.parametrize(
+    "damage", ["values", "date", "valid_time", "latitude", "quantiles"]
+)
+def test_replay_validates_point_data_before_publishing(
+    tmp_path, capsys, no_history, damage
+):
+    history = tmp_path / "history.parquet"
+    config = write_config(
+        tmp_path, extra_toml=f'[predict]\nhistory_path = "{history}"\n'
+    )
+    forecast = make_forecast()
+    append_history(forecast, history)
+    (archive,) = (tmp_path / "served_forecasts").glob("*.json")
+    document = json.loads(archive.read_text())
+    match damage:
+        case "values":
+            document["hourly"][0]["values"] = []
+        case "date":
+            document["daily"][0].update(
+                date_local="invalid", values={"temp_max_c": None}
+            )
+        case "valid_time":
+            document["minutely"][0]["valid_time"] = "invalid"
+        case "latitude":
+            document["latitude"] = "nan"
+        case "quantiles":
+            document["hourly"][0]["quantiles"] = {"temp_c": []}
+    archive.write_text(json.dumps(document))
+    output = tmp_path / "forecast.json"
+    output.write_text(forecast.to_json())
+    pointer = activate_served_document(config.artifacts_dir, ["previous"], output)
+    previous = {path: path.read_bytes() for path in (output, pointer, history, archive)}
+    args = [
+        "--config",
+        str(tmp_path / "config.toml"),
+        "predict",
+        "--now",
+        ISSUED.isoformat(),
+        "--out",
+        str(output),
+    ]
+    if no_history:
+        args.append("--no-history")
+    assert main(args) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert f"cannot predict: invalid archived forecast at {archive}" in result.err
+    assert {path: path.read_bytes() for path in previous} == previous
 
 
 @pytest.mark.parametrize(

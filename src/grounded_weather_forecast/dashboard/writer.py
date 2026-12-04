@@ -189,6 +189,7 @@ def write_dashboard(
     now: datetime | None = None,
     score_summaries: Mapping[str, ScoreSummary] | None = None,
     score_read_failures: tuple[str, ...] = (),
+    invalid_score_boards: tuple[str, ...] = (),
     served_comparison_failures: tuple[ComparisonFault, ...] = (),
 ) -> Path:
     """Write dashboard.html, optionally reusing a complete score-summary snapshot."""
@@ -197,6 +198,7 @@ def write_dashboard(
         now=now,
         score_summaries=score_summaries,
         score_read_failures=score_read_failures,
+        invalid_score_boards=invalid_score_boards,
         served_comparison_failures=served_comparison_failures,
     )
     derived = derive(ctx)

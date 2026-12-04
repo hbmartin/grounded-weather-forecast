@@ -90,6 +90,8 @@ def selection_dataset_fingerprint(
     use_evaluation_context: bool = True,
 ) -> str | None:
     direct = selection.get("dataset_fingerprint")
+    if _malformed_dataset(direct):
+        return None
     if direct:
         return _string(direct)
     if (
@@ -99,6 +101,10 @@ def selection_dataset_fingerprint(
     ):
         return dataset
     return _string(release.get("dataset_fingerprint"))
+
+
+def _malformed_dataset(value: object) -> bool:
+    return value is not None and not isinstance(value, str)
 
 
 def selection_truth_semantics(
@@ -189,12 +195,15 @@ def selection_provenance(
     code = selection_code_version(release, selection)
     semantics = selection_truth_semantics(release, selection, variable)
     signature = evaluation_compatibility(context, variable)
-    valid = context is None or (
-        signature is not None
-        and signature[2] == semantics
-        and context.get("code_version") == code
-        and context.get("config_fingerprint") == release.get("config_fingerprint")
-        and context.get("dataset_fingerprint", dataset) == dataset
+    valid = not _malformed_dataset(selection.get("dataset_fingerprint")) and (
+        context is None
+        or (
+            signature is not None
+            and signature[2] == semantics
+            and context.get("code_version") == code
+            and context.get("config_fingerprint") == release.get("config_fingerprint")
+            and context.get("dataset_fingerprint", dataset) == dataset
+        )
     )
     return SelectionProvenance(
         _string(selection.get("method_id")),

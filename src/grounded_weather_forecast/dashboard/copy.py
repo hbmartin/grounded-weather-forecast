@@ -477,8 +477,9 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
             "holds the single-night view)."
         ),
         thresholds=(
-            "Amber when the pooled mae_gap is positive on 4 of the last 7 "
-            "days; red when pooled live MAE exceeds [promotion].live_gap_factor "
+            "Amber when a score fault pauses comparisons or the pooled mae_gap "
+            "is positive on 4 of the last 7 days. Red takes precedence when "
+            "pooled live MAE exceeds [promotion].live_gap_factor "
             "x backtest MAE."
         ),
     ),

@@ -470,6 +470,11 @@ def _selections_from_release(release: Mapping[str, object]) -> SelectionMap | No
             continue
         n = int(raw_n) if isinstance(raw_n, (int, float)) else 0
         mae = float(raw_mae) if isinstance(raw_mae, (int, float)) else None
+        selected_dataset = _release_selection_dataset_fingerprint(
+            release, selection_mapping, use_evaluation_context=False
+        )
+        if selected_dataset is None:
+            continue
         product, variable, bucket = parts
         selections[(product, variable, bucket)] = Selection(
             method_id=method_id,
@@ -480,9 +485,7 @@ def _selections_from_release(release: Mapping[str, object]) -> SelectionMap | No
             if selection_mapping.get("evaluation_id")
             and selection_mapping["evaluation_id"] != "unknown"
             else None,
-            dataset_fingerprint=_release_selection_dataset_fingerprint(
-                release, selection_mapping, use_evaluation_context=False
-            ),
+            dataset_fingerprint=selected_dataset,
             release_id=release_id,
             code_version=_release_selection_code_version(release, selection_mapping),
             truth_semantics=_release_selection_truth_semantics(

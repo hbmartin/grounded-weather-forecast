@@ -130,3 +130,14 @@ class TestSplitAndLadder:
         cases = list(quantile_cases(pl.concat([stale, newest])))
         assert len(cases) == 1
         assert cases[0].y.shape[0] == 200
+
+    def test_without_creation_time_keeps_only_an_unambiguous_evaluation(self):
+        scores = make_scores(n=200).drop("evaluation_created_at")
+        (case,) = list(quantile_cases(scores))
+        assert case.y.shape[0] == scores.height
+        other = scores.with_columns(pl.lit("other").alias("evaluation_id"))
+        assert list(quantile_cases(pl.concat([scores, other]))) == []
+        unidentified = scores.with_columns(
+            pl.lit(None, dtype=pl.String).alias("evaluation_id")
+        )
+        assert list(quantile_cases(unidentified)) == []

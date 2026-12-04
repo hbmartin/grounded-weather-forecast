@@ -328,9 +328,11 @@ def test_report_reuses_equivalent_summaries_and_releases_each_frame(
         *,
         score_summaries,
         score_read_failures=(),
+        invalid_score_boards=(),
         served_comparison_failures=(),
     ):
         assert score_read_failures == ()
+        assert invalid_score_boards == ()
         assert served_comparison_failures == ()
         snapshots.append(score_summaries)
         return writer.write_dashboard(
@@ -418,9 +420,11 @@ def test_sequential_report_dashboard_uses_final_persisted_wealth(tmp_path, monke
         *,
         score_summaries,
         score_read_failures=(),
+        invalid_score_boards=(),
         served_comparison_failures=(),
     ):
         assert score_read_failures == ()
+        assert invalid_score_boards == ()
         assert served_comparison_failures == ()
         snapshots.append(score_summaries)
         return writer.write_dashboard(config, score_summaries=score_summaries)
@@ -503,9 +507,15 @@ def test_report_preserves_skipped_score_faults_in_dashboard(
         return load_scores(path, **kwargs)
 
     def dashboard(
-        config, *, score_summaries, score_read_failures, served_comparison_failures
+        config,
+        *,
+        score_summaries,
+        score_read_failures,
+        invalid_score_boards,
+        served_comparison_failures,
     ):
         assert score_read_failures == (paths[0].name,)
+        assert invalid_score_boards == ()
         assert [fault.filename for fault in served_comparison_failures] == [
             paths[0].name
         ]
@@ -582,9 +592,15 @@ def test_report_vanished_scores_are_absent(tmp_path, monkeypatch, rule, all_miss
         return load_scores(path, **kwargs)
 
     def dashboard(
-        config, *, score_summaries, score_read_failures, served_comparison_failures
+        config,
+        *,
+        score_summaries,
+        score_read_failures,
+        invalid_score_boards,
+        served_comparison_failures,
     ):
         assert score_read_failures == ()
+        assert invalid_score_boards == ()
         assert [fault.reason for fault in served_comparison_failures] == [
             "deleted since listing"
         ]

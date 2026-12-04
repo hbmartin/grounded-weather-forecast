@@ -12,11 +12,13 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import polars as pl
 
 from grounded_weather_forecast.contracts import TruthSemantics
-from grounded_weather_forecast.serve.schema import Forecast
+from grounded_weather_forecast.serve.schema import DailyPoint, Forecast, HourlyPoint
 from grounded_weather_forecast.storage import (
     atomic_write_parquet,
     atomic_write_text,
@@ -25,6 +27,9 @@ from grounded_weather_forecast.storage import (
     regular_signature,
 )
 from grounded_weather_forecast.timeutil import local_day_start_utc
+
+if TYPE_CHECKING:
+    from grounded_weather_forecast.serve.schema import MinutelyPoint
 
 HISTORY_SCHEMA: pl.Schema = pl.Schema(
     {
@@ -256,7 +261,9 @@ def _read_archived_forecast(path: Path, issue: str) -> Forecast:
     return forecast
 
 
-def _archived_forecast(paths: Mapping[str, list[Path]], issue: str) -> Forecast | None:
+def _archived_forecast(
+    paths: Mapping[str, list[Path]], issue: str
+) -> tuple[Path, Forecast] | None:
     name = _archive_name(issue)
     chosen: tuple[Path, Forecast] | None = None
     for path in sorted(
@@ -269,12 +276,90 @@ def _archived_forecast(paths: Mapping[str, list[Path]], issue: str) -> Forecast 
             raise ForecastArchiveConflictError(
                 f"conflicting archived forecasts for {issue}: {chosen[0]} and {path}"
             )
-    return chosen[1] if chosen is not None else None
+    return chosen
+
+
+def _validate_number(value: object, name: str, *, nullable: bool = False) -> None:
+    if value is None and nullable:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric")
+
+
+def _validate_point_values(values: object, name: str) -> None:
+    if not isinstance(values, dict):
+        raise ValueError(f"{name} must be an object")
+    for value in values.values():
+        _validate_number(value, name, nullable=True)
+
+
+def _validate_point_metadata(
+    point: "MinutelyPoint | HourlyPoint | DailyPoint",
+) -> None:
+    fields = ("methods", "release_ids", "selection_reasons", "truth_semantics")
+    if isinstance(point, (HourlyPoint, DailyPoint)):
+        fields = (*fields, "quantiles_source")
+    for name in fields:
+        mapping = getattr(point, name)
+        if not isinstance(mapping, dict) or not all(
+            isinstance(value, str) for value in mapping.values()
+        ):
+            raise ValueError(f"{name} must be an object with string values")
+    if not isinstance(point.quantiles, dict):
+        raise ValueError("quantiles must be an object")
+    for quantiles in point.quantiles.values():
+        _validate_point_values(quantiles, "quantile grid")
+
+
+def _validate_archived_replay(forecast: Forecast) -> None:
+    ZoneInfo(forecast.timezone)
+    for point in forecast.minutely:
+        _issue_key(point.valid_time)
+        _validate_number(point.minutes_ahead, "minutes_ahead")
+        for name in (
+            "temp_c",
+            "humidity_pct",
+            "dew_point_c",
+            "wind_speed_ms",
+            "precip_intensity_mmh",
+            "pop",
+        ):
+            _validate_number(getattr(point, name), name, nullable=True)
+        _validate_point_metadata(point)
+    for hourly in forecast.hourly:
+        _issue_key(hourly.valid_time)
+        _validate_number(hourly.lead_hours, "lead_hours")
+        _validate_point_values(hourly.values, "hourly values")
+        _validate_point_metadata(hourly)
+    for daily in forecast.daily:
+        date.fromisoformat(daily.date_local)
+        _validate_number(daily.lead_days, "lead_days")
+        _validate_point_values(daily.values, "daily values")
+        _validate_point_metadata(daily)
+    forecast_to_rows(forecast)
+    forecast.to_json()
 
 
 def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | None:
     """Return the exact served document for an unambiguous archived instant."""
-    return _archived_forecast(_archive_paths(history_path), _issue_key(issued_at))
+    archived = _archived_forecast(_archive_paths(history_path), _issue_key(issued_at))
+    if archived is None:
+        return None
+    path, forecast = archived
+    try:
+        _validate_archived_replay(forecast)
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        OverflowError,
+        pl.exceptions.PolarsError,
+    ) as exc:
+        raise ForecastArchiveError(
+            f"invalid archived forecast at {path}: {exc}"
+        ) from exc
+    return forecast
 
 
 def _surrogate_issues(path: Path) -> set[str] | None:
@@ -348,8 +433,11 @@ def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
         if issue in excluded:
             continue
         try:
-            archive = _archived_forecast(archives, issue)
-            if archive is None or archive.observation_source is not None:
+            matched = _archived_forecast(archives, issue)
+            if matched is None:
+                continue
+            _, archive = matched
+            if archive.observation_source is not None:
                 continue
             expected = forecast_to_rows(archive)
         except (

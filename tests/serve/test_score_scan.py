@@ -26,6 +26,17 @@ def select(directory, identity=IDENTITY):
     return score_scan.compatible_slices(directory, identity, PromotionConfig()).slices
 
 
+def test_score_reader_treats_bracketed_directory_as_literal(tmp_path):
+    literal = tmp_path / "data[1]" / "scores.parquet"
+    decoy = tmp_path / "data1" / "scores.parquet"
+    for path, method in ((literal, "literal"), (decoy, "decoy")):
+        path.parent.mkdir()
+        pl.DataFrame({"source_kind": ["live"], "method_id": [method]}).write_parquet(
+            path
+        )
+    assert load_scores(literal, compact=True)["method_id"].item() == "literal"
+
+
 def test_evaluation_split_across_files_is_atomic(tmp_path):
     frame = scores()
     write_scores(

@@ -947,14 +947,16 @@ and config fingerprints. A missing exact score leaves the comparison pending.
 preserves the first live metrics, and warns once if it cannot update the ledger.
 Dashboard H3 uses comparisons with recorded evaluation provenance.
 
-When a live score file is unreadable, disappears after listing, lacks required
-comparison columns, or fails comparison aggregation, `report` leaves new
+When a live score file is unreadable, disappears after listing, contains an
+invalid score board, or fails comparison ingestion, `report` leaves new
 backtest comparisons for that product pending for the run. H3 shows the
 affected product, score filename, and reason. Realized quality, unaffected
 comparisons, and available leaderboards can still be written. A successful
-same-day retry can complete the pending rows. Files that disappear after listing
-are skipped. An unreadable or unusable score board returns exit 1 after partial
-output. A comparison-only failure warns and allows exit 0.
+same-day retry can complete the pending rows. Empty boards and readable legacy
+boards without an evaluation ID can still produce reports. Those legacy boards
+provide no comparison evidence. An unreadable file and a readable board with
+invalid score contents have distinct diagnostics. Both return exit 1 after
+partial output. A comparison-only failure warns and allows exit 0.
 
 Winner rows retain `decision_gate` and expose `board_minimum_ineligible` plus
 `evidence_scope` (`slice` or `pooled_D3-10`). `gate` preserves the causal
@@ -1258,8 +1260,11 @@ apply. See [Rainfall coherence](../methods/precipitation.md#6-coherence).
 
 **`--now` is the reproducibility flag.** It reissues a forecast from an archived
 document when one exists. Timestamp spellings with different UTC offsets can
-refer to the same issue. A damaged, unreadable, or non-regular archive makes
-`predict` print its path to stderr and exit 1 before writing a forecast.
+refer to the same issue. Replay checks the archived forecast's point data,
+timestamps, history conversion, and JSON serialization, including with
+`--no-history`. A damaged, unreadable, or non-regular archive makes `predict`
+print its path to stderr and exit 1 before writing forecast output, changing
+the active-release pointer, or appending history.
 Conflicting documents for the same instant are reported with both paths.
 When no archive exists, a reconstruction can use residual dressing or
 recalibration only from a verified score publication by the requested issuance,

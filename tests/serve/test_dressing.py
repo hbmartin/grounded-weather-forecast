@@ -136,6 +136,22 @@ def write_live_matrix(config):
     return json.dumps(sorted(sources)), json.dumps(list(features))
 
 
+def test_live_signature_reads_literal_matrix_path(tmp_path):
+    config = write_config(tmp_path)
+    literal = tmp_path / "data[1]"
+    decoy = tmp_path / "data1"
+    for directory, provider in ((literal, "literal"), (decoy, "decoy")):
+        directory.mkdir()
+        pl.DataFrame(
+            {f"fx__{provider}__humidity_pct": [60.0], f"obs__{provider}": [60.0]}
+        ).write_parquet(matrix_path(directory, "hourly", "live"))
+    config = replace(config, dataset=replace(config.dataset, dir=literal))
+    assert product_signatures(config)["hourly"] == (
+        frozenset({"literal"}),
+        ("obs__literal",),
+    )
+
+
 def dress_one(
     config,
     scores_dir,
