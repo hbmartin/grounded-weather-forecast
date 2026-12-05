@@ -138,7 +138,8 @@ class TestEndToEnd:
         assert leaderboards
         text = leaderboards[0].read_text()
         assert "equal_weight" in text
-        assert "Per-slice winners" in text
+        assert "Per-slice gate results" in text
+        assert "Approved-method backtest gaps" in text
         # the unbiased provider should be discoverable by best_provider
         assert "best_provider" in text
         dashboard = (e2e_config / "reports" / "dashboard.html").read_text()

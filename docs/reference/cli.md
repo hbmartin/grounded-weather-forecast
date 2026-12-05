@@ -694,8 +694,9 @@ predictions, with `prediction_overflow` set for either infinity. One marked
 prediction excludes the method from automatic promotion, reference fallback, and
 renewal on the affected slice or pooled D3–10 evidence. An overflowing reference
 can still supply finite paired losses when the full reference set satisfies the
-comparison floors. A thin comparison due to overflow records
-`reference_overflow` on a fallback decision. Promotion keeps a compatible
+comparison floors. `reference_overflow` applies when restoring the flagged
+cases would satisfy the missing floors and available comparisons do not
+already reject the challenger. Promotion keeps a compatible
 incumbent that meets serving eligibility in the decision scope and retains its
 original evidence. Explicit config pins continue to serve and are unscored when
 their latest evidence overflowed. Older score files without the flag remain
@@ -979,15 +980,25 @@ Scorable rows accept finite point predictions or nulls. A null prediction
 counts as missing for point metrics. The per-slice leaderboard counts flagged
 overflows separately in `n_overflow`, including methods with zero usable answers
 and no MAE. The aggregate leaderboard lists methods with recorded overflow after
-ranked methods, and the dashboard and quality ledger carry the counts. Best-MAE
-benchmarks and the dashboard trend exclude flagged methods. The quality delta
-compares slices shared by the two newest live evaluations. Methods with recorded
+ranked methods, and the dashboard and quality ledger carry the counts. The report
+fills missing ledger counts from matching retained score files with recorded flags.
+Best-MAE benchmarks and H1 exclude flagged methods. H1 labels points affected
+by unknown overflow counts as unverified. Its amber trend uses verified points
+and requires the latest point for that series to be verified. The quality delta
+compares verified slices shared by the two newest live evaluations. Methods with recorded
 overflow cannot win automatic promotion on that evidence. A stored `NaN` or
 infinity in `y_pred` makes the file an invalid score board.
 In the quality history section, `dataset/` in a score path refers to
 `[dataset].dir` in the active configuration.
 
-Winner rows retain `decision_gate` and expose `board_minimum_ineligible` plus
+The per-slice gate results include the score board's `gate_method_id`. Live boards
+also show the `approved_method_id` and `approved_evaluation_id` from the current
+compatible approval snapshot. **Approved-method backtest gaps** compares the
+approved method's MAE with the clean minimum for the same board and fine bucket.
+The report lists gaps above `[promotion].report_gap_threshold`, including positive
+gaps over a zero minimum. Missing or overflowed approved scores leave the gap blank.
+
+Gate rows retain `decision_gate` and expose `board_minimum_ineligible` plus
 `evidence_scope` (`slice` or `pooled_D3-10`). `gate` preserves the causal
 statistical rejection; eligibility is inferred only without a statistical gate.
 Retention and winner-bias correction use the canonical decision and exclude
@@ -996,7 +1007,7 @@ show those decisions, with matching `_scope` and `_board_minimum_ineligible`
 columns. Sparse board minima cannot change a rejected challenger's fallback.
 No flags, and the heaviest command. For every readable scores file it builds the
 leaderboard, applies BH and e-BH multiplicity control, updates the e-process
-store, computes MCS winners and winner's-curse corrections, gates promotions,
+store, computes promotion gate results and winner's-curse corrections,
 scores served forecasts against realized truth, and detects drift.
 It completes missing backtest comparisons on matching same-day served-quality
 rows. If that ledger is unreadable or cannot be updated, `report` warns,

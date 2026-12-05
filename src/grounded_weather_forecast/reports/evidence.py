@@ -474,6 +474,34 @@ def prune_ledger(
     ).tail(spec.max_rows)
 
 
+def _complete_quality_overflow(
+    existing: pl.DataFrame, fresh: pl.DataFrame
+) -> pl.DataFrame:
+    """Fill counts proved by a retained evaluation, preserving its original metrics."""
+    if not existing["n_overflow"].has_nulls():
+        return existing
+    match = (
+        *QUALITY_LEDGER.dedupe_keys,
+        "evaluation_created_at",
+        "dataset_fingerprint",
+        "config_fingerprint",
+        "code_version",
+    )
+    counts = fresh.select(*match, pl.col("n_overflow").alias("computed_overflow"))
+    counts = counts.drop_nulls().unique()
+    if counts.is_empty():
+        return existing
+    return (
+        existing.join(
+            counts, on=match, how="left", validate="m:1", maintain_order="left"
+        )
+        .with_columns(
+            pl.coalesce("n_overflow", "computed_overflow").alias("n_overflow")
+        )
+        .select(existing.columns)
+    )
+
+
 def append_ledger(
     fresh: pl.DataFrame,
     path: Path,
@@ -481,7 +509,7 @@ def append_ledger(
     *,
     now: datetime | None = None,
 ) -> None:
-    """Append novel rows to a best-effort ledger."""
+    """Append novel rows and complete missing quality overflow counts when verified."""
     try:
         if fresh.is_empty():
             return
@@ -500,6 +528,8 @@ def append_ledger(
         path.parent.mkdir(parents=True, exist_ok=True)
         with locked_path(path, timeout=_LOCK_TIMEOUT_SECONDS):
             existing = load_ledger(path, spec.schema)
+            if spec is QUALITY_LEDGER:
+                existing = _complete_quality_overflow(existing, fresh)
             novel = fresh.join(
                 existing,
                 on=list(spec.dedupe_keys),
@@ -631,7 +661,13 @@ def quality_rows(
         "crps",
         "pinball",
     ]
-    overflow = pl.col("n_overflow") if "n_overflow" in board.columns else pl.lit(None)
+    overflow = (
+        pl.col("n_overflow")
+        if "n_overflow" in board.columns
+        and "prediction_overflow" in scores.columns
+        and not scores["prediction_overflow"].has_nulls()
+        else pl.lit(None)
+    )
     rows = board.drop_nulls("mae").select(
         *identity, *metric_columns, overflow.alias("n_overflow")
     )
@@ -1456,7 +1492,7 @@ def quality_delta_line(config: Config) -> str | None:
         evaluations = (
             rows.select("evaluation_id", "evaluation_created_at")
             .unique()
-            .sort("evaluation_created_at")
+            .sort("evaluation_created_at", "evaluation_id")
         )
         if evaluations.height < 2:
             return None
@@ -1471,7 +1507,9 @@ def quality_delta_line(config: Config) -> str | None:
             .agg(
                 pl.col("mae").min().alias("best_mae"),
                 pl.col("n").max().alias("slice_n"),
+                pl.col("n_overflow").is_null().any().alias("unverified"),
             )
+            .filter(~pl.col("unverified"))
         )
         comparable = best.filter(pl.col("evaluation_id") == previous_id).join(
             best.filter(pl.col("evaluation_id") == current_id),

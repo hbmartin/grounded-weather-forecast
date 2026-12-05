@@ -391,21 +391,24 @@ def write_scores(scores: pl.DataFrame, path: Path) -> None:
         scores.write_parquet(temporary)
 
 
-def scan_score_file(path: Path, *, compact: bool = True) -> pl.LazyFrame:
+def scan_score_file(
+    path: Path, *, compact: bool = True, fill_missing_overflow: bool = True
+) -> pl.LazyFrame:
     """Scan stored scores, categorizing repeated text when ``compact=True``.
 
     Feature descriptions can be kilobytes long and repeat tens of millions of
     times. Categorizing them in the streaming scan keeps one copy per value,
     rather than retaining the Parquet decoder's string buffers for every row.
     Numeric scores and per-case quantiles retain their original types. Old
-    files without an overflow flag have no recorded overflow.
+    files without an overflow flag have no recorded overflow by default.
+    Quality history can keep the physical absence with ``fill_missing_overflow=False``.
     With ``compact=False``, all columns retain their stored types. The scan
     defaults to compact storage; ``load_scores`` defaults to stored types for
     compatibility with existing joins and concatenations.
     """
     scan = pl.scan_parquet(path, parallel="none", low_memory=True, glob=False)
     schema = scan.collect_schema()
-    if "prediction_overflow" not in schema:
+    if fill_missing_overflow and "prediction_overflow" not in schema:
         scan = scan.with_columns(pl.lit(value=False).alias("prediction_overflow"))
     if not compact:
         return scan
@@ -418,10 +421,16 @@ def scan_score_file(path: Path, *, compact: bool = True) -> pl.LazyFrame:
 
 
 def load_scores(
-    path: Path, *, allow_mixed: bool = False, compact: bool = False
+    path: Path,
+    *,
+    allow_mixed: bool = False,
+    compact: bool = False,
+    fill_missing_overflow: bool = True,
 ) -> pl.DataFrame:
     """Read score values with their stored types, or opt into compact categories."""
-    scores = scan_score_file(path, compact=compact).collect(engine="streaming")
+    scores = scan_score_file(
+        path, compact=compact, fill_missing_overflow=fill_missing_overflow
+    ).collect(engine="streaming")
     kinds = scores["source_kind"].unique().to_list()
     if len(kinds) > 1 and not allow_mixed:
         msg = f"scores at {path} mix source kinds {sorted(map(str, kinds))}"

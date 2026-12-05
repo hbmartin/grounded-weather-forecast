@@ -4,7 +4,13 @@ import numpy as np
 import polars as pl
 import pytest
 
-from grounded_weather_forecast.reports.leaderboard import leaderboard, slice_winners
+from grounded_weather_forecast.reports.eprocess import EProcessStore
+from grounded_weather_forecast.reports.leaderboard import (
+    _ReferenceAvailability,
+    _seq_gate,
+    leaderboard,
+    slice_winners,
+)
 from grounded_weather_forecast.reports.mcs import (
     collapsed_loss_matrix,
     model_confidence_set,
@@ -93,6 +99,100 @@ class TestMcsPromotionGate:
         board = leaderboard(scores)
         winners = slice_winners(board, scores=scores, rule="mcs", alpha=0.1)
         assert winners["method_id"][0] == "challenger"
+
+    @pytest.mark.parametrize("pooled", [False, True])
+    @pytest.mark.parametrize("restores_eighth_time", [False, True])
+    def test_overflow_label_requires_a_restorable_matrix(
+        self, pooled, restores_eighth_time
+    ):
+        scores = scores_frame(gap=0.5, n_times=10)
+        step = (pl.col("valid_time") - pl.col("valid_time").min()).dt.total_hours()
+        method = pl.col("method_id")
+        overflow = (method == "equal_weight") & (
+            step == (0 if restores_eighth_time else 9)
+        )
+        abstained = ((method == "challenger") & (step >= 8)) | (
+            (method == "best_provider") & (step == 0) & pl.lit(not restores_eighth_time)
+        )
+        scores = scores.with_columns(
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow | abstained)
+            .then(None)
+            .when(method == "challenger")
+            .then(pl.col("y_true") + 0.2)
+            .otherwise(pl.col("y_true") + 2.0)
+            .alias("y_pred"),
+        )
+        if pooled:
+            scores = scores.with_columns(
+                pl.lit("daily").alias("product"),
+                pl.lit("temp_max_c").alias("variable"),
+                (step % 3)
+                .replace_strict({0: "D3-4", 1: "D5-7", 2: "D8-10"})
+                .alias("lead_bucket"),
+            )
+        matrix, _ = collapsed_loss_matrix(scores)
+        assert matrix.shape[0] == 7
+        winners = slice_winners(leaderboard(scores), scores, rule="mcs")
+        assert winners.height == (3 if pooled else 1)
+        assert set(winners["decision_gate"]) == {
+            "reference_overflow" if restores_eighth_time else "mcs_thin_matrix"
+        }
+        assert set(winners["evidence_scope"]) == {"pooled_D3-10" if pooled else "slice"}
+
+    def test_missing_dm_column_is_an_ordinary_failure(self):
+        scores = scores_frame(gap=0.5, n_times=10)
+        overflow = (pl.col("method_id") == "equal_weight") & (
+            pl.col("valid_time") == pl.col("valid_time").max()
+        )
+        scores = scores.with_columns(
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow)
+            .then(None)
+            .when(pl.col("method_id") == "challenger")
+            .then(pl.col("y_true") + 0.2)
+            .otherwise(pl.col("y_true") + 2.0)
+            .alias("y_pred"),
+        )
+        board = leaderboard(scores).drop("dm_p_vs_equal_weight")
+        assert slice_winners(board, scores)["decision_gate"].to_list() == [
+            "dm_not_significant"
+        ]
+
+    def test_sequential_unavailable_pairs_are_order_independent(self, tmp_path):
+        scores = scores_frame(gap=0.5, n_times=16).filter(
+            (
+                (pl.col("method_id") == "challenger")
+                & (pl.col("valid_time").dt.hour() < 8)
+            )
+            | (
+                (pl.col("method_id") == "best_provider")
+                & (pl.col("valid_time").dt.hour() >= 8)
+            )
+            | (
+                (pl.col("method_id") == "equal_weight")
+                & (pl.col("valid_time").dt.hour() < 8)
+            )
+        )
+        overflow = (pl.col("method_id") == "equal_weight") & (
+            pl.col("valid_time").dt.hour() == 7
+        )
+        availability = _ReferenceAvailability(
+            scores.with_columns((~overflow).alias("observed")), frozenset()
+        )
+        scores = scores.filter(~overflow)
+        references = (
+            {"method_id": "best_provider", "mae": 2.0},
+            {"method_id": "equal_weight", "n_overflow": 1},
+        )
+        store = EProcessStore(tmp_path / "wealth.json", "cfg1", "code1")
+        for order in (references, references[::-1]):
+            chosen, reason = _seq_gate(
+                {"method_id": "challenger"}, order, scores, {}, 0.1, store, availability
+            )
+            assert chosen["method_id"] == "best_provider"
+            assert reason == "seq_no_matrix"
+            assert not store.entries
 
     def test_null_semantics_use_instantaneous_scores(self) -> None:
         scores = scores_frame(gap=0.5).with_columns(

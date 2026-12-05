@@ -20,6 +20,7 @@ from grounded_weather_forecast.dashboard.score_summary import ScoreSummary
 from grounded_weather_forecast.dashboard.truth_qc import truth_qc_freshness
 from grounded_weather_forecast.dashboard.zones import ALL_ZONES
 from grounded_weather_forecast.reports.alerts import AlertInputs, evaluate_alerts
+from grounded_weather_forecast.reports.approval_report import ApprovalReport
 from grounded_weather_forecast.reports.served_comparison import ComparisonFault
 
 _MINUTELY_CAP = 120
@@ -192,6 +193,7 @@ def write_dashboard(
     invalid_score_boards: tuple[str, ...] = (),
     recalibration_failures: tuple[str, ...] = (),
     served_comparison_failures: tuple[ComparisonFault, ...] = (),
+    approvals: ApprovalReport | None = None,
 ) -> Path:
     """Write dashboard.html, optionally reusing a complete score-summary snapshot."""
     ctx = collect_context(
@@ -202,6 +204,7 @@ def write_dashboard(
         invalid_score_boards=invalid_score_boards,
         recalibration_failures=recalibration_failures,
         served_comparison_failures=served_comparison_failures,
+        approvals=approvals,
     )
     derived = derive(ctx)
     zones = tuple(build(ctx, derived) for build in ALL_ZONES)

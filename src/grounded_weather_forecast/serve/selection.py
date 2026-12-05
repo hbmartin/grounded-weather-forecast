@@ -186,6 +186,7 @@ def load_approved_selections(
     semantics: Mapping[str, TruthSemantics] | None = None,
     matrices: Mapping[str, pl.DataFrame] | None = None,
     dataset_id: str | None = None,
+    snapshot: ApprovalSnapshot | None = None,
 ) -> SelectionMap:
     """Read approved choices; current serving never elects or writes a release."""
     if as_of is not None:
@@ -193,7 +194,7 @@ def load_approved_selections(
     return {
         key: choice.selection
         for key, choice in _approved_choices(
-            config, semantics, dataset_id, matrices
+            config, semantics, dataset_id, matrices, snapshot=snapshot
         ).items()
     }
 

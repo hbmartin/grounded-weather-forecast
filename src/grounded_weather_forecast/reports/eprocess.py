@@ -33,7 +33,7 @@ dataset fingerprint, which rotates on every ingested observation.
 
 import json
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
@@ -142,6 +142,31 @@ class EProcessStore:
     ) -> EProcessEntry:
         """Bet on every differential newer than the cursor, in time order."""
         entry = self.entries.setdefault(key, EProcessEntry())
+        return self._advance_pair(
+            entry, candidate_losses, reference_losses, valid_times
+        )
+
+    def preview_pair(
+        self,
+        key: str,
+        candidate_losses: FloatArray,
+        reference_losses: FloatArray,
+        valid_times: list[datetime],
+    ) -> EProcessEntry:
+        """Apply the same bets to an isolated entry for an incomplete gate."""
+        existing = self.entries.get(key)
+        entry = replace(existing) if existing is not None else EProcessEntry()
+        return self._advance_pair(
+            entry, candidate_losses, reference_losses, valid_times
+        )
+
+    @staticmethod
+    def _advance_pair(
+        entry: EProcessEntry,
+        candidate_losses: FloatArray,
+        reference_losses: FloatArray,
+        valid_times: list[datetime],
+    ) -> EProcessEntry:
         cursor = (
             datetime.fromisoformat(entry.cursor_valid_time)
             if entry.cursor_valid_time is not None

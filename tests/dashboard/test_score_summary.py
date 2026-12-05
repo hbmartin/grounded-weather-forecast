@@ -440,6 +440,7 @@ def test_report_reuses_equivalent_summaries_and_releases_each_frame(
         invalid_score_boards=(),
         recalibration_failures=(),
         served_comparison_failures=(),
+        approvals=None,
     ):
         assert score_read_failures == ()
         assert invalid_score_boards == ()
@@ -447,7 +448,10 @@ def test_report_reuses_equivalent_summaries_and_releases_each_frame(
         assert served_comparison_failures == ()
         snapshots.append(score_summaries)
         return writer.write_dashboard(
-            config, now=utc(2026, 8, 5), score_summaries=score_summaries
+            config,
+            now=utc(2026, 8, 5),
+            score_summaries=score_summaries,
+            approvals=approvals,
         )
 
     monkeypatch.setattr(score_module, "load_scores", load)
@@ -522,7 +526,7 @@ def test_sequential_report_dashboard_uses_final_persisted_wealth(tmp_path, monke
 
     def report(directory, name, title, sections):
         for label, frame in sections:
-            if label == "Per-slice winners":
+            if label == "Per-slice gate results":
                 report_winners[name] = frame
         return real_report(directory, name, title, sections)
 
@@ -534,13 +538,16 @@ def test_sequential_report_dashboard_uses_final_persisted_wealth(tmp_path, monke
         invalid_score_boards=(),
         recalibration_failures=(),
         served_comparison_failures=(),
+        approvals=None,
     ):
         assert score_read_failures == ()
         assert invalid_score_boards == ()
         assert recalibration_failures == ()
         assert served_comparison_failures == ()
         snapshots.append(score_summaries)
-        return writer.write_dashboard(config, score_summaries=score_summaries)
+        return writer.write_dashboard(
+            config, score_summaries=score_summaries, approvals=approvals
+        )
 
     def load(path, **kwargs):
         calls.append(path)
@@ -556,7 +563,9 @@ def test_sequential_report_dashboard_uses_final_persisted_wealth(tmp_path, monke
     assert snapshots == [None]
     assert calls == paths + paths
     assert (
-        report_winners[paths[0].stem.replace("scores_", "leaderboard_")]["method_id"][0]
+        report_winners[paths[0].stem.replace("scores_", "leaderboard_")][
+            "gate_method_id"
+        ][0]
         != "challenger"
     )
     wealth_path = config.artifacts_dir / "eprocess" / "hourly_live.json"
@@ -627,6 +636,7 @@ def test_report_preserves_skipped_score_faults_in_dashboard(
         invalid_score_boards,
         recalibration_failures,
         served_comparison_failures,
+        approvals,
     ):
         assert score_read_failures == (paths[0].name,)
         assert invalid_score_boards == ()
@@ -640,6 +650,7 @@ def test_report_preserves_skipped_score_faults_in_dashboard(
                 score_summaries=score_summaries,
                 score_read_failures=score_read_failures,
                 served_comparison_failures=served_comparison_failures,
+                approvals=approvals,
             )
         )
         return writer.write_dashboard(
@@ -647,6 +658,7 @@ def test_report_preserves_skipped_score_faults_in_dashboard(
             score_summaries=score_summaries,
             score_read_failures=score_read_failures,
             served_comparison_failures=served_comparison_failures,
+            approvals=approvals,
         )
 
     monkeypatch.setattr(score_module, "load_scores", load)
@@ -714,6 +726,7 @@ def test_report_vanished_scores_are_absent(tmp_path, monkeypatch, rule, all_miss
         invalid_score_boards,
         recalibration_failures,
         served_comparison_failures,
+        approvals,
     ):
         assert score_read_failures == ()
         assert invalid_score_boards == ()
@@ -722,9 +735,13 @@ def test_report_vanished_scores_are_absent(tmp_path, monkeypatch, rule, all_miss
             "deleted since listing"
         ]
         snapshots.append(
-            context.collect_context(config, score_summaries=score_summaries)
+            context.collect_context(
+                config, score_summaries=score_summaries, approvals=approvals
+            )
         )
-        return writer.write_dashboard(config, score_summaries=score_summaries)
+        return writer.write_dashboard(
+            config, score_summaries=score_summaries, approvals=approvals
+        )
 
     monkeypatch.setattr(score_module, "load_scores", load)
     monkeypatch.setattr(

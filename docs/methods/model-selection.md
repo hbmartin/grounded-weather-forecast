@@ -241,7 +241,9 @@ would silently change the sample the headline number refers to.
 ## 5. Promotion gates
 
 *Implemented in: `reports/leaderboard.py::slice_winners`,
-`reports/leaderboard.py::_pooled_daily_gate`, `serve/selection.py::_elect_slices`*
+`reports/leaderboard.py::_pooled_daily_gate`, `serve/selection.py::_elect_slices`,
+`reports/eprocess.py::EProcessStore.preview_pair`,
+`reports/approval_report.py::approved_board_scores`*
 
 **Serving eligibility** requires all four conditions:
 
@@ -251,7 +253,8 @@ The comparison uses every configured reference. An overflowing reference can
 still supply finite losses when it clears the coverage and sample floors and
 the comparison has at least eight paired valid times. Legacy DM and sequential
 tests pair the candidate with each reference. MCS uses shared cases across the
-full set. Sequential comparisons check availability before updating pair wealth.
+full set. Incomplete sequential comparisons assess usable pairs on copies of
+their betting state. The store advances only when all required comparisons can run.
 
 Then one of three rules (`[promotion] rule`):
 
@@ -264,8 +267,13 @@ Then one of three rules (`[promotion] rule`):
 `seq_mcs` is the rule this deployment runs. `alpha = 0.1`.
 
 Gate failures can fall back to the best eligible reference by MAE, with
-`equal_weight` breaking exact ties. If reference overflow makes a required
-comparison too thin, `reference_overflow` identifies the fallback decision.
+`equal_weight` breaking exact ties. To attribute a shortfall to overflow, count
+the flagged reference rows as available on their original issue and valid times
+and check whether that restores the applicable coverage and sample floors.
+This availability check supplies no losses to the tests. An available pairwise
+rejection keeps its ordinary gate label. A remaining floor failure keeps its
+ordinary missing or thin label. If overflow is the remaining barrier,
+`reference_overflow` identifies the fallback decision.
 Promotion carries a compatible incumbent that meets serving eligibility in
 the decision scope, preserving its existing evidence and live quality checks.
 
@@ -278,9 +286,11 @@ Long daily leads individually have too few valid times to clear $n \ge 8$, and
 pooling for the *decision* while keeping the fine buckets for the *estimate* is
 the honest compromise.
 
-`blocked_promotions(threshold=0.15)` surfaces slices serving measurably above
-the lowest MAE among methods with zero recorded overflow. Healthy methods below
-the coverage or sample floors can still establish that benchmark.
+The report's approved-method gap uses the currently approved method's backtest
+MAE and the lowest MAE with zero recorded overflow on the same live board and
+fine bucket. Healthy methods below the coverage or sample floors can establish
+that benchmark. The default alert threshold is a relative gap greater than
+0.15, and a positive gap over a zero minimum also qualifies.
 
 ### Incumbent retention — the winner-curse guard
 

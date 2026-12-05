@@ -859,6 +859,23 @@ $$\text{mae\_gap} = \text{live\_mae} - \text{backtest\_mae}$$
 no backtest can find, because the backtest is not the thing that is broken.
 The gap also drives the [live demotion gate](model-selection.md#6-the-live-demotion-gate).
 
+### Backtest quality history
+
+*Implemented in: `reports/evidence.py::record_quality`,
+`reports/evidence.py::quality_delta_line`,
+`dashboard/zones/quality_history.py::_backtest_trend_panel`*
+
+The quality ledger's overflow count is filled from the same retained
+evaluation, provenance, slice, and method when the file carries the flag.
+Best-MAE trends exclude recorded overflow. The CLI compares verified slices
+shared by the two newest live evaluations. H1 shows historical points affected
+by unknown counts in a labeled series. Its 14-day MAE trend turns amber when
+the latest point is verified and exceeds 1.15 times the median of up to seven
+prior verified points. The
+[approved-method gap](model-selection.md#5-promotion-gates) uses the approved
+method's score on the displayed backtest board. The served-quality gap above
+uses forecasts joined to realized truth.
+
 ## 9. Diagnostic integrity and daily freshness
 
 Implemented in: `diagnostic_values.py`, `diagnostic_groups.py`, `status.py`, `cli.py`,

@@ -1288,6 +1288,163 @@ class TestIncumbentRetention:
         )
         monkeypatch.setattr(selection_module, "code_identity", lambda: "code1")
 
+    @pytest.mark.parametrize(
+        ("rule", "rejection"),
+        [("legacy", "dm_not_significant"), ("seq_mcs", "seq_e_below_threshold")],
+    )
+    @pytest.mark.parametrize("reference_short", [False, True])
+    def test_healthy_rejection_wins_over_reference_overflow(
+        self, tmp_path, monkeypatch, rule, rejection, reference_short
+    ):
+        config = write_config(tmp_path, extra_toml=f'\n[promotion]\nrule = "{rule}"\n')
+        directory = config.dataset.dir / "scores"
+        self._pin_fingerprints(monkeypatch)
+        candidate = "inverse_mse"
+        prior = near_tie_scores(utc(2026, 8, 1), "prior", candidate, rival_offset=2.0)
+        write_scores(
+            prior, scores_path(directory, "hourly", "live", "expanding", "prior")
+        )
+        assert (
+            selection_module.promote_methods(config, directory)
+            .selections[self.KEY]
+            .method_id
+            == candidate
+        )
+
+        step = (pl.col("valid_time") - utc(2026, 7, 1)).dt.total_hours()
+        method = pl.col("method_id")
+        truth = pl.col("y_true")
+        frame = near_tie_scores(utc(2026, 8, 2), "latest", candidate, rival_offset=2.0)
+        frame = frame.filter(step < (8 if reference_short else 10))
+        overflow = (method == "equal_weight") & (step == 0)
+        frame = frame.with_columns(
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow | ((method == candidate) & (step >= 8)))
+            .then(None)
+            .when(method == candidate)
+            .then(truth + 1.0)
+            .when((method == "best_provider") & (step < 8))
+            .then(truth + 1.02 + (step % 2) * 0.4 - 0.2)
+            .when(method == "best_provider")
+            .then(truth + 2.0)
+            .otherwise(pl.col("y_pred"))
+            .alias("y_pred"),
+        )
+        store = EProcessStore(tmp_path / "wealth.json", "cfg1", "code1")
+        board = leaderboard(frame)
+        assert board.filter(method == candidate)["dm_p_vs_best_provider"].item() > 0.8
+        winners = slice_winners(board, frame, rule=rule, eprocess_store=store)
+        assert winners.select("method_id", "decision_gate").rows() == [
+            ("best_provider", rejection)
+        ]
+        assert not store.entries
+
+        write_scores(
+            frame, scores_path(directory, "hourly", "live", "expanding", "latest")
+        )
+        approved = selection_module.promote_methods(config, directory).selections[
+            self.KEY
+        ]
+        assert (approved.method_id, approved.evaluation_id) == (
+            "best_provider",
+            "latest",
+        )
+        assert rejection in approved.reason
+
+    def test_report_measures_the_retained_approval_on_the_live_board(
+        self, tmp_path, monkeypatch
+    ):
+        from grounded_weather_forecast.cli import _cmd_report
+        from grounded_weather_forecast.dashboard.context import collect_context
+        from grounded_weather_forecast.dashboard.writer import write_dashboard
+        from grounded_weather_forecast.reports import render
+        from grounded_weather_forecast.reports.approval_report import (
+            approved_board_scores,
+            approved_gaps,
+        )
+
+        config = write_config(tmp_path, extra_toml='\n[promotion]\nrule = "legacy"\n')
+        directory = config.dataset.dir / "scores"
+        self._pin_fingerprints(monkeypatch)
+        prior = near_tie_scores(
+            utc(2026, 8, 1), "prior", "inverse_mse", rival_offset=2.0
+        )
+        write_scores(
+            prior, scores_path(directory, "hourly", "live", "expanding", "prior")
+        )
+        previous = selection_module.promote_methods(config, directory)
+
+        step = (pl.col("valid_time") - utc(2026, 7, 1)).dt.total_hours()
+        method = pl.col("method_id")
+        contender = method == "cluster_equal_weight"
+        overflow = (method == "equal_weight") & (step == 0)
+        latest = prior.filter(step < 10).with_columns(
+            pl.lit("latest").alias("evaluation_id"),
+            pl.lit(utc(2026, 8, 2)).alias("evaluation_created_at"),
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow | (contender & (step >= 8)))
+            .then(None)
+            .when(contender)
+            .then(pl.col("y_true") + 0.2)
+            .when(method == "inverse_mse")
+            .then(pl.col("y_true") + 1.0)
+            .otherwise(pl.col("y_pred"))
+            .alias("y_pred"),
+        )
+        latest_path = scores_path(directory, "hourly", "live", "expanding", "latest")
+        write_scores(latest, latest_path)
+        current = selection_module.promote_methods(config, directory)
+        assert current.approval_id == previous.approval_id
+        assert current.selections[self.KEY].method_id == "inverse_mse"
+
+        captured = {}
+        write_markdown = render.write_markdown_report
+
+        def capture(path, name, title, sections):
+            if name == latest_path.stem.replace("scores_", "leaderboard_"):
+                captured.update(sections)
+            return write_markdown(path, name, title, sections)
+
+        monkeypatch.setattr(render, "write_markdown_report", capture)
+        assert _cmd_report(config) == 0
+        row = captured["Per-slice gate results"].row(0, named=True)
+        assert row["decision_gate"] == "reference_overflow"
+        assert row["gate_method_id"] in {
+            "best_provider",
+            "damped_grounded_equal_weight",
+        }
+        assert (row["approved_method_id"], row["approved_evaluation_id"]) == (
+            "inverse_mse",
+            "prior",
+        )
+        assert row["approved_mae"] == pytest.approx(1.0)
+        gaps = captured["Approved-method backtest gaps (above 15%)"]
+        assert gaps["approved_gap_ratio"].item() == pytest.approx(4.0)
+
+        for html in (
+            (config.reports_dir / "dashboard.html").read_text(),
+            write_dashboard(config).read_text(),
+        ):
+            assert "gate reference choices" in html
+            assert "approved_method_id" in html
+            assert "approved_gap_ratio" in html
+
+        methods = collect_context(config).approved_methods
+        board = leaderboard(latest)
+        for unscored in (
+            board.filter(method != "inverse_mse"),
+            board.with_columns(
+                pl.when(method == "inverse_mse")
+                .then(1)
+                .otherwise(pl.col("n_overflow"))
+                .alias("n_overflow")
+            ),
+        ):
+            approvals = approved_board_scores(unscored, methods)
+            assert approvals["approved_method_id"].item() == "inverse_mse"
+            assert approvals["approved_mae"].item() is None
+            assert approved_gaps(approvals, 0.15).is_empty()
+
     @pytest.mark.parametrize("rule", ["legacy", "mcs", "seq_mcs"])
     def test_reference_overflow_can_still_compare_all_references(
         self, tmp_path, monkeypatch, rule

@@ -248,15 +248,18 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
         ),
     ),
     "d2": PanelCopy(
-        what="The winning method per slice, after the promotion gate.",
+        what=(
+            "The method chosen by this score board's gate. Live boards also show "
+            "the current compatible approval and its backtest gap on this board."
+        ),
         why=(
             "A challenger only replaces the reference when the gate says "
             "the win is statistically real — otherwise selection bias would "
             "promote lucky methods."
         ),
         thresholds=(
-            "Eligibility: coverage >= 0.8, n >= 8, distinct valid times >= "
-            "8. Gate: [promotion].rule ('mcs' or 'legacy') at alpha."
+            "Eligibility requires coverage >= 0.8, n >= 8, at least 8 distinct "
+            "valid times, and zero recorded overflow. The gate uses [promotion].rule."
         ),
     ),
     "d3": PanelCopy(
@@ -437,7 +440,8 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
         what=(
             "Best recent-window (14-day) backtest MAE per product.variable, "
             "one point per evaluation, from history/quality.parquet. "
-            "Methods with recorded overflow are excluded."
+            "Methods with recorded overflow are excluded. Points affected by "
+            "unknown counts are labeled overflow unverified."
         ),
         why=(
             "The nightly leaderboard is a snapshot; this is the film. A slow "
@@ -445,8 +449,9 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
             "ledger catches."
         ),
         thresholds=(
-            "Top 8 series by sample count, last 60 evaluations; amber when "
-            "the newest point exceeds 1.15x the median of the prior seven. "
+            "Top 8 series by sample count, last 60 evaluation dates. Amber when "
+            "the latest point is verified and exceeds 1.15x the median of up to "
+            "seven prior verified points. "
             "Provenance columns keep trends segmentable across fingerprint "
             "resets."
         ),
