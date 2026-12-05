@@ -99,18 +99,18 @@ def _winners_panel(
         row["method_id"] in gate_references(row["variable"], promotion, row["product"])
         for row in winners.iter_rows(named=True)
     )
+    stats = [
+        Stat("gate", f"{promotion.rule} @ alpha={promotion.alpha}"),
+        Stat("gate reference choices", f"{reference_wins}/{winners.height}"),
+    ]
+    if approved is not None:
+        stats.append(Stat("approval truth semantics", ctx.approval_semantics))
     return Panel(
         panel_id=f"d2-{stem}",
         title=f"Slice gate results — {stem.removeprefix('scores_')}",
         status="ok",
         copy=PANEL_COPY["d2"],
-        stats=(
-            Stat("gate", f"{promotion.rule} @ alpha={promotion.alpha}"),
-            Stat(
-                "gate reference choices",
-                f"{reference_wins}/{winners.height}",
-            ),
-        ),
+        stats=tuple(stats),
         table=TableSpec(columns=tuple(results.columns), rows=rows),
     )
 
@@ -296,6 +296,16 @@ def _reliability_panel(stem: str, summary: ScoreSummary) -> Panel | None:
 
 def build(ctx: DashboardContext, derived: Derived) -> Zone:
     panels: list[Panel] = []
+    if (fault := ctx.approval_fault) is not None:
+        panels.append(
+            empty_panel(
+                "d2",
+                "d2-approval-fault",
+                "Current approvals unavailable",
+                "amber",
+                f"{fault.artifact}. {fault.reason}",
+            )
+        )
     if not derived.boards:
         panels.append(
             empty_panel(

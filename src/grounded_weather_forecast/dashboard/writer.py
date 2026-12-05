@@ -194,6 +194,7 @@ def write_dashboard(
     recalibration_failures: tuple[str, ...] = (),
     served_comparison_failures: tuple[ComparisonFault, ...] = (),
     approvals: ApprovalReport | None = None,
+    semantics_flag: str = "auto",
 ) -> Path:
     """Write dashboard.html, optionally reusing a complete score-summary snapshot."""
     ctx = collect_context(
@@ -205,6 +206,7 @@ def write_dashboard(
         recalibration_failures=recalibration_failures,
         served_comparison_failures=served_comparison_failures,
         approvals=approvals,
+        semantics_flag=semantics_flag,
     )
     derived = derive(ctx)
     zones = tuple(build(ctx, derived) for build in ALL_ZONES)

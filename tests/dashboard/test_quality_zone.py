@@ -93,6 +93,7 @@ class TestBacktestTrend:
         assert panel.chart is not None
         datasets = panel.chart.config["data"]["datasets"]
         assert len(datasets) == 8
+        assert all(dataset["pointRadius"] == 0 for dataset in datasets)
 
     def test_worsening_series_goes_amber(self, tmp_path):
         ctx = context_with(
@@ -126,6 +127,7 @@ class TestBacktestTrend:
         assert datasets[0]["data"] == [None, None, 1.0, 1.0]
         assert datasets[1]["label"].endswith("(overflow unverified)")
         assert datasets[1]["data"] == [0.1, 0.1, None, None]
+        assert datasets[1]["pointRadius"] == 2
 
     def test_unverified_latest_point_keeps_the_trend_informational(self, tmp_path):
         rows = quality_rows(evaluations=4, worsen=True)

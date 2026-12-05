@@ -584,7 +584,7 @@ def _reference_availability(
     cases = scores.filter(pl.col("y_true").is_finite() & (observed | restored)).select(
         "method_id", *_CASE_KEYS, observed.alias("observed")
     )
-    short_references = set()
+    short_references: set[str] = set()
     for row in reference_board.filter(
         pl.col("method_id").is_in(missing & overflowed)
     ).iter_rows(named=True):
@@ -628,8 +628,6 @@ def _mcs_gate(
     matrix, methods = built
     if matrix.shape[0] < _MIN_DM_SAMPLES:
         return fallback, availability.reason(eligible_methods, "mcs_thin_matrix")
-    if availability.short_references:
-        return fallback, REFERENCE_OVERFLOW
     result = model_confidence_set(
         matrix,
         methods,
@@ -642,6 +640,8 @@ def _mcs_gate(
     if result.contains(candidate_id) and all(
         not result.contains(reference_id) for reference_id in reference_ids
     ):
+        if availability.short_references:
+            return fallback, REFERENCE_OVERFLOW
         return candidate, None
     return fallback, "mcs_not_separated"
 
@@ -660,6 +660,17 @@ _POOLED_GATE = POOLED_SCOPE
 _POOLABLE_REASONS = frozenset(
     {"mcs_thin_matrix", "mcs_no_matrix", "seq_no_matrix", REFERENCE_OVERFLOW}
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _GateDecision:
+    winner: dict[str, object] | None
+    reason: str | None = None
+    references_below_floors: bool = False
+
+    @property
+    def poolable(self) -> bool:
+        return self.references_below_floors or self.reason in _POOLABLE_REASONS
 
 
 def pooled_daily_scores(parts: Mapping[str, str], scores: pl.DataFrame) -> pl.DataFrame:
@@ -701,7 +712,7 @@ def _pooled_daily_gate(
         return None
     if settings.rule == "seq_mcs" and settings.eprocess_store is None:
         settings = replace(settings, rule="mcs")
-    candidate, gate = _gated_candidate(
+    decision = _gated_candidate(
         eligible.row(0, named=True),
         board,
         references,
@@ -709,7 +720,9 @@ def _pooled_daily_gate(
         {**parts, "lead_bucket": _POOLED_GATE.removeprefix("pooled_")},
         settings,
     )
-    return (candidate, gate or _POOLED_GATE) if candidate is not None else None
+    if decision.winner is None:
+        return None
+    return decision.winner, decision.reason or _POOLED_GATE
 
 
 def _seq_gate(
@@ -823,10 +836,10 @@ def _gated_candidate(
     slice_scores: pl.DataFrame | None,
     parts: Mapping[str, str],
     settings: _GateSettings,
-) -> tuple[dict[str, object] | None, str | None]:
+) -> _GateDecision:
     """Test the candidate against all references with usable comparison evidence."""
     if candidate["method_id"] in references:
-        return candidate, None
+        return _GateDecision(candidate)
     reference_board = board.filter(pl.col("method_id").is_in(references))
     comparator_rows = tuple(
         _sample_eligible_rows(reference_board).sort("mae").iter_rows(named=True)
@@ -842,7 +855,11 @@ def _gated_candidate(
     )
     if missing - availability.short_references:
         fallback = _reference_fallback(comparator_rows)
-        return fallback, "missing_reference" if fallback is not None else None
+        return _GateDecision(
+            fallback,
+            "missing_reference",
+            references_below_floors=missing.issubset(reference_board["method_id"]),
+        )
     if missing:
         comparator_rows += tuple(
             reference_board.filter(pl.col("method_id").is_in(missing)).iter_rows(
@@ -855,31 +872,35 @@ def _gated_candidate(
         )
     if settings.rule == "mcs" and slice_scores is not None:
         # Restrict the common-case matrix to the candidate and its references.
-        return _mcs_gate(
-            candidate,
-            comparator_rows,
-            slice_scores,
-            (str(candidate["method_id"]), *references),
-            settings.alpha,
-            n_bootstrap=settings.n_bootstrap,
-            block_length=settings.block_length,
-            availability=availability,
+        return _GateDecision(
+            *_mcs_gate(
+                candidate,
+                comparator_rows,
+                slice_scores,
+                (str(candidate["method_id"]), *references),
+                settings.alpha,
+                n_bootstrap=settings.n_bootstrap,
+                block_length=settings.block_length,
+                availability=availability,
+            )
         )
     if (
         settings.rule == "seq_mcs"
         and slice_scores is not None
         and settings.eprocess_store is not None
     ):
-        return _seq_gate(
-            candidate,
-            comparator_rows,
-            slice_scores,
-            parts,
-            settings.alpha,
-            settings.eprocess_store,
-            availability,
+        return _GateDecision(
+            *_seq_gate(
+                candidate,
+                comparator_rows,
+                slice_scores,
+                parts,
+                settings.alpha,
+                settings.eprocess_store,
+                availability,
+            )
         )
-    return _legacy_candidate(candidate, comparator_rows, availability)
+    return _GateDecision(*_legacy_candidate(candidate, comparator_rows, availability))
 
 
 def _legacy_candidate(
@@ -962,7 +983,7 @@ def _slice_choice(
     if eligible.is_empty():
         # An overflow-only slice supplies diagnostics and can still use its pool.
         return _pooled_winner(parts, best, eligible, scores, references, settings)
-    candidate, gate = _gated_candidate(
+    decision = _gated_candidate(
         eligible.row(0, named=True),
         group,
         references,
@@ -970,15 +991,16 @@ def _slice_choice(
         parts,
         settings,
     )
-    if gate in _POOLABLE_REASONS:
+    if decision.poolable:
         pooled = _pooled_winner(parts, best, eligible, scores, references, settings)
-        if pooled is not None:
+        if pooled is not None and not (
+            decision.references_below_floors
+            and pooled["decision_gate"] == "missing_reference"
+        ):
             return pooled
-    return (
-        _annotate_winner(candidate, best, eligible, gate)
-        if candidate is not None
-        else None
-    )
+    if decision.winner is None:
+        return None
+    return _annotate_winner(decision.winner, best, eligible, decision.reason)
 
 
 def slice_winners(

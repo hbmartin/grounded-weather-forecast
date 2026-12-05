@@ -1040,8 +1040,8 @@ class TestForecastStatusReason:
         assert Forecast.from_json(legacy).status_reason is None
 
 
-def daily_pool_scores(created):
-    """Far daily buckets with 5 valid times each: only the pool can promote."""
+def daily_pool_scores(created, n_times=5):
+    """Far daily buckets, each scored at the requested number of valid times."""
     rng = np.random.default_rng(31)
     methods = (
         "inverse_mse",
@@ -1051,8 +1051,8 @@ def daily_pool_scores(created):
     )
     rows = []
     for bucket_index, bucket in enumerate(("D3-4", "D5-7", "D8-10")):
-        for step in range(5):
-            valid = utc(2026, 7, 3) + timedelta(days=bucket_index * 5 + step)
+        for step in range(n_times):
+            valid = utc(2026, 7, 3) + timedelta(days=bucket_index * n_times + step)
             truth = 30.0 + rng.normal(0.0, 0.1)
             for method in methods:
                 offset = 0.05 if method == "inverse_mse" else 5.0
@@ -1128,6 +1128,59 @@ class TestPooledDailySelection:
                 assert chosen.method_id == "inverse_mse"
             assert "pooled D3-10" in chosen.reason
             assert chosen.n == 15  # pooled evidence, not the fine bucket's 5
+
+    @pytest.mark.parametrize("rule", ["mcs", "seq_mcs"])
+    @pytest.mark.parametrize("with_healthy_fallback", [False, True])
+    def test_far_bucket_pools_when_a_present_reference_stays_below_floors(
+        self, tmp_path, monkeypatch, rule, with_healthy_fallback
+    ):
+        refs = (
+            ["equal_weight", "best_provider"]
+            if with_healthy_fallback
+            else ["equal_weight"]
+        )
+        config = write_config(
+            tmp_path,
+            extra_toml=(
+                f'\n[promotion]\nrule = "{rule}"\n'
+                f"[promotion.references]\ntemp_max_c = {json.dumps(refs)}\n"
+            ),
+        )
+        TestIncumbentRetention()._pin_fingerprints(monkeypatch)
+        method = pl.col("method_id")
+        fine = pl.col("lead_bucket") == "D3-4"
+        step = (pl.col("valid_time") - utc(2026, 7, 3)).dt.total_days()
+        short = (method == "equal_weight") & fine & (step >= 6)
+        scores = daily_pool_scores(utc(2026, 8, 1), n_times=12).with_columns(
+            (short & (step == 6)).alias("prediction_overflow"),
+            pl.when(short).then(None).otherwise(pl.col("y_pred")).alias("y_pred"),
+        )
+        directory = config.dataset.dir / "scores"
+        write_scores(scores, scores_path(directory, "daily", "live"))
+        chosen = selection_module.promote_methods(config, directory).selections[
+            ("daily", "temp_max_c", "D3-4")
+        ]
+        assert chosen.method_id == "inverse_mse"
+        assert "gated on pooled D3-10 evidence" in chosen.reason
+        assert chosen.n == 36
+
+        for unavailable in (
+            scores.filter(~(fine & (method == "equal_weight"))),
+            scores.filter(fine),
+        ):
+            winners = slice_winners(
+                leaderboard(unavailable),
+                unavailable,
+                rule=rule,
+                promotion=config.promotion,
+            ).filter(fine)
+            assert winners.select(
+                "method_id", "decision_gate", "evidence_scope"
+            ).rows() == (
+                [("best_provider", "missing_reference", "slice")]
+                if with_healthy_fallback
+                else []
+            )
 
     def test_thin_pooled_reference_keeps_prior_approvals(self, tmp_path, monkeypatch):
         config = write_config(tmp_path)
@@ -1351,6 +1404,57 @@ class TestIncumbentRetention:
         )
         assert rejection in approved.reason
 
+    @pytest.mark.parametrize("healthy_reference_survives", [True, False])
+    def test_mcs_uses_a_complete_matrix_before_deferring_for_coverage(
+        self, tmp_path, monkeypatch, healthy_reference_survives
+    ):
+        config = write_config(tmp_path, extra_toml='\n[promotion]\nrule = "mcs"\n')
+        directory = config.dataset.dir / "scores"
+        self._pin_fingerprints(monkeypatch)
+        candidate = "inverse_mse"
+        prior = near_tie_scores(utc(2026, 8, 1), "prior", candidate, rival_offset=3.0)
+        write_scores(
+            prior, scores_path(directory, "hourly", "live", "expanding", "prior")
+        )
+        incumbent = selection_module.promote_methods(config, directory)
+        assert incumbent.selections[self.KEY].method_id == candidate
+
+        step = (pl.col("valid_time") - utc(2026, 7, 1)).dt.total_hours()
+        method = pl.col("method_id")
+        truth = pl.col("y_true")
+        overflow = (method == "equal_weight") & (step >= 9)
+        latest = prior.filter(step < 12).with_columns(
+            pl.lit("latest").alias("evaluation_id"),
+            pl.lit(utc(2026, 8, 2)).alias("evaluation_created_at"),
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow | ((method == candidate) & (step >= 10)))
+            .then(None)
+            .when(method == candidate)
+            .then(truth + 0.25)
+            .when((method == "best_provider") & (step < 9))
+            .then(truth + (0.25 if healthy_reference_survives else 1.0))
+            .when(method == "best_provider")
+            .then(truth + 2.0)
+            .otherwise(truth + 5.0)
+            .alias("y_pred"),
+        )
+        gate = (
+            "mcs_not_separated" if healthy_reference_survives else "reference_overflow"
+        )
+        assert slice_winners(leaderboard(latest), latest, rule="mcs").select(
+            "method_id", "decision_gate"
+        ).rows() == [("best_provider", gate)]
+        write_scores(
+            latest, scores_path(directory, "hourly", "live", "expanding", "latest")
+        )
+        current = selection_module.promote_methods(config, directory)
+        if healthy_reference_survives:
+            assert current.selections[self.KEY].method_id == "best_provider"
+            assert gate in current.selections[self.KEY].reason
+        else:
+            assert current.approval_id == incumbent.approval_id
+            assert current.selections[self.KEY] == incumbent.selections[self.KEY]
+
     def test_report_measures_the_retained_approval_on_the_live_board(
         self, tmp_path, monkeypatch
     ):
@@ -1372,6 +1476,7 @@ class TestIncumbentRetention:
         write_scores(
             prior, scores_path(directory, "hourly", "live", "expanding", "prior")
         )
+        (config.dataset.dir / "manifest.json").write_text('{"fingerprint":"ds1"}')
         previous = selection_module.promote_methods(config, directory)
 
         step = (pl.col("valid_time") - utc(2026, 7, 1)).dt.total_hours()
@@ -1444,6 +1549,115 @@ class TestIncumbentRetention:
             assert approvals["approved_method_id"].item() == "inverse_mse"
             assert approvals["approved_mae"].item() is None
             assert approved_gaps(approvals, 0.15).is_empty()
+
+    def test_report_surfaces_approval_failures_with_partial_output(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from grounded_weather_forecast.cli import _cmd_report
+        from grounded_weather_forecast.dashboard.writer import write_dashboard
+
+        config = write_config(tmp_path, extra_toml='\n[promotion]\nrule = "legacy"\n')
+        self._pin_fingerprints(monkeypatch)
+        directory = config.dataset.dir / "scores"
+        prior = near_tie_scores(
+            utc(2026, 8, 1), "prior", "inverse_mse", rival_offset=2.0
+        )
+        write_scores(
+            prior, scores_path(directory, "hourly", "live", "expanding", "prior")
+        )
+        assert (
+            selection_module.promote_methods(config, directory)
+            .selections[self.KEY]
+            .method_id
+            == "inverse_mse"
+        )
+        manifest = config.dataset.dir / "manifest.json"
+        manifest.write_text('{"fingerprint":"ds1"}')
+        alignment = config.artifacts_dir / "alignment.json"
+        latest = prior.with_columns(
+            pl.lit("latest").alias("evaluation_id"),
+            pl.lit(utc(2026, 8, 2)).alias("evaluation_created_at"),
+            pl.when(pl.col("method_id") == "inverse_mse")
+            .then(pl.col("y_true") + 1.46)
+            .when(pl.col("method_id") == "cluster_equal_weight")
+            .then(pl.col("y_true") + 1.0)
+            .otherwise(pl.col("y_pred"))
+            .alias("y_pred"),
+        )
+        write_scores(
+            latest, scores_path(directory, "hourly", "live", "expanding", "latest")
+        )
+        report_path = config.reports_dir / "leaderboard_hourly_live_expanding_latest.md"
+        assert _cmd_report(config) == 0
+        assert "| 0.460 | 0.460 |" in report_path.read_text()
+        capsys.readouterr()
+
+        for path, contents, label in (
+            (manifest, '{"fingerprint":', "dataset/manifest.json"),
+            (manifest, "[]", "dataset/manifest.json"),
+            (alignment, "[]", "artifacts/alignment.json"),
+        ):
+            path.write_text(contents)
+            assert _cmd_report(config) == 1
+            warning = capsys.readouterr().err
+            assert warning.count(f"Current approvals unavailable ({label})") == 1
+            report = report_path.read_text()
+            assert "Per-slice leaderboard" in report
+            assert "Approved-method backtest gaps" in report
+            assert f"Current approvals unavailable ({label})" in report
+            assert "| 0.460 | 0.460 |" not in report
+            assert (config.reports_dir / "pipeline_health.md").is_file()
+            for html in (
+                (config.reports_dir / "dashboard.html").read_text(),
+                write_dashboard(config).read_text(),
+            ):
+                assert 'id="panel-d2-approval-fault"' in html
+                assert label in html
+                assert str(path) not in html
+            manifest.write_text('{"fingerprint":"ds1"}')
+            alignment.unlink(missing_ok=True)
+
+    def test_report_can_resolve_an_explicit_mean_approval(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from grounded_weather_forecast.cli import main
+        from grounded_weather_forecast.dashboard.context import collect_context
+        from grounded_weather_forecast.dashboard.writer import write_dashboard
+
+        config = write_config(tmp_path, extra_toml='\n[promotion]\nrule = "legacy"\n')
+        self._pin_fingerprints(monkeypatch)
+        directory = config.dataset.dir / "scores"
+        scores = near_tie_scores(
+            utc(2026, 8, 1), "mean_eval", "inverse_mse", rival_offset=2.0
+        ).with_columns(pl.lit("mean").alias("semantics"))
+        write_scores(
+            scores, scores_path(directory, "hourly", "live", "expanding", "mean_eval")
+        )
+        (config.dataset.dir / "manifest.json").write_text('{"fingerprint":"ds1"}')
+        selections = selection_module.promote_methods(
+            config, directory, semantics={"temp_c": TruthSemantics.INTERVAL_MEAN}
+        ).selections
+        assert selections[self.KEY].method_id == "inverse_mse"
+        report_path = (
+            config.reports_dir / "leaderboard_hourly_live_expanding_mean_eval.md"
+        )
+        argv = ["--config", str(tmp_path / "config.toml"), "report"]
+        assert main(argv) == 0
+        assert "| auto |" in report_path.read_text()
+        assert collect_context(config).approved_methods.is_empty()
+        assert "Current approvals unavailable" not in capsys.readouterr().err
+
+        assert main([*argv, "--semantics", "mean"]) == 0
+        report = report_path.read_text()
+        assert "| mean |" in report
+        assert "| inverse_mse | mean_eval |" in report
+        for html in (
+            (config.reports_dir / "dashboard.html").read_text(),
+            write_dashboard(config, semantics_flag="mean").read_text(),
+        ):
+            assert "approval truth semantics" in html and "mean_eval" in html
+        ctx = collect_context(config, semantics_flag="mean")
+        assert ctx.approved_methods["truth_semantics"].to_list() == ["mean"]
 
     @pytest.mark.parametrize("rule", ["legacy", "mcs", "seq_mcs"])
     def test_reference_overflow_can_still_compare_all_references(
@@ -2146,7 +2360,9 @@ def test_invalid_daily_sibling_reports_promotion_failure(
     monkeypatch.setattr(cli, "_cmd_build_dataset", lambda *_: 0)
     monkeypatch.setattr(cli, "_recovery_needed", lambda *_: True)
     monkeypatch.setattr(cli, "_cmd_truth_qc", lambda *_: steps.append("truth-qc") or 0)
-    monkeypatch.setattr(cli, "_cmd_report", lambda *_: steps.append("report") or 0)
+    monkeypatch.setattr(
+        cli, "_cmd_report", lambda *_, **_kwargs: steps.append("report") or 0
+    )
     args = [command, "--methods", "equal_weight"]
     if command != "recover":
         args.extend(["--products", "daily"])
@@ -2799,7 +3015,9 @@ def test_conflict_maintenance_continues_diagnostics_and_is_not_pending(
     monkeypatch.setattr(
         cli, "_cmd_truth_qc", lambda *_a: called.append("truth-qc") or 0
     )
-    monkeypatch.setattr(cli, "_cmd_report", lambda *_a: called.append("report") or 0)
+    monkeypatch.setattr(
+        cli, "_cmd_report", lambda *_a, **_kwargs: called.append("report") or 0
+    )
     args = cli.build_parser().parse_args(["maintain"])
     result = cli._cmd_maintain(config, args)
     assert (
@@ -2847,7 +3065,9 @@ def test_product_failure_survives_promotion_conflict_and_stops_maintenance(
     monkeypatch.setattr(
         cli, "_cmd_truth_qc", lambda *_a: called.append("truth-qc") or 0
     )
-    monkeypatch.setattr(cli, "_cmd_report", lambda *_a: called.append("report") or 0)
+    monkeypatch.setattr(
+        cli, "_cmd_report", lambda *_a, **_kwargs: called.append("report") or 0
+    )
     directory = config.artifacts_dir / "releases"
     before = {p: p.read_bytes() for p in directory.rglob("*.json")}
     assert (

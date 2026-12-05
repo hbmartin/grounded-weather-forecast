@@ -20,9 +20,13 @@ ACTIVE_RELEASE_FILE = "active_release.json"
 def dataset_fingerprint(config: Config) -> str:
     """Fingerprint of the materialized dataset currently in use."""
     manifest = config.dataset.dir / "manifest.json"
-    if not manifest.exists():
+    try:
+        raw = json.loads(manifest.read_text(encoding="utf-8"))
+    except (FileNotFoundError,):  # noqa: B013 -- project style requires tuple clauses
         return "unknown"
-    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        msg = "dataset manifest must contain a JSON object"
+        raise ValueError(msg)
     return str(raw.get("fingerprint", "unknown"))
 
 

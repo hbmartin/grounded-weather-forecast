@@ -121,7 +121,7 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
         .to_list()
     )
     series = []
-    unverified = {}
+    unverified: dict[str, list[float | None]] = {}
     worsening = 0
     assessable = 0
     for name in top:

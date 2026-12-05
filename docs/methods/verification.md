@@ -871,7 +871,8 @@ Best-MAE trends exclude recorded overflow. The CLI compares verified slices
 shared by the two newest live evaluations. H1 shows historical points affected
 by unknown counts in a labeled series. Its 14-day MAE trend turns amber when
 the latest point is verified and exceeds 1.15 times the median of up to seven
-prior verified points. The
+prior verified points. Unverified history has a dashed line and visible markers.
+Charts with fully verified history draw their series without point markers. The
 [approved-method gap](model-selection.md#5-promotion-gates) uses the approved
 method's score on the displayed backtest board. The served-quality gap above
 uses forecasts joined to realized truth.
