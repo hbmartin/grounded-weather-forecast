@@ -74,17 +74,18 @@ def line_chart(
     datasets: list[dict[str, object]] = []
     for index, (name, values) in enumerate(series):
         older = (unverified or {}).get(name)
+        point_count = sum(value is not None for value in values)
         dataset = {
             "label": name,
             "data": list(values),
             "borderColor": series_token(index),
             "backgroundColor": series_token(index),
             "borderWidth": 2,
-            "pointRadius": 2 if unverified else 0,
+            "pointRadius": 2 if unverified or point_count == 1 else 0,
             "pointHitRadius": 8,
             "spanGaps": older is None,
         }
-        if older is None or any(value is not None for value in values):
+        if older is None or point_count:
             datasets.append(dataset)
         if older is not None:
             datasets.append(

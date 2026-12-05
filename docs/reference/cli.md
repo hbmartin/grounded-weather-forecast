@@ -700,11 +700,16 @@ already reject the challenger. MCS runs on observed losses when the challenger
 and every configured reference share at least eight valid times, even if a
 reference needs flagged cases to meet its own floors. A rejection on that matrix
 keeps its usual gate label. MCS and sequential MCS can try pooled D3–10 evidence
-when every reference is present in the fine bucket and a reference falls below
-its sample or coverage floor. Promotion keeps a compatible incumbent that meets
-serving eligibility in the decision scope and retains its
-original evidence. Explicit config pins continue to serve and are unscored when
-their latest evidence overflowed. Older score files without the flag remain
+when the fine bucket has no eligible method, a missing comparison matrix, a thin
+MCS matrix, or a `reference_overflow` verdict. Pooling can also help when every
+reference is present and at least one still falls below its sample or coverage
+floor after counting flagged cases. If the pool returns `missing_reference`, the
+fine-bucket verdict stands when one exists. The pool can still supply a healthy
+fallback when the fine bucket has no eligible method. On `reference_overflow`,
+promotion keeps the compatible incumbent and its original evidence if the
+incumbent meets serving eligibility in that decision scope. Explicit config pins
+continue to serve and are unscored when their latest evidence overflowed. Older
+score files without the flag remain
 readable without a rewrite. The CLI prints a promoted release ID only when it
 creates that immutable release. `approved model release` denotes the first approval of
 content left by an interrupted run, and `reapproved model release` denotes content
@@ -993,8 +998,9 @@ and no MAE. The aggregate leaderboard lists methods with recorded overflow after
 ranked methods, and the dashboard and quality ledger carry the counts. The report
 fills missing ledger counts from matching retained score files with recorded flags.
 Best-MAE benchmarks and H1 exclude flagged methods. H1 labels points affected
-by unknown overflow counts as unverified. Its amber trend uses verified points
-and requires the latest point for that series to be verified. The quality delta
+by unknown overflow counts as unverified and shows a marker when a series has
+only one value. Its amber trend uses verified points and requires the latest
+point for that series to be verified. The quality delta
 compares verified slices shared by the two newest live evaluations. Methods with recorded
 overflow cannot win automatic promotion on that evidence. A stored `NaN` or
 infinity in `y_pred` makes the file an invalid score board.

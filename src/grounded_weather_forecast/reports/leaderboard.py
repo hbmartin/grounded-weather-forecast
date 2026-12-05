@@ -993,10 +993,7 @@ def _slice_choice(
     )
     if decision.poolable:
         pooled = _pooled_winner(parts, best, eligible, scores, references, settings)
-        if pooled is not None and not (
-            decision.references_below_floors
-            and pooled["decision_gate"] == "missing_reference"
-        ):
+        if pooled is not None and pooled["decision_gate"] != "missing_reference":
             return pooled
     if decision.winner is None:
         return None

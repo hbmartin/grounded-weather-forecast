@@ -241,7 +241,8 @@ would silently change the sample the headline number refers to.
 ## 5. Promotion gates
 
 *Implemented in: `reports/leaderboard.py::slice_winners`,
-`reports/leaderboard.py::_mcs_gate`, `reports/leaderboard.py::_pooled_daily_gate`,
+`reports/leaderboard.py::_slice_choice`, `reports/leaderboard.py::_mcs_gate`,
+`reports/leaderboard.py::_pooled_daily_gate`,
 `serve/selection.py::_elect_slices`,
 `reports/eprocess.py::EProcessStore.preview_pair`,
 `reports/approval_report.py::approved_board_scores`*
@@ -284,11 +285,14 @@ the decision scope, preserving its existing evidence and live quality checks.
 `_DAILY_GATE_POOL` pools `D3-4` / `D5-7` / `D8-10` **for the gate only** —
 scoring and selection stay per fine bucket — labeled `gate = "pooled_D3-10"`.
 The gate ranks eligible methods by point MAE and uses the same serving and
-comparison eligibility rules on the pooled rows. MCS and sequential MCS also
-try pooling when the fine bucket has every configured reference and one or
-more still fall below the sample or coverage floors. If the pooled gate still
-lacks a reference in this case, the fine-bucket decision stands. Quantile grids
-are evaluated within each fine bucket.
+comparison eligibility rules on the pooled rows. MCS and sequential MCS try
+pooling for a fine bucket with no eligible method, a missing comparison matrix,
+a thin MCS matrix, or a `reference_overflow` verdict. They also try pooling when
+every reference is present and at least one still falls below the sample or
+coverage floors after counting flagged cases. A pooled `missing_reference`
+verdict leaves the fine-bucket verdict in effect, including a `reference_overflow`
+deferral. The pool can supply a healthy fallback when the fine bucket has no
+eligible method. Quantile grids are evaluated within each fine bucket.
 Long daily leads individually have too few valid times to clear $n \ge 8$, and
 pooling for the *decision* while keeping the fine buckets for the *estimate* is
 the honest compromise.

@@ -1216,6 +1216,66 @@ class TestPooledDailySelection:
         assert current.approval_id == prior.approval_id
         assert current.selections == prior.selections
 
+    def test_missing_pooled_reference_keeps_fine_bucket_deferral(
+        self, tmp_path, monkeypatch
+    ):
+        config = write_config(tmp_path, extra_toml='\n[promotion]\nrule = "mcs"\n')
+        directory = config.dataset.dir / "scores"
+        TestIncumbentRetention()._pin_fingerprints(monkeypatch)
+        key = ("daily", "temp_max_c", "D3-4")
+        prior_scores = daily_pool_scores(utc(2026, 8, 1), n_times=12)
+        write_scores(
+            prior_scores,
+            scores_path(directory, "daily", "live", "expanding", "evalpool"),
+        )
+        prior = selection_module.promote_methods(config, directory).selections[key]
+        assert prior.method_id == "inverse_mse"
+
+        fine = pl.col("lead_bucket") == "D3-4"
+        reference = pl.col("method_id") == "equal_weight"
+        step = (pl.col("valid_time") - utc(2026, 7, 3)).dt.total_days() % 12
+        # Restoring flagged cases gives 12/12 in D3-4 but only 24/36 in the pool.
+        overflow = reference & ((fine & (step >= 7)) | (~fine & (step < 6)))
+        abstained = reference & ~fine & (step >= 6)
+        latest = prior_scores.with_columns(
+            pl.lit("latest").alias("evaluation_id"),
+            pl.lit(utc(2026, 8, 2)).alias("evaluation_created_at"),
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow | abstained)
+            .then(None)
+            .otherwise(pl.col("y_pred"))
+            .alias("y_pred"),
+        )
+        report = slice_winners(leaderboard(latest), latest, rule="mcs").filter(fine)
+        assert report.select("decision_gate", "evidence_scope").rows() == [
+            ("reference_overflow", "slice")
+        ]
+        write_scores(
+            latest, scores_path(directory, "daily", "live", "expanding", "latest")
+        )
+        current = selection_module.promote_methods(config, directory).selections[key]
+        # Sibling buckets can create a release while D3-4 keeps its original evidence.
+        assert replace(current, release_id=prior.release_id) == prior
+
+    def test_missing_pooled_reference_can_supply_the_only_healthy_fallback(self):
+        reference = pl.col("method_id") == "equal_weight"
+        step = (pl.col("valid_time") - utc(2026, 7, 3)).dt.total_days() % 5
+        scores = daily_pool_scores(utc(2026, 8, 1)).with_columns(
+            (reference & (step == 1)).alias("prediction_overflow"),
+            pl.when(reference & (step > 0))
+            .then(None)
+            .otherwise(pl.col("y_pred"))
+            .alias("y_pred"),
+        )
+        board = leaderboard(scores)
+        assert board["n_valid_times"].max() == 5
+        assert slice_winners(board, scores, rule="mcs").select(
+            "lead_bucket", "method_id", "decision_gate", "evidence_scope"
+        ).rows() == [
+            (bucket, "best_provider", "missing_reference", "pooled_D3-10")
+            for bucket in ("D3-4", "D5-7", "D8-10")
+        ]
+
 
 def near_tie_scores(created, evaluation_id, best_method, *, rival_offset=1.05):
     """One hourly 24-48h slice: `best_method` edges `inverse_mse`-vs-`cluster`.
