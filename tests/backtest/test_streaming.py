@@ -128,6 +128,27 @@ def test_boundaries_roundtrip_and_row_group_limit(tmp_path, evaluation, count):
     assert b"ARROW:schema" not in (metadata.metadata or {})
 
 
+def test_nonfinite_predictions_roundtrip_as_null(tmp_path, evaluation):
+    keys, evaluation, arguments = predictions(
+        4, evaluation, y_pred=np.array([np.nan, np.inf, -np.inf, 3.0])
+    )
+    result = write_score_batches(
+        stamped_score_batches(keys, evaluation, **arguments),
+        tmp_path,
+        "hourly",
+        "live",
+        "expanding",
+    )
+    scores = load_scores(result.path)
+    assert scores.select("y_pred", "y_true").rows() == [
+        (None, 0.0),
+        (None, 1.0),
+        (None, 2.0),
+        (3.0, 3.0),
+    ]
+    assert scores.select(keys.columns).equals(keys)
+
+
 def test_new_categories_quantiles_and_buffering(tmp_path, evaluation):
     first = compact_batch(2, evaluation)
     second = compact_batch(

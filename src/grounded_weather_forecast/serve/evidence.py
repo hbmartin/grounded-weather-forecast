@@ -22,7 +22,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class PromotionEvidenceError(ValueError):
-    """Invalid final release provenance, with diagnostics safe for command outcomes."""
+    """Invalid promotion scores or provenance with structured diagnostics."""
 
     def __init__(
         self,

@@ -62,6 +62,33 @@ def scored_config(tmp_path, extra=""):
     return config
 
 
+def test_new_nonfinite_scores_do_not_block_promotion(tmp_path, monkeypatch):
+    from grounded_weather_forecast.blenders.baselines import EqualWeight
+
+    predict = EqualWeight.predict
+    injected = False
+
+    def overflow(blender, matrix):
+        nonlocal injected
+        result = predict(blender, matrix)
+        if not injected:
+            injected = True
+            points = result.point.copy()
+            points[:3] = [np.nan, np.inf, -np.inf]
+            return replace(result, point=points)
+        return result
+
+    monkeypatch.setattr(EqualWeight, "predict", overflow)
+    config = scored_config(tmp_path)
+    directory = config.dataset.dir / "scores"
+    scores = load_scores(scores_path(directory, "hourly", "live"))
+    assert scores["y_pred"].null_count() == 3
+    assert scores["y_true"].is_finite().all()
+    result = selection_module.promote_methods(config, directory)
+    assert result.approval_changed
+    assert {key[2] for key in result.selections} == set(scores["lead_bucket"].unique())
+
+
 def test_dataset_fingerprint_fallbacks_do_not_broaden_serving_approval():
     key = "hourly.temp_c.1-3h"
     selection = {
@@ -1647,6 +1674,76 @@ def test_approved_release_survives_real_fingerprint_rotation(approved_archive):
     )
     assert historical[daily_key].dataset_fingerprint == original_fingerprint
     assert historical[daily_key].release_id == promoted.release_id
+
+
+@pytest.mark.parametrize(
+    ("command", "final_steps"),
+    [("backtest", []), ("maintain", ["truth-qc", "report"]), ("recover", [])],
+)
+def test_invalid_daily_sibling_reports_promotion_failure(
+    approved_archive, monkeypatch, capsys, command, final_steps
+):
+    from grounded_weather_forecast import cli, runs
+    from grounded_weather_forecast.backtest.outcomes import ProductBacktestOutcome
+
+    config, _, _, evaluate, _ = approved_archive
+    evaluation_id = "day-damaged"
+    evaluate("daily", evaluation_id, 2)
+    directory = config.dataset.dir / "scores"
+    path = scores_path(directory, "daily", "live", "expanding", evaluation_id)
+    scores = load_scores(path)
+    earlier = scores.with_columns(
+        pl.lit("D3-4").alias("lead_bucket"), pl.lit(72.0).alias("lead_hours")
+    )
+    damaged = scores.with_columns(
+        pl.lit("D8-10").alias("lead_bucket"),
+        pl.lit(192.0).alias("lead_hours"),
+        pl.when(pl.int_range(pl.len()) == 0)
+        .then(float("inf"))
+        .otherwise(pl.col("y_pred"))
+        .alias("y_pred"),
+    )
+    write_scores(pl.concat([earlier, damaged]), path)
+    releases = config.artifacts_dir / "releases"
+    approvals_before = {file: file.read_bytes() for file in releases.rglob("*.json")}
+    score_before = path.read_bytes()
+    steps = []
+
+    def evaluate_product(_config, _args, product, _methods):
+        if product == "daily":
+            return ProductBacktestOutcome(product, "evaluated", scores.height)
+        return ProductBacktestOutcome(
+            product, "pending", pending_reason="awaiting_truth"
+        )
+
+    def elect(*_args, **_kwargs):
+        pytest.fail("the election reached a gate before validating its damaged sibling")
+
+    monkeypatch.setattr(selection_module, "slice_winners", elect)
+    monkeypatch.setattr(cli, "load_config", lambda *_: config)
+    monkeypatch.setattr(cli, "_evaluate_product", evaluate_product)
+    monkeypatch.setattr(cli, "_cmd_build_dataset", lambda *_: 0)
+    monkeypatch.setattr(cli, "_recovery_needed", lambda *_: True)
+    monkeypatch.setattr(cli, "_cmd_truth_qc", lambda *_: steps.append("truth-qc") or 0)
+    monkeypatch.setattr(cli, "_cmd_report", lambda *_: steps.append("report") or 0)
+    args = [command, "--methods", "equal_weight"]
+    if command != "recover":
+        args.extend(["--products", "daily"])
+    assert cli.main(args) == 1
+    stderr = capsys.readouterr().err
+    assert "promotion failed" in stderr
+    assert evaluation_id in stderr
+    assert "daily.temp_max_c.D8-10" in stderr
+    assert "y_pred must be finite or null" in stderr
+    assert steps == final_steps
+    assert {
+        file: file.read_bytes() for file in releases.rglob("*.json")
+    } == approvals_before
+    assert path.read_bytes() == score_before
+    invocation = runs.load_runs(runs.runs_path(config)).filter(
+        pl.col("record_kind") == "invocation"
+    )
+    assert invocation["failure_kind"].to_list() == ["promotion_evidence_invalid"]
 
 
 @pytest.mark.parametrize(

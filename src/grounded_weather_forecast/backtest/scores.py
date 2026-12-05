@@ -148,6 +148,7 @@ def stamped_scores(
     so a schema change cannot silently fork between products.
     """
     _validate_score_shapes(keys.height, y_pred, y_true, quantiles, quantile_levels)
+    predictions = pl.Series("y_pred", y_pred, dtype=pl.Float64)
     scores = keys.with_columns(
         pl.lit(method_id).alias("method_id"),
         pl.lit(variable).alias("variable"),
@@ -165,7 +166,7 @@ def stamped_scores(
         pl.lit(evaluation.config_fingerprint).alias("config_fingerprint"),
         pl.lit(window).alias("window"),
         pl.lit(fold_origin).alias("fold_origin"),
-        pl.Series("y_pred", y_pred, dtype=pl.Float64).fill_nan(None).alias("y_pred"),
+        predictions.set(~predictions.is_finite(), None),
         pl.Series("y_true", y_true, dtype=pl.Float64).fill_nan(None).alias("y_true"),
         pl.lit(json.dumps(quantile_levels)).alias("quantile_levels_json"),
         pl.Series(

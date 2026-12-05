@@ -32,6 +32,7 @@ from grounded_weather_forecast.reports.eprocess import (
 )
 from grounded_weather_forecast.reports.leaderboard import (
     _DAILY_GATE_POOL,
+    InvalidScoreBoardError,
     eligible_board_rows,
     gate_references,
     leaderboard,
@@ -811,6 +812,23 @@ def promote_methods(
             )
 
 
+def _promotion_boards(
+    slices: Mapping[SliceKey, pl.DataFrame], references: tuple[str, ...]
+) -> dict[SliceKey, pl.DataFrame]:
+    """Validate each slice before its rows can enter another slice's pooled gate."""
+    boards: dict[SliceKey, pl.DataFrame] = {}
+    for key, frame in slices.items():
+        try:
+            boards[key] = leaderboard(frame, references=references)
+        except (InvalidScoreBoardError,) as error:  # noqa: B013 -- invalid point evidence
+            raise PromotionEvidenceError(
+                str(frame["evaluation_id"][0]),
+                f"{'.'.join(key)} score board",
+                right=str(error),
+            ) from error
+    return boards
+
+
 def _elect_slices(
     config: Config,
     slices: Mapping[SliceKey, pl.DataFrame],
@@ -822,10 +840,10 @@ def _elect_slices(
     incumbents = _incumbent_methods(config, snapshot=snapshot)
     selected: dict[SliceKey, Selection] = {}
     candidates: dict[SliceKey, tuple[Selection, ...]] = {}
-    references = union_references(config.promotion)
+    boards = _promotion_boards(slices, union_references(config.promotion))
     stores: dict[str, EProcessStore] = {}
     for key, frame in slices.items():
-        board = leaderboard(frame, references=references)
+        board = boards[key]
         # A carried choice must still have scored replacements available when
         # no new winner qualifies. Missing candidates never synthesize a fallback.
         candidates[key] = tuple(
