@@ -175,6 +175,7 @@ def value_digest(path: Path, categorical_columns: Sequence[str]) -> str:
 
     Dictionary values get stable SHA-256 tokens, independent of their encoding
     or row-group boundaries. Validity and numeric bits are checked separately.
+    Legacy scores without an overflow flag are read as all false.
     """
     import numpy as np
     import polars as pl
@@ -182,12 +183,16 @@ def value_digest(path: Path, categorical_columns: Sequence[str]) -> str:
     import pyarrow.parquet as pq
 
     schema = pl.scan_parquet(path, glob=False).collect_schema()
+    legacy = "prediction_overflow" not in schema
+    if legacy:
+        schema["prediction_overflow"] = pl.Boolean()
     digests = [(hashlib.sha256(), hashlib.sha256()) for _ in schema]
     parquet = pq.ParquetFile(path, read_dictionary=list(categorical_columns))
     for batch in parquet.iter_batches(batch_size=4096):
-        for column, (validity_digest, digest) in zip(
-            batch.columns, digests, strict=True
-        ):
+        columns = batch.columns
+        if legacy:
+            columns.append(pa.array(np.zeros(batch.num_rows, dtype=np.bool_)))
+        for column, (validity_digest, digest) in zip(columns, digests, strict=True):
             valid = column.is_valid().to_numpy(zero_copy_only=False)
             validity_digest.update(valid.tobytes())
             if pa.types.is_dictionary(column.type):
@@ -218,8 +223,9 @@ def value_digest(path: Path, categorical_columns: Sequence[str]) -> str:
                     if pa.types.is_timestamp(column.type)
                     else column
                 )
+                fill = False if pa.types.is_boolean(numeric.type) else 0
                 digest.update(
-                    numeric.fill_null(0).to_numpy(zero_copy_only=False).tobytes()
+                    numeric.fill_null(fill).to_numpy(zero_copy_only=False).tobytes()
                 )
     return hashlib.sha256(
         json.dumps(

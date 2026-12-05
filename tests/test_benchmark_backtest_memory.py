@@ -65,6 +65,24 @@ def test_benchmark_readers_use_literal_fixture_path(tmp_path, benchmark):
     assert output["y_pred"].to_list() == [17.0, 0.5]
 
 
+def test_score_digest_distinguishes_overflow_from_legacy_missing_flag(
+    tmp_path, benchmark
+):
+    legacy, current = tmp_path / "legacy.parquet", tmp_path / "current.parquet"
+    frame = pl.DataFrame({"y_pred": [4.0, None]})
+    frame.write_parquet(legacy)
+    expected = benchmark.value_digest(legacy, [])
+
+    frame.with_columns(pl.lit(False).alias("prediction_overflow")).write_parquet(
+        current
+    )
+    assert benchmark.value_digest(current, []) == expected
+    frame.with_columns(
+        pl.col("y_pred").is_null().alias("prediction_overflow")
+    ).write_parquet(current)
+    assert benchmark.value_digest(current, []) != expected
+
+
 @pytest.mark.parametrize("values", [[None] * 8, [None] * 4 + ["a", None, "b", ""]])
 def test_null_only_dictionary_groups(tmp_path, benchmark, values):
     frame = pl.DataFrame({"category": pl.Series(values, dtype=pl.String)})

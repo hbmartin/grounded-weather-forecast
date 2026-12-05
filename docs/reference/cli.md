@@ -689,8 +689,15 @@ prevents reuse of the run. The already published Parquet remains available to
 readers that can use scores on an exact dataset match.
 On live sources it promotes only completed products. Compatible approved choices
 survive pending, failed, unrequested, or completed slices without a qualifying
-replacement. The CLI prints a promoted release ID only when it creates that
-immutable release; `approved model release` denotes the first approval of
+replacement. Score files store null for `NaN` abstentions and infinite point
+predictions, with `prediction_overflow` set for either infinity. One marked
+prediction excludes the method from automatic promotion, reference fallback, and
+renewal on the affected slice or pooled D3–10 evidence. Healthy methods and
+slices can still qualify. A compatible prior approval can carry forward with its
+original evidence. Explicit config pins continue to serve and are unscored when
+their latest evidence overflowed. Older score files without the flag remain
+readable without a rewrite. The CLI prints a promoted release ID only when it
+creates that immutable release. `approved model release` denotes the first approval of
 content left by an interrupted run, and `reapproved model release` denotes content
 with an earlier valid approval becoming current again. Unchanged decisions print
 retained/unchanged.
@@ -967,7 +974,11 @@ leaderboards, promotion comparisons, e-process updates, served comparisons,
 and dashboard.
 
 Scorable rows accept finite point predictions or nulls. A null prediction
-counts as missing. NaN or infinity makes the file an invalid score board.
+counts as missing for point metrics. The per-slice leaderboard counts flagged
+overflows separately in `n_overflow`, including methods with zero usable answers
+and no MAE. Methods with recorded overflow cannot win automatic promotion on
+that evidence. A stored `NaN` or infinity in `y_pred` makes the file an invalid
+score board.
 In the quality history section, `dataset/` in a score path refers to
 `[dataset].dir` in the active configuration.
 
@@ -1288,11 +1299,16 @@ It tries the bucket first and fits across buckets from the same evaluation if
 needed. Malformed rows are excluded individually. The forecast retains its
 native quantiles when fewer than 50 usable rows match. If fitting or applying
 recalibration fails after processing begins, the variable keeps its original
-quantiles and source labels. An I/O or Polars schema failure disables recalibration
-for the affected product for the rest of the forecast. Dressing also commits its
-bands and source labels only after all groups for the variable succeed. If a group
-fails, the variable's original bands are available to recalibration. The offline
-A/B validates its input strictly.
+quantiles and source labels. An I/O or Polars error in recalibration pool
+collection, preparation, or fitting disables recalibration for the affected
+product for the rest of the forecast. A `ValueError` during pool collection also
+disables it. A `ValueError` while fitting or applying the transform affects only
+the current variable. Dressing also commits bands and labels only after all groups
+for the variable succeed. An I/O, value, or Polars error during dressing pool
+collection disables dressing for the product. After collection, these errors
+leave the current variable's original bands available to recalibration and allow
+dressing to continue for later variables. The offline A/B validates its input
+strictly.
 
 **`--no-history`** suppresses the append to `predict_history.parquet`. Use it for
 ad-hoc or experimental runs, because self-verification scores whatever is in that

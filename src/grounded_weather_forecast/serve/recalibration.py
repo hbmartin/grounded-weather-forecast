@@ -10,11 +10,12 @@ favors raw, the documented norm across aggregation levels). Dressed rows are
 untouched — their bands are already split-conformal, and correcting them
 twice would double-count the residual archive.
 
-Provenance guards mirror ``serve.dressing.ResidualDresser``: only live rows
-whose dataset/config fingerprints and code identity match the running
-process contribute, only the newest evaluation is pooled, and the first IO
-or schema failure disables the transform for the run — recalibration can
-never fail ``predict``.
+Only provenance-compatible live scores from one evaluation per method enter a
+fit. An I/O or Polars error in pool collection, preparation, or fitting disables
+recalibration for the product for the rest of the forecast. A ``ValueError``
+from pool collection also disables it. After collection, a fitting or application
+``ValueError`` rolls back only the current variable. ``predict`` handles these
+errors and keeps the variable's original bands and source labels.
 """
 
 from collections.abc import Iterator, Sequence

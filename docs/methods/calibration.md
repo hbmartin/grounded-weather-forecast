@@ -341,8 +341,11 @@ Each method uses one evaluation for both bucket and variable-wide pools.
 Historical reconstruction also requires a matching publication receipt by
 issuance and applies the existing label-availability cutoff. Legacy score files
 without receipts can contribute to current forecasts on an exact dataset match.
-An I/O or Polars schema failure during pool preparation or fitting disables
-recalibration for that product for the rest of the forecast.
+An I/O or Polars error during pool collection, preparation, or fitting disables
+recalibration for the product for the rest of the forecast. A `ValueError` raised
+during pool collection also disables it. A `ValueError` while fitting or
+applying the transform leaves the variable's original bands and labels in place
+and allows recalibration of later variables.
 Serving excludes individual rows with malformed levels or grids, missing grid
 values, or nonfinite values. It groups the remaining rows by their decoded
 strictly increasing quantile levels within (0, 1). The forecast's exact level
@@ -371,7 +374,8 @@ tiebreak, reported as `recalib_win_share_{raw,pit,cqr}`.
 ## 7. Quantile dressing
 
 *Implemented in: `serve/dressing.py::corrected_error_quantiles`,
-`serve/dressing.py::dress_variable`*
+`serve/dressing.py::ResidualDresser`, `serve/dressing.py::dress_variable`,
+`serve/predict.py::_blend_variable`*
 
 Most registered methods are point forecasters. Dressing gives them a
 distribution at serve time from the empirical distribution of their own residuals
@@ -389,4 +393,7 @@ it. `DRESSING_LEVELS = (0.05, 0.1, 0.25, 0.75, 0.9, 0.95)`, `MIN_POOL_ROWS = 24`
 with a bucket pool → variable-global pool → undressed fallback ladder and the
 same provenance guards as recalibration.
 Dressing stages bands and source labels for the variable and commits them when
-all groups succeed. If a group fails, recalibration receives the original bands.
+all groups succeed. An I/O, value, or Polars error raised during pool collection
+disables dressing for that product for the rest of the forecast. After collection,
+these errors leave the variable's original bands available to recalibration and
+allow dressing to continue for later variables.

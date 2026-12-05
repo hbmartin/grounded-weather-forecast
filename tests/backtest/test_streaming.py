@@ -128,7 +128,7 @@ def test_boundaries_roundtrip_and_row_group_limit(tmp_path, evaluation, count):
     assert b"ARROW:schema" not in (metadata.metadata or {})
 
 
-def test_nonfinite_predictions_roundtrip_as_null(tmp_path, evaluation):
+def test_nonfinite_predictions_roundtrip_with_overflow_flag(tmp_path, evaluation):
     keys, evaluation, arguments = predictions(
         4, evaluation, y_pred=np.array([np.nan, np.inf, -np.inf, 3.0])
     )
@@ -140,11 +140,11 @@ def test_nonfinite_predictions_roundtrip_as_null(tmp_path, evaluation):
         "expanding",
     )
     scores = load_scores(result.path)
-    assert scores.select("y_pred", "y_true").rows() == [
-        (None, 0.0),
-        (None, 1.0),
-        (None, 2.0),
-        (3.0, 3.0),
+    assert scores.select("y_pred", "y_true", "prediction_overflow").rows() == [
+        (None, 0.0, False),
+        (None, 1.0, True),
+        (None, 2.0, True),
+        (3.0, 3.0, False),
     ]
     assert scores.select(keys.columns).equals(keys)
 

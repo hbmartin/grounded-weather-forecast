@@ -629,7 +629,7 @@ def quality_rows(
         "crps",
         "pinball",
     ]
-    rows = board.select(*identity, *metric_columns)
+    rows = board.drop_nulls("mae").select(*identity, *metric_columns)
     anchor = scores["valid_time"].max()
     recent = pl.DataFrame(
         schema={

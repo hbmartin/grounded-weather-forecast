@@ -58,8 +58,10 @@ SCORES_SCHEMA: pl.Schema = pl.Schema(
         "y_true": pl.Float64(),
         "quantile_levels_json": pl.String(),
         "quantiles_json": pl.String(),
+        "prediction_overflow": pl.Boolean(),
     }
 )
+REQUIRED_SCORE_COLUMNS = frozenset(SCORES_SCHEMA) - {"prediction_overflow"}
 
 # Operational limits must not enter Config, whose fingerprint identifies fits.
 SCORE_BATCH_ROWS = 65_536
@@ -149,6 +151,7 @@ def stamped_scores(
     """
     _validate_score_shapes(keys.height, y_pred, y_true, quantiles, quantile_levels)
     predictions = pl.Series("y_pred", y_pred, dtype=pl.Float64)
+    overflow = predictions.is_infinite().alias("prediction_overflow")
     scores = keys.with_columns(
         pl.lit(method_id).alias("method_id"),
         pl.lit(variable).alias("variable"),
@@ -181,6 +184,7 @@ def stamped_scores(
             else [None] * keys.height,
             dtype=pl.String,
         ),
+        overflow,
     ).select(list(SCORES_SCHEMA))
     if compact:
         return scores.cast(COMPACT_SCORES_SCHEMA)
@@ -392,17 +396,21 @@ def scan_score_file(path: Path, *, compact: bool = True) -> pl.LazyFrame:
     Feature descriptions can be kilobytes long and repeat tens of millions of
     times. Categorizing them in the streaming scan keeps one copy per value,
     rather than retaining the Parquet decoder's string buffers for every row.
-    Numeric scores and per-case quantiles retain their original types.
+    Numeric scores and per-case quantiles retain their original types. Old
+    files without an overflow flag have no recorded overflow.
     With ``compact=False``, all columns retain their stored types. The scan
     defaults to compact storage; ``load_scores`` defaults to stored types for
     compatibility with existing joins and concatenations.
     """
     scan = pl.scan_parquet(path, parallel="none", low_memory=True, glob=False)
+    schema = scan.collect_schema()
+    if "prediction_overflow" not in schema:
+        scan = scan.with_columns(pl.lit(value=False).alias("prediction_overflow"))
     if not compact:
         return scan
     categorical = [
         name
-        for name, dtype in scan.collect_schema().items()
+        for name, dtype in schema.items()
         if dtype == pl.String and name != "quantiles_json"
     ]
     return scan.with_columns(pl.col(categorical).cast(pl.Categorical))

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from score_fixtures import scores
 
 from grounded_weather_forecast.backtest import score_quarantine, skip
 from grounded_weather_forecast.backtest.score_receipt import receipt_path
@@ -37,6 +38,17 @@ def retained_score(tmp_path):
         write_page_checksum=True,
     )
     return path, skip.RetainedScore("hourly", path.name, evaluation, None)
+
+
+def test_retained_score_validation_accepts_legacy_file_without_overflow(tmp_path):
+    evaluation = "00a1b234c567890d"
+    path = tmp_path / f"scores_hourly_live_expanding_{evaluation}.parquet"
+    scores(evaluation).drop("prediction_overflow").write_parquet(path)
+    retained = skip.RetainedScore("hourly", path.name, evaluation, None)
+    original = path.read_bytes()
+    with path.open("rb") as stream:
+        assert skip._validate_score(stream, retained, read_all=True) == (True, None)
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize(

@@ -41,6 +41,7 @@ _SCORE_COLUMNS = (
     "lead_hours",
     "y_pred",
     "y_true",
+    "prediction_overflow",
 )
 
 

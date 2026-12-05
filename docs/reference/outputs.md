@@ -114,6 +114,12 @@ method, and no winner declared. Every leaderboard is a downstream `group_by`,
 which is what lets `report` recompute leaderboards under new statistical rules
 without re-running a single fit.
 
+The Boolean `prediction_overflow` marks point predictions that were `+inf`
+or `-inf` before storage. Their stored `y_pred` is null and their truth rows are
+retained. An ordinary `NaN` abstention also has null `y_pred` and carries a false
+flag. Readers supply false for files without the flag. Per-slice leaderboards
+report the recorded count as `n_overflow`.
+
 These files are the bulk of the disk footprint. `prune-scores` manages them.
 It does not repair corruption or remove uncataloged evidence. Follow the
 [manual score recovery procedure](cli.md#recovering-from-a-damaged-score-file)

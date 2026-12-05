@@ -72,6 +72,28 @@ class TestLeaderboard:
         # persistence degrades with lead; should be worst overall
         assert mae_by_method["persistence"] > mae_by_method["equal_weight"]
 
+    def test_overflow_only_rows_report_counts_without_mae(self, scores):
+        broken = pl.col("method_id") == "persistence"
+        scores = scores.with_columns(
+            broken.alias("prediction_overflow"),
+            pl.when(broken).then(None).otherwise(pl.col("y_pred")).alias("y_pred"),
+        )
+        board = leaderboard(scores)
+        broken_rows = board.filter(broken)
+        assert not broken_rows.is_empty()
+        assert broken_rows.select(
+            (pl.col("n_overflow") == pl.col("n_total")).all()
+        ).item()
+        assert broken_rows["n"].sum() == 0
+        assert broken_rows["mae"].null_count() == broken_rows.height
+        assert "persistence" not in aggregate_leaderboard(board)["method_id"].to_list()
+        assert "persistence" not in slice_winners(board)["method_id"].to_list()
+
+        only_overflow = leaderboard(scores.filter(broken))
+        assert not only_overflow.is_empty()
+        assert aggregate_leaderboard(only_overflow).is_empty()
+        assert slice_winners(only_overflow).is_empty()
+
     def test_slice_winners_unique_per_slice(self, scores):
         winners = slice_winners(leaderboard(scores))
         keys = winners.select("product", "variable", "lead_bucket")

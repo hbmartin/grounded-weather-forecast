@@ -171,8 +171,14 @@ def compare_to_backtest(live: pl.DataFrame, board: pl.DataFrame) -> pl.DataFrame
     identity = ["product", "variable", "lead_bucket", "method_id"]
     if "truth_semantics" in live.columns and "truth_semantics" in board.columns:
         identity.insert(2, "truth_semantics")
-    expected = board.group_by(*identity).agg(
-        ((pl.col("mae") * pl.col("n")).sum() / pl.col("n").sum()).alias("backtest_mae")
+    expected = (
+        board.drop_nulls("mae")
+        .group_by(*identity)
+        .agg(
+            ((pl.col("mae") * pl.col("n")).sum() / pl.col("n").sum()).alias(
+                "backtest_mae"
+            )
+        )
     )
     return (
         live.join(

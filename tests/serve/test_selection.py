@@ -83,6 +83,7 @@ def test_new_nonfinite_scores_do_not_block_promotion(tmp_path, monkeypatch):
     directory = config.dataset.dir / "scores"
     scores = load_scores(scores_path(directory, "hourly", "live"))
     assert scores["y_pred"].null_count() == 3
+    assert scores["prediction_overflow"].sum() == 2
     assert scores["y_true"].is_finite().all()
     result = selection_module.promote_methods(config, directory)
     assert result.approval_changed
@@ -941,6 +942,7 @@ class TestNoEvidenceReason:
                 "y_true": [1.0],
                 "quantile_levels_json": ["[]"],
                 "quantiles_json": [None],
+                "prediction_overflow": [False],
             }
         ).cast(SCORES_SCHEMA)
 
@@ -1076,13 +1078,15 @@ def daily_pool_scores(created):
                         "y_true": truth,
                         "quantile_levels_json": "[]",
                         "quantiles_json": None,
+                        "prediction_overflow": False,
                     }
                 )
     return pl.DataFrame(rows).cast(SCORES_SCHEMA)
 
 
 class TestPooledDailySelection:
-    def test_far_buckets_serve_through_the_pool(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("overflow", [False, True])
+    def test_far_buckets_serve_through_the_pool(self, tmp_path, monkeypatch, overflow):
         config = write_config(tmp_path)
         scores_dir = tmp_path / "scores"
         scores_dir.mkdir()
@@ -1093,14 +1097,32 @@ class TestPooledDailySelection:
             selection_module, "config_fingerprint", lambda _config: "cfg1"
         )
         monkeypatch.setattr(selection_module, "code_identity", lambda: "code1")
-        write_scores(
-            daily_pool_scores(utc(2026, 8, 1)),
-            scores_path(scores_dir, "daily", "live"),
+        board = daily_pool_scores(utc(2026, 8, 1))
+        overflowed_row = (
+            pl.lit(overflow)
+            & (pl.col("method_id") == "inverse_mse")
+            & (pl.col("lead_bucket") == "D8-10")
+            & (pl.col("valid_time") == pl.col("valid_time").max())
         )
+        board = board.with_columns(
+            overflowed_row.alias("prediction_overflow"),
+            pl.when(overflowed_row)
+            .then(None)
+            .otherwise(pl.col("y_pred"))
+            .alias("y_pred"),
+        )
+        write_scores(board, scores_path(scores_dir, "daily", "live"))
         selections = select_methods(config, scores_dir)
         for bucket in ("D3-4", "D5-7", "D8-10"):
             chosen = selections[("daily", "temp_max_c", bucket)]
-            assert chosen.method_id == "inverse_mse"
+            if overflow:
+                assert chosen.method_id in (
+                    "equal_weight",
+                    "best_provider",
+                    "damped_grounded_equal_weight",
+                )
+            else:
+                assert chosen.method_id == "inverse_mse"
             assert "pooled D3-10" in chosen.reason
             assert chosen.n == 15  # pooled evidence, not the fine bucket's 5
 
@@ -1154,6 +1176,7 @@ def near_tie_scores(created, evaluation_id, best_method, *, rival_offset=1.05):
                     "y_true": truth,
                     "quantile_levels_json": "[]",
                     "quantiles_json": None,
+                    "prediction_overflow": False,
                 }
             )
     return pl.DataFrame(rows).cast(SCORES_SCHEMA)
@@ -1227,6 +1250,85 @@ class TestIncumbentRetention:
             selection_module, "config_fingerprint", lambda _config: "cfg1"
         )
         monkeypatch.setattr(selection_module, "code_identity", lambda: "code1")
+
+    @pytest.mark.parametrize("status", ["legacy", "abstention", "overflow"])
+    def test_promotion_distinguishes_overflow_from_abstention(
+        self, tmp_path, monkeypatch, status
+    ):
+        config = write_config(tmp_path)
+        scores_dir = tmp_path / "scores"
+        self._pin_fingerprints(monkeypatch)
+        scores = near_tie_scores(
+            utc(2026, 8, 1), "evalone", "inverse_mse", rival_offset=2.0
+        )
+        missed = (pl.col("method_id") == "inverse_mse") & (
+            pl.col("valid_time") >= utc(2026, 7, 2)
+        )
+        healthy = scores.with_columns(
+            pl.lit("1-3h").alias("lead_bucket"), pl.lit(2.0).alias("lead_hours")
+        )
+        scores = scores.with_columns(
+            (missed & pl.lit(status == "overflow")).alias("prediction_overflow"),
+            pl.when(missed).then(None).otherwise(pl.col("y_pred")).alias("y_pred"),
+        )
+        path = scores_path(scores_dir, "hourly", "live", "expanding", "evalone")
+        scores = pl.concat([scores, healthy])
+        write_scores(
+            scores.drop("prediction_overflow") if status == "legacy" else scores, path
+        )
+        if status == "legacy":
+            assert "prediction_overflow" not in pl.read_parquet_schema(path)
+            assert not load_scores(path)["prediction_overflow"].any()
+        selections = select_methods(config, scores_dir)
+        chosen = selections[self.KEY]
+        if status == "overflow":
+            assert chosen.method_id == "cluster_equal_weight"
+            assert chosen.n == 30
+        else:
+            assert chosen.method_id == "inverse_mse"
+            assert chosen.n == 24
+        assert selections[("hourly", "temp_c", "1-3h")].method_id == "inverse_mse"
+
+    @pytest.mark.parametrize("replacement", [False, True])
+    def test_overflow_keeps_prior_approval_only_without_replacement(
+        self, tmp_path, monkeypatch, replacement
+    ):
+        config = write_config(tmp_path)
+        scores_dir = tmp_path / "scores"
+        self._pin_fingerprints(monkeypatch)
+        write_scores(
+            near_tie_scores(
+                utc(2026, 8, 1), "evalone", "inverse_mse", rival_offset=2.0
+            ),
+            scores_path(scores_dir, "hourly", "live", "expanding", "evalone"),
+        )
+        prior = selection_module.promote_methods(config, scores_dir)
+        assert prior.selections[self.KEY].method_id == "inverse_mse"
+        scores = near_tie_scores(utc(2026, 8, 2), "evaltwo", "cluster_equal_weight")
+        overflow = (pl.col("valid_time") == pl.col("valid_time").max()) & (
+            (pl.col("method_id") == "inverse_mse") | pl.lit(not replacement)
+        )
+        scores = scores.with_columns(
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow).then(None).otherwise(pl.col("y_pred")).alias("y_pred"),
+        )
+        write_scores(
+            scores, scores_path(scores_dir, "hourly", "live", "expanding", "evaltwo")
+        )
+        current = selection_module.promote_methods(config, scores_dir)
+        if replacement:
+            choice = current.selections[self.KEY]
+            assert (
+                current.approval_changed and choice.method_id == "cluster_equal_weight"
+            )
+            assert choice.evaluation_id == "evaltwo"
+        else:
+            assert not current.approval_changed
+            assert current.approval_id == prior.approval_id
+            persisted = selection_module.load_approved_selections(config)[self.KEY]
+            assert (
+                current.selections[self.KEY] == prior.selections[self.KEY] == persisted
+            )
 
     def test_near_tie_keeps_the_incumbent(self, tmp_path, monkeypatch):
         config = write_config(tmp_path)
@@ -1445,15 +1547,16 @@ class TestPruneRaceResilience:
 
 class TestPinnedEvidence:
     @pytest.mark.parametrize(
-        "method,n,mae,evaluation",
+        "method,n,mae,evaluation,overflow",
         [
-            ("best_provider", 30, 5.0, "eval"),
-            ("absent_method", 0, None, None),
-            ("sparse_method", 1, 2.0, "eval"),
+            ("best_provider", 30, 5.0, "eval", False),
+            ("best_provider", 0, None, None, True),
+            ("absent_method", 0, None, None, False),
+            ("sparse_method", 1, 2.0, "eval", False),
         ],
     )
     def test_pin_uses_own_statistics_and_skips_retention(
-        self, tmp_path, monkeypatch, method, n, mae, evaluation
+        self, tmp_path, monkeypatch, method, n, mae, evaluation, overflow
     ):
         config = write_config(
             tmp_path, extra_toml=f'\n[predict.methods]\n"hourly.temp_c" = "{method}"\n'
@@ -1470,9 +1573,16 @@ class TestPinnedEvidence:
             pl.lit("sparse_method").alias("method_id"),
             (pl.col("y_true") + 2.0).alias("y_pred"),
         )
-        write_scores(
-            pl.concat([scores, sparse]), tmp_path / "scores" / "scores_fixture.parquet"
+        flagged = (
+            pl.lit(overflow)
+            & (pl.col("method_id") == method)
+            & (pl.col("valid_time") == pl.col("valid_time").max())
         )
+        scores = pl.concat([scores, sparse]).with_columns(
+            flagged.alias("prediction_overflow"),
+            pl.when(flagged).then(None).otherwise(pl.col("y_pred")).alias("y_pred"),
+        )
+        write_scores(scores, tmp_path / "scores" / "scores_fixture.parquet")
         TestIncumbentRetention()._pin_fingerprints(monkeypatch)
 
         def unexpected(*args, **kwargs):
@@ -1732,9 +1842,12 @@ def test_invalid_daily_sibling_reports_promotion_failure(
     assert cli.main(args) == 1
     stderr = capsys.readouterr().err
     assert "promotion failed" in stderr
-    assert evaluation_id in stderr
-    assert "daily.temp_max_c.D8-10" in stderr
+    assert (
+        f"invalid daily.temp_max_c.D8-10 score board in evaluation {evaluation_id}"
+        in stderr
+    )
     assert "y_pred must be finite or null" in stderr
+    assert "recorded=" not in stderr and "proposed=" not in stderr
     assert steps == final_steps
     assert {
         file: file.read_bytes() for file in releases.rglob("*.json")
