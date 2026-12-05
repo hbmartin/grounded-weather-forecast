@@ -20,9 +20,13 @@ from grounded_weather_forecast.leads import (
     HOURLY_BUCKET_LABELS,
     MINUTELY_BUCKET_LABELS,
 )
+from grounded_weather_forecast.reports.approval_report import (
+    approved_board_scores,
+    gate_results,
+)
 from grounded_weather_forecast.reports.leaderboard import (
     CONSUMER_TOLERANCES,
-    DEFAULT_REFERENCES,
+    gate_references,
 )
 
 _MAX_BOARD_ROWS = 250
@@ -79,27 +83,35 @@ def _board_panel(stem: str, board: pl.DataFrame) -> Panel:
     )
 
 
-def _winners_panel(stem: str, winners: pl.DataFrame, rule: str, alpha: float) -> Panel:
+def _winners_panel(
+    ctx: DashboardContext,
+    stem: str,
+    winners: pl.DataFrame,
+    approved: pl.DataFrame | None,
+) -> Panel:
+    results = gate_results(winners, approved)
     rows = tuple(
-        tuple(fmt(row[c], 3) for c in winners.columns)
+        tuple(fmt(row[c], 3) for c in results.columns)
+        for row in results.iter_rows(named=True)
+    )
+    promotion = ctx.config.promotion
+    reference_wins = sum(
+        row["method_id"] in gate_references(row["variable"], promotion, row["product"])
         for row in winners.iter_rows(named=True)
     )
-    reference_wins = winners.filter(
-        pl.col("method_id").is_in(list(DEFAULT_REFERENCES))
-    ).height
     return Panel(
         panel_id=f"d2-{stem}",
-        title=f"Slice winners — {stem.removeprefix('scores_')}",
+        title=f"Slice gate results — {stem.removeprefix('scores_')}",
         status="ok",
         copy=PANEL_COPY["d2"],
         stats=(
-            Stat("gate", f"{rule} @ alpha={alpha}"),
+            Stat("gate", f"{promotion.rule} @ alpha={promotion.alpha}"),
             Stat(
-                "reference fallbacks",
-                f"{reference_wins}/{winners.height}" if winners.height else "0/0",
+                "gate reference choices",
+                f"{reference_wins}/{winners.height}",
             ),
         ),
-        table=TableSpec(columns=tuple(winners.columns), rows=rows),
+        table=TableSpec(columns=tuple(results.columns), rows=rows),
     )
 
 
@@ -301,14 +313,12 @@ def build(ctx: DashboardContext, derived: Derived) -> Zone:
         panels.append(_board_panel(stem, board))
         winners = derived.winners.get(stem)
         if winners is not None:
-            panels.append(
-                _winners_panel(
-                    stem,
-                    winners,
-                    ctx.config.promotion.rule,
-                    ctx.config.promotion.alpha,
-                )
+            approved = (
+                approved_board_scores(board, ctx.approved_methods)
+                if summary.source_kinds == {"live"}
+                else None
             )
+            panels.append(_winners_panel(ctx, stem, winners, approved))
         if (baseline := _baseline_panel(stem, board)) is not None:
             panels.append(baseline)
         panels.append(_calibration_panel(stem, summary, board))

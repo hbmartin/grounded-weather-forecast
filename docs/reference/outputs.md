@@ -121,8 +121,9 @@ flag. Readers supply false for files without the flag. Per-slice leaderboards
 report the recorded count as `n_overflow`.
 The aggregate leaderboard sums `n_overflow` across slices. Its overflow rows
 show diagnostic finite-case metrics after the ranked entries. Scored rows in
-`history/quality.parquet` carry the count. Older ledger rows can have a null
-count when overflow was unrecorded.
+`history/quality.parquet` carry the count. A null count means the overflow
+status is unknown. `report` can fill that field from matching retained score
+evidence with the stored flag, preserving the original metrics and timestamp.
 
 These files are the bulk of the disk footprint. `prune-scores` manages them.
 It does not repair corruption or remove uncataloged evidence. Follow the

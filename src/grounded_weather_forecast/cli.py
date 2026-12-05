@@ -427,23 +427,10 @@ def _semantics_by_variable(
     that cannot exist, stranding the variable on the no-evidence fallback.
     """
     from grounded_weather_forecast.dataset.alignment import (  # noqa: PLC0415
-        load_recommended,
+        semantics_by_variable,
     )
 
-    default = (
-        TruthSemantics.INTERVAL_MEAN if flag == "mean" else TruthSemantics.INSTANTANEOUS
-    )
-    recommended = (
-        load_recommended(_alignment_artifact_path(config)) if flag == "auto" else {}
-    )
-    return {
-        variable.name: (
-            TruthSemantics(recommended.get(variable.name, default.value))
-            if variable.has_dual_semantics
-            else TruthSemantics.INSTANTANEOUS
-        )
-        for variable in variables
-    }
+    return semantics_by_variable(_alignment_artifact_path(config), flag, variables)
 
 
 def _live_hourly_matrix_path(config: Config) -> Path:
@@ -1842,7 +1829,7 @@ def _read_report_score_board(
     filename_is_live = len(parts) >= 3 and parts[2] == "live"
     live_candidate = filename_is_live and product in {"hourly", "daily", "minutely"}
     try:
-        scores = load_scores(path, compact=True)
+        scores = load_scores(path, compact=True, fill_missing_overflow=False)
     except (FileNotFoundError,):  # noqa: B013 -- deleted outside the pipeline lock
         reason = detail = "deleted since listing"
     except (OSError, MixedProvenanceError, pl.exceptions.PolarsError) as exc:
@@ -1968,6 +1955,54 @@ def _report_matrix_evidence(config: Config, written: list[Path]) -> None:
             )
 
 
+def _write_report_board(
+    config: Config,
+    stem: str,
+    board: pl.DataFrame,
+    winners: pl.DataFrame,
+    approved: pl.DataFrame | None,
+    supplemental: list[tuple[str, pl.DataFrame]],
+) -> Path:
+    from grounded_weather_forecast.reports.approval_report import (  # noqa: PLC0415
+        approved_board_scores,
+        approved_gaps,
+        gate_results,
+    )
+    from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
+        aggregate_leaderboard,
+    )
+    from grounded_weather_forecast.reports.render import (  # noqa: PLC0415
+        print_summary,
+        write_markdown_report,
+    )
+
+    scores = approved_board_scores(board, approved) if approved is not None else None
+    results = gate_results(winners, scores)
+    sections = [
+        ("Per-slice leaderboard", board),
+        (
+            "Aggregate (n-weighted MAE, overflow rows unranked)",
+            aggregate_leaderboard(board),
+        ),
+        ("Per-slice gate results", results),
+    ]
+    gaps = pl.DataFrame()
+    if scores is not None:
+        threshold = config.promotion.report_gap_threshold
+        gaps = approved_gaps(scores, threshold)
+        sections.append(
+            (f"Approved-method backtest gaps (above {threshold:.0%})", gaps)
+        )
+    report_name = stem.replace("scores_", "leaderboard_")
+    path = write_markdown_report(
+        config.reports_dir, report_name, report_name, [*sections, *supplemental]
+    )
+    print_summary(f"gate results ({stem})", results)
+    if not gaps.is_empty():
+        print_summary(f"approved-method backtest gaps ({stem})", gaps)
+    return path
+
+
 def _cmd_report(config: Config) -> int:
     from grounded_weather_forecast.dashboard import write_dashboard  # noqa: PLC0415
     from grounded_weather_forecast.dashboard.score_summary import (  # noqa: PLC0415
@@ -1978,28 +2013,28 @@ def _cmd_report(config: Config) -> int:
         evidence,
         operations,
     )
+    from grounded_weather_forecast.reports.approval_report import (  # noqa: PLC0415
+        approval_report,
+    )
     from grounded_weather_forecast.reports.eprocess import (  # noqa: PLC0415
         EProcessStore,
         product_eprocess_store,
         promotion_comparison,
     )
     from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
-        aggregate_leaderboard,
         bh_adjusted,
-        blocked_promotions,
         ebh_adjusted,
         slice_winners,
         union_references,
-    )
-    from grounded_weather_forecast.reports.render import (  # noqa: PLC0415
-        print_summary,
-        write_markdown_report,
     )
     from grounded_weather_forecast.reports.served_comparison import (  # noqa: PLC0415
         ServedComparisonCatalog,
     )
     from grounded_weather_forecast.reports.winner_curse import (  # noqa: PLC0415
         winner_curse_adjusted,
+    )
+    from grounded_weather_forecast.serve.approvals import (  # noqa: PLC0415
+        read_approval_snapshot,
     )
 
     now = datetime.now(tz=UTC)
@@ -2013,12 +2048,17 @@ def _cmd_report(config: Config) -> int:
         _report_pipeline_health(config, [], [])
         print(f"wrote {write_dashboard(config, score_summaries=summaries)}")
         return 1
+    approvals = approval_report(
+        config,
+        read_approval_snapshot(
+            config.artifacts_dir / "releases", as_of=now, mode="current"
+        ),
+    )
     written: list[Path] = []
     score_read_failures: list[str] = []
     invalid_score_boards: list[str] = []
     recalibration_failures: list[str] = []
     catalog_rows: list[dict[str, object]] = []
-    gap_threshold = config.promotion.report_gap_threshold
     references = union_references(config.promotion)
     eprocess_stores: dict[str, EProcessStore] = {}
     comparisons = ServedComparisonCatalog()
@@ -2034,7 +2074,7 @@ def _cmd_report(config: Config) -> int:
         del loaded
         catalog_rows.append(operations.evaluation_catalog_row(path, scores))
         board = bh_adjusted(raw_board)
-        evidence.record_quality(config, scores, board)
+        evidence.record_quality(config, scores, board, now=now)
         eprocess_store: EProcessStore | None = None
         if is_live:
             eprocess_store = product_eprocess_store(config, product, eprocess_stores)
@@ -2100,20 +2140,6 @@ def _cmd_report(config: Config) -> int:
         if is_live:
             evidence.record_winner_curse(config, product, scores, winners)
             evidence.record_nbm_benchmark(config, product, scores, board)
-        sections = [
-            ("Per-slice leaderboard", board),
-            (
-                "Aggregate (n-weighted MAE, overflow rows unranked)",
-                aggregate_leaderboard(board),
-            ),
-            ("Per-slice winners", winners),
-            (
-                f"Blocked promotions (served MAE above slice best "
-                f"by more than {gap_threshold:.0%})",
-                blocked_promotions(winners, gap_threshold),
-            ),
-            *live_sections,
-        ]
         if is_live:
             if not history_checked:
                 history_checked = True
@@ -2122,21 +2148,21 @@ def _cmd_report(config: Config) -> int:
             if live is not None:
                 comparison = _report_file_comparison(live, product, board)
                 if comparison is not None:
-                    sections.append(
+                    live_sections.append(
                         ("Self-verification (served vs realized)", comparison)
                     )
                 if not live.is_empty():
                     _add_report_live_scores(comparisons, product, scores, path)
-        report_name = path.stem.replace("scores_", "leaderboard_")
         written.append(
-            write_markdown_report(
-                config.reports_dir, report_name, report_name, sections
+            _write_report_board(
+                config,
+                path.stem,
+                board,
+                winners,
+                approvals.methods if is_live else None,
+                live_sections,
             )
         )
-        print_summary(f"winners ({path.stem})", winners)
-        blocked = blocked_promotions(winners, gap_threshold)
-        if not blocked.is_empty():
-            print_summary(f"blocked promotions ({path.stem})", blocked)
         del scores
     if (
         not history_checked
@@ -2157,6 +2183,7 @@ def _cmd_report(config: Config) -> int:
             invalid_score_boards=tuple(invalid_score_boards),
             recalibration_failures=tuple(recalibration_failures),
             served_comparison_failures=tuple(comparisons.failures),
+            approvals=approvals,
         )
     )
     for path in written:

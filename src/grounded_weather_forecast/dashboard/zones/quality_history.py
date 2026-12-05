@@ -59,10 +59,16 @@ def _series_is_worsening(points: Sequence[float | None]) -> bool:
 def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
     quality = ctx.evidence_history.get("quality", pl.DataFrame())
     usable = (
-        without_recorded_overflow(quality).filter(
+        without_recorded_overflow(quality)
+        .filter(
             (pl.col("source_kind") == "live")
             & (pl.col("n") >= _MIN_TREND_N)
             & pl.col("recent_mae").is_not_null()
+        )
+        .with_columns(
+            pl.col("n_overflow").is_null().alias("unverified")
+            if "n_overflow" in quality.columns
+            else pl.lit(value=True).alias("unverified")
         )
         if not quality.is_empty()
         else quality
@@ -76,10 +82,18 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
             "No usable live scores in the quality ledger yet.",
         )
     per_slice = usable.group_by(
-        ["evaluation_id", "evaluation_created_at", "product", "variable", "lead_bucket"]
+        [
+            "evaluation_id",
+            "evaluation_created_at",
+            "product",
+            "variable",
+            "truth_semantics",
+            "lead_bucket",
+        ]
     ).agg(
         pl.col("recent_mae").min().alias("bucket_best"),
         pl.col("recent_n").max().alias("bucket_n"),
+        pl.col("unverified").any(),
     )
     per_variable = (
         per_slice.drop_nulls(["bucket_best", "bucket_n"])
@@ -90,12 +104,13 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
                 / pl.col("bucket_n").sum()
             ).alias("recent_mae"),
             pl.col("bucket_n").sum().alias("weight"),
+            pl.col("unverified").any(),
         )
         .with_columns(
             (pl.col("product") + "." + pl.col("variable")).alias("series"),
             pl.col("evaluation_created_at").dt.date().cast(pl.String).alias("label"),
         )
-        .sort("evaluation_created_at")
+        .sort("evaluation_created_at", "evaluation_id")
     )
     labels = list(dict.fromkeys(per_variable["label"].to_list()))[-_MAX_POINTS:]
     top = (
@@ -106,17 +121,42 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
         .to_list()
     )
     series = []
+    unverified = {}
     worsening = 0
+    assessable = 0
     for name in top:
-        points = dict(
-            per_variable.filter(pl.col("series") == name)
-            .select("label", "recent_mae")
+        points = {
+            label: (value, uncertain)
+            for label, value, uncertain in per_variable.filter(pl.col("series") == name)
+            .select("label", "recent_mae", "unverified")
             .iter_rows()
+        }
+        values = _densify(
+            labels,
+            {
+                label: value
+                for label, (value, uncertain) in points.items()
+                if not uncertain
+            },
         )
-        values = _densify(labels, points)
-        worsening += int(_series_is_worsening(values))
+        old_values = _densify(
+            labels,
+            {label: value for label, (value, uncertain) in points.items() if uncertain},
+        )
+        if any(value is not None for value in old_values):
+            unverified[name] = old_values
+        latest = next(
+            (points[label] for label in reversed(labels) if label in points), None
+        )
+        if (
+            latest is not None
+            and not latest[1]
+            and sum(value is not None for value in values) >= 2
+        ):
+            assessable += 1
+            worsening += int(_series_is_worsening(values))
         series.append((name, values))
-    status: PanelStatus = "info" if len(labels) < 2 else "amber" if worsening else "ok"
+    status: PanelStatus = "info" if not assessable else "amber" if worsening else "ok"
     return Panel(
         panel_id="h1",
         title="Recent-window backtest MAE",
@@ -127,7 +167,9 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
             Stat("evaluations", str(len(labels))),
             Stat("worsening", str(worsening), "amber" if worsening else "ok"),
         ),
-        chart=line_chart(labels, series, y_label="recent MAE (14d window)"),
+        chart=line_chart(
+            labels, series, y_label="recent MAE (14d window)", unverified=unverified
+        ),
     )
 
 

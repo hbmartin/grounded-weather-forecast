@@ -9,6 +9,7 @@ markdown report; the mixed-semantics default applies until data suffices.
 """
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ import polars as pl
 from grounded_weather_forecast.contracts import (
     HOURLY_VARIABLES,
     TruthSemantics,
+    VariableSpec,
     fx_col,
     truth_col,
 )
@@ -152,3 +154,21 @@ def load_recommended(path: Path) -> dict[str, str]:
             return {str(k): str(v) for k, v in recommended.items()}
         case _:
             return {}
+
+
+def semantics_by_variable(
+    alignment_path: Path, flag: str, variables: Sequence[VariableSpec]
+) -> dict[str, TruthSemantics]:
+    """Resolve the requested target for each variable's supported truth columns."""
+    default = (
+        TruthSemantics.INTERVAL_MEAN if flag == "mean" else TruthSemantics.INSTANTANEOUS
+    )
+    recommended = load_recommended(alignment_path) if flag == "auto" else {}
+    return {
+        variable.name: (
+            TruthSemantics(recommended.get(variable.name, default.value))
+            if variable.has_dual_semantics
+            else TruthSemantics.INSTANTANEOUS
+        )
+        for variable in variables
+    }

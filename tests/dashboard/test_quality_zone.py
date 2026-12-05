@@ -55,6 +55,7 @@ def quality_rows(n_variables=1, evaluations=2, worsen=False):
                     "lead_bucket": "0-1h",
                     "method_id": "equal_weight",
                     "n": 100,
+                    "n_overflow": 0,
                     "n_valid_times": 90,
                     "coverage": 1.0,
                     "mae": mae,
@@ -112,6 +113,25 @@ class TestBacktestTrend:
         trend = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0].chart
         assert trend is not None
         assert trend.config["data"]["datasets"][0]["data"] == [1.0, 1.0]
+
+    def test_unverified_history_is_visible_without_triggering_an_alert(self, tmp_path):
+        rows = quality_rows(evaluations=4)
+        rows.extend(
+            {**row, "method_id": "challenger", "recent_mae": 0.1, "n_overflow": None}
+            for row in rows[:2]
+        )
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.status == "ok"
+        datasets = panel.chart.config["data"]["datasets"]
+        assert datasets[0]["data"] == [None, None, 1.0, 1.0]
+        assert datasets[1]["label"].endswith("(overflow unverified)")
+        assert datasets[1]["data"] == [0.1, 0.1, None, None]
+
+    def test_unverified_latest_point_keeps_the_trend_informational(self, tmp_path):
+        rows = quality_rows(evaluations=4, worsen=True)
+        rows[-1]["n_overflow"] = None
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.status == "info"
 
 
 def churn_rows(changed_count=2, total=4):

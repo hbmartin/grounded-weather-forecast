@@ -358,7 +358,7 @@ serve the provider mean labelled `equal_weight` as a cold start.
 | `alpha` | float with $0 < \alpha < 1$ | `0.1` | level for the MCS, the e-process threshold $\ln(1/\alpha)$, and FDR control |
 | `live_gap_factor` | float > 0 | `1.5` | demote when realized MAE exceeds this multiple of backtest MAE |
 | `min_live_n` | int > 0 | `24` | scored live cases required before demotion can fire |
-| `report_gap_threshold` | float > 0 | `0.15` | relative gap above which a slice is listed under "Blocked promotions" |
+| `report_gap_threshold` | float > 0 | `0.15` | relative gap above which a slice is listed under "Approved-method backtest gaps" |
 | `mcs_bootstrap` | int > 0 | `500` | moving-block bootstrap replicates |
 | `mcs_block_length` | int ≥ 0 | `0` | block length; `0` means $\approx n^{1/3}$ |
 

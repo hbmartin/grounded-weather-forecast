@@ -1,0 +1,120 @@
+"""Current approvals and their scores on a particular evidence board."""
+
+from dataclasses import dataclass
+
+import polars as pl
+
+from grounded_weather_forecast.config import Config
+from grounded_weather_forecast.contracts import HOURLY_VARIABLES
+from grounded_weather_forecast.dataset.alignment import semantics_by_variable
+from grounded_weather_forecast.selection_decisions import without_recorded_overflow
+from grounded_weather_forecast.serve.approvals import ApprovalSnapshot
+from grounded_weather_forecast.serve.selection import load_approved_selections
+
+_SLICE = ("product", "variable", "truth_semantics", "lead_bucket")
+_APPROVAL = ("approved_method_id", "approved_evaluation_id")
+_APPROVAL_SCHEMA = dict.fromkeys((*_SLICE, *_APPROVAL), pl.String())
+_GAP_SCHEMA = {
+    **_APPROVAL_SCHEMA,
+    "approved_mae": pl.Float64(),
+    "best_board_mae": pl.Float64(),
+    "approved_mae_gap": pl.Float64(),
+    "approved_gap_ratio": pl.Float64(),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalReport:
+    """One cutoff and resolved method table shared by Markdown and dashboard."""
+
+    snapshot: ApprovalSnapshot
+    methods: pl.DataFrame
+
+
+def approval_report(config: Config, snapshot: ApprovalSnapshot) -> ApprovalReport:
+    """Resolve approvals as automatic serving would, using this ledger snapshot."""
+    selections = {}
+    if snapshot.records():
+        try:
+            semantics = semantics_by_variable(
+                config.artifacts_dir / "alignment.json", "auto", HOURLY_VARIABLES
+            )
+            selections = load_approved_selections(
+                config, semantics=semantics, snapshot=snapshot
+            )
+        except (AttributeError, OSError, ValueError, pl.exceptions.PolarsError):
+            # A damaged manifest or alignment leaves approval compatibility unknown.
+            pass
+    methods = pl.DataFrame(
+        [
+            (
+                product,
+                variable,
+                choice.truth_semantics,
+                bucket,
+                choice.method_id,
+                choice.evaluation_id,
+            )
+            for (product, variable, bucket), choice in selections.items()
+        ],
+        schema=_APPROVAL_SCHEMA,
+        orient="row",
+    )
+    return ApprovalReport(snapshot, methods)
+
+
+def approved_board_scores(board: pl.DataFrame, methods: pl.DataFrame) -> pl.DataFrame:
+    """Compare approvals with the clean minimum on the same fine-bucket board."""
+    if board.is_empty() or methods.is_empty():
+        return pl.DataFrame(schema=_GAP_SCHEMA)
+    approvals = board.select(*_SLICE).unique().join(methods, on=_SLICE, how="inner")
+    scored = without_recorded_overflow(board).filter(
+        pl.col("mae").is_finite() & (pl.col("n") > 0)
+    )
+    best = scored.group_by(*_SLICE).agg(pl.col("mae").min().alias("best_board_mae"))
+    approved = scored.select(
+        *_SLICE,
+        pl.col("method_id").alias("approved_method_id"),
+        pl.col("mae").alias("approved_mae"),
+    )
+    return (
+        approvals.join(approved, on=(*_SLICE, "approved_method_id"), how="left")
+        .join(best, on=_SLICE, how="left")
+        .with_columns(
+            (pl.col("approved_mae") - pl.col("best_board_mae")).alias(
+                "approved_mae_gap"
+            )
+        )
+        .with_columns(
+            pl.when(pl.col("best_board_mae") > 0)
+            .then(pl.col("approved_mae_gap") / pl.col("best_board_mae"))
+            .alias("approved_gap_ratio")
+        )
+    )
+
+
+def approved_gaps(scores: pl.DataFrame, threshold: float) -> pl.DataFrame:
+    """Measured approval gaps above threshold, including a positive gap over zero."""
+    return scores.filter(
+        (pl.col("approved_gap_ratio") > threshold)
+        | ((pl.col("best_board_mae") == 0) & (pl.col("approved_mae_gap") > 0))
+    ).sort("approved_gap_ratio", "approved_mae_gap", descending=True, nulls_last=False)
+
+
+def gate_results(winners: pl.DataFrame, approved: pl.DataFrame | None) -> pl.DataFrame:
+    """Render board decisions alongside current approvals when evidence is live."""
+    labeled = winners.rename(
+        {
+            "method_id": "gate_method_id",
+            "n": "gate_n",
+            "mae": "gate_mae",
+            "mae_gap": "gate_mae_gap",
+            "gap_ratio": "gate_gap_ratio",
+        },
+        strict=False,
+    )
+    if approved is None or "truth_semantics" not in labeled.columns:
+        return labeled
+    return labeled.join(
+        approved.drop("best_board_mae"), on=_SLICE, how="full", coalesce=True
+    ).sort(*_SLICE)

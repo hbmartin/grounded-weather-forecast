@@ -539,6 +539,67 @@ def _reference_fallback(
     )
 
 
+_CASE_KEYS = ("issue_time", "valid_time")
+
+
+@dataclass(frozen=True)
+class _ReferenceAvailability:
+    """Case presence for attributing a shortfall independently of its losses."""
+
+    cases: pl.DataFrame | None
+    short_references: frozenset[str]
+
+    def common_times(self, methods: tuple[str, ...], *, restore: bool) -> int:
+        if self.cases is None:
+            return 0
+        scope = self.cases.filter(pl.col("method_id").is_in(methods))
+        if not restore:
+            scope = scope.filter(pl.col("observed"))
+        return (
+            scope.group_by(*_CASE_KEYS)
+            .agg(pl.col("method_id").n_unique().alias("methods"))
+            .filter(pl.col("methods") == len(methods))["valid_time"]
+            .n_unique()
+        )
+
+    def reason(self, methods: tuple[str, ...], otherwise: str) -> str:
+        if self.common_times(methods, restore=True) >= _MIN_DM_SAMPLES:
+            return REFERENCE_OVERFLOW
+        return otherwise
+
+
+_NO_OVERFLOW_EVIDENCE = _ReferenceAvailability(None, frozenset())
+
+
+def _reference_availability(
+    scores: pl.DataFrame | None,
+    overflowed: frozenset[str],
+    reference_board: pl.DataFrame,
+    missing: frozenset[str],
+) -> _ReferenceAvailability:
+    if scores is None or not overflowed or "prediction_overflow" not in scores.columns:
+        return _NO_OVERFLOW_EVIDENCE
+    observed = pl.col("y_pred").is_finite().fill_null(value=False)
+    restored = pl.col("prediction_overflow") & pl.col("method_id").is_in(overflowed)
+    cases = scores.filter(pl.col("y_true").is_finite() & (observed | restored)).select(
+        "method_id", *_CASE_KEYS, observed.alias("observed")
+    )
+    short_references = set()
+    for row in reference_board.filter(
+        pl.col("method_id").is_in(missing & overflowed)
+    ).iter_rows(named=True):
+        total = row.get("n_total")
+        available = cases.filter(pl.col("method_id") == row["method_id"])
+        if (
+            isinstance(total, int)
+            and total > 0
+            and available.height / total >= 0.8
+            and available["valid_time"].n_unique() >= _MIN_DM_SAMPLES
+        ):
+            short_references.add(str(row["method_id"]))
+    return _ReferenceAvailability(cases, frozenset(short_references))
+
+
 def _mcs_gate(
     candidate: dict[str, object],
     references: tuple[dict[str, object], ...],
@@ -547,6 +608,8 @@ def _mcs_gate(
     alpha: float,
     n_bootstrap: int = 500,
     block_length: int | None = None,
+    *,
+    availability: _ReferenceAvailability = _NO_OVERFLOW_EVIDENCE,
 ) -> tuple[dict[str, object] | None, str | None]:
     """Promote only when every reference is excluded from the MCS.
 
@@ -559,13 +622,14 @@ def _mcs_gate(
     )
 
     fallback = _reference_fallback(references)
-    overflow = any(row.get("n_overflow") for row in references)
     built = collapsed_loss_matrix(slice_scores, method_ids=eligible_methods)
     if built is None or set(built[1]) != set(eligible_methods):
-        return fallback, REFERENCE_OVERFLOW if overflow else "mcs_no_matrix"
+        return fallback, availability.reason(eligible_methods, "mcs_no_matrix")
     matrix, methods = built
     if matrix.shape[0] < _MIN_DM_SAMPLES:
-        return fallback, REFERENCE_OVERFLOW if overflow else "mcs_thin_matrix"
+        return fallback, availability.reason(eligible_methods, "mcs_thin_matrix")
+    if availability.short_references:
+        return fallback, REFERENCE_OVERFLOW
     result = model_confidence_set(
         matrix,
         methods,
@@ -655,6 +719,7 @@ def _seq_gate(
     key_parts: Mapping[str, str],
     alpha: float,
     store: "EProcessStore",
+    availability: _ReferenceAvailability,
 ) -> tuple[dict[str, object] | None, str | None]:
     """Promote when the candidate's e-process beats 1/alpha vs EVERY reference.
 
@@ -675,21 +740,30 @@ def _seq_gate(
     candidate_id = str(candidate["method_id"])
     threshold = math.log(1.0 / alpha)
     comparisons: list[tuple[str, pl.DataFrame]] = []
+    lacks_matrix = False
+    overflow_gap = False
     for reference in references:
         reference_id = str(reference["method_id"])
-        built = collapsed_loss_frame(
-            slice_scores, method_ids=(candidate_id, reference_id)
-        )
-        if reference.get("n_overflow") and (
-            built is None or built[0].height < _MIN_DM_SAMPLES
+        pair = (candidate_id, reference_id)
+        built = collapsed_loss_frame(slice_scores, method_ids=pair)
+        minimum = _MIN_DM_SAMPLES if reference.get("n_overflow") else 1
+        if (
+            built is not None
+            and built[0].height >= minimum
+            and reference_id not in availability.short_references
         ):
-            return fallback, REFERENCE_OVERFLOW
-        if built is None:
-            return fallback, "seq_no_matrix"
-        collapsed, _methods = built
-        comparisons.append((reference_id, collapsed))
+            comparisons.append((reference_id, built[0]))
+        elif reference.get("n_overflow") and (
+            availability.common_times(pair, restore=True) >= _MIN_DM_SAMPLES
+        ):
+            overflow_gap = True
+        else:
+            lacks_matrix = True
 
-    # Verify the whole comparison can run before changing any pair's wealth.
+    if lacks_matrix and not overflow_gap:
+        return fallback, "seq_no_matrix"
+    # Incomplete gates can still see a decisive comparison, without banking bets.
+    advance = store.preview_pair if overflow_gap else store.update_pair
     worst_log_e = math.inf
     for reference_id, collapsed in comparisons:
         key = pair_key(
@@ -700,16 +774,20 @@ def _seq_gate(
             candidate_id,
             reference_id,
         )
-        entry = store.update_pair(
+        entry = advance(
             key,
             collapsed[candidate_id].to_numpy().astype(np.float64),
             collapsed[reference_id].to_numpy().astype(np.float64),
             collapsed["valid_time"].to_list(),
         )
         worst_log_e = min(worst_log_e, entry.log_e)
-    if worst_log_e >= threshold:
-        return candidate, None
-    return fallback, "seq_e_below_threshold"
+    if worst_log_e < threshold:
+        return fallback, "seq_e_below_threshold"
+    if lacks_matrix:
+        return fallback, "seq_no_matrix"
+    if overflow_gap:
+        return fallback, REFERENCE_OVERFLOW
+    return candidate, None
 
 
 @dataclass(frozen=True)
@@ -753,20 +831,25 @@ def _gated_candidate(
     comparator_rows = tuple(
         _sample_eligible_rows(reference_board).sort("mae").iter_rows(named=True)
     )
-    missing = set(references) - {str(row["method_id"]) for row in comparator_rows}
-    if missing:
+    missing = frozenset(references) - {str(row["method_id"]) for row in comparator_rows}
+    overflowed = frozenset(
+        str(row["method_id"])
+        for row in reference_board.iter_rows(named=True)
+        if row.get("n_overflow")
+    )
+    availability = _reference_availability(
+        slice_scores, overflowed, reference_board, missing
+    )
+    if missing - availability.short_references:
         fallback = _reference_fallback(comparator_rows)
-        overflowed = {
-            str(row["method_id"])
-            for row in reference_board.iter_rows(named=True)
-            if row.get("n_overflow")
-        }
-        if missing <= overflowed:
-            return fallback, REFERENCE_OVERFLOW
         return fallback, "missing_reference" if fallback is not None else None
-
-    overflowing = tuple(row for row in comparator_rows if row.get("n_overflow"))
-    if overflowing and slice_scores is not None:
+    if missing:
+        comparator_rows += tuple(
+            reference_board.filter(pl.col("method_id").is_in(missing)).iter_rows(
+                named=True
+            )
+        )
+    if overflowed and slice_scores is not None:
         slice_scores = slice_scores.filter(
             pl.col("y_true").is_finite() & pl.col("y_pred").is_finite()
         )
@@ -780,6 +863,7 @@ def _gated_candidate(
             settings.alpha,
             n_bootstrap=settings.n_bootstrap,
             block_length=settings.block_length,
+            availability=availability,
         )
     if (
         settings.rule == "seq_mcs"
@@ -793,14 +877,39 @@ def _gated_candidate(
             parts,
             settings.alpha,
             settings.eprocess_store,
+            availability,
         )
-    if any(candidate.get(f"dm_p_vs_{row['method_id']}") is None for row in overflowing):
-        return _reference_fallback(comparator_rows), REFERENCE_OVERFLOW
-    if any(
-        _legacy_gate(candidate, reference) is not candidate
-        for reference in comparator_rows
-    ):
-        return _reference_fallback(comparator_rows), "dm_not_significant"
+    return _legacy_candidate(candidate, comparator_rows, availability)
+
+
+def _legacy_candidate(
+    candidate: dict[str, object],
+    references: tuple[dict[str, object], ...],
+    availability: _ReferenceAvailability,
+) -> tuple[dict[str, object] | None, str | None]:
+    overflow_gap = False
+    for reference in references:
+        reference_id = str(reference["method_id"])
+        short = reference_id in availability.short_references
+        if not short and _legacy_gate(candidate, reference) is candidate:
+            continue
+        p_column = f"dm_p_vs_{reference_id}"
+        pair = (str(candidate["method_id"]), reference_id)
+        if (
+            reference.get("n_overflow")
+            and p_column in candidate
+            and (short or candidate[p_column] is None)
+            and (
+                short
+                or availability.common_times(pair, restore=False) < _MIN_DM_SAMPLES
+            )
+            and availability.common_times(pair, restore=True) >= _MIN_DM_SAMPLES
+        ):
+            overflow_gap = True
+        else:
+            return _reference_fallback(references), "dm_not_significant"
+    if overflow_gap:
+        return _reference_fallback(references), REFERENCE_OVERFLOW
     return candidate, None
 
 
@@ -1133,7 +1242,7 @@ def ebh_adjusted(
 
 
 def blocked_promotions(winners: pl.DataFrame, threshold: float = 0.15) -> pl.DataFrame:
-    """Slices serving measurably above their board minimum, worst first.
+    """Score-gate choices measurably above the board minimum, worst first.
 
     The gate may be right or wrong per slice — thin data is a legitimate
     reason to hold a reference — but a 46 % gap should never be silent.

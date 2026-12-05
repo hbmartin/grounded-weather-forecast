@@ -320,17 +320,9 @@ grounded-weather-forecast backtest --source live      # or --source synthetic
 grounded-weather-forecast report
 ```
 
-`report` writes markdown into `reports/` and prints the winners:
-
-```
-winners (scores_hourly_synthetic)
-┌─────────┬───────────────┬─────────────┬───────────────┬──────┬──────────┐
-│ product ┆ variable      ┆ lead_bucket ┆ method_id     ┆ n    ┆ mae      │
-╞═════════╪═══════════════╪═════════════╪═══════════════╪══════╪══════════╡
-│ hourly  ┆ temp_c        ┆ 24-48h      ┆ gbm           ┆ 752  ┆ 1.288    │
-│ hourly  ┆ temp_c        ┆ 96-168h     ┆ equal_weight  ┆ 2256 ┆ 1.748    │
-└─────────┴───────────────┴─────────────┴───────────────┴──────┴──────────┘
-```
+`report` writes Markdown into `reports/` and prints the per-slice gate results.
+The `gate_method_id` column shows the method chosen on that score board. Live
+boards also show the current compatible approval in `approved_method_id`.
 
 `predict` then reads the approved release without re-electing methods. Compatible
 data-only rebuilds preserve those choices and their original evidence identity. **You do not have to choose a method** — promotion chooses, and if

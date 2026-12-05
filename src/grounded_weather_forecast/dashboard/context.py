@@ -26,6 +26,10 @@ from grounded_weather_forecast.dashboard.score_summary import (
 from grounded_weather_forecast.dataset.matrix import DatasetPaths, matrix_path
 from grounded_weather_forecast.dataset.providers import read_latest_archive_location
 from grounded_weather_forecast.evaluation import active_release_path
+from grounded_weather_forecast.reports.approval_report import (
+    ApprovalReport,
+    approval_report,
+)
 from grounded_weather_forecast.reports.eprocess import EProcessStore
 from grounded_weather_forecast.reports.served_comparison import ComparisonFault
 from grounded_weather_forecast.runs import RUNS_SCHEMA, read_runs, runs_path
@@ -82,6 +86,7 @@ class DashboardContext:
     served_comparison_failures: tuple[ComparisonFault, ...] = ()
     invalid_score_boards: tuple[str, ...] = ()
     recalibration_failures: tuple[str, ...] = ()
+    approved_methods: pl.DataFrame = field(default_factory=pl.DataFrame)
 
     def __post_init__(self) -> None:
         if self.compatibility_notices is not None:
@@ -356,12 +361,15 @@ def collect_context(
     invalid_score_boards: tuple[str, ...] = (),
     recalibration_failures: tuple[str, ...] = (),
     served_comparison_failures: tuple[ComparisonFault, ...] = (),
+    approvals: ApprovalReport | None = None,
 ) -> DashboardContext:
     """Collect artifacts, or reuse a complete supplied score-summary snapshot."""
     paths = DatasetPaths.in_dir(config.dataset.dir)
-    approval_snapshot = read_approval_snapshot(
-        config.artifacts_dir / "releases", as_of=now
-    )
+    if approvals is None:
+        approvals = approval_report(
+            config, read_approval_snapshot(config.artifacts_dir / "releases", as_of=now)
+        )
+    approval_snapshot = approvals.snapshot
     unreadable: list[str] = []
     compatibility_notices: list[CompatibilityNotice] = []
     unreadable_scores: tuple[str, ...] = ()
@@ -454,4 +462,5 @@ def collect_context(
         unreadable_artifacts=tuple(sorted(set(unreadable))),
         compatibility_notices=tuple(compatibility_notices),
         served_comparison_failures=served_comparison_failures,
+        approved_methods=approvals.methods,
     )

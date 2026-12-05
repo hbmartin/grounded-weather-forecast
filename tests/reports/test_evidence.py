@@ -129,6 +129,7 @@ def quality_row(evaluation_id="eval1", method_id="equal_weight", recorded_at=NOW
         "lead_bucket": "0-1h",
         "method_id": method_id,
         "n": 100,
+        "n_overflow": 0,
         "n_valid_times": 90,
         "coverage": 1.0,
         "mae": 1.5,
@@ -331,10 +332,53 @@ class TestQualityRows:
         assert abs(row["recent_mae"] - 3.0) < 0.01
         assert abs(row["mae"] - (14 * 3.0 + 16 * 1.0) / 30) < 0.01
 
+    def test_backfills_only_matching_recorded_overflow(self, tmp_path):
+        config = write_config(tmp_path)
+        evaluation = scores_frame("prior", created=NOW - timedelta(days=1))
+        clean = evaluation.with_columns(
+            (pl.col("y_true") + 2.0).alias("y_pred"),
+            pl.lit(False).alias("prediction_overflow"),
+        )
+        overflow = pl.col("valid_time") == pl.col("valid_time").max()
+        flagged = clean.with_columns(
+            pl.lit("challenger").alias("method_id"),
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow)
+            .then(None)
+            .otherwise(pl.col("y_true") + 0.2)
+            .alias("y_pred"),
+        )
+        old = pl.concat([clean, flagged])
+        prior = quality_rows(old, self.board_for(old), now=NOW - timedelta(days=1))
+        path = ledger_path(config, QUALITY_LEDGER)
+        path.parent.mkdir(parents=True)
+        prior.drop("n_overflow").write_parquet(path)
+        latest = clean.with_columns(
+            pl.lit("latest").alias("evaluation_id"),
+            pl.lit(NOW).alias("evaluation_created_at"),
+        )
+        evidence.record_quality(config, latest, self.board_for(latest), now=NOW)
+        for unverifiable in (
+            old.drop("prediction_overflow"),
+            old.with_columns(pl.lit("other-data").alias("dataset_fingerprint")),
+        ):
+            evidence.record_quality(
+                config, unverifiable, self.board_for(unverifiable), now=NOW
+            )
+            assert quality_delta_line(config) is None
+
+        for _ in range(2):
+            evidence.record_quality(config, old, self.board_for(old), now=NOW)
+            ledger = read_ledger(path, QUALITY_SCHEMA)
+            assert ledger.height == 3
+            assert ledger.filter(pl.col("evaluation_id") == "prior").equals(prior)
+            assert "2.000 -> 2.000 (+0.0%) over 1 slices" in quality_delta_line(config)
+
     def test_quality_delta_uses_clean_shared_slices(self, tmp_path):
         config = write_config(tmp_path)
         old = scores_frame("prior", created=NOW - timedelta(days=1)).with_columns(
-            (pl.col("y_true") + 2.0).alias("y_pred")
+            (pl.col("y_true") + 2.0).alias("y_pred"),
+            pl.lit(False).alias("prediction_overflow"),
         )
         healthy = old.with_columns(
             pl.lit("latest").alias("evaluation_id"),

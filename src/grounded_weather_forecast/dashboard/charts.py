@@ -68,21 +68,33 @@ def line_chart(
     *,
     y_label: str,
     reference: tuple[str, float] | None = None,
+    unverified: Mapping[str, Sequence[float | None]] | None = None,
 ) -> ChartSpec:
-    """Category-axis line chart; ``reference`` draws a dashed flat guide line."""
-    datasets: list[dict[str, object]] = [
-        {
+    """Category-axis chart with an optional guide and labeled unverified points."""
+    datasets: list[dict[str, object]] = []
+    for index, (name, values) in enumerate(series):
+        older = (unverified or {}).get(name)
+        dataset = {
             "label": name,
             "data": list(values),
             "borderColor": series_token(index),
             "backgroundColor": series_token(index),
             "borderWidth": 2,
-            "pointRadius": 0,
+            "pointRadius": 2 if unverified is not None else 0,
             "pointHitRadius": 8,
-            "spanGaps": True,
+            "spanGaps": older is None,
         }
-        for index, (name, values) in enumerate(series)
-    ]
+        if older is None or any(value is not None for value in values):
+            datasets.append(dataset)
+        if older is not None:
+            datasets.append(
+                {
+                    **dataset,
+                    "label": f"{name} (overflow unverified)",
+                    "data": list(older),
+                    "borderDash": [4, 4],
+                }
+            )
     if reference is not None:
         reference_label, reference_value = reference
         datasets.append(
