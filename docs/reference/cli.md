@@ -766,11 +766,13 @@ dataset and never borrow another variable's context. The old literal `"unknown"`
 evaluation placeholder loads as absent provenance. Raw context APIs always validate
 conflicts; a typed validated-context set permits one merge during promotion.
 Conflicts return 1 with `failure_kind="promotion_evidence_conflict"`, evaluation ID,
-field/variable and both values. Missing required context uses
-`promotion_evidence_invalid`. No content or approval is published on either error;
-completed scores and current approvals remain. Routine maintenance continues
-truth-QC/report diagnostics when no evaluation failed, returns failure, and preserves the success stamp;
-recovery cannot complete. Summaries are
+field or variable, and both values. Missing required context or an invalid point
+score board in selected live evidence returns 1 with `promotion_evidence_invalid`.
+Invalid board diagnostics identify the evaluation, slice, and validation error.
+Each slice is validated before elections and before pooled daily gates. Both
+failures preserve completed scores and current approvals. Routine maintenance
+continues truth-QC and report when evaluation succeeds, returns failure, and
+preserves the success stamp. Recovery stops at the failed backtest. Summaries are
 recomputed from the selected slices' available cutoffs; a legacy aggregate cutoff
 is not assigned to individual slices whose cutoff is unknown.
 
@@ -834,9 +836,9 @@ or `not held on entry`), together with whether companion removal completed.
 Cleanup never waits behind another writer. Readers remain lock-free.
 SIGTERM behavior is unchanged; SIGTERM, SIGKILL and OOM leftovers use next-run
 recovery. Product-owned matrices and score generators are released before
-the next product and before promotion. Stored score schemas, quantile JSON and
-successful backtest output are unchanged. The batch limit is internal and has no
-CLI/config knob.
+the next product and before promotion. New score rows store NaN and infinities
+in point predictions as null. The truth row still contributes to the coverage
+denominator. The batch limit is internal.
 Library callers of `run_backtest`/`run_minutely_backtest` still receive a complete
 DataFrame; model fitting and fold plans retain their existing working sets.
 
@@ -1286,7 +1288,11 @@ It tries the bucket first and fits across buckets from the same evaluation if
 needed. Malformed rows are excluded individually. The forecast retains its
 native quantiles when fewer than 50 usable rows match. If fitting or applying
 recalibration fails after processing begins, the variable keeps its original
-quantiles and source labels. The offline A/B validates its input strictly.
+quantiles and source labels. An I/O or Polars schema failure disables recalibration
+for the affected product for the rest of the forecast. Dressing also commits its
+bands and source labels only after all groups for the variable succeed. If a group
+fails, the variable's original bands are available to recalibration. The offline
+A/B validates its input strictly.
 
 **`--no-history`** suppresses the append to `predict_history.parquet`. Use it for
 ad-hoc or experimental runs, because self-verification scores whatever is in that

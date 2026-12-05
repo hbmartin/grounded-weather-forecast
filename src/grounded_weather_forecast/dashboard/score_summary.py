@@ -59,30 +59,36 @@ def pit_values(scores: pl.DataFrame) -> np.ndarray:
     usable = scores.select(sorted(needed)).filter(
         pl.col("quantiles_json").is_not_null() & pl.col("y_true").is_finite()
     )
-    best_levels: tuple[float, ...] = ()
-    best_rows: list[tuple[list[float], float]] = []
+    groups: dict[tuple[float, ...], list[pl.DataFrame]] = {}
     malformed = False
     for (level_payload,), group in usable.partition_by(
         "quantile_levels_json", as_dict=True
     ).items():
-        if group.height <= len(best_rows):
-            continue
         try:
             levels = decode_score_levels(level_payload)
         except (InvalidScoreQuantilesError,):  # noqa: B013 -- keep other level groups
             malformed = True
             continue
-        if not levels:
+        if levels:
+            groups.setdefault(levels, []).append(group)
+
+    best_levels: tuple[float, ...] = ()
+    best_rows: list[tuple[list[float], float]] = []
+    for levels, fragments in groups.items():
+        if sum(fragment.height for fragment in fragments) <= len(best_rows):
             continue
         rows: list[tuple[list[float], float]] = []
-        for payload, truth in group.select("quantiles_json", "y_true").iter_rows():
-            try:
-                grid = decode_score_grid(payload, len(levels))
-            except (InvalidScoreQuantilesError,):  # noqa: B013 -- keep healthy PIT rows
-                malformed = True
-                continue
-            if all(map(isfinite, grid)):
-                rows.append((grid, truth))
+        for fragment in fragments:
+            for payload, truth in fragment.select(
+                "quantiles_json", "y_true"
+            ).iter_rows():
+                try:
+                    grid = decode_score_grid(payload, len(levels))
+                except (InvalidScoreQuantilesError,):  # noqa: B013 -- keep healthy PIT rows
+                    malformed = True
+                    continue
+                if all(map(isfinite, grid)):
+                    rows.append((grid, truth))
         if len(rows) > len(best_rows):
             best_levels, best_rows = levels, rows
     if not best_rows:

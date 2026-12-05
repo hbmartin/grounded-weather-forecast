@@ -277,8 +277,9 @@ rain exists.
 
 *Implemented in: `reports/recalibration.py` (fit and A/B),
 `reports/recalibration.py::newest_evaluation` (evaluation selection),
-`serve/recalibration.py` (serve-time pools and application), and
-`reports/score_quantiles.py` (level and grid validation)*
+`serve/recalibration.py` (serve-time pools and application),
+`reports/score_quantiles.py` (level and grid validation), and
+`dashboard/score_summary.py::pit_values` (dashboard histogram)*
 
 Two mutually exclusive repairs, fitted and scored **from stored scores alone** —
 no backtest re-run — so the A/B is cheap enough to run every night.
@@ -340,7 +341,8 @@ Each method uses one evaluation for both bucket and variable-wide pools.
 Historical reconstruction also requires a matching publication receipt by
 issuance and applies the existing label-availability cutoff. Legacy score files
 without receipts can contribute to current forecasts on an exact dataset match.
-An IO or schema failure disables the affected calibration path for that forecast.
+An I/O or Polars schema failure during pool preparation or fitting disables
+recalibration for that product for the rest of the forecast.
 Serving excludes individual rows with malformed levels or grids, missing grid
 values, or nonfinite values. It groups the remaining rows by their decoded
 strictly increasing quantile levels within (0, 1). The forecast's exact level
@@ -354,8 +356,9 @@ their source labels together after the whole variable succeeds. The offline A/B
 validates each input slice and borrows only
 from buckets with the same decoded levels before the chronological cutoff.
 
-The dashboard PIT histogram (`dashboard/score_summary.py::pit_values`) uses
-the largest level group by count of usable rows. It skips malformed levels,
+The dashboard PIT histogram groups rows by their exact decoded level vectors.
+The largest group by usable row count supplies the histogram, with ties going to
+the first level vector encountered. The histogram skips malformed levels,
 wrong-width grids, and non-finite values. If malformed input leaves no usable
 group, the PIT panel shows a warning.
 
@@ -367,7 +370,8 @@ tiebreak, reported as `recalib_win_share_{raw,pit,cqr}`.
 
 ## 7. Quantile dressing
 
-*Implemented in: `serve/dressing.py::corrected_error_quantiles`*
+*Implemented in: `serve/dressing.py::corrected_error_quantiles`,
+`serve/dressing.py::dress_variable`*
 
 Most registered methods are point forecasters. Dressing gives them a
 distribution at serve time from the empirical distribution of their own residuals
@@ -384,3 +388,5 @@ asymmetric one built from signed residuals puts the bias where a reader can see
 it. `DRESSING_LEVELS = (0.05, 0.1, 0.25, 0.75, 0.9, 0.95)`, `MIN_POOL_ROWS = 24`,
 with a bucket pool → variable-global pool → undressed fallback ladder and the
 same provenance guards as recalibration.
+Dressing stages bands and source labels for the variable and commits them when
+all groups succeed. If a group fails, recalibration receives the original bands.

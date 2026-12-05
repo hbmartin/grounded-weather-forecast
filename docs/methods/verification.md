@@ -84,8 +84,9 @@ declared interval, checked against nominal.
 
 *Implemented in: `dashboard/score_summary.py`, `dashboard/zones/evaluation.py`*
 
-The dashboard retains a 10-bin PIT histogram on `[0, 1]` and PoP reliability
-bins when at least 20 probability rows are available. PIT and reliability
+The dashboard retains a 10-bin PIT histogram on `[0, 1]` from the largest
+[usable decoded level group](calibration.md#6-post-hoc-quantile-recalibration)
+and PoP reliability bins when at least 20 probability rows are available. PIT and reliability
 derivation have independent failure guards: either failed diagnostic receives
 an amber warning while valid leaderboard, winner, and other diagnostic results
 remain available. The summary flags `pit_unusable` and `reliability_unusable`
@@ -220,6 +221,9 @@ classification. Products are evaluated independently under unchanged gates.
 
 Only completed products in a live backtest may receive new selections. Prediction
 loads approvals without elections, promotion-time live gates, or release writes.
+Promotion validates the selected point score boards before elections and pooled
+daily gates. An invalid board reports `promotion_evidence_invalid`, the evaluation,
+and the slice. Existing approvals and completed score files are preserved.
 Compatible incumbents survive pending, failed, unrequested, and completed slices
 without a qualifying replacement. Code, configuration, product sources, exact
 feature set, and truth semantics must match; data-only fingerprint rotation does
@@ -282,7 +286,8 @@ rewritten automatically.
 
 The CLI retains the same fold/variable/method order and fits exactly the same
 models. `SCORE_BATCH_ROWS = 65_536` slices predictions before stamping or quantile
-JSON serialization. All string columns except `quantiles_json` use dynamic
+JSON serialization. Stamping stores any non-finite point prediction as null and
+retains its truth row for coverage. All string columns except `quantiles_json` use dynamic
 categorical codes inside these batches. The writer buffers at most 65,536 rows
 and writes one Parquet row group per full buffer, then the final partial buffer.
 

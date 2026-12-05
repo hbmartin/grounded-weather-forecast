@@ -209,14 +209,20 @@ class QuantileRecalibrator:
         pool_key = (variable.name, semantics.value, method_ids)
         key = (pool_key, method_id, lead_bucket, levels)
         if key not in self._fits:
-            method = self._method_scores(
-                pool_key, variable, semantics, method_ids, method_id
-            )
-            self._fits[key] = (
-                method.fit(levels, lead_bucket, self.mode)
-                if method is not None
-                else None
-            )
+            try:
+                method = self._method_scores(
+                    pool_key, variable, semantics, method_ids, method_id
+                )
+                self._fits[key] = (
+                    method.fit(levels, lead_bucket, self.mode)
+                    if method is not None
+                    else None
+                )
+            except (OSError, pl.exceptions.PolarsError):
+                self._disabled = True
+                self._pool = None
+                self._methods.clear()
+                raise  # The caller discards the variable's staged bands and labels.
         return self._fits[key]
 
     def _method_scores(
@@ -227,20 +233,20 @@ class QuantileRecalibrator:
         method_ids: frozenset[str],
         method_id: str,
     ) -> _MethodScores | None:
-        try:
-            if key != self._pool_key:
-                self._pool_key = key
-                self._pool = None
-                self._methods.clear()
+        if key != self._pool_key:
+            self._pool_key = key
+            self._pool = None
+            self._methods.clear()
+            try:
                 self._pool = self._collect(variable, semantics, method_ids)
-            if self._pool is None:
+            except (OSError, ValueError, pl.exceptions.PolarsError):
+                self._disabled = True
                 return None
-            if method_id not in self._methods:
-                rows = self._pool.filter(pl.col("method_id") == method_id)
-                self._methods[method_id] = _MethodScores.from_rows(rows)
-        except (OSError, ValueError, pl.exceptions.PolarsError):
-            self._disabled = True
+        if self._pool is None:
             return None
+        if method_id not in self._methods:
+            rows = self._pool.filter(pl.col("method_id") == method_id)
+            self._methods[method_id] = _MethodScores.from_rows(rows)
         return self._methods[method_id]
 
     def _collect(

@@ -150,6 +150,20 @@ def test_probabilistic_summaries_preserve_histogram_and_reliability(tmp_path):
     assert reliability.status == "ok"
 
 
+@pytest.mark.parametrize("other_count", [4, 5])
+def test_pit_groups_equivalent_level_payloads_before_ranking(other_count):
+    scores_by_grid = pl.DataFrame(
+        {
+            "quantile_levels_json": ["[0.1, 0.5, 0.9]"] * 3
+            + ["[0.10,0.5,0.900]"] * 2
+            + ["[0.1,0.3]"] * other_count,
+            "quantiles_json": ["[0,1,2]"] * 5 + ["[0,2]"] * other_count,
+            "y_true": [1.0] * (5 + other_count),
+        }
+    )
+    assert score_summary.pit_values(scores_by_grid).tolist() == [0.5] * 5
+
+
 def test_ragged_calibration_keeps_valid_point_scores_and_reliability(tmp_path):
     config, paths = score_archive(tmp_path, count=1)
     frame = (

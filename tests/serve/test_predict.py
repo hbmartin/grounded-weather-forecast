@@ -2746,12 +2746,13 @@ def _temperature_blend(config, selections, *, null_obs, force_method=None):
     ), future
 
 
+@pytest.mark.parametrize("error_type", [ValueError, pl.exceptions.SchemaError])
 def test_predict_keeps_native_and_dressed_bands_when_recalibration_fails(
-    config, monkeypatch
+    config, monkeypatch, error_type
 ):
     import grounded_weather_forecast.serve.predict as module
     from grounded_weather_forecast.contracts import hourly_variable
-    from grounded_weather_forecast.serve.recalibration import QuantileRecalibrator
+    from grounded_weather_forecast.serve import recalibration
 
     frame = (
         build_snapshot(config, NOW)
@@ -2761,24 +2762,34 @@ def test_predict_keeps_native_and_dressed_bands_when_recalibration_fails(
             pl.Series("lead_bucket", ["1-3h", "3-6h", "12-24h"]),
         )
     )
-    quantiles = [{"0.1": 9.0, "0.5": 10.0, "0.9": 11.0}] * 3
+    quantiles = [{"0.1": 9.0, "0.5": 10.0, "0.9": 11.0} for _ in range(3)]
     sources = (None, "dressed_bucket", None)
     monkeypatch.setattr(
-        module, "_blended_rows", lambda *_: (np.full(3, 10.0), quantiles.copy())
+        module,
+        "_blended_rows",
+        lambda *_: (np.full(3, 10.0), [dict(row) for row in quantiles]),
     )
     monkeypatch.setattr(module, "dress_variable", lambda *_, **__: sources)
-    recalibrator = QuantileRecalibrator(
+    recalibrator = recalibration.QuantileRecalibrator(
         config.dataset.dir / "scores", "hourly", config, "cqr"
     )
     attempted = []
+    collected = []
 
-    def fitted(_variable, _semantics, _methods, _method, bucket, levels):
+    def collect(variable, _semantics, _methods):
+        collected.append(variable.name)
+        return pl.DataFrame(
+            {"method_id": ["equal_weight"], "quantile_levels_json": ["[0.1,0.5,0.9]"]}
+        )
+
+    def fitted(_method_scores, levels, bucket, _mode):
         attempted.append(bucket)
         if bucket == "12-24h":
-            raise ValueError("late fit failure")
+            raise error_type("late fit failure")
         return levels, np.full(len(levels), 2.0), "bucket"
 
-    monkeypatch.setattr(recalibrator, "fitted_for", fitted)
+    monkeypatch.setattr(recalibrator, "_collect", collect)
+    monkeypatch.setattr(recalibration._MethodScores, "fit", fitted)
     train = module._training_matrix(
         config, "hourly", NOW, frame=grounded_temperature_training()
     )
@@ -2798,6 +2809,82 @@ def test_predict_keeps_native_and_dressed_bands_when_recalibration_fails(
     assert blend is not None
     assert blend.quantiles == quantiles
     assert blend.quantile_sources == sources
+    later = recalibrator.fitted_for(
+        hourly_variable("dew_point_c"),
+        TruthSemantics.INSTANTANEOUS,
+        frozenset({"equal_weight"}),
+        "equal_weight",
+        "1-3h",
+        (0.1, 0.5, 0.9),
+    )
+    if error_type is ValueError:
+        assert later is not None
+        assert collected == ["temp_c", "dew_point_c"]
+    else:
+        assert later is None
+        assert collected == ["temp_c"]
+
+
+def test_predict_discards_partial_dressing_before_recalibration(config, monkeypatch):
+    import grounded_weather_forecast.serve.predict as module
+    from grounded_weather_forecast.contracts import hourly_variable
+    from grounded_weather_forecast.serve.dressing import ResidualDresser
+    from grounded_weather_forecast.serve.recalibration import QuantileRecalibrator
+
+    frame = (
+        build_snapshot(config, NOW)
+        .hourly.head(3)
+        .with_columns(
+            pl.Series("lead_hours", [2.0, 5.0, 18.0]),
+            pl.Series("lead_bucket", ["1-3h", "3-6h", "12-24h"]),
+        )
+    )
+    native = {"0.1": 9.0, "0.5": 10.0, "0.9": 11.0}
+    monkeypatch.setattr(
+        module, "_blended_rows", lambda *_: (np.full(3, 10.0), [{}, dict(native), {}])
+    )
+    directory = config.dataset.dir / "scores"
+    dresser = ResidualDresser(directory, "hourly", config)
+    recalibrator = QuantileRecalibrator(directory, "hourly", config, "cqr")
+    dressed = []
+    recalibrated = []
+
+    def errors_for(_variable, _semantics, _methods, _method, bucket):
+        dressed.append(bucket)
+        if bucket == "12-24h":
+            raise pl.exceptions.SchemaError("late dressing failure")
+        return np.linspace(-1.0, 1.0, 48)
+
+    def fit(_variable, _semantics, _methods, _method, bucket, levels):
+        recalibrated.append(bucket)
+        return levels, np.full(len(levels), 2.0), "bucket"
+
+    monkeypatch.setattr(dresser, "errors_for", errors_for)
+    monkeypatch.setattr(recalibrator, "fitted_for", fit)
+    train = module._training_matrix(
+        config, "hourly", NOW, frame=grounded_temperature_training()
+    )
+    blend = module._blend_variable(
+        train,
+        frame,
+        hourly_variable("temp_c"),
+        {},
+        config,
+        daily=False,
+        semantics=TruthSemantics.INSTANTANEOUS,
+        force_method="equal_weight",
+        dresser=dresser,
+        recalibrator=recalibrator,
+    )
+    assert dressed == ["1-3h", "12-24h"]
+    assert recalibrated == ["3-6h"]
+    assert blend is not None
+    assert blend.quantiles == [
+        {},
+        {level: value + 2.0 for level, value in native.items()},
+        {},
+    ]
+    assert blend.quantile_sources == (None, "recalibrated_cqr_bucket", None)
 
 
 class TestStationFrameDegradation:

@@ -170,7 +170,7 @@ def dress_variable(
     *,
     eligible_rows: Sequence[bool] | None = None,
 ) -> tuple[str | None, ...]:
-    """Fill empty per-row quantile dicts in place; return provenance labels.
+    """Commit dressed bands and return their labels after all groups succeed.
 
     Rows with native quantiles are structurally untouched — only empty dicts
     are candidates. The label records which ladder rung supplied the pool.
@@ -184,6 +184,7 @@ def dress_variable(
         undressed.setdefault((selection.method_id, lead_buckets[row]), []).append(row)
     if not undressed:
         return tuple(sources)
+    updated = quantiles.copy()
     method_ids = frozenset(method_id for method_id, _ in undressed)
     for (method_id, bucket), rows in undressed.items():
         errors = dresser.errors_for(variable, semantics, method_ids, method_id, bucket)
@@ -203,9 +204,10 @@ def dress_variable(
             variable,
         )
         for offset, row in enumerate(row_indices):
-            quantiles[row] = {
+            updated[row] = {
                 str(level): float(bands[offset, index])
                 for index, level in enumerate(DRESSING_LEVELS)
             }
             sources[row] = label
+    quantiles[:] = updated
     return tuple(sources)
