@@ -11,8 +11,11 @@ variable-global pool, and when even that is thin the row stays undressed.
 
 The shared score pool verifies evaluation compatibility with the pinned
 forecast dataset and selects one evaluation per method, preventing
-overlapping backtests from double-counting cases. Dressing never raises out of
-``predict``: the first IO or schema failure disables it for the run.
+overlapping backtests from double-counting cases. An I/O, value, or Polars error
+raised during score-pool collection disables dressing for the product for the
+rest of the forecast. If one of those errors occurs after pool collection,
+``predict`` keeps the current variable's original bands and continues dressing
+later variables.
 """
 
 import math

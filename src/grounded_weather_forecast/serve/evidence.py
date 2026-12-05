@@ -32,6 +32,7 @@ class PromotionEvidenceError(ValueError):
         right: object = None,
         *,
         conflict: bool = False,
+        detail: str | None = None,
     ) -> None:
         self.evaluation_id = evaluation
         self.field = field
@@ -40,6 +41,9 @@ class PromotionEvidenceError(ValueError):
         self.failure_kind = (
             "promotion_evidence_conflict" if conflict else "promotion_evidence_invalid"
         )
+        if detail is not None:
+            super().__init__(f"invalid {field} in evaluation {evaluation}: {detail}")
+            return
         kind = "conflicting" if conflict else "missing or invalid"
         super().__init__(
             f"{kind} evaluation evidence {evaluation}: {field}; recorded={left!r}, proposed={right!r}"

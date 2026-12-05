@@ -314,6 +314,32 @@ def _validate_point_scores(scores: pl.DataFrame) -> None:
         valid_predictions = pl.col("y_pred").is_finite().fill_null(value=True)
         if not scores.select(valid_predictions.all()).item():
             raise InvalidScoreBoardError("y_pred must be finite or null")
+    if schema.get("prediction_overflow", pl.Boolean) != pl.Boolean:
+        raise InvalidScoreBoardError("prediction_overflow must be Boolean")
+
+
+def _metric_columns(
+    method_scores: pl.DataFrame,
+    variable: str,
+    *,
+    strict_quantiles: bool,
+) -> dict[str, float | None]:
+    if method_scores.is_empty():
+        return {
+            **dict.fromkeys(("mae", "rmse", "bias", "pct_within", "brier")),
+            **_PROBABILISTIC_EMPTY,
+        }
+    pred = method_scores["y_pred"].to_numpy()
+    y = method_scores["y_true"].to_numpy()
+    tolerance = CONSUMER_TOLERANCES.get(variable)
+    return {
+        "mae": mae(pred, y),
+        "rmse": rmse(pred, y),
+        "bias": bias(pred, y),
+        "pct_within": pct_within(pred, y, tolerance) if tolerance is not None else None,
+        "brier": brier(pred, y) if variable == "pop" else None,
+        **_probabilistic_columns(method_scores, strict_quantiles=strict_quantiles),
+    }
 
 
 def leaderboard(
@@ -334,6 +360,7 @@ def leaderboard(
         "lead_hours",
         "y_pred",
         "y_true",
+        "prediction_overflow",
         "quantile_levels_json",
         "quantiles_json",
     )
@@ -352,6 +379,8 @@ def leaderboard(
     if scores.is_empty():
         return pl.DataFrame()
     _validate_point_scores(scores)
+    if "prediction_overflow" not in scores.columns:
+        scores = scores.with_columns(pl.lit(value=False).alias("prediction_overflow"))
     rows: list[dict[str, object]] = []
     # Semantics joins the slice identity so a concatenated frame cannot pool
     # two truth targets into one row; per-evaluation frames are unaffected.
@@ -371,7 +400,6 @@ def leaderboard(
         methods = slice_scores["method_id"].unique().sort().to_list()
         n_total = slice_scores.select(cases).unique().height
         lead_lo = float(np.min(slice_scores["lead_hours"].to_numpy()))
-        tolerance = CONSUMER_TOLERANCES.get(variable)
         reference_input = slice_scores.select(
             "method_id", "issue_time", "valid_time", "y_pred"
         )
@@ -384,13 +412,12 @@ def leaderboard(
         for method_id in methods:
             # Each method is scored on its own non-null cases; only the DM
             # comparison inside _dm_columns restricts to pairwise-common ones.
-            method_scores = slice_scores.filter(
-                pl.col("method_id") == method_id
-            ).drop_nulls("y_pred")
-            if method_scores.is_empty():
+            method_rows = slice_scores.filter(pl.col("method_id") == method_id)
+            n_overflow = method_rows["prediction_overflow"].sum()
+            method_scores = method_rows.drop_nulls("y_pred")
+            no_predictions = method_scores.is_empty()
+            if no_predictions and not n_overflow:
                 continue
-            pred = method_scores["y_pred"].to_numpy()
-            y = method_scores["y_true"].to_numpy()
             row: dict[str, object] = {
                 "product": product,
                 "variable": variable,
@@ -400,24 +427,18 @@ def leaderboard(
                 "lead_bucket": lead_bucket,
                 "method_id": method_id,
                 "n": method_scores.height,
+                "n_overflow": n_overflow,
                 "n_total": n_total,
                 "n_valid_times": method_scores["valid_time"].n_unique(),
                 "coverage": method_scores.height / n_total if n_total else 0.0,
-                "mae": mae(pred, y),
-                "rmse": rmse(pred, y),
-                "bias": bias(pred, y),
-                "pct_within": pct_within(pred, y, tolerance)
-                if tolerance is not None
-                else None,
-                "brier": brier(pred, y) if variable == "pop" else None,
-                **_probabilistic_columns(
-                    method_scores, strict_quantiles=strict_quantiles
+                **_metric_columns(
+                    method_scores, variable, strict_quantiles=strict_quantiles
                 ),
             }
             for reference in references:
                 skill, p_value = (
                     (None, None)
-                    if method_id == reference
+                    if no_predictions or method_id == reference
                     else _dm_columns(
                         slice_scores,
                         method_scores,
@@ -434,9 +455,11 @@ def leaderboard(
         return pl.DataFrame()
     # Nullable metric columns (pct_within, brier, skill/DM p-values) may hold
     # None for every early row; scan all rows so a late float still unifies.
-    return pl.DataFrame(rows, infer_schema_length=None).sort(
-        "product", "variable", "lead_bucket", "mae"
-    )
+    return pl.DataFrame(
+        rows,
+        infer_schema_length=None,
+        schema_overrides={"mae": pl.Float64, "rmse": pl.Float64},
+    ).sort("product", "variable", "lead_bucket", "mae", nulls_last=True)
 
 
 def aggregate_leaderboard(board: pl.DataFrame) -> pl.DataFrame:
@@ -450,7 +473,8 @@ def aggregate_leaderboard(board: pl.DataFrame) -> pl.DataFrame:
     # Equal scores must not inherit the nondeterministic group-by row order.
     sort_columns = ["product", "variable", "mae", *group_columns[2:]]
     return (
-        board.group_by(*group_columns)
+        board.drop_nulls("mae")
+        .group_by(*group_columns)
         .agg(
             pl.col("n").sum().alias("n"),
             ((pl.col("mae") * pl.col("n")).sum() / pl.col("n").sum()).alias("mae"),
@@ -815,8 +839,14 @@ def _pooled_winner(
 
 def eligible_board_rows(board: pl.DataFrame) -> pl.DataFrame:
     """The promotability bar, shared by slice_winners and incumbent retention."""
+    no_overflow = (
+        pl.col("n_overflow").fill_null(0) == 0
+        if "n_overflow" in board.columns
+        else pl.lit(value=True)
+    )
     return board.filter(
-        (pl.col("coverage") >= 0.8)
+        no_overflow
+        & (pl.col("coverage") >= 0.8)
         & (pl.col("n") >= 8)
         & (pl.col("n_valid_times") >= 8)
     )
@@ -875,12 +905,15 @@ def slice_winners(
         "evidence_scope",
     )
     for slice_key, group in board.partition_by(keys, as_dict=True).items():
+        scored = group.drop_nulls("mae")
+        if scored.is_empty():
+            continue
         parts = dict(zip(keys, (str(part) for part in slice_key), strict=True))
         references = gate_references(
             parts["variable"], promotion, product=parts["product"]
         )
-        best = group.sort("mae").row(0, named=True)
-        eligible = eligible_board_rows(group)
+        best = scored.sort("mae").row(0, named=True)
+        eligible = eligible_board_rows(scored)
         if eligible.is_empty():
             pooled = _pooled_winner(
                 parts, best, eligible, normalized_scores, references, settings

@@ -65,6 +65,7 @@ def make_scores(
             "y_pred": y_pred,
             "y_true": y_true,
             "quantile_levels_json": constant(json.dumps(list(LEVELS))),
+            "prediction_overflow": constant(False),
             "quantiles_json": [
                 json.dumps([float(point + z) for z in _Z]) for point in y_pred
             ],

@@ -724,7 +724,9 @@ def _pinned_selection(
     method: str, board: pl.DataFrame, frame: pl.DataFrame, dataset: str
 ) -> Selection:
     rows = (
-        board.filter(pl.col("method_id") == method) if not board.is_empty() else board
+        board.filter((pl.col("method_id") == method) & (pl.col("n_overflow") == 0))
+        if not board.is_empty()
+        else board
     )
     selected = (
         _selection_from_row(rows.row(0, named=True), frame, dataset, "pinned in config")
@@ -824,7 +826,7 @@ def _promotion_boards(
             raise PromotionEvidenceError(
                 str(frame["evaluation_id"][0]),
                 f"{'.'.join(key)} score board",
-                right=str(error),
+                detail=str(error),
             ) from error
     return boards
 

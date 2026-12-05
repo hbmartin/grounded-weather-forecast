@@ -216,14 +216,21 @@ classification. Products are evaluated independently under unchanged gates.
 
 ### Approved decisions and compatible retention
 
-*Implemented in: `serve/selection.py`, `serve/evidence.py`, `serve/approvals.py`,
+*Implemented in: `serve/selection.py`, `serve/score_scan.py`, `reports/leaderboard.py`,
+`serve/evidence.py`, `serve/approvals.py`,
 `reports/evidence.py`, `reports/operations.py`, `serve/provenance.py`, `evaluation.py`, `cli.py`, `status.py`, `runs.py`*
 
 Only completed products in a live backtest may receive new selections. Prediction
 loads approvals without elections, promotion-time live gates, or release writes.
 Promotion validates the selected point score boards before elections and pooled
 daily gates. An invalid board reports `promotion_evidence_invalid`, the evaluation,
-and the slice. Existing approvals and completed score files are preserved.
+the slice, and the validation reason. Existing approvals and completed score files are preserved.
+Automatic eligibility requires at least 80% case coverage, eight answers on at
+least eight distinct valid times, and zero recorded point overflows. An overflow
+excludes the method from the affected slice and from any pooled D3–10 gate that
+uses the flagged row. This also applies to references and to renewal of a
+previously approved method. Explicit config pins use unscored selections when
+the pinned method's latest evidence overflowed.
 Compatible incumbents survive pending, failed, unrequested, and completed slices
 without a qualifying replacement. Code, configuration, product sources, exact
 feature set, and truth semantics must match; data-only fingerprint rotation does
@@ -286,9 +293,13 @@ rewritten automatically.
 
 The CLI retains the same fold/variable/method order and fits exactly the same
 models. `SCORE_BATCH_ROWS = 65_536` slices predictions before stamping or quantile
-JSON serialization. Stamping stores any non-finite point prediction as null and
-retains its truth row for coverage. All string columns except `quantiles_json` use dynamic
-categorical codes inside these batches. The writer buffers at most 65,536 rows
+JSON serialization. Stamping sets the Boolean `prediction_overflow` for either
+infinity, stores non-finite point predictions as null, and retains their truth
+rows for coverage. `NaN` remains an abstention. Leaderboards count marked rows
+with finite truth as `n_overflow` before dropping null predictions for point
+metrics. Readers default the flag to false for legacy score files. All string
+columns except `quantiles_json` use dynamic categorical codes inside these
+batches. The writer buffers at most 65,536 rows
 and writes one Parquet row group per full buffer, then the final partial buffer.
 
 PyArrow writes with Zstandard level 3, dictionary encoding for categorical
@@ -298,7 +309,7 @@ nulls, Float64 predictions and quantile JSON retain their existing meanings.
 One evaluation ID spans each product's batches. Schema or identity mismatch,
 iteration/write/close failure, or handled interruption before commit aborts publication.
 The producer and writer close before atomic replacement, with existing output
-permissions preserved. Empty score streams retain the historical empty schema.
+permissions preserved. Empty score streams use the score schema, including the flag.
 
 Full prediction and truth arrays must have exactly one value per key before
 batching; quantiles must be two-dimensional with the same row count and a width

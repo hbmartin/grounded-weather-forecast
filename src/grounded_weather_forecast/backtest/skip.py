@@ -26,7 +26,7 @@ from grounded_weather_forecast.backtest.score_storage import (
     ScoreCoordinationProbeError,
     ScoreCoordinationReleaseError,
 )
-from grounded_weather_forecast.backtest.scores import SCORES_SCHEMA
+from grounded_weather_forecast.backtest.scores import REQUIRED_SCORE_COLUMNS
 from grounded_weather_forecast.config import Config, config_fingerprint
 from grounded_weather_forecast.dataset.matrix import matrix_path
 from grounded_weather_forecast.dataset.truth import truth_minute_grid
@@ -266,7 +266,7 @@ def _validate_score(
     import pyarrow.parquet as pq  # noqa: PLC0415
 
     with pq.ParquetFile(stream, page_checksum_verification=True) as parquet:
-        has_schema = set(SCORES_SCHEMA) <= set(parquet.schema_arrow.names)
+        has_schema = set(parquet.schema_arrow.names) >= REQUIRED_SCORE_COLUMNS
         if read_all:
             for _ in parquet.iter_batches():
                 pass

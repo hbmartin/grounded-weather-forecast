@@ -579,6 +579,27 @@ def test_report_writes_evidence_ledgers_and_churn(tmp_path, capsys):
     assert pl.read_parquet(catalog_path).height == 1
 
 
+def test_report_writes_overflow_only_board_without_making_a_quality_claim(tmp_path):
+    from score_fixtures import scores
+
+    from grounded_weather_forecast.backtest.scores import scores_path, write_scores
+
+    config = write_config(tmp_path)
+    board = scores(methods=("equal_weight",)).with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("y_pred"),
+        pl.lit(True).alias("prediction_overflow"),
+    )
+    path = scores_path(config.dataset.dir / "scores", "hourly", "live")
+    write_scores(board, path)
+
+    assert cli_module._cmd_report(config) == 0
+    report = (config.reports_dir / "leaderboard_hourly_live.md").read_text()
+    assert "n_overflow" in report
+    assert "equal_weight" in report
+    quality = config.artifacts_dir / "history" / "quality.parquet"
+    assert not quality.exists()
+
+
 def test_report_without_scores_still_records_pipeline_health(tmp_path, capsys):
     write_config(tmp_path)
     code = main(["--config", str(tmp_path / "config.toml"), "report"])

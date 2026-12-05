@@ -105,6 +105,7 @@ def make_scores(
             "y_true": y_true,
             "quantile_levels_json": constant("[]"),
             "quantiles_json": constant(None),
+            "prediction_overflow": constant(False),
         }
     ).cast(SCORES_SCHEMA)
 
@@ -269,6 +270,31 @@ class TestResidualDressing:
         quantiles, source = dress_one(config, scores_dir, bucket="168-240h")
         assert source == "dressed_variable"
         assert quantiles
+
+    def test_bad_bucket_type_keeps_dressing_enabled_for_later_variables(self, env):
+        config, scores_dir = env
+        write_scores(
+            make_scores().with_columns(pl.lit(24).alias("lead_bucket")),
+            scores_dir / "scores_hourly_live_bad_bucket.parquet",
+        )
+        write_scores(
+            make_scores(variable="temp_c"),
+            scores_dir / "scores_hourly_live_healthy.parquet",
+        )
+        dresser = ResidualDresser(scores_dir, "hourly", config)
+        arguments = (
+            TruthSemantics.INSTANTANEOUS,
+            frozenset({"equal_weight"}),
+            "equal_weight",
+            "168-240h",
+        )
+        with pytest.raises(
+            pl.exceptions.ComputeError, match="cannot compare string with numeric type"
+        ):
+            dresser.errors_for(HUMIDITY, *arguments)
+        residuals = dresser.errors_for(hourly_variable("temp_c"), *arguments)
+        assert residuals is not None
+        np.testing.assert_allclose(residuals, -5.0)
 
     def test_pool_floor(self, env):
         config, scores_dir = env

@@ -75,6 +75,7 @@ def prepare(directory: Path, evaluations: int, cases: int) -> None:
                         "y_true": [0.0] * n,
                         "quantile_levels_json": ["[]"] * n,
                         "quantiles_json": [None] * n,
+                        "prediction_overflow": [False] * n,
                     },
                     schema=SCORES_SCHEMA,
                 )
