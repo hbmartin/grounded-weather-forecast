@@ -2,10 +2,20 @@
 
 from collections.abc import Mapping
 
+import polars as pl
+
 ELIGIBILITY = "eligibility"
+REFERENCE_OVERFLOW = "reference_overflow"
 POOLED_SCOPE = "pooled_D3-10"
 SLICE_SCOPE = "slice"
 EXCLUSION_REASON = "board minimum excluded by eligibility requirements"
+
+
+def without_recorded_overflow(board: pl.DataFrame) -> pl.DataFrame:
+    """Keep rows with no overflow recorded, including older summaries."""
+    if "n_overflow" not in board.columns:
+        return board
+    return board.filter(pl.col("n_overflow").fill_null(0) == 0)
 
 
 def decision_gate(row: Mapping[str, object]) -> str | None:

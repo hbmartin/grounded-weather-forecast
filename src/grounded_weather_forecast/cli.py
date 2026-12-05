@@ -2102,7 +2102,10 @@ def _cmd_report(config: Config) -> int:
             evidence.record_nbm_benchmark(config, product, scores, board)
         sections = [
             ("Per-slice leaderboard", board),
-            ("Aggregate (n-weighted MAE)", aggregate_leaderboard(board)),
+            (
+                "Aggregate (n-weighted MAE, overflow rows unranked)",
+                aggregate_leaderboard(board),
+            ),
             ("Per-slice winners", winners),
             (
                 f"Blocked promotions (served MAE above slice best "

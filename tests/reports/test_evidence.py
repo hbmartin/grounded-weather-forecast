@@ -331,6 +331,44 @@ class TestQualityRows:
         assert abs(row["recent_mae"] - 3.0) < 0.01
         assert abs(row["mae"] - (14 * 3.0 + 16 * 1.0) / 30) < 0.01
 
+    def test_quality_delta_uses_clean_shared_slices(self, tmp_path):
+        config = write_config(tmp_path)
+        old = scores_frame("prior", created=NOW - timedelta(days=1)).with_columns(
+            (pl.col("y_true") + 2.0).alias("y_pred")
+        )
+        healthy = old.with_columns(
+            pl.lit("latest").alias("evaluation_id"),
+            pl.lit(NOW).alias("evaluation_created_at"),
+            pl.lit(False).alias("prediction_overflow"),
+        )
+        overflow = pl.col("valid_time") == pl.col("valid_time").max()
+        flagged = healthy.with_columns(
+            pl.lit("challenger").alias("method_id"),
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow)
+            .then(None)
+            .otherwise(pl.col("y_true") + 0.2)
+            .alias("y_pred"),
+        )
+        latest = pl.concat([healthy, flagged])
+        evidence.record_quality(config, old, self.board_for(old), now=NOW)
+        evidence.record_quality(config, latest, self.board_for(latest), now=NOW)
+        ledger = read_ledger(ledger_path(config, QUALITY_LEDGER), QUALITY_SCHEMA)
+        diagnostic = ledger.filter(pl.col("method_id") == "challenger").row(
+            0, named=True
+        )
+        assert diagnostic["n_overflow"] == 1
+        assert diagnostic["mae"] == pytest.approx(0.2)
+        assert "2.000 -> 2.000 (+0.0%) over 1 slices" in quality_delta_line(config)
+
+        unpaired = healthy.with_columns(
+            pl.lit("later").alias("evaluation_id"),
+            pl.lit(NOW + timedelta(days=1)).alias("evaluation_created_at"),
+            pl.lit("inst").alias("semantics"),
+        )
+        evidence.record_quality(config, unpaired, self.board_for(unpaired), now=NOW)
+        assert quality_delta_line(config) is None
+
     def test_multi_evaluation_frame_uses_newest_only(self):
         old = scores_frame("evalOld", created=NOW - timedelta(days=1))
         new = scores_frame("evalNew", created=NOW)

@@ -84,6 +84,7 @@ def test_collected_dashboard_renders_after_score_files_disappear(tmp_path, monke
     monkeypatch.setattr(writer, "collect_context", lambda *_args, **_kwargs: collected)
     text = writer.write_dashboard(config).read_text()
     assert "Leaderboard — hourly_live_expanding_eval0" in text
+    assert "n_overflow" in text
     assert readiness._fold_count(collected) == 1
     assert data_trust._provenance(collected).status == "ok"
 

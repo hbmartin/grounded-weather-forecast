@@ -104,6 +104,15 @@ class TestBacktestTrend:
         ctx = context_with(tmp_path, QUALITY_LEDGER, quality_rows(evaluations=4))
         assert build_zone(ctx).panels[0].status == "ok"
 
+    def test_overflowed_method_does_not_improve_trend(self, tmp_path):
+        rows = quality_rows()
+        rows.append(
+            {**rows[-1], "method_id": "challenger", "recent_mae": 0.1, "n_overflow": 1}
+        )
+        trend = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0].chart
+        assert trend is not None
+        assert trend.config["data"]["datasets"][0]["data"] == [1.0, 1.0]
+
 
 def churn_rows(changed_count=2, total=4):
     rows = []

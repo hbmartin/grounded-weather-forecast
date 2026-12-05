@@ -692,8 +692,11 @@ survive pending, failed, unrequested, or completed slices without a qualifying
 replacement. Score files store null for `NaN` abstentions and infinite point
 predictions, with `prediction_overflow` set for either infinity. One marked
 prediction excludes the method from automatic promotion, reference fallback, and
-renewal on the affected slice or pooled D3–10 evidence. Healthy methods and
-slices can still qualify. A compatible prior approval can carry forward with its
+renewal on the affected slice or pooled D3–10 evidence. An overflowing reference
+can still supply finite paired losses when the full reference set satisfies the
+comparison floors. A thin comparison due to overflow records
+`reference_overflow` on a fallback decision. Promotion keeps a compatible
+incumbent that meets serving eligibility in the decision scope and retains its
 original evidence. Explicit config pins continue to serve and are unscored when
 their latest evidence overflowed. Older score files without the flag remain
 readable without a rewrite. The CLI prints a promoted release ID only when it
@@ -706,8 +709,7 @@ A → B → A changes approval, while A → A records nothing new.
 
 Current-time `predict` and `publish` read approved releases and never elect
 methods, apply promotion-time live gates, or create release files. Elections and
-live-gate method changes belong to live backtests. Scientific gates and
-prediction-time safety guards retain their existing constants. The explicit
+live-gate method changes belong to live backtests. The explicit
 library `select_methods` mapping API remains a promotion compatibility adapter;
 `promote_methods` returns `PromotionResult(selections, release_id, created,
 approval_id, approval_changed, disposition, gate_verdicts, provenance)`. `disposition` is
@@ -976,9 +978,12 @@ and dashboard.
 Scorable rows accept finite point predictions or nulls. A null prediction
 counts as missing for point metrics. The per-slice leaderboard counts flagged
 overflows separately in `n_overflow`, including methods with zero usable answers
-and no MAE. Methods with recorded overflow cannot win automatic promotion on
-that evidence. A stored `NaN` or infinity in `y_pred` makes the file an invalid
-score board.
+and no MAE. The aggregate leaderboard lists methods with recorded overflow after
+ranked methods, and the dashboard and quality ledger carry the counts. Best-MAE
+benchmarks and the dashboard trend exclude flagged methods. The quality delta
+compares slices shared by the two newest live evaluations. Methods with recorded
+overflow cannot win automatic promotion on that evidence. A stored `NaN` or
+infinity in `y_pred` makes the file an invalid score board.
 In the quality history section, `dataset/` in a score path refers to
 `[dataset].dir` in the active configuration.
 

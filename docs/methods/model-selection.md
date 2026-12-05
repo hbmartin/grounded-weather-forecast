@@ -241,11 +241,17 @@ would silently change the sample the headline number refers to.
 ## 5. Promotion gates
 
 *Implemented in: `reports/leaderboard.py::slice_winners`,
-`reports/leaderboard.py::_pooled_daily_gate`*
+`reports/leaderboard.py::_pooled_daily_gate`, `serve/selection.py::_elect_slices`*
 
-**Eligibility** — all three required, before any rule runs:
+**Serving eligibility** requires all four conditions:
 
-$$\text{coverage} \ge 0.8, \qquad n \ge 8, \qquad n_{\text{valid\_times}} \ge 8$$
+$$\text{coverage} \ge 0.8, \qquad n \ge 8, \qquad n_{\text{valid\_times}} \ge 8, \qquad n_{\text{overflow}} = 0$$
+
+The comparison uses every configured reference. An overflowing reference can
+still supply finite losses when it clears the coverage and sample floors and
+the comparison has at least eight paired valid times. Legacy DM and sequential
+tests pair the candidate with each reference. MCS uses shared cases across the
+full set. Sequential comparisons check availability before updating pair wealth.
 
 Then one of three rules (`[promotion] rule`):
 
@@ -257,21 +263,24 @@ Then one of three rules (`[promotion] rule`):
 
 `seq_mcs` is the rule this deployment runs. `alpha = 0.1`.
 
-Gate failures fall back to `_reference_fallback` — the best-MAE reference, with
-`equal_weight` breaking exact ties. **The system serves a known baseline rather
-than an unproven winner**, which is the entire point of having a gate.
+Gate failures can fall back to the best eligible reference by MAE, with
+`equal_weight` breaking exact ties. If reference overflow makes a required
+comparison too thin, `reference_overflow` identifies the fallback decision.
+Promotion carries a compatible incumbent that meets serving eligibility in
+the decision scope, preserving its existing evidence and live quality checks.
 
 `_DAILY_GATE_POOL` pools `D3-4` / `D5-7` / `D8-10` **for the gate only** —
 scoring and selection stay per fine bucket — labeled `gate = "pooled_D3-10"`.
-The gate ranks the pool by point MAE, checks coverage and sample counts, and
-uses paired point losses. Quantile grids are evaluated within each fine bucket.
+The gate ranks eligible methods by point MAE and uses the same serving and
+comparison eligibility rules on the pooled rows. Thin comparison evidence due
+to overflow can trigger pooling. Quantile grids are evaluated within each fine bucket.
 Long daily leads individually have too few valid times to clear $n \ge 8$, and
 pooling for the *decision* while keeping the fine buckets for the *estimate* is
 the honest compromise.
 
 `blocked_promotions(threshold=0.15)` surfaces slices serving measurably above
-their board minimum — i.e. where the gate is costing real accuracy — so the
-operator can see the price of the discipline rather than only its benefits.
+the lowest MAE among methods with zero recorded overflow. Healthy methods below
+the coverage or sample floors can still establish that benchmark.
 
 ### Incumbent retention — the winner-curse guard
 
@@ -311,9 +320,9 @@ point under fixed evidence: re-running with the retained release as the
 previous one re-derives the same selections, hashes to the same id, and
 dedupes on write. Config pins override retention entirely: pinned slices skip
 the guard and always set `retained=False`. Their `n` and `mae` come from the
-pinned method's current board row, even when that row is below promotion
-eligibility. An absent
-pinned method has `n=0`, `mae=null`, and no evaluation attribution.
+pinned method's current board row, even when it misses the coverage or sample
+floors. An absent or overflowing pinned method has `n=0`, `mae=null`, and no
+evaluation attribution.
 
 `reports/eprocess.py::promotion_comparison` computes **both** rules on every
 report so the operator can watch them disagree, and

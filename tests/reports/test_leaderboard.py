@@ -13,6 +13,7 @@ from grounded_weather_forecast.metrics.dm import diebold_mariano
 from grounded_weather_forecast.reports.leaderboard import (
     _dm_columns,
     aggregate_leaderboard,
+    blocked_promotions,
     leaderboard,
     slice_winners,
 )
@@ -86,13 +87,40 @@ class TestLeaderboard:
         ).item()
         assert broken_rows["n"].sum() == 0
         assert broken_rows["mae"].null_count() == broken_rows.height
-        assert "persistence" not in aggregate_leaderboard(board)["method_id"].to_list()
+        aggregate = aggregate_leaderboard(board)
+        assert aggregate["method_id"][-1] == "persistence"
+        assert aggregate["n_overflow"][-1] == broken_rows["n_overflow"].sum()
+        assert aggregate["mae"][-1] is None
         assert "persistence" not in slice_winners(board)["method_id"].to_list()
 
         only_overflow = leaderboard(scores.filter(broken))
         assert not only_overflow.is_empty()
-        assert aggregate_leaderboard(only_overflow).is_empty()
+        assert aggregate_leaderboard(only_overflow)["mae"].to_list() == [None]
         assert slice_winners(only_overflow).is_empty()
+
+    def test_partial_overflow_does_not_set_the_best_mae(self, scores):
+        flagged_method = pl.col("method_id") == "persistence"
+        bucket = scores["lead_bucket"][0]
+        scores = scores.filter(pl.col("lead_bucket") == bucket)
+        overflow = flagged_method & (pl.col("valid_time") == pl.col("valid_time").max())
+        scores = scores.with_columns(
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow)
+            .then(None)
+            .otherwise(
+                pl.col("y_true") + pl.when(flagged_method).then(0.2).otherwise(2.0)
+            )
+            .alias("y_pred"),
+        )
+        board = leaderboard(scores)
+        assert board["method_id"][0] == "persistence"
+        assert board["mae"][0] == pytest.approx(0.2)
+        aggregate = aggregate_leaderboard(board)
+        assert aggregate["method_id"][-1] == "persistence"
+        assert aggregate["n_overflow"][-1] > 0
+        winners = slice_winners(board, scores)
+        assert winners["best_mae"].to_list() == pytest.approx([2.0])
+        assert blocked_promotions(winners).is_empty()
 
     def test_slice_winners_unique_per_slice(self, scores):
         winners = slice_winners(leaderboard(scores))

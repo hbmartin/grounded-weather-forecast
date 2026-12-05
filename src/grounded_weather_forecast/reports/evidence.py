@@ -50,6 +50,7 @@ from grounded_weather_forecast.metrics.probabilistic import (
 )
 from grounded_weather_forecast.reports.score_quantiles import decode_score_quantiles
 from grounded_weather_forecast.reports.served_comparison import BACKTEST_PROVENANCE
+from grounded_weather_forecast.selection_decisions import without_recorded_overflow
 from grounded_weather_forecast.serve.approvals import (
     ApprovalSnapshot,
     aware_timestamp,
@@ -94,6 +95,7 @@ QUALITY_SCHEMA = pl.Schema(
         "lead_bucket": pl.String(),
         "method_id": pl.String(),
         "n": pl.Int64(),
+        "n_overflow": pl.Int64(),
         "n_valid_times": pl.Int64(),
         "coverage": pl.Float64(),
         "mae": pl.Float64(),
@@ -629,7 +631,10 @@ def quality_rows(
         "crps",
         "pinball",
     ]
-    rows = board.drop_nulls("mae").select(*identity, *metric_columns)
+    overflow = pl.col("n_overflow") if "n_overflow" in board.columns else pl.lit(None)
+    rows = board.drop_nulls("mae").select(
+        *identity, *metric_columns, overflow.alias("n_overflow")
+    )
     anchor = scores["valid_time"].max()
     recent = pl.DataFrame(
         schema={
@@ -1438,7 +1443,7 @@ def _winner_bias_note(config: Config, product: str) -> str:
 
 
 def quality_delta_line(config: Config) -> str | None:
-    """One line comparing the two newest live evaluations' best-slice MAE."""
+    """Compare best MAE on the clean slices shared by the two newest runs."""
     try:
         frame = load_ledger(ledger_path(config, QUALITY_LEDGER), QUALITY_SCHEMA).filter(
             pl.col("source_kind") == "live"
@@ -1456,28 +1461,35 @@ def quality_delta_line(config: Config) -> str | None:
         if evaluations.height < 2:
             return None
 
-        def weighted_best(evaluation_id: str) -> tuple[float, int]:
-            best = (
-                rows.filter(pl.col("evaluation_id") == evaluation_id)
-                .group_by(["variable", "lead_bucket"])
-                .agg(
-                    pl.col("mae").min().alias("best_mae"),
-                    pl.col("n").max().alias("slice_n"),
-                )
-                .drop_nulls(["best_mae", "slice_n"])
+        keys = ("variable", "truth_semantics", "lead_bucket")
+        previous_id, current_id = evaluations["evaluation_id"].tail(2).to_list()
+        best = (
+            without_recorded_overflow(rows)
+            .filter(pl.col("evaluation_id").is_in([previous_id, current_id]))
+            .drop_nulls(["mae", "n"])
+            .group_by("evaluation_id", *keys)
+            .agg(
+                pl.col("mae").min().alias("best_mae"),
+                pl.col("n").max().alias("slice_n"),
             )
-            total = float(cast("float", best["slice_n"].sum()))
-            if best.is_empty() or total <= 0.0:
-                return float("nan"), 0
-            weighted_sum = float(
-                cast("float", (best["best_mae"] * best["slice_n"]).sum())
-            )
-            return weighted_sum / total, best.height
-
-        previous_id = str(evaluations["evaluation_id"][-2])
-        current_id = str(evaluations["evaluation_id"][-1])
-        previous_mae, _ = weighted_best(previous_id)
-        current_mae, slices = weighted_best(current_id)
+        )
+        comparable = best.filter(pl.col("evaluation_id") == previous_id).join(
+            best.filter(pl.col("evaluation_id") == current_id),
+            on=keys,
+            nulls_equal=True,
+            suffix="_current",
+        )
+        if comparable.is_empty():
+            return None
+        previous_mae, current_mae = comparable.select(
+            (
+                (pl.col("best_mae") * pl.col("slice_n")).sum() / pl.col("slice_n").sum()
+            ).alias("previous"),
+            (
+                (pl.col("best_mae_current") * pl.col("slice_n_current")).sum()
+                / pl.col("slice_n_current").sum()
+            ).alias("current"),
+        ).row(0)
         if not (previous_mae == previous_mae and current_mae == current_mae):
             return None
         percent = (
@@ -1488,7 +1500,7 @@ def quality_delta_line(config: Config) -> str | None:
         return (
             f"quality delta ({product} live): n-weighted best mae "
             f"{previous_mae:.3f} -> {current_mae:.3f} ({percent:+.1f}%) "
-            f"over {slices} slices{_winner_bias_note(config, product)}"
+            f"over {comparable.height} slices{_winner_bias_note(config, product)}"
         )
     except _RECORDER_ERRORS:
         return None
