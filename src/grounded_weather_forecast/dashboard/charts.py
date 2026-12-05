@@ -80,7 +80,7 @@ def line_chart(
             "borderColor": series_token(index),
             "backgroundColor": series_token(index),
             "borderWidth": 2,
-            "pointRadius": 2 if unverified is not None else 0,
+            "pointRadius": 2 if unverified else 0,
             "pointHitRadius": 8,
             "spanGaps": older is None,
         }

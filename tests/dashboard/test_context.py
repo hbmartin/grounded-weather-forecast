@@ -1,7 +1,7 @@
 import json
 import weakref
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import polars as pl
 import pytest
@@ -14,7 +14,11 @@ from conftest import (
 
 from grounded_weather_forecast.dashboard import context
 from grounded_weather_forecast.dashboard.context import collect_context
+from grounded_weather_forecast.dashboard.writer import write_dashboard
+from grounded_weather_forecast.dashboard.zones.liveness import _observation_lag
 from grounded_weather_forecast.dataset.matrix import matrix_path
+from grounded_weather_forecast.reports.approval_report import approval_report
+from grounded_weather_forecast.serve.approvals import read_approval_snapshot
 
 NOW = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
 
@@ -56,6 +60,46 @@ def test_bare_config_collects_all_absent_without_raising(tmp_path):
     assert ctx.observability_states == ()
     assert ctx.observability_history.is_empty()
     assert ctx.runs.is_empty()
+
+
+@pytest.mark.parametrize(
+    ("minutes_since_start", "lag", "status"),
+    [(-10, "35 min", "amber"), (20, "5 min", "ok")],
+)
+def test_dashboard_freshness_uses_its_own_clock_with_a_report_snapshot(
+    tmp_path, monkeypatch, minutes_since_start, lag, status
+):
+    config = write_config(tmp_path)
+    config.dataset.dir.mkdir()
+    observed = NOW + timedelta(minutes=minutes_since_start)
+    finished = NOW + timedelta(minutes=25)
+    pl.DataFrame({"ts": [observed]}).write_parquet(
+        config.dataset.dir / "truth_minute.parquet"
+    )
+    snapshot = read_approval_snapshot(
+        config.artifacts_dir / "releases", as_of=NOW, mode="current"
+    )
+    approvals = approval_report(config, snapshot)
+
+    class DashboardClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return finished.astimezone(tz)
+
+    def unexpected_snapshot(*args, **kwargs):
+        pytest.fail("dashboard must reuse the report's approval snapshot")
+
+    monkeypatch.setattr(context, "datetime", DashboardClock)
+    monkeypatch.setattr(context, "read_approval_snapshot", unexpected_snapshot)
+    ctx = collect_context(config, approvals=approvals)
+    panel = _observation_lag(ctx)
+    assert snapshot.cutoff == NOW
+    assert ctx.now == finished
+    assert (panel.stats[1].value, panel.status) == (lag, status)
+    assert (
+        finished.isoformat() in write_dashboard(config, approvals=approvals).read_text()
+    )
+    assert collect_context(config, now=NOW, approvals=approvals).now == NOW
 
 
 def test_corrupted_manifest_loads_as_none(tmp_path):

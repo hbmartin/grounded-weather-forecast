@@ -4,12 +4,21 @@ from dataclasses import dataclass
 
 import polars as pl
 
+from grounded_weather_forecast.artifact_labels import artifact_label
 from grounded_weather_forecast.config import Config
 from grounded_weather_forecast.contracts import HOURLY_VARIABLES
 from grounded_weather_forecast.dataset.alignment import semantics_by_variable
+from grounded_weather_forecast.evaluation import dataset_fingerprint
 from grounded_weather_forecast.selection_decisions import without_recorded_overflow
 from grounded_weather_forecast.serve.approvals import ApprovalSnapshot
-from grounded_weather_forecast.serve.selection import load_approved_selections
+from grounded_weather_forecast.serve.selection import (
+    SelectionMap,
+    load_approved_selections,
+)
+from grounded_weather_forecast.verification_text import (
+    public_explanation,
+    reason_for_error,
+)
 
 _SLICE = ("product", "variable", "truth_semantics", "lead_bucket")
 _APPROVAL = ("approved_method_id", "approved_evaluation_id")
@@ -24,27 +33,49 @@ _GAP_SCHEMA = {
 
 
 @dataclass(frozen=True, slots=True)
+class ApprovalReportFault:
+    """Public diagnostic for an unavailable approval lookup."""
+
+    artifact: str
+    reason: str
+
+    def message(self) -> str:
+        return f"Current approvals unavailable ({self.artifact}). {self.reason}"
+
+
+@dataclass(frozen=True, slots=True)
 class ApprovalReport:
     """One cutoff and resolved method table shared by Markdown and dashboard."""
 
     snapshot: ApprovalSnapshot
     methods: pl.DataFrame
+    semantics_flag: str = "auto"
+    fault: ApprovalReportFault | None = None
 
 
-def approval_report(config: Config, snapshot: ApprovalSnapshot) -> ApprovalReport:
+def approval_report(
+    config: Config, snapshot: ApprovalSnapshot, *, semantics_flag: str = "auto"
+) -> ApprovalReport:
     """Resolve approvals as automatic serving would, using this ledger snapshot."""
-    selections = {}
+    selections: SelectionMap = {}
+    fault = None
     if snapshot.records():
+        path = config.artifacts_dir / "alignment.json"
+        reason = "Hourly truth semantics could not be read or validated."
         try:
-            semantics = semantics_by_variable(
-                config.artifacts_dir / "alignment.json", "auto", HOURLY_VARIABLES
-            )
+            semantics = semantics_by_variable(path, semantics_flag, HOURLY_VARIABLES)
+            path = config.dataset.dir / "manifest.json"
+            reason = "Dataset identity could not be read or validated."
+            dataset_id = dataset_fingerprint(config)
+            path = config.artifacts_dir / "releases"
+            reason = "Approval compatibility could not be checked."
             selections = load_approved_selections(
-                config, semantics=semantics, snapshot=snapshot
+                config, semantics=semantics, dataset_id=dataset_id, snapshot=snapshot
             )
-        except (AttributeError, OSError, ValueError, pl.exceptions.PolarsError):
-            # A damaged manifest or alignment leaves approval compatibility unknown.
-            pass
+        except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+            if (code := reason_for_error(exc)) is not None:
+                reason = public_explanation(reason_code=code)
+            fault = ApprovalReportFault(artifact_label(path, config), reason)
     methods = pl.DataFrame(
         [
             (
@@ -60,7 +91,7 @@ def approval_report(config: Config, snapshot: ApprovalSnapshot) -> ApprovalRepor
         schema=_APPROVAL_SCHEMA,
         orient="row",
     )
-    return ApprovalReport(snapshot, methods)
+    return ApprovalReport(snapshot, methods, semantics_flag, fault)
 
 
 def approved_board_scores(board: pl.DataFrame, methods: pl.DataFrame) -> pl.DataFrame:

@@ -696,8 +696,13 @@ renewal on the affected slice or pooled D3–10 evidence. An overflowing referen
 can still supply finite paired losses when the full reference set satisfies the
 comparison floors. `reference_overflow` applies when restoring the flagged
 cases would satisfy the missing floors and available comparisons do not
-already reject the challenger. Promotion keeps a compatible
-incumbent that meets serving eligibility in the decision scope and retains its
+already reject the challenger. MCS runs on observed losses when the challenger
+and every configured reference share at least eight valid times, even if a
+reference needs flagged cases to meet its own floors. A rejection on that matrix
+keeps its usual gate label. MCS and sequential MCS can try pooled D3–10 evidence
+when every reference is present in the fine bucket and a reference falls below
+its sample or coverage floor. Promotion keeps a compatible incumbent that meets
+serving eligibility in the decision scope and retains its
 original evidence. Explicit config pins continue to serve and are unscored when
 their latest evidence overflowed. Older score files without the flag remain
 readable without a rewrite. The CLI prints a promoted release ID only when it
@@ -949,6 +954,11 @@ attribution cannot be recreated from a fresh verification run.
 
 > render leaderboards and correlation reports from scores
 
+`--semantics {auto,inst,mean}` selects the hourly truth semantics for the current
+approval lookup, using the same per-variable resolver as `predict`. The default
+is `auto`. `maintain` and `recover` forward their requested semantics to the
+report stage. The live Markdown and dashboard identify the chosen setting.
+
 Each live score file retains its own self-verification section. For the
 dashboard ledger, `report` verifies served history once and uses one UTC start
 time for all products. A cohort with a release ID uses that release's recorded
@@ -993,10 +1003,16 @@ In the quality history section, `dataset/` in a score path refers to
 
 The per-slice gate results include the score board's `gate_method_id`. Live boards
 also show the `approved_method_id` and `approved_evaluation_id` from the current
-compatible approval snapshot. **Approved-method backtest gaps** compares the
-approved method's MAE with the clean minimum for the same board and fine bucket.
+compatible approval snapshot. The report captures this snapshot at startup and
+shares it with the dashboard. The dashboard captures its freshness and
+generation time when it collects the rendered data. **Approved-method backtest
+gaps** compares the approved method's MAE with the clean minimum for the same
+board and fine bucket.
 The report lists gaps above `[promotion].report_gap_threshold`, including positive
 gaps over a zero minimum. Missing or overflowed approved scores leave the gap blank.
+An approval lookup failure emits one warning on stderr, marks the gap section
+unavailable in live Markdown, and appears in dashboard Zone D. The command
+writes the available boards, ledgers, and dashboard before returning exit 1.
 
 Gate rows retain `decision_gate` and expose `board_minimum_ineligible` plus
 `evidence_scope` (`slice` or `pooled_D3-10`). `gate` preserves the causal
@@ -1005,7 +1021,7 @@ Retention and winner-bias correction use the canonical decision and exclude
 reference fallbacks and pooled selections. Rule-comparison `mcs_gate`/`seq_gate`
 show those decisions, with matching `_scope` and `_board_minimum_ineligible`
 columns. Sparse board minima cannot change a rejected challenger's fallback.
-No flags, and the heaviest command. For every readable scores file it builds the
+For every readable scores file, the command builds the
 leaderboard, applies BH and e-BH multiplicity control, updates the e-process
 store, computes promotion gate results and winner's-curse corrections,
 scores served forecasts against realized truth, and detects drift.

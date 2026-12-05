@@ -146,9 +146,13 @@ def write_alignment(study: pl.DataFrame, path: Path) -> dict[str, object]:
 
 def load_recommended(path: Path) -> dict[str, str]:
     """Recommended semantics per variable; empty when no artifact exists."""
-    if not path.exists():
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError,):  # noqa: B013 -- project style requires tuple clauses
         return {}
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        msg = "alignment must contain a JSON object"
+        raise ValueError(msg)
     match raw.get("recommended"):
         case dict() as recommended:
             return {str(k): str(v) for k, v in recommended.items()}

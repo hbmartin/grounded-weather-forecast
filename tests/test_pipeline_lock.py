@@ -156,12 +156,19 @@ def test_maintain_runs_every_step_in_order(tmp_path, monkeypatch):
     monkeypatch.setattr(
         cli_module, "_cmd_backtest", lambda config, args: record("backtest")
     )
-    monkeypatch.setattr(cli_module, "_cmd_report", lambda config: record("report"))
+
+    def report(_config, *, semantics_flag):
+        assert semantics_flag == "mean"
+        return record("report")
+
+    monkeypatch.setattr(cli_module, "_cmd_report", report)
     monkeypatch.setattr(
         cli_module, "_cmd_truth_qc", lambda config, args: record("truth-qc")
     )
 
-    code = main(["--config", str(tmp_path / "config.toml"), "maintain"])
+    code = main(
+        ["--config", str(tmp_path / "config.toml"), "maintain", "--semantics", "mean"]
+    )
 
     assert code == 0
     assert calls == ["build", "backtest", "truth-qc", "report"]
@@ -201,7 +208,9 @@ def test_maintain_reports_after_truth_qc_failure_and_returns_first_failure(
         lambda _config, _args: calls.append("truth-qc") or 2,
     )
     monkeypatch.setattr(
-        cli_module, "_cmd_report", lambda _config: calls.append("report") or report_exit
+        cli_module,
+        "_cmd_report",
+        lambda _config, **_kwargs: calls.append("report") or report_exit,
     )
     assert main(["--config", str(tmp_path / "config.toml"), "maintain"]) == 2
     assert calls == ["build", "backtest", "truth-qc", "report"]
@@ -230,7 +239,9 @@ def test_maintain_unexpected_exception_still_propagates(tmp_path, monkeypatch, s
         return 1
 
     monkeypatch.setattr(cli_module, "_cmd_truth_qc", lambda *_args: fail("truth-qc"))
-    monkeypatch.setattr(cli_module, "_cmd_report", lambda *_args: fail("report"))
+    monkeypatch.setattr(
+        cli_module, "_cmd_report", lambda *_args, **_kwargs: fail("report")
+    )
     with pytest.raises(RuntimeError, match="unexpected stage failure"):
         main(["--config", str(tmp_path / "config.toml"), "maintain"])
     assert calls == (["truth-qc"] if stage == "truth-qc" else ["truth-qc", "report"])
@@ -250,7 +261,7 @@ def test_qc_stage_records_child_arguments_and_parent_keeps_invocation(
     monkeypatch.setattr(cli_module, "_cmd_build_dataset", lambda *_args: 0)
     monkeypatch.setattr(cli_module, "_cmd_backtest", lambda *_args: 0)
     monkeypatch.setattr(cli_module, "_cmd_truth_qc", lambda *_args: 0)
-    monkeypatch.setattr(cli_module, "_cmd_report", lambda *_args: 0)
+    monkeypatch.setattr(cli_module, "_cmd_report", lambda *_args, **_kwargs: 0)
     assert (
         main(
             [
@@ -398,14 +409,14 @@ def test_neighbor_fetch_failure_still_refreshes_real_report(
     monkeypatch.setattr(neighbors, "fetch_neighbor_checks", unavailable)
     report = cli_module._cmd_report
 
-    def locked_report(config):
+    def locked_report(config, *, semantics_flag):
         with pytest.raises(Timeout):
             with pipeline_lock(config.dataset.dir, timeout=0.01):
                 pass
         stages = load_runs(runs_path(config)).filter(pl.col("record_kind") == "stage")
         assert stages["command"][-1] == "truth-qc"
         assert stages["exit_code"][-1] == 1
-        return report(config)
+        return report(config, semantics_flag=semantics_flag)
 
     monkeypatch.setattr(cli_module, "_cmd_report", locked_report)
     assert main(["--config", str(tmp_path / "config.toml"), "maintain"]) == 1
@@ -518,9 +529,9 @@ def test_maintain_runs_truth_qc_before_partial_report_failure(
     )
     report = cli_module._cmd_report
 
-    def record_report(config):
+    def record_report(config, *, semantics_flag):
         calls.append("report")
-        return report(config)
+        return report(config, semantics_flag=semantics_flag)
 
     monkeypatch.setattr(cli_module, "_cmd_report", record_report)
     assert main(["--config", str(tmp_path / "config.toml"), "maintain"]) == 1
@@ -556,7 +567,7 @@ def test_maintain_stops_after_failed_step(tmp_path, monkeypatch, failed_stage):
         cli_module, "_cmd_backtest", lambda config, args: calls.append("backtest") or 1
     )
     monkeypatch.setattr(
-        cli_module, "_cmd_report", lambda config: calls.append("report") or 0
+        cli_module, "_cmd_report", lambda config, **_kwargs: calls.append("report") or 0
     )
     monkeypatch.setattr(
         cli_module, "_cmd_truth_qc", lambda *_args: calls.append("truth-qc") or 0
@@ -582,7 +593,9 @@ def test_maintain_records_pending_and_does_not_hide_later_failure(
     monkeypatch.setattr(
         cli_module, "_cmd_truth_qc", lambda *_a: int(failure == "truth-qc")
     )
-    monkeypatch.setattr(cli_module, "_cmd_report", lambda *_a: int(failure == "report"))
+    monkeypatch.setattr(
+        cli_module, "_cmd_report", lambda *_a, **_kwargs: int(failure == "report")
+    )
     assert main(["--config", str(tmp_path / "config.toml"), "maintain"]) == int(
         failure is not None
     )
@@ -610,7 +623,7 @@ def test_recovery_remains_incomplete_with_pending_backtest(tmp_path, monkeypatch
 
     monkeypatch.setattr(cli_module, "_cmd_backtest", pending)
 
-    def unexpected(*_a):
+    def unexpected(*_a, **_kwargs):
         pytest.fail("incomplete recovery was reported as finished")
 
     monkeypatch.setattr(cli_module, "_cmd_report", unexpected)
@@ -630,7 +643,7 @@ def test_pending_maintenance_exception_is_not_a_pending_parent(tmp_path, monkeyp
     monkeypatch.setattr(cli_module, "_cmd_backtest", pending)
     monkeypatch.setattr(cli_module, "_cmd_truth_qc", lambda *_a: 0)
 
-    def crash(*_a):
+    def crash(*_a, **_kwargs):
         raise OSError("report fixture failed")
 
     monkeypatch.setattr(cli_module, "_cmd_report", crash)
@@ -660,7 +673,7 @@ def test_current_pending_and_failure_are_visible_inside_report(
     monkeypatch.setattr(cli_module, "_cmd_truth_qc", lambda *_: int(qc_failure))
     seen = []
 
-    def report(_):
+    def report(_, *, semantics_flag):
         rows = load_runs(runs_path(config))
         assert rows.filter(pl.col("record_kind") == "invocation").is_empty()
         seen.append(_run_counts(rows, datetime.now(UTC)))
@@ -739,14 +752,14 @@ def test_recover_runs_chain_only_while_still_degraded(tmp_path, monkeypatch):
         cli_module, "_cmd_backtest", lambda config, args: calls.append("backtest") or 0
     )
     monkeypatch.setattr(
-        cli_module, "_cmd_report", lambda config: calls.append("report") or 0
+        cli_module, "_cmd_report", lambda config, **_kwargs: calls.append("report") or 0
     )
 
     assert main(["--config", str(tmp_path / "config.toml"), "recover"]) == 0
     assert calls == ["build", "backtest", "report"]
 
 
-def test_recover_flags_reach_recheck_and_backtest(tmp_path, monkeypatch):
+def test_recover_flags_reach_recheck_backtest_and_report(tmp_path, monkeypatch):
     config = write_config(tmp_path)
     captured = {}
     monkeypatch.setattr(
@@ -761,7 +774,12 @@ def test_recover_flags_reach_recheck_and_backtest(tmp_path, monkeypatch):
         return 0
 
     monkeypatch.setattr(cli_module, "_cmd_backtest", backtest)
-    monkeypatch.setattr(cli_module, "_cmd_report", lambda _config: 0)
+
+    def report(_config, *, semantics_flag):
+        captured["report"] = semantics_flag
+        return 0
+
+    monkeypatch.setattr(cli_module, "_cmd_report", report)
     assert (
         main(
             [
@@ -781,6 +799,7 @@ def test_recover_flags_reach_recheck_and_backtest(tmp_path, monkeypatch):
     assert captured == {
         "recheck": "mean",
         "backtest": ("mean", "equal_weight", "rolling"),
+        "report": "mean",
     }
     rows = load_runs(runs_path(config))
     assert rows.filter(pl.col("record_kind") == "stage")["command"].to_list() == [

@@ -241,7 +241,8 @@ would silently change the sample the headline number refers to.
 ## 5. Promotion gates
 
 *Implemented in: `reports/leaderboard.py::slice_winners`,
-`reports/leaderboard.py::_pooled_daily_gate`, `serve/selection.py::_elect_slices`,
+`reports/leaderboard.py::_mcs_gate`, `reports/leaderboard.py::_pooled_daily_gate`,
+`serve/selection.py::_elect_slices`,
 `reports/eprocess.py::EProcessStore.preview_pair`,
 `reports/approval_report.py::approved_board_scores`*
 
@@ -270,18 +271,24 @@ Gate failures can fall back to the best eligible reference by MAE, with
 `equal_weight` breaking exact ties. To attribute a shortfall to overflow, count
 the flagged reference rows as available on their original issue and valid times
 and check whether that restores the applicable coverage and sample floors.
-This availability check supplies no losses to the tests. An available pairwise
-rejection keeps its ordinary gate label. A remaining floor failure keeps its
-ordinary missing or thin label. If overflow is the remaining barrier,
-`reference_overflow` identifies the fallback decision.
+This availability check supplies zero additional loss rows to the tests. An
+available pairwise rejection keeps its ordinary gate label. MCS evaluates the
+observed full-set matrix at eight or more shared valid times. A rejection keeps
+`mcs_not_separated`. A favorable result still needs each reference to meet its
+coverage and sample floors. If overflow is the remaining barrier, the decision
+uses `reference_overflow`. A shortfall that persists after counting the flagged
+rows keeps its ordinary missing or thin label.
 Promotion carries a compatible incumbent that meets serving eligibility in
 the decision scope, preserving its existing evidence and live quality checks.
 
 `_DAILY_GATE_POOL` pools `D3-4` / `D5-7` / `D8-10` **for the gate only** —
 scoring and selection stay per fine bucket — labeled `gate = "pooled_D3-10"`.
 The gate ranks eligible methods by point MAE and uses the same serving and
-comparison eligibility rules on the pooled rows. Thin comparison evidence due
-to overflow can trigger pooling. Quantile grids are evaluated within each fine bucket.
+comparison eligibility rules on the pooled rows. MCS and sequential MCS also
+try pooling when the fine bucket has every configured reference and one or
+more still fall below the sample or coverage floors. If the pooled gate still
+lacks a reference in this case, the fine-bucket decision stands. Quantile grids
+are evaluated within each fine bucket.
 Long daily leads individually have too few valid times to clear $n \ge 8$, and
 pooling for the *decision* while keeping the fine buckets for the *estimate* is
 the honest compromise.
@@ -290,7 +297,8 @@ The report's approved-method gap uses the currently approved method's backtest
 MAE and the lowest MAE with zero recorded overflow on the same live board and
 fine bucket. Healthy methods below the coverage or sample floors can establish
 that benchmark. The default alert threshold is a relative gap greater than
-0.15, and a positive gap over a zero minimum also qualifies.
+0.15, and a positive gap over a zero minimum also qualifies. The approval
+lookup uses the serving compatibility checks for the requested truth semantics.
 
 ### Incumbent retention — the winner-curse guard
 

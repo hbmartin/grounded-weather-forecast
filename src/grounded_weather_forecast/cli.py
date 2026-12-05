@@ -47,6 +47,7 @@ from grounded_weather_forecast.status import (
 )
 
 if TYPE_CHECKING:
+    from grounded_weather_forecast.reports.approval_report import ApprovalReport
     from grounded_weather_forecast.reports.served_comparison import (
         ServedComparisonCatalog,
     )
@@ -183,8 +184,14 @@ def build_parser() -> argparse.ArgumentParser:
         "recover",
         help="deduplicate and run build, live backtest, and report recovery",
     )
-    subparsers.add_parser(
+    report = subparsers.add_parser(
         "report", help="render leaderboards and correlation reports from scores"
+    )
+    report.add_argument(
+        "--semantics",
+        choices=("auto", "inst", "mean"),
+        default="auto",
+        help="hourly truth semantics used to look up current approvals (see predict)",
     )
     subparsers.add_parser(
         "verify-served",
@@ -1960,7 +1967,7 @@ def _write_report_board(
     stem: str,
     board: pl.DataFrame,
     winners: pl.DataFrame,
-    approved: pl.DataFrame | None,
+    approvals: "ApprovalReport | None",
     supplemental: list[tuple[str, pl.DataFrame]],
 ) -> Path:
     from grounded_weather_forecast.reports.approval_report import (  # noqa: PLC0415
@@ -1976,7 +1983,11 @@ def _write_report_board(
         write_markdown_report,
     )
 
-    scores = approved_board_scores(board, approved) if approved is not None else None
+    scores = (
+        approved_board_scores(board, approvals.methods)
+        if approvals is not None
+        else None
+    )
     results = gate_results(winners, scores)
     sections = [
         ("Per-slice leaderboard", board),
@@ -1987,12 +1998,24 @@ def _write_report_board(
         ("Per-slice gate results", results),
     ]
     gaps = pl.DataFrame()
-    if scores is not None:
+    if approvals is not None and scores is not None:
         threshold = config.promotion.report_gap_threshold
-        gaps = approved_gaps(scores, threshold)
+        heading = f"Approved-method backtest gaps (above {threshold:.0%})"
         sections.append(
-            (f"Approved-method backtest gaps (above {threshold:.0%})", gaps)
+            (
+                "Approval lookup",
+                pl.DataFrame(
+                    {
+                        "requested_truth_semantics": [approvals.semantics_flag],
+                    }
+                ),
+            )
         )
+        if (fault := approvals.fault) is not None:
+            sections.append((heading, pl.DataFrame({"status": [fault.message()]})))
+        else:
+            gaps = approved_gaps(scores, threshold)
+            sections.append((heading, gaps))
     report_name = stem.replace("scores_", "leaderboard_")
     path = write_markdown_report(
         config.reports_dir, report_name, report_name, [*sections, *supplemental]
@@ -2003,7 +2026,29 @@ def _write_report_board(
     return path
 
 
-def _cmd_report(config: Config) -> int:
+def _report_approvals(
+    config: Config, now: datetime, semantics_flag: str
+) -> "ApprovalReport":
+    from grounded_weather_forecast.reports.approval_report import (  # noqa: PLC0415
+        approval_report,
+    )
+    from grounded_weather_forecast.serve.approvals import (  # noqa: PLC0415
+        read_approval_snapshot,
+    )
+
+    approvals = approval_report(
+        config,
+        read_approval_snapshot(
+            config.artifacts_dir / "releases", as_of=now, mode="current"
+        ),
+        semantics_flag=semantics_flag,
+    )
+    if approvals.fault is not None:
+        print(f"warning: {approvals.fault.message()}", file=sys.stderr)
+    return approvals
+
+
+def _cmd_report(config: Config, *, semantics_flag: str = "auto") -> int:
     from grounded_weather_forecast.dashboard import write_dashboard  # noqa: PLC0415
     from grounded_weather_forecast.dashboard.score_summary import (  # noqa: PLC0415
         ScoreSummary,
@@ -2012,9 +2057,6 @@ def _cmd_report(config: Config) -> int:
     from grounded_weather_forecast.reports import (  # noqa: PLC0415
         evidence,
         operations,
-    )
-    from grounded_weather_forecast.reports.approval_report import (  # noqa: PLC0415
-        approval_report,
     )
     from grounded_weather_forecast.reports.eprocess import (  # noqa: PLC0415
         EProcessStore,
@@ -2033,9 +2075,6 @@ def _cmd_report(config: Config) -> int:
     from grounded_weather_forecast.reports.winner_curse import (  # noqa: PLC0415
         winner_curse_adjusted,
     )
-    from grounded_weather_forecast.serve.approvals import (  # noqa: PLC0415
-        read_approval_snapshot,
-    )
 
     now = datetime.now(tz=UTC)
     scores_dir = config.dataset.dir / "scores"
@@ -2043,17 +2082,13 @@ def _cmd_report(config: Config) -> int:
     summaries: dict[str, ScoreSummary] | None = (
         None if config.promotion.rule == "seq_mcs" else {}
     )
+    approvals = _report_approvals(config, now, semantics_flag)
     if not score_files:
         print(f"no scores found in {scores_dir}; run backtest first")
         _report_pipeline_health(config, [], [])
-        print(f"wrote {write_dashboard(config, score_summaries=summaries)}")
+        path = write_dashboard(config, score_summaries=summaries, approvals=approvals)
+        print(f"wrote {path}")
         return 1
-    approvals = approval_report(
-        config,
-        read_approval_snapshot(
-            config.artifacts_dir / "releases", as_of=now, mode="current"
-        ),
-    )
     written: list[Path] = []
     score_read_failures: list[str] = []
     invalid_score_boards: list[str] = []
@@ -2140,7 +2175,6 @@ def _cmd_report(config: Config) -> int:
         if is_live:
             evidence.record_winner_curse(config, product, scores, winners)
             evidence.record_nbm_benchmark(config, product, scores, board)
-        if is_live:
             if not history_checked:
                 history_checked = True
                 if config.predict.history_path.exists():
@@ -2159,7 +2193,7 @@ def _cmd_report(config: Config) -> int:
                 path.stem,
                 board,
                 winners,
-                approvals.methods if is_live else None,
+                approvals if is_live else None,
                 live_sections,
             )
         )
@@ -2193,6 +2227,7 @@ def _cmd_report(config: Config) -> int:
         if score_read_failures
         or invalid_score_boards
         or recalibration_failures
+        or approvals.fault is not None
         or not catalog_rows
         else 0
     )
@@ -2434,7 +2469,7 @@ def _cmd_maintain(config: Config, args: argparse.Namespace) -> CommandOutcome:
             ("build-dataset", lambda: _cmd_build_dataset(config)),
             ("backtest --source live", lambda: _cmd_backtest(config, args)),
             ("truth-qc", lambda: _cmd_truth_qc(config, truth_args)),
-            ("report", lambda: _cmd_report(config)),
+            ("report", lambda: _cmd_report(config, semantics_flag=args.semantics)),
         ),
         continue_on_failure=frozenset({"truth-qc"}),
         continue_on_failure_kinds=PROMOTION_ONLY_FAILURE_KINDS,
@@ -2509,7 +2544,10 @@ def _cmd_recover(config: Config, args: argparse.Namespace) -> int | CommandOutco
                         "backtest --source live",
                         lambda: _cmd_backtest(config, backtest_args),
                     ),
-                    ("report", lambda: _cmd_report(config)),
+                    (
+                        "report",
+                        lambda: _cmd_report(config, semantics_flag=args.semantics),
+                    ),
                 ),
                 backtest_args=backtest_args,
             )
@@ -2577,7 +2615,7 @@ def _run_command(
         case "maintain":
             return _cmd_maintain(config, args)
         case "report":
-            return _cmd_report(config)
+            return _cmd_report(config, semantics_flag=args.semantics)
         case "verify-served":
             return _cmd_verify_served(config)
         case "alignment":

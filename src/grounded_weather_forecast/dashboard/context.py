@@ -17,6 +17,7 @@ from grounded_weather_forecast.artifact_labels import (
     artifact_label,
 )
 from grounded_weather_forecast.backtest.scores import load_scores
+from grounded_weather_forecast.clocks import aware_utc
 from grounded_weather_forecast.config import Config
 from grounded_weather_forecast.contracts import MixedProvenanceError
 from grounded_weather_forecast.dashboard.score_summary import (
@@ -28,6 +29,7 @@ from grounded_weather_forecast.dataset.providers import read_latest_archive_loca
 from grounded_weather_forecast.evaluation import active_release_path
 from grounded_weather_forecast.reports.approval_report import (
     ApprovalReport,
+    ApprovalReportFault,
     approval_report,
 )
 from grounded_weather_forecast.reports.eprocess import EProcessStore
@@ -87,6 +89,8 @@ class DashboardContext:
     invalid_score_boards: tuple[str, ...] = ()
     recalibration_failures: tuple[str, ...] = ()
     approved_methods: pl.DataFrame = field(default_factory=pl.DataFrame)
+    approval_semantics: str = "auto"
+    approval_fault: ApprovalReportFault | None = None
 
     def __post_init__(self) -> None:
         if self.compatibility_notices is not None:
@@ -362,12 +366,15 @@ def collect_context(
     recalibration_failures: tuple[str, ...] = (),
     served_comparison_failures: tuple[ComparisonFault, ...] = (),
     approvals: ApprovalReport | None = None,
+    semantics_flag: str = "auto",
 ) -> DashboardContext:
     """Collect artifacts, or reuse a complete supplied score-summary snapshot."""
     paths = DatasetPaths.in_dir(config.dataset.dir)
     if approvals is None:
         approvals = approval_report(
-            config, read_approval_snapshot(config.artifacts_dir / "releases", as_of=now)
+            config,
+            read_approval_snapshot(config.artifacts_dir / "releases", as_of=now),
+            semantics_flag=semantics_flag,
         )
     approval_snapshot = approvals.snapshot
     unreadable: list[str] = []
@@ -386,9 +393,15 @@ def collect_context(
     hourly_live = matrix_path(config.dataset.dir, "hourly", "live")
     daily_live = matrix_path(config.dataset.dir, "daily", "live")
     hourly_synthetic = matrix_path(config.dataset.dir, "hourly", "synthetic")
+    # Approval visibility and freshness use separate clocks. Score summaries
+    # can take long enough for a newer observation to land during collection.
+    dashboard_now = datetime.now(UTC) if now is None else aware_utc(now)
+    if dashboard_now is None:
+        msg = "dashboard clock must be a valid timezone-aware timestamp"
+        raise ValueError(msg)
     return DashboardContext(
         config=config,
-        now=approval_snapshot.cutoff,
+        now=dashboard_now,
         manifest=_try_json(
             paths.manifest, unreadable, label=f"dataset/{paths.manifest.name}"
         ),
@@ -433,7 +446,7 @@ def collect_context(
         releases=_releases(
             config,
             unreadable,
-            now=now,
+            now=approval_snapshot.cutoff,
             snapshot=approval_snapshot,
             compatibility_notices=compatibility_notices,
         ),
@@ -457,10 +470,12 @@ def collect_context(
         runs=_runs(config, unreadable),
         archive_location=_archive_location(config),
         evidence_history=_evidence_history(
-            config, unreadable, now=now, snapshot=approval_snapshot
+            config, unreadable, now=approval_snapshot.cutoff, snapshot=approval_snapshot
         ),
         unreadable_artifacts=tuple(sorted(set(unreadable))),
         compatibility_notices=tuple(compatibility_notices),
         served_comparison_failures=served_comparison_failures,
         approved_methods=approvals.methods,
+        approval_semantics=approvals.semantics_flag,
+        approval_fault=approvals.fault,
     )
