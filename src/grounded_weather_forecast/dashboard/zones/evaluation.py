@@ -32,6 +32,7 @@ _BOARD_COLUMNS = (
     "lead_bucket",
     "method_id",
     "n",
+    "n_overflow",
     "coverage",
     "mae",
     "rmse",

@@ -321,7 +321,8 @@ def write_score_batches(
 
     Omitting Arrow's schema metadata lets existing readers see String columns,
     while dictionary arrays avoid expanding repeated metadata during encoding.
-    Even an empty stream produces the historical empty score-file schema.
+    Even an empty stream uses the current score-file schema, including the
+    prediction overflow flag.
     """
     with ExitStack() as publication, _closing_batches(batches) as incoming:
         import pyarrow.parquet as pq  # noqa: PLC0415 -- writer-only dependency

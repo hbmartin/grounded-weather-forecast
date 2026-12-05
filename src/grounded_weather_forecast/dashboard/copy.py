@@ -436,7 +436,8 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
     "h1": PanelCopy(
         what=(
             "Best recent-window (14-day) backtest MAE per product.variable, "
-            "one point per evaluation, from history/quality.parquet."
+            "one point per evaluation, from history/quality.parquet. "
+            "Methods with recorded overflow are excluded."
         ),
         why=(
             "The nightly leaderboard is a snapshot; this is the film. A slow "

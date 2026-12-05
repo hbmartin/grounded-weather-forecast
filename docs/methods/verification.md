@@ -227,9 +227,12 @@ daily gates. An invalid board reports `promotion_evidence_invalid`, the evaluati
 the slice, and the validation reason. Existing approvals and completed score files are preserved.
 Automatic eligibility requires at least 80% case coverage, eight answers on at
 least eight distinct valid times, and zero recorded point overflows. An overflow
-excludes the method from the affected slice and from any pooled D3–10 gate that
-uses the flagged row. This also applies to references and to renewal of a
-previously approved method. Explicit config pins use unscored selections when
+excludes the method from new selections and renewal on the affected slice or
+pooled D3–10 evidence. A reference can supply usable finite paired losses even
+when it cannot serve. A thin comparison caused by reference overflow can defer
+renewal and preserve a compatible incumbent with its original evidence. See
+[promotion gates](model-selection.md#5-promotion-gates).
+Explicit config pins use unscored selections when
 the pinned method's latest evidence overflowed.
 Compatible incumbents survive pending, failed, unrequested, and completed slices
 without a qualifying replacement. Code, configuration, product sources, exact

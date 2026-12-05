@@ -25,6 +25,7 @@ from grounded_weather_forecast.dashboard.model import (
 )
 from grounded_weather_forecast.dashboard.zones.common import empty_panel, fmt
 from grounded_weather_forecast.reports.served_comparison import BACKTEST_PROVENANCE
+from grounded_weather_forecast.selection_decisions import without_recorded_overflow
 
 _MAX_SERIES = 8
 _MAX_POINTS = 60
@@ -58,7 +59,7 @@ def _series_is_worsening(points: Sequence[float | None]) -> bool:
 def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
     quality = ctx.evidence_history.get("quality", pl.DataFrame())
     usable = (
-        quality.filter(
+        without_recorded_overflow(quality).filter(
             (pl.col("source_kind") == "live")
             & (pl.col("n") >= _MIN_TREND_N)
             & pl.col("recent_mae").is_not_null()
@@ -72,7 +73,7 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
             "h1",
             "Recent-window backtest MAE",
             "info",
-            "young history — the quality ledger has no live rows yet",
+            "No usable live scores in the quality ledger yet.",
         )
     per_slice = usable.group_by(
         ["evaluation_id", "evaluation_created_at", "product", "variable", "lead_bucket"]

@@ -9,7 +9,7 @@ pools live and synthetic scores.
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -20,7 +20,9 @@ from grounded_weather_forecast.contracts import MINUTELY_REFERENCES, TruthSemant
 from grounded_weather_forecast.selection_decisions import (
     ELIGIBILITY,
     POOLED_SCOPE,
+    REFERENCE_OVERFLOW,
     SLICE_SCOPE,
+    without_recorded_overflow,
 )
 
 if TYPE_CHECKING:
@@ -463,7 +465,7 @@ def leaderboard(
 
 
 def aggregate_leaderboard(board: pl.DataFrame) -> pl.DataFrame:
-    """Headline view: per (product, variable, method), n-weighted overall MAE."""
+    """Rank clean methods by n-weighted MAE, then list overflow diagnostics."""
     if board.is_empty():
         return board
     group_columns = ["product", "variable"]
@@ -471,18 +473,31 @@ def aggregate_leaderboard(board: pl.DataFrame) -> pl.DataFrame:
         group_columns.append("truth_semantics")
     group_columns.append("method_id")
     # Equal scores must not inherit the nondeterministic group-by row order.
-    sort_columns = ["product", "variable", "mae", *group_columns[2:]]
+    overflow = (
+        pl.col("n_overflow").sum()
+        if "n_overflow" in board.columns
+        else pl.lit(0, dtype=pl.Int64)
+    )
+    total = pl.col("n").sum()
+    scored = pl.when(total > 0)
     return (
-        board.drop_nulls("mae")
-        .group_by(*group_columns)
+        board.group_by(*group_columns)
         .agg(
-            pl.col("n").sum().alias("n"),
-            ((pl.col("mae") * pl.col("n")).sum() / pl.col("n").sum()).alias("mae"),
-            (
-                ((pl.col("rmse") ** 2 * pl.col("n")).sum() / pl.col("n").sum()).sqrt()
+            total.alias("n"),
+            overflow.alias("n_overflow"),
+            scored.then((pl.col("mae") * pl.col("n")).sum() / total).alias("mae"),
+            scored.then(
+                ((pl.col("rmse") ** 2 * pl.col("n")).sum() / total).sqrt()
             ).alias("rmse"),
         )
-        .sort(sort_columns)
+        .sort(
+            "product",
+            "variable",
+            pl.col("n_overflow") > 0,
+            "mae",
+            *group_columns[2:],
+            nulls_last=True,
+        )
     )
 
 
@@ -503,7 +518,7 @@ def _legacy_gate(
 
 def _reference_fallback(
     references: tuple[dict[str, object], ...],
-) -> dict[str, object]:
+) -> dict[str, object] | None:
     """The best reference by MAE; equal_weight only breaks exact ties.
 
     Preferring the incumbent by name defeated the point of a multi-member
@@ -517,7 +532,11 @@ def _reference_fallback(
         mae = float(value) if isinstance(value, (int, float)) else float("inf")
         return (mae, 0 if row["method_id"] == "equal_weight" else 1)
 
-    return min(references, key=rank)
+    return min(
+        (row for row in references if not row.get("n_overflow")),
+        key=rank,
+        default=None,
+    )
 
 
 def _mcs_gate(
@@ -528,14 +547,11 @@ def _mcs_gate(
     alpha: float,
     n_bootstrap: int = 500,
     block_length: int | None = None,
-) -> tuple[dict[str, object], str | None]:
+) -> tuple[dict[str, object] | None, str | None]:
     """Promote only when every reference is excluded from the MCS.
 
-    Sparse, ineligible methods are deliberately excluded before constructing
-    the common-case matrix. Thin data never falls back to a more permissive
-    test: the best eligible reference continues serving. The second element
-    names which outcome blocked the candidate (None when it promoted), so
-    the report can say why a slice serves above its board minimum.
+    Thin common-case evidence defers the challenger. An overflowing reference
+    can supply comparisons. Only healthy references are serving fallbacks.
     """
     from grounded_weather_forecast.reports.mcs import (  # noqa: PLC0415
         collapsed_loss_matrix,
@@ -543,12 +559,13 @@ def _mcs_gate(
     )
 
     fallback = _reference_fallback(references)
+    overflow = any(row.get("n_overflow") for row in references)
     built = collapsed_loss_matrix(slice_scores, method_ids=eligible_methods)
-    if built is None:
-        return fallback, "mcs_no_matrix"
+    if built is None or set(built[1]) != set(eligible_methods):
+        return fallback, REFERENCE_OVERFLOW if overflow else "mcs_no_matrix"
     matrix, methods = built
     if matrix.shape[0] < _MIN_DM_SAMPLES:
-        return fallback, "mcs_thin_matrix"
+        return fallback, REFERENCE_OVERFLOW if overflow else "mcs_thin_matrix"
     result = model_confidence_set(
         matrix,
         methods,
@@ -576,97 +593,59 @@ _DAILY_GATE_POOL: Mapping[str, tuple[str, ...]] = {
     "D8-10": ("D3-4", "D5-7", "D8-10"),
 }
 _POOLED_GATE = POOLED_SCOPE
-_POOLABLE_REASONS = frozenset({"mcs_thin_matrix", "mcs_no_matrix", "seq_no_matrix"})
+_POOLABLE_REASONS = frozenset(
+    {"mcs_thin_matrix", "mcs_no_matrix", "seq_no_matrix", REFERENCE_OVERFLOW}
+)
+
+
+def pooled_daily_scores(parts: Mapping[str, str], scores: pl.DataFrame) -> pl.DataFrame:
+    """Point rows in the same daily gate scope as the requested bucket."""
+    pool = _DAILY_GATE_POOL[parts["lead_bucket"]]
+    pooled = scores.filter(
+        (pl.col("product") == "daily")
+        & (pl.col("variable") == parts["variable"])
+        & pl.col("lead_bucket").is_in(pool)
+    )
+    if "truth_semantics" in parts and "semantics" in scores.columns:
+        pooled = pooled.filter(pl.col("semantics") == parts["truth_semantics"])
+    # The gate compares point losses. Fine buckets can have different grids.
+    return pooled.drop(
+        "quantiles_json", "quantile_levels_json", strict=False
+    ).with_columns(pl.lit(_POOLED_GATE.removeprefix("pooled_")).alias("lead_bucket"))
 
 
 def _pooled_daily_gate(
     parts: Mapping[str, str],
     normalized_scores: pl.DataFrame | None,
     references: tuple[str, ...],
-    rule: str,
-    alpha: float,
-    n_bootstrap: int,
-    block_length: int | None,
-    eprocess_store: "EProcessStore | None",
+    settings: "_GateSettings",
 ) -> tuple[dict[str, object], str] | None:
-    """Gate a far daily bucket on pooled D3-10 evidence.
-
-    Returns the pooled decision (winner row from the pooled board, gate
-    label) or None when pooling is inapplicable or still yields nothing
-    eligible. A method promoted here carries ``gate="pooled_D3-10"`` so the
-    report shows the evidence scope; a method good at D3-4 but bad at D8-10
-    stays visible on the fine-bucket board rows.
-    """
-    pool = _DAILY_GATE_POOL.get(parts.get("lead_bucket", ""))
+    """Gate a far daily bucket on pooled D3-10 evidence."""
     if (
-        pool is None
+        parts.get("lead_bucket") not in _DAILY_GATE_POOL
         or parts.get("product") != "daily"
         or normalized_scores is None
-        or rule == "legacy"
+        or settings.rule == "legacy"
     ):
         return None
-    pooled_scores = normalized_scores.filter(
-        (pl.col("product") == "daily")
-        & (pl.col("variable") == parts["variable"])
-        & pl.col("lead_bucket").is_in(pool)
-    )
-    if "truth_semantics" in parts and "semantics" in normalized_scores.columns:
-        pooled_scores = pooled_scores.filter(
-            pl.col("semantics") == parts["truth_semantics"]
-        )
-    if pooled_scores.is_empty():
+    scores = pooled_daily_scores(parts, normalized_scores)
+    board = leaderboard(scores, references=references)
+    if board.is_empty():
         return None
-    pooled_scores = pooled_scores.with_columns(
-        pl.lit(_POOLED_GATE.removeprefix("pooled_")).alias("lead_bucket")
-    )
-    # The pooled decision uses point losses. Fine buckets may legitimately
-    # have different quantile levels even when each bucket is valid.
-    pooled_board = leaderboard(
-        pooled_scores.drop("quantiles_json", "quantile_levels_json", strict=False),
-        references=references,
-    )
-    if pooled_board.is_empty():
-        return None
-    eligible = eligible_board_rows(pooled_board)
+    eligible = eligible_board_rows(board).sort("mae")
     if eligible.is_empty():
         return None
-    ranked = eligible.sort("mae")
-    candidate = ranked.row(0, named=True)
-    reference_rows = tuple(
-        ranked.filter(pl.col("method_id").is_in(references))
-        .sort("mae")
-        .iter_rows(named=True)
+    if settings.rule == "seq_mcs" and settings.eprocess_store is None:
+        settings = replace(settings, rule="mcs")
+    candidate, gate = _gated_candidate(
+        eligible.row(0, named=True),
+        board,
+        references,
+        scores,
+        {**parts, "lead_bucket": _POOLED_GATE.removeprefix("pooled_")},
+        settings,
     )
-    if candidate["method_id"] in references:
-        return candidate, _POOLED_GATE
-    present = {str(row["method_id"]) for row in reference_rows}
-    if not set(references) <= present:
-        if reference_rows:
-            return _reference_fallback(reference_rows), "missing_reference"
-        return None
-    if rule == "seq_mcs" and eprocess_store is not None:
-        candidate, gate = _seq_gate(
-            candidate,
-            reference_rows,
-            pooled_scores,
-            {**parts, "lead_bucket": _POOLED_GATE.removeprefix("pooled_")},
-            alpha,
-            eprocess_store,
-        )
-    else:
-        candidate, gate = _mcs_gate(
-            candidate,
-            reference_rows,
-            pooled_scores,
-            (
-                str(candidate["method_id"]),
-                *(str(row["method_id"]) for row in reference_rows),
-            ),
-            alpha,
-            n_bootstrap=n_bootstrap,
-            block_length=block_length,
-        )
-    return candidate, (_POOLED_GATE if gate is None else gate)
+    return (candidate, gate or _POOLED_GATE) if candidate is not None else None
 
 
 def _seq_gate(
@@ -676,7 +655,7 @@ def _seq_gate(
     key_parts: Mapping[str, str],
     alpha: float,
     store: "EProcessStore",
-) -> tuple[dict[str, object], str | None]:
+) -> tuple[dict[str, object] | None, str | None]:
     """Promote when the candidate's e-process beats 1/alpha vs EVERY reference.
 
     Anytime-valid across nightly re-runs (Ville's inequality on the betting
@@ -695,15 +674,24 @@ def _seq_gate(
     fallback = _reference_fallback(references)
     candidate_id = str(candidate["method_id"])
     threshold = math.log(1.0 / alpha)
-    worst_log_e = math.inf
+    comparisons: list[tuple[str, pl.DataFrame]] = []
     for reference in references:
         reference_id = str(reference["method_id"])
         built = collapsed_loss_frame(
             slice_scores, method_ids=(candidate_id, reference_id)
         )
+        if reference.get("n_overflow") and (
+            built is None or built[0].height < _MIN_DM_SAMPLES
+        ):
+            return fallback, REFERENCE_OVERFLOW
         if built is None:
             return fallback, "seq_no_matrix"
         collapsed, _methods = built
+        comparisons.append((reference_id, collapsed))
+
+    # Verify the whole comparison can run before changing any pair's wealth.
+    worst_log_e = math.inf
+    for reference_id, collapsed in comparisons:
         key = pair_key(
             key_parts.get("product", ""),
             key_parts.get("variable", ""),
@@ -752,39 +740,43 @@ def _slice_scores(
 
 def _gated_candidate(
     candidate: dict[str, object],
-    reference_rows: tuple[dict[str, object], ...],
+    board: pl.DataFrame,
     references: tuple[str, ...],
     slice_scores: pl.DataFrame | None,
     parts: Mapping[str, str],
     settings: _GateSettings,
 ) -> tuple[dict[str, object] | None, str | None]:
-    """The board leader after the configured gate, with the gate that held it.
-
-    ``(None, None)`` means the slice has no reference rows at all and must be
-    skipped entirely.
-    """
+    """Test the candidate against all references with usable comparison evidence."""
     if candidate["method_id"] in references:
         return candidate, None
-    present_references = {str(reference["method_id"]) for reference in reference_rows}
-    if not set(references) <= present_references:
-        if reference_rows:
-            return _reference_fallback(reference_rows), "missing_reference"
-        return None, None
+    reference_board = board.filter(pl.col("method_id").is_in(references))
+    comparator_rows = tuple(
+        _sample_eligible_rows(reference_board).sort("mae").iter_rows(named=True)
+    )
+    missing = set(references) - {str(row["method_id"]) for row in comparator_rows}
+    if missing:
+        fallback = _reference_fallback(comparator_rows)
+        overflowed = {
+            str(row["method_id"])
+            for row in reference_board.iter_rows(named=True)
+            if row.get("n_overflow")
+        }
+        if missing <= overflowed:
+            return fallback, REFERENCE_OVERFLOW
+        return fallback, "missing_reference" if fallback is not None else None
+
+    overflowing = tuple(row for row in comparator_rows if row.get("n_overflow"))
+    if overflowing and slice_scores is not None:
+        slice_scores = slice_scores.filter(
+            pl.col("y_true").is_finite() & pl.col("y_pred").is_finite()
+        )
     if settings.rule == "mcs" and slice_scores is not None:
-        # Decision-scoped matrix: the gate decides "candidate vs the
-        # references", so only those methods enter the common-case
-        # loss matrix. Intersecting cases over the full pool let every
-        # newly registered (and sometimes abstaining) method shrink
-        # the sample and mechanically widen the max-statistic null —
-        # the 2026-08-04 cycle demoted four standing winners that way.
+        # Restrict the common-case matrix to the candidate and its references.
         return _mcs_gate(
             candidate,
-            reference_rows,
+            comparator_rows,
             slice_scores,
-            (
-                str(candidate["method_id"]),
-                *(str(row["method_id"]) for row in reference_rows),
-            ),
+            (str(candidate["method_id"]), *references),
             settings.alpha,
             n_bootstrap=settings.n_bootstrap,
             block_length=settings.block_length,
@@ -796,23 +788,25 @@ def _gated_candidate(
     ):
         return _seq_gate(
             candidate,
-            reference_rows,
+            comparator_rows,
             slice_scores,
             parts,
             settings.alpha,
             settings.eprocess_store,
         )
+    if any(candidate.get(f"dm_p_vs_{row['method_id']}") is None for row in overflowing):
+        return _reference_fallback(comparator_rows), REFERENCE_OVERFLOW
     if any(
         _legacy_gate(candidate, reference) is not candidate
-        for reference in reference_rows
+        for reference in comparator_rows
     ):
-        return _reference_fallback(reference_rows), "dm_not_significant"
+        return _reference_fallback(comparator_rows), "dm_not_significant"
     return candidate, None
 
 
 def _pooled_winner(
     parts: dict[str, str],
-    best: dict[str, object],
+    best: dict[str, object] | None,
     eligible: pl.DataFrame,
     normalized_scores: pl.DataFrame | None,
     references: tuple[str, ...],
@@ -823,11 +817,7 @@ def _pooled_winner(
         parts,
         normalized_scores,
         references,
-        settings.rule,
-        settings.alpha,
-        settings.n_bootstrap,
-        settings.block_length,
-        settings.eprocess_store,
+        settings,
     )
     if pooled is None:
         return None
@@ -837,18 +827,48 @@ def _pooled_winner(
     )
 
 
-def eligible_board_rows(board: pl.DataFrame) -> pl.DataFrame:
-    """The promotability bar, shared by slice_winners and incumbent retention."""
-    no_overflow = (
-        pl.col("n_overflow").fill_null(0) == 0
-        if "n_overflow" in board.columns
-        else pl.lit(value=True)
-    )
+def _sample_eligible_rows(board: pl.DataFrame) -> pl.DataFrame:
     return board.filter(
-        no_overflow
-        & (pl.col("coverage") >= 0.8)
+        (pl.col("coverage") >= 0.8)
         & (pl.col("n") >= 8)
         & (pl.col("n_valid_times") >= 8)
+    )
+
+
+def eligible_board_rows(board: pl.DataFrame) -> pl.DataFrame:
+    """Serving eligibility for challengers, fallbacks and incumbent renewal."""
+    return _sample_eligible_rows(without_recorded_overflow(board))
+
+
+def _slice_choice(
+    parts: dict[str, str],
+    group: pl.DataFrame,
+    scores: pl.DataFrame | None,
+    references: tuple[str, ...],
+    settings: _GateSettings,
+) -> dict[str, object] | None:
+    clean = without_recorded_overflow(group).drop_nulls("mae").sort("mae")
+    best = clean.row(0, named=True) if not clean.is_empty() else None
+    eligible = _sample_eligible_rows(clean)
+    if eligible.is_empty():
+        # An overflow-only slice supplies diagnostics and can still use its pool.
+        return _pooled_winner(parts, best, eligible, scores, references, settings)
+    candidate, gate = _gated_candidate(
+        eligible.row(0, named=True),
+        group,
+        references,
+        _slice_scores(scores, parts),
+        parts,
+        settings,
+    )
+    if gate in _POOLABLE_REASONS:
+        pooled = _pooled_winner(parts, best, eligible, scores, references, settings)
+        if pooled is not None:
+            return pooled
+    return (
+        _annotate_winner(candidate, best, eligible, gate)
+        if candidate is not None
+        else None
     )
 
 
@@ -866,8 +886,10 @@ def slice_winners(
     ``rule="mcs"`` (with the raw ``scores``) uses the Model Confidence Set;
     ``rule="seq_mcs"`` (with ``scores`` and an ``eprocess_store``) the
     anytime-valid betting e-process; ``"legacy"`` keeps the single-DM gate.
-    Coverage and effective-n gates apply either way. ``promotion`` supplies
-    per-variable reference overrides and MCS bootstrap parameters.
+    Coverage and effective-n floors apply to every rule. Only methods without
+    recorded overflow can serve. A reference can still supply finite paired
+    comparisons after overflow. ``promotion`` supplies reference overrides and
+    MCS bootstrap parameters.
     """
     if board.is_empty():
         # A young archive's board is a bare frame with no columns at all;
@@ -905,51 +927,20 @@ def slice_winners(
         "evidence_scope",
     )
     for slice_key, group in board.partition_by(keys, as_dict=True).items():
-        scored = group.drop_nulls("mae")
-        if scored.is_empty():
-            continue
         parts = dict(zip(keys, (str(part) for part in slice_key), strict=True))
         references = gate_references(
             parts["variable"], promotion, product=parts["product"]
         )
-        best = scored.sort("mae").row(0, named=True)
-        eligible = eligible_board_rows(scored)
-        if eligible.is_empty():
-            pooled = _pooled_winner(
-                parts, best, eligible, normalized_scores, references, settings
-            )
-            if pooled is not None:
-                winners.append(pooled)
-            continue
-        ranked = eligible.sort("mae")
-        reference_rows = tuple(
-            ranked.filter(pl.col("method_id").is_in(references))
-            .sort("mae")
-            .iter_rows(named=True)
-        )
-        candidate, gate = _gated_candidate(
-            ranked.row(0, named=True),
-            reference_rows,
-            references,
-            _slice_scores(normalized_scores, parts),
-            parts,
-            settings,
-        )
-        if candidate is None:
-            continue
-        if gate in _POOLABLE_REASONS:
-            pooled = _pooled_winner(
-                parts, best, eligible, normalized_scores, references, settings
-            )
-            if pooled is not None:
-                winners.append(pooled)
-                continue
-        winners.append(_annotate_winner(candidate, best, eligible, gate))
+        winner = _slice_choice(parts, group, normalized_scores, references, settings)
+        if winner is not None:
+            winners.append(winner)
     if not winners:
         return _empty_winners(keys)
     return (
         pl.DataFrame(winners, infer_schema_length=None)
         .with_columns(
+            pl.col("best_method_id").cast(pl.String),
+            pl.col("best_n").cast(pl.Int64),
             pl.col("gate").cast(pl.String),
             pl.col("decision_gate").cast(pl.String),
             pl.col("best_mae").cast(pl.Float64),
@@ -963,7 +954,7 @@ def slice_winners(
 
 def _annotate_winner(
     candidate: dict[str, object],
-    best: dict[str, object],
+    best: dict[str, object] | None,
     eligible: pl.DataFrame,
     gate: str | None,
     *,
@@ -977,8 +968,10 @@ def _annotate_winner(
     eligibility context. Statistical decisions always retain precedence.
     """
     decision_gate = gate
-    best_id = str(best["method_id"])
-    minimum_ineligible = not (eligible["method_id"] == best_id).any()
+    best_id = str(best["method_id"]) if best is not None else None
+    minimum_ineligible = (
+        best_id is not None and not (eligible["method_id"] == best_id).any()
+    )
     if (
         infer_gate
         and gate is None
@@ -987,7 +980,8 @@ def _annotate_winner(
     ):
         # The board minimum never even reached the statistical gates.
         gate = ELIGIBILITY
-    best_mae = best["mae"] if isinstance(best["mae"], (int, float)) else None
+    best_value = best.get("mae") if best is not None else None
+    best_mae = best_value if isinstance(best_value, (int, float)) else None
     served_mae = (
         candidate["mae"] if isinstance(candidate["mae"], (int, float)) else None
     )
@@ -1005,7 +999,7 @@ def _annotate_winner(
         **candidate,
         "best_method_id": best_id,
         "best_mae": best_mae,
-        "best_n": best["n"],
+        "best_n": best["n"] if best is not None else None,
         "mae_gap": mae_gap,
         "gap_ratio": gap_ratio,
         "gate": gate,

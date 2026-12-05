@@ -36,6 +36,7 @@ from grounded_weather_forecast.reports.leaderboard import (
     eligible_board_rows,
     gate_references,
     leaderboard,
+    pooled_daily_scores,
     slice_winners,
     union_references,
 )
@@ -44,6 +45,7 @@ from grounded_weather_forecast.selection_decisions import (
     ELIGIBILITY,
     EXCLUSION_REASON,
     POOLED_SCOPE,
+    REFERENCE_OVERFLOW,
     argmin_selected,
     decision_gate,
 )
@@ -837,6 +839,7 @@ def _elect_slices(
     dataset: str,
     cutoffs: Mapping[SliceKey, datetime | None],
     snapshot: ApprovalSnapshot,
+    carried: Mapping[SliceKey, Selection],
 ) -> tuple[dict[SliceKey, Selection], dict[SliceKey, tuple[Selection, ...]]]:
     pinned = _pins(config)
     incumbents = _incumbent_methods(config, snapshot=snapshot)
@@ -861,9 +864,10 @@ def _elect_slices(
                 else None,
             )
             continue
+        scores = _pool_sibling_scores(key, frame, slices)
         winners = slice_winners(
             board,
-            scores=_pool_sibling_scores(key, frame, slices),
+            scores=scores,
             rule=config.promotion.rule,
             alpha=config.promotion.alpha,
             promotion=config.promotion,
@@ -872,6 +876,31 @@ def _elect_slices(
         if winners.is_empty():
             continue
         row = winners.row(0, named=True)
+        pool = None
+        if key[0] == "daily" and row.get("evidence_scope") == POOLED_SCOPE:
+            pool = pooled_daily_scores(row, scores)
+            overflowed = set(
+                pool.filter(
+                    pl.col("prediction_overflow") & pl.col("y_true").is_finite()
+                )["method_id"]
+            )
+            candidates[key] = tuple(
+                candidate
+                for candidate in candidates[key]
+                if candidate.method_id not in overflowed
+            )
+        if (
+            decision_gate(row) == REFERENCE_OVERFLOW
+            and (prior := carried.get(key)) is not None
+        ):
+            decision_board = (
+                leaderboard(pool, references=()) if pool is not None else board
+            )
+            if not eligible_board_rows(
+                decision_board.filter(pl.col("method_id") == prior.method_id)
+            ).is_empty():
+                # Preserve the compatible approval and its original evidence.
+                continue
         reason = _winner_reason(row)
         choice = _retained_incumbent(
             config,
@@ -990,7 +1019,7 @@ def _promote_methods(
     approved = _approved_choices(config, semantics, dataset, snapshot=snapshot)
     carried = {key: value.selection for key, value in approved.items()}
     elected, candidates = _elect_slices(
-        config, slices, dataset, scanned.cutoffs, snapshot
+        config, slices, dataset, scanned.cutoffs, snapshot, carried
     )
     selections = carried | elected
     contexts: dict[SliceKey, Mapping[str, object] | None] = {

@@ -18,6 +18,8 @@ from grounded_weather_forecast.backtest.scores import (
 )
 from grounded_weather_forecast.contracts import TruthSemantics, hourly_variable
 from grounded_weather_forecast.evaluation import ModelRelease
+from grounded_weather_forecast.reports.eprocess import EProcessStore
+from grounded_weather_forecast.reports.leaderboard import leaderboard, slice_winners
 from grounded_weather_forecast.serve.evidence import (
     evaluation_contexts as _evaluation_contexts,
 )
@@ -1085,8 +1087,10 @@ def daily_pool_scores(created):
 
 
 class TestPooledDailySelection:
-    @pytest.mark.parametrize("overflow", [False, True])
-    def test_far_buckets_serve_through_the_pool(self, tmp_path, monkeypatch, overflow):
+    @pytest.mark.parametrize("overflow_method", [None, "inverse_mse", "equal_weight"])
+    def test_far_buckets_serve_through_the_pool(
+        self, tmp_path, monkeypatch, overflow_method
+    ):
         config = write_config(tmp_path)
         scores_dir = tmp_path / "scores"
         scores_dir.mkdir()
@@ -1099,8 +1103,7 @@ class TestPooledDailySelection:
         monkeypatch.setattr(selection_module, "code_identity", lambda: "code1")
         board = daily_pool_scores(utc(2026, 8, 1))
         overflowed_row = (
-            pl.lit(overflow)
-            & (pl.col("method_id") == "inverse_mse")
+            (pl.col("method_id") == (overflow_method or ""))
             & (pl.col("lead_bucket") == "D8-10")
             & (pl.col("valid_time") == pl.col("valid_time").max())
         )
@@ -1115,7 +1118,7 @@ class TestPooledDailySelection:
         selections = select_methods(config, scores_dir)
         for bucket in ("D3-4", "D5-7", "D8-10"):
             chosen = selections[("daily", "temp_max_c", bucket)]
-            if overflow:
+            if overflow_method == "inverse_mse":
                 assert chosen.method_id in (
                     "equal_weight",
                     "best_provider",
@@ -1125,6 +1128,40 @@ class TestPooledDailySelection:
                 assert chosen.method_id == "inverse_mse"
             assert "pooled D3-10" in chosen.reason
             assert chosen.n == 15  # pooled evidence, not the fine bucket's 5
+
+    def test_thin_pooled_reference_keeps_prior_approvals(self, tmp_path, monkeypatch):
+        config = write_config(tmp_path)
+        directory = config.dataset.dir / "scores"
+        TestIncumbentRetention()._pin_fingerprints(monkeypatch)
+        prior_scores = daily_pool_scores(utc(2026, 8, 1))
+        write_scores(
+            prior_scores,
+            scores_path(directory, "daily", "live", "expanding", "evalpool"),
+        )
+        prior = selection_module.promote_methods(config, directory)
+        assert len(prior.selections) == 3
+        assert {choice.method_id for choice in prior.selections.values()} == {
+            "inverse_mse"
+        }
+
+        overflow = (pl.col("method_id") == "equal_weight") & (
+            pl.col("lead_bucket") == "D8-10"
+        )
+        latest = prior_scores.with_columns(
+            pl.lit("latest").alias("evaluation_id"),
+            pl.lit(utc(2026, 8, 2)).alias("evaluation_created_at"),
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow).then(None).otherwise(pl.col("y_pred")).alias("y_pred"),
+        )
+        write_scores(
+            latest, scores_path(directory, "daily", "live", "expanding", "latest")
+        )
+        report = slice_winners(leaderboard(latest), latest, rule="mcs")
+        assert set(report["decision_gate"]) == {"reference_overflow"}
+        assert set(report["evidence_scope"]) == {"pooled_D3-10"}
+        current = selection_module.promote_methods(config, directory)
+        assert current.approval_id == prior.approval_id
+        assert current.selections == prior.selections
 
 
 def near_tie_scores(created, evaluation_id, best_method, *, rival_offset=1.05):
@@ -1250,6 +1287,123 @@ class TestIncumbentRetention:
             selection_module, "config_fingerprint", lambda _config: "cfg1"
         )
         monkeypatch.setattr(selection_module, "code_identity", lambda: "code1")
+
+    @pytest.mark.parametrize("rule", ["legacy", "mcs", "seq_mcs"])
+    def test_reference_overflow_can_still_compare_all_references(
+        self, tmp_path, monkeypatch, rule
+    ):
+        config = write_config(tmp_path, extra_toml=f'\n[promotion]\nrule = "{rule}"\n')
+        directory = config.dataset.dir / "scores"
+        self._pin_fingerprints(monkeypatch)
+        for day, evaluation in ((1, "prior"), (2, "latest")):
+            frame = near_tie_scores(
+                utc(2026, 8, day), evaluation, "inverse_mse", rival_offset=2.0
+            )
+            extra = frame.filter(pl.col("valid_time") < utc(2026, 7, 1, 10))
+            frame = pl.concat(
+                [frame, extra.with_columns(pl.col("valid_time") + timedelta(hours=30))]
+            )
+            overflow = (
+                pl.lit(evaluation == "latest")
+                & (pl.col("method_id") == "equal_weight")
+                & (pl.col("valid_time") == pl.col("valid_time").max())
+            )
+            frame = frame.with_columns(
+                overflow.alias("prediction_overflow"),
+                pl.when(overflow)
+                .then(None)
+                .otherwise(pl.col("y_pred"))
+                .alias("y_pred"),
+            )
+            write_scores(
+                frame, scores_path(directory, "hourly", "live", "expanding", evaluation)
+            )
+            choice = select_methods(config, directory)[self.KEY]
+            assert (choice.method_id, choice.evaluation_id, choice.n) == (
+                "inverse_mse",
+                evaluation,
+                40,
+            )
+        # A stronger reference must still be able to defeat the challenger, even
+        # though it cannot be chosen as the fallback.
+        strong_reference = (pl.col("method_id") == "equal_weight") & pl.col(
+            "y_pred"
+        ).is_not_null()
+        frame = frame.with_columns(
+            pl.lit("strong-reference").alias("evaluation_id"),
+            pl.lit(utc(2026, 8, 3)).alias("evaluation_created_at"),
+            pl.when(strong_reference)
+            .then(pl.col("y_true") + 0.1)
+            .otherwise(pl.col("y_pred"))
+            .alias("y_pred"),
+        )
+        write_scores(
+            frame,
+            scores_path(directory, "hourly", "live", "expanding", "strong-reference"),
+        )
+        choice = select_methods(config, directory)[self.KEY]
+        assert choice.method_id in ("best_provider", "damped_grounded_equal_weight")
+        assert choice.evaluation_id == "strong-reference"
+        assert choice.reason in (
+            "reference fallback: dm_not_significant",
+            "reference fallback: mcs_not_separated",
+            "reference fallback: seq_e_below_threshold",
+        )
+
+    @pytest.mark.parametrize("rule", ["legacy", "mcs", "seq_mcs"])
+    @pytest.mark.parametrize("has_prior", [True, False])
+    def test_thin_overflow_reference_keeps_approved_incumbent(
+        self, tmp_path, monkeypatch, rule, has_prior
+    ):
+        config = write_config(tmp_path, extra_toml=f'\n[promotion]\nrule = "{rule}"\n')
+        directory = config.dataset.dir / "scores"
+        self._pin_fingerprints(monkeypatch)
+        if has_prior:
+            original = near_tie_scores(
+                utc(2026, 8, 1), "prior", "inverse_mse", rival_offset=2.0
+            )
+            write_scores(
+                original, scores_path(directory, "hourly", "live", "expanding", "prior")
+            )
+            previous = selection_module.promote_methods(config, directory)
+            assert previous.selections[self.KEY].method_id == "inverse_mse"
+
+        frame = near_tie_scores(
+            utc(2026, 8, 2), "latest", "inverse_mse", rival_offset=2.0
+        )
+        frame = frame.filter(pl.col("valid_time") < utc(2026, 7, 1, 10))
+        first = pl.col("valid_time") < utc(2026, 7, 1, 2)
+        last = pl.col("valid_time") >= utc(2026, 7, 1, 8)
+        overflow = first & (pl.col("method_id") == "equal_weight")
+        abstained = last & (pl.col("method_id") == "inverse_mse")
+        frame = frame.with_columns(
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow | abstained)
+            .then(None)
+            .otherwise(pl.col("y_pred"))
+            .alias("y_pred"),
+        )
+        write_scores(
+            frame, scores_path(directory, "hourly", "live", "expanding", "latest")
+        )
+        store = EProcessStore(tmp_path / "test-wealth.json", "cfg1", "code1")
+        winners = slice_winners(
+            leaderboard(frame), frame, rule=rule, eprocess_store=store
+        )
+        assert winners["decision_gate"].to_list() == ["reference_overflow"]
+        assert not store.entries
+        missing = frame.filter(pl.col("method_id") != "equal_weight")
+        assert slice_winners(leaderboard(missing), missing, rule=rule)[
+            "decision_gate"
+        ].to_list() == ["missing_reference"]
+        current = selection_module.promote_methods(config, directory)
+        if has_prior:
+            assert current.approval_id == previous.approval_id
+            assert current.selections[self.KEY] == previous.selections[self.KEY]
+        else:
+            choice = current.selections[self.KEY]
+            assert choice.method_id in ("best_provider", "damped_grounded_equal_weight")
+            assert choice.reason == "reference fallback: reference_overflow"
 
     @pytest.mark.parametrize("status", ["legacy", "abstention", "overflow"])
     def test_promotion_distinguishes_overflow_from_abstention(
