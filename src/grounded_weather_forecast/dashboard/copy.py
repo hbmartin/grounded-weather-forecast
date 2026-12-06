@@ -457,7 +457,8 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
             "dates without a recorded failure. Amber when verified MAE exceeds "
             "1.15x the median of up to seven prior verified points in the same "
             "scope and buckets. The chart prioritizes current problems. The panel "
-            "names stale evaluations and current problems outside the chart."
+            "names current problems outside the chart and stale evaluations "
+            "within the last 60 evaluation dates."
         ),
     ),
     "h2": PanelCopy(
@@ -529,7 +530,7 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
     ),
     "h6": PanelCopy(
         what=(
-            "14-day interval coverage (nominal 80%) per quantile-emitting "
+            "14-day interval coverage (nominal 80%) by product, variable, and "
             "method, with the 0.80 target drawn."
         ),
         why=(
@@ -540,10 +541,10 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
         ),
         thresholds=(
             "Live rows only, >=20 recent quantile rows per slice. Incomplete "
-            "evaluations leave gaps. For each variable, use its latest live "
-            "attempt for 72 hours. Count every off-target method from its "
-            "complete current measurements, including methods "
-            "outside the chart. Amber when coverage is more than 0.10 from the "
+            "evaluations leave gaps that consecutive attempts at most 72 hours "
+            "apart can renew. For each variable, use its latest live attempt for "
+            "72 hours. Count every off-target series, including those outside the "
+            "chart. Amber when coverage is more than 0.10 from the "
             "0.80 target and the last 60 evaluation dates include two dates with "
             "usable coverage. Stale evaluations within those dates are named."
         ),
