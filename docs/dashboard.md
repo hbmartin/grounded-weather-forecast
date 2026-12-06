@@ -141,10 +141,12 @@ report: recent-window backtest MAE per variable, selection churn between
 consecutive promoted releases, served MAE against its backtest promise, A/B
 verdict shares over time (quantile-recalibration wins and promotion-gate
 agreement), e-process wealth trajectories against the promotion threshold,
-and recent-window interval coverage against its nominal target. H1 and H6 use
-finite measurements for their charts and statuses. H1 requires two verified
-points, including the latest plotted point, and H6 requires two plotted dates.
-An empty ledger renders a "young history" placeholder.
+and recent-window interval coverage against its nominal target. H1 and H6
+label incomplete evaluations and leave gaps in their charts. H1 requires two
+verified points, including the latest evaluation shown for the series. H6
+requires two dates with usable coverage and assesses only coverage from each
+product's latest live evaluation. A panel shows an informational placeholder
+when usable history is unavailable.
 
 **I — Operations.** The pipeline's edges, where the two historical
 week-long silent failures lived (a dead station logger; a predict job

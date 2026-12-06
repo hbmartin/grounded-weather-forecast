@@ -864,23 +864,41 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 *Implemented in: `reports/evidence.py::record_quality`,
 `reports/evidence.py::quality_delta_line`,
 `dashboard/zones/quality_history.py::_backtest_trend_panel`,
+`dashboard/zones/quality_history.py::_backtest_trend_points`,
 `dashboard/zones/quality_history.py::_recent_coverage_panel`,
+`dashboard/zones/quality_history.py::_recent_coverage_points`,
 `dashboard/charts.py::line_chart`*
 
 The quality ledger's overflow count is filled from the same retained
 evaluation, provenance, slice, and method when the file carries the flag.
 Best-MAE trends exclude recorded overflow. The CLI compares verified slices
-shared by the two newest live evaluations. H1 and H6 exclude non-finite
-measurements before aggregation and omit non-finite aggregates from the chart
-and status. H1 shows historical points affected by unknown counts in a labeled
-series with a dashed line and visible markers. The 14-day MAE trend needs two
-finite, verified points, including the latest plotted point. It turns amber
-when that point exceeds 1.15 times the median of up to seven prior verified
-points. After two plotted dates, H6 turns amber when any displayed method's
-latest finite coverage differs from the 0.80 target by more than 0.10.
+shared by the two newest live evaluations. H1 and H6 rank up to eight series
+within their last 60 evaluation dates and derive the chart axis from the
+selected series. Within a date, the latest timestamp and then the greatest
+evaluation ID determines the point for each series.
+
+An explicit non-finite measurement can make an evaluation incomplete. In H1,
+each otherwise eligible bucket needs at least one eligible finite MAE when it
+contains a non-finite MAE. In H6, a contributing slice with non-finite interval
+coverage makes that method's evaluation incomplete. Null metrics remain
+ordinary missing evidence. Incomplete evaluations are labeled chart gaps with
+visible markers for the remaining points. A current incomplete evaluation
+gets informational status unless complete evidence warrants amber.
+
+H1 shows historical points affected by unknown overflow counts in a labeled
+series with a dashed line and visible markers. A trend needs two finite,
+verified points, including the latest evaluation shown for the series. It
+turns amber when that point exceeds 1.15 times the median of up to seven prior
+verified points. H6 ranks methods with usable coverage on their product's
+latest live evaluation ahead of history-only methods, then ranks by sample
+weight. It counts off-target coverage on the latest live evaluation for each
+product. With two dates of usable plotted coverage, the panel turns amber when
+one of those values differs from 0.80 by more than 0.10, with an absolute
+tolerance of $10^{-9}$. Before two dates, the count is informational.
 
 A series with one finite value has a dot about 4 px across. In fully verified
-charts, series with multiple finite values use a line without point markers.
+charts, series with multiple finite values and no incomplete evaluations use a
+line without point markers.
 A reference guide uses a 10 px horizontal tick, including on hover, on a chart
 with one x-axis label and a dashed line on charts with multiple labels. The
 [approved-method gap](model-selection.md#5-promotion-gates) uses the approved
