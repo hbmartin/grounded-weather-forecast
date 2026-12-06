@@ -19,7 +19,11 @@ from grounded_weather_forecast.backtest.scores import (
 from grounded_weather_forecast.contracts import TruthSemantics, hourly_variable
 from grounded_weather_forecast.evaluation import ModelRelease
 from grounded_weather_forecast.reports.eprocess import EProcessStore
-from grounded_weather_forecast.reports.leaderboard import leaderboard, slice_winners
+from grounded_weather_forecast.reports.leaderboard import (
+    leaderboard,
+    pooled_daily_scores,
+    slice_winners,
+)
 from grounded_weather_forecast.serve.evidence import (
     evaluation_contexts as _evaluation_contexts,
 )
@@ -1216,10 +1220,11 @@ class TestPooledDailySelection:
         assert current.approval_id == prior.approval_id
         assert current.selections == prior.selections
 
+    @pytest.mark.parametrize("rule", ["mcs", "seq_mcs"])
     def test_missing_pooled_reference_keeps_fine_bucket_deferral(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, rule
     ):
-        config = write_config(tmp_path, extra_toml='\n[promotion]\nrule = "mcs"\n')
+        config = write_config(tmp_path, extra_toml=f'\n[promotion]\nrule = "{rule}"\n')
         directory = config.dataset.dir / "scores"
         TestIncumbentRetention()._pin_fingerprints(monkeypatch)
         key = ("daily", "temp_max_c", "D3-4")
@@ -1246,7 +1251,10 @@ class TestPooledDailySelection:
             .otherwise(pl.col("y_pred"))
             .alias("y_pred"),
         )
-        report = slice_winners(leaderboard(latest), latest, rule="mcs").filter(fine)
+        store = EProcessStore(tmp_path / "report-eprocess.json", "cfg1", "code1")
+        report = slice_winners(
+            leaderboard(latest), latest, rule=rule, eprocess_store=store
+        ).filter(fine)
         assert report.select("decision_gate", "evidence_scope").rows() == [
             ("reference_overflow", "slice")
         ]
@@ -1256,6 +1264,50 @@ class TestPooledDailySelection:
         current = selection_module.promote_methods(config, directory).selections[key]
         # Sibling buckets can create a release while D3-4 keeps its original evidence.
         assert replace(current, release_id=prior.release_id) == prior
+
+    @pytest.mark.parametrize(
+        ("rule", "no_matrix", "decision_gate"),
+        [
+            ("mcs", False, "mcs_thin_matrix"),
+            ("mcs", True, "mcs_no_matrix"),
+            ("seq_mcs", True, "seq_no_matrix"),
+        ],
+    )
+    def test_missing_pooled_reference_keeps_fine_matrix_verdict(
+        self, tmp_path, rule, no_matrix, decision_gate
+    ):
+        fine = pl.col("lead_bucket") == "D3-4"
+        method = pl.col("method_id")
+        day = (pl.col("valid_time") - utc(2026, 7, 3)).dt.total_days()
+        reference = method == "equal_weight"
+        # The candidate and this reference share six fine-bucket cases. Mark
+        # the reference's predictions as overflowed to remove the matrix.
+        overflow = pl.lit(no_matrix) & reference & fine & (day >= 2)
+        abstained = (fine & (method == "inverse_mse") & (day >= 8)) | (
+            reference & (~fine | (day < 2))
+        )
+        scores = daily_pool_scores(utc(2026, 8, 1), n_times=10).with_columns(
+            overflow.alias("prediction_overflow"),
+            pl.when(abstained | overflow)
+            .then(None)
+            .otherwise(pl.col("y_pred"))
+            .alias("y_pred"),
+        )
+        store = EProcessStore(tmp_path / "eprocess.json", "cfg1", "code1")
+        pooled = pooled_daily_scores(
+            {"product": "daily", "variable": "temp_max_c", "lead_bucket": "D3-4"},
+            scores,
+        )
+        assert slice_winners(
+            leaderboard(pooled), pooled, rule=rule, eprocess_store=store
+        )["decision_gate"].to_list() == ["missing_reference"]
+
+        report = slice_winners(
+            leaderboard(scores), scores, rule=rule, eprocess_store=store
+        ).filter(fine)
+        assert report.select("decision_gate", "evidence_scope").rows() == [
+            (decision_gate, "slice")
+        ]
 
     def test_missing_pooled_reference_can_supply_the_only_healthy_fallback(self):
         reference = pl.col("method_id") == "equal_weight"

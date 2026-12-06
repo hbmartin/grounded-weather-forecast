@@ -1,6 +1,8 @@
 import json
 from datetime import UTC, datetime
 
+import pytest
+
 from grounded_weather_forecast.dashboard.charts import (
     bar_chart,
     diverging_class,
@@ -49,6 +51,15 @@ def test_json_safe_conversions():
     stamp = datetime(2026, 1, 1, tzinfo=UTC)
     assert json_safe(stamp) == "2026-01-01T00:00:00+00:00"
     assert json_safe({"k": (1, float("nan"))}) == {"k": [1, None]}
+
+
+@pytest.mark.parametrize("nonfinite", [float("nan"), float("inf"), float("-inf")])
+def test_line_chart_marks_a_single_finite_value(nonfinite):
+    spec = line_chart(["a", "b"], [("s", [nonfinite, 2.0])], y_label="MAE")
+    payload = json.loads(json.dumps(json_safe(spec.config), allow_nan=False))
+    (dataset,) = payload["data"]["datasets"]
+    assert dataset["data"] == [None, 2.0]
+    assert dataset["pointRadius"] == 2
 
 
 def test_sequential_class_buckets():

@@ -74,7 +74,9 @@ def line_chart(
     datasets: list[dict[str, object]] = []
     for index, (name, values) in enumerate(series):
         older = (unverified or {}).get(name)
-        point_count = sum(value is not None for value in values)
+        point_count = sum(
+            value is not None and math.isfinite(value) for value in values
+        )
         dataset = {
             "label": name,
             "data": list(values),
@@ -106,7 +108,8 @@ def line_chart(
                 "backgroundColor": "muted",
                 "borderDash": [4, 4],
                 "borderWidth": 1,
-                "pointRadius": 0,
+                "pointStyle": "line",
+                "pointRadius": 5 if len(labels) == 1 else 0,
             }
         )
     config = {
