@@ -123,6 +123,8 @@ healthy row ever served, so a currently-degraded system would read green once
 enough history accumulated. When a live score file exists but cannot be read
 or scored, the verification panel says so in red rather than reporting the
 young-archive "not enough realized forecasts" message.
+Selection reasons use a stacked bar for one served date and a stacked area
+chart for multiple dates.
 
 **G — Explainability.** Pick any point/variable of the latest served
 document and see the method that produced it, its selection reason, release
@@ -139,8 +141,10 @@ report: recent-window backtest MAE per variable, selection churn between
 consecutive promoted releases, served MAE against its backtest promise, A/B
 verdict shares over time (quantile-recalibration wins and promotion-gate
 agreement), e-process wealth trajectories against the promotion threshold,
-and recent-window interval coverage against its nominal target. An empty
-ledger renders a "young history" placeholder, never an alarm.
+and recent-window interval coverage against its nominal target. H1 and H6 use
+finite measurements for their charts and statuses. H1 requires two verified
+points, including the latest plotted point, and H6 requires two plotted dates.
+An empty ledger renders a "young history" placeholder.
 
 **I — Operations.** The pipeline's edges, where the two historical
 week-long silent failures lived (a dead station logger; a predict job

@@ -234,6 +234,8 @@ def test_zone_f_selection_reason_shares(tmp_path):
     assert shares["degraded share (lifetime)"] == "100%"
     assert reasons_panel.status == "red"
     assert reasons_panel.chart is not None
+    assert reasons_panel.chart.config["type"] == "line"
+    assert reasons_panel.chart.config["data"]["datasets"][0]["fill"] is True
 
 
 def _degraded_history(healthy: int, degraded: int) -> pl.DataFrame:
@@ -259,6 +261,23 @@ def _degraded_history(healthy: int, degraded: int) -> pl.DataFrame:
         },
         schema=HISTORY_SCHEMA,
     )
+
+
+def test_zone_f_first_served_date_stacks_selection_reasons_in_a_bar(tmp_path):
+    history = _degraded_history(healthy=2, degraded=1).with_columns(
+        pl.lit(NOW).alias("issued_at")
+    )
+    ctx = DashboardContext(config=write_config(tmp_path), now=NOW, history=history)
+    panel = next(p for p in serving.build(ctx, Derived()).panels if p.panel_id == "f2")
+    assert panel.chart is not None
+    chart = panel.chart.config
+    assert chart["type"] == "bar"
+    assert chart["options"]["scales"]["y"]["stacked"] is True
+    assert chart["data"]["labels"] == [NOW.date().isoformat()]
+    assert {d["label"]: d["data"] for d in chart["data"]["datasets"]} == {
+        "winner: emos": [2.0],
+        "degraded: no evidence": [1.0],
+    }
 
 
 def test_zone_f_degraded_share_is_judged_on_the_trailing_window(tmp_path):

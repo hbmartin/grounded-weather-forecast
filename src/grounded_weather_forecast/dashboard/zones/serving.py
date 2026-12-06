@@ -200,7 +200,11 @@ def _reasons_panel(ctx: DashboardContext) -> Panel:
                 "—" if lifetime_share is None else f"{lifetime_share:.0%}",
             ),
         ),
-        chart=stacked_area(dates, series, y_label="served slices"),
+        chart=(
+            bar_chart(dates, series, y_label="served slices", stacked=True)
+            if len(dates) == 1
+            else stacked_area(dates, series, y_label="served slices")
+        ),
     )
 
 

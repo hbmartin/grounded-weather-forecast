@@ -100,18 +100,19 @@ def line_chart(
             )
     if reference is not None:
         reference_label, reference_value = reference
-        datasets.append(
-            {
-                "label": reference_label,
-                "data": [reference_value] * len(labels),
-                "borderColor": "muted",
-                "backgroundColor": "muted",
-                "borderDash": [4, 4],
-                "borderWidth": 1,
-                "pointStyle": "line",
-                "pointRadius": 5 if len(labels) == 1 else 0,
-            }
-        )
+        guide: dict[str, object] = {
+            "label": reference_label,
+            "data": [reference_value] * len(labels),
+            "borderColor": "muted",
+            "backgroundColor": "muted",
+            "borderDash": [4, 4],
+            "borderWidth": 1,
+            "pointStyle": "line",
+            "pointRadius": 0,
+        }
+        if len(labels) == 1:
+            guide.update(pointRadius=5, pointHoverRadius=5)
+        datasets.append(guide)
     config = {
         "type": "line",
         "data": {"labels": list(labels), "datasets": datasets},

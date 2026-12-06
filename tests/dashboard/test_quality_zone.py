@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import polars as pl
+import pytest
 from conftest import write_config
 
 from grounded_weather_forecast.dashboard.context import collect_context
@@ -123,6 +124,28 @@ class TestBacktestTrend:
     def test_stable_series_is_ok(self, tmp_path):
         ctx = context_with(tmp_path, QUALITY_LEDGER, quality_rows(evaluations=4))
         assert build_zone(ctx).panels[0].status == "ok"
+
+    @pytest.mark.parametrize("nonfinite", [math.inf, -math.inf, math.nan])
+    def test_nonfinite_mae_does_not_count_toward_the_trend(self, tmp_path, nonfinite):
+        rows = quality_rows()
+        rows[-1]["recent_mae"] = nonfinite
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.status == "info"
+        assert panel.chart is not None
+        (dataset,) = panel.chart.config["data"]["datasets"]
+        assert dataset["data"] == [1.0]
+        assert dataset["pointRadius"] == 2
+
+    def test_unusable_buckets_and_aggregates_leave_a_finite_trend(self, tmp_path):
+        rows = quality_rows(evaluations=3)
+        rows[1]["recent_mae"] = 5.0
+        rows[2]["recent_n"] = 0
+        rows.append({**rows[1], "lead_bucket": "1-6h", "recent_mae": math.inf})
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.status == "amber"
+        assert panel.chart is not None
+        (dataset,) = panel.chart.config["data"]["datasets"]
+        assert dataset["data"] == [1.0, 5.0]
 
     def test_overflowed_method_does_not_improve_trend(self, tmp_path):
         rows = quality_rows()
@@ -379,6 +402,7 @@ class TestRecentCoveragePanel:
         assert guide["data"] == [0.80]
         assert guide["pointStyle"] == "line"
         assert guide["pointRadius"] == 5
+        assert guide["pointHoverRadius"] == 5
 
     def test_off_target_is_amber_with_reference_line(self, tmp_path):
         ctx = context_with(tmp_path, QUALITY_LEDGER, coverage_rows(0.62))
@@ -395,6 +419,42 @@ class TestRecentCoveragePanel:
         ctx = context_with(tmp_path, QUALITY_LEDGER, coverage_rows(0.79))
         panel = build_zone(ctx).panels[5]
         assert panel.status == "ok"
+
+    @pytest.mark.parametrize(
+        ("coverages", "expected_status", "expected_points"),
+        [
+            ((math.nan, math.inf), "info", ()),
+            ((0.62, -math.inf), "info", (0.62,)),
+            ((0.62, 0.62, math.nan), "amber", (0.62, 0.62)),
+        ],
+    )
+    def test_only_finite_coverage_dates_count(
+        self, tmp_path, coverages, expected_status, expected_points
+    ):
+        rows = coverage_rows(0.8, evaluations=len(coverages))
+        for row, value in zip(rows, coverages, strict=True):
+            row["recent_coverage80"] = value
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[5]
+        assert panel.status == expected_status
+        if not expected_points:
+            assert panel.chart is None
+            assert panel.empty_reason
+        else:
+            assert panel.chart is not None
+            series, _guide = panel.chart.config["data"]["datasets"]
+            assert tuple(series["data"]) == expected_points
+
+    def test_unusable_coverage_slices_and_aggregates_leave_finite_points(
+        self, tmp_path
+    ):
+        rows = coverage_rows(0.62, evaluations=3)
+        rows[2]["recent_n"] = 0
+        rows.append({**rows[1], "lead_bucket": "1-6h", "recent_coverage80": math.nan})
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[5]
+        assert panel.status == "amber"
+        assert panel.chart is not None
+        series, _guide = panel.chart.config["data"]["datasets"]
+        assert series["data"] == [0.62, 0.62]
 
     def test_point_only_history_renders_young(self, tmp_path):
         ctx = context_with(tmp_path, QUALITY_LEDGER, quality_rows())
