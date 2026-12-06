@@ -1053,9 +1053,12 @@ data payload are inlined — so it opens from `file://` with no server. See
 Dashboard trend lines mark a series with one finite value. A single-label
 reference guide keeps its horizontal tick on hover and uses a dashed line when
 there are multiple labels. F2 stacks selection reasons in a bar for one served
-date and in an area chart for multiple dates. H1 needs two finite, verified MAE
-points, including the latest plotted point, to assess a series. H6 needs two
-plotted dates and compares each method's latest finite coverage with the target.
+date and in an area chart for multiple dates. H1 and H6 rank up to eight series
+within the last 60 evaluation dates and label gaps caused by incomplete
+evaluations. H1 needs two finite, verified MAE points, including the latest
+evaluation shown for the series. H6 needs two dates with usable coverage and
+compares coverage from each product's latest live evaluation with the target.
+Older coverage is shown as history only.
 
 PIT and PoP reliability failures appear as amber warnings in their respective
 dashboard panels. Successful leaderboards, winners, and other calibration

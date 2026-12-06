@@ -8,7 +8,7 @@ Chart.js ``time`` scale needs a date adapter this page deliberately omits.
 """
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import date, datetime
 
 from grounded_weather_forecast.dashboard.model import ChartSpec
@@ -69,11 +69,13 @@ def line_chart(
     y_label: str,
     reference: tuple[str, float] | None = None,
     unverified: Mapping[str, Sequence[float | None]] | None = None,
+    break_gaps: Collection[str] = (),
 ) -> ChartSpec:
-    """Category-axis chart with an optional guide and labeled unverified points."""
+    """Category-axis chart with an optional guide, labeled unverified points, and gaps."""
     datasets: list[dict[str, object]] = []
     for index, (name, values) in enumerate(series):
         older = (unverified or {}).get(name)
+        has_gaps = name in break_gaps
         point_count = sum(
             value is not None and math.isfinite(value) for value in values
         )
@@ -83,9 +85,9 @@ def line_chart(
             "borderColor": series_token(index),
             "backgroundColor": series_token(index),
             "borderWidth": 2,
-            "pointRadius": 2 if unverified or point_count == 1 else 0,
+            "pointRadius": 2 if unverified or has_gaps or point_count == 1 else 0,
             "pointHitRadius": 8,
-            "spanGaps": older is None,
+            "spanGaps": older is None and not has_gaps,
         }
         if older is None or point_count:
             datasets.append(dataset)

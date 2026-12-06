@@ -452,10 +452,11 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
             "ledger catches."
         ),
         thresholds=(
-            "Top 8 series by sample count, last 60 evaluation dates with finite "
-            "MAE. A trend requires two finite, verified points, including the "
-            "latest plotted point. Amber when it exceeds 1.15x the median of "
-            "up to seven prior verified points. "
+            "Top 8 series by sample count within the last 60 evaluation dates. "
+            "A bucket with only non-finite MAE leaves an incomplete evaluation "
+            "gap. A trend requires two finite, verified points, including the "
+            "latest evaluation shown. Amber when it exceeds 1.15x the median "
+            "of up to seven prior verified points. "
             "Provenance columns keep trends segmentable across fingerprint "
             "resets."
         ),
@@ -539,9 +540,10 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
             "now rather than eventually."
         ),
         thresholds=(
-            "Live rows only, >=20 recent quantile rows per slice. After two "
-            "plotted dates, amber when a method's latest finite coverage is "
-            "more than 0.10 from the 0.80 target."
+            "Live rows only, >=20 recent quantile rows per slice. Incomplete "
+            "evaluations leave gaps. After two dates with usable coverage, amber "
+            "when a method's coverage on its product's latest live evaluation "
+            "is more than 0.10 from the 0.80 target. Older coverage is history only."
         ),
     ),
     "i1": PanelCopy(
