@@ -1063,12 +1063,13 @@ there are multiple labels. F2 stacks selection reasons in a bar for one served
 date and in an area chart for multiple dates. H1 and H6 rank up to eight series
 within the last 60 evaluation dates and prioritize current problems. Both
 assess each variable's latest live attempt. A partial run leaves omitted
-variables' prior assessments in effect until they expire. H6 counts all
-off-target methods using their complete current coverage measurements and
-names failed attempts where recent coverage is expected. Both panels name
+variables' prior assessments in effect until they expire. H6 charts and counts
+off-target coverage series by product, variable, and method. A failed interval
+attempt leaves a gap. Consecutive failures at most 72 hours apart keep it
+current, including when the initial interval result was non-finite. Both panels name
 current issues outside the chart. Evidence older than 72 hours stops setting
-alerts and is dated as stale within the 60-date window. H1 needs two verified points with matching
-configuration, truth semantics, backtest window, and bucket coverage. Assessment
+alerts and is dated as stale within the 60-date window. H1 needs two verified
+points with matching configuration, truth semantics, backtest window, and bucket coverage. Assessment
 keeps the final evaluation per scope and date. The chart shows the latest point
 per series and date across scopes. A lost bucket leaves a gap until recovery or
 two consecutive evaluation dates confirm a revised set. A recorded failure

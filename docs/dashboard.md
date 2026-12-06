@@ -142,11 +142,12 @@ consecutive promoted releases, served MAE against its backtest promise, A/B
 verdict shares over time (quantile-recalibration wins and promotion-gate
 agreement), e-process wealth trajectories against the promotion threshold,
 and recent-window interval coverage against its nominal target. H1 assesses
-the latest recorded live attempt for each variable. H6 also assesses coverage
-from each variable's latest live attempt and weights the complete measurements
-by sample count for each method. A partial run leaves omitted variables in
-effect for up to 72 hours. A failed attempt for a recently measured variable
-leaves an H6 gap and names the variable and date. Both panels name current
+the latest recorded live attempt for each variable. H6 charts and assesses
+coverage by product, variable, and method, weighting lead buckets by sample
+count. A partial run keeps omitted variables' evidence in effect for up to
+72 hours from their latest attempt. Failed interval attempts leave gaps and
+name the affected series and dates. Consecutive failures renew the gap when
+they occur at most 72 hours apart. Both panels name current
 problems outside the chart and date stale evidence within the last 60
 evaluation dates. An evaluation more than 72 hours old becomes history for
 alert purposes.
@@ -156,7 +157,7 @@ per series and date.
 A lost bucket leaves a gap until it recovers or two matching evaluation dates
 confirm an unrecorded change. A recorded failure restarts confirmation even
 when a later run that day omits the bucket. H6 needs two usable coverage dates in the
-assessment window before an off-target method turns the panel amber. The
+assessment window before an off-target series turns the panel amber. The
 charts bridge ordinary missing dates and break at incomplete evaluations and
 between verified and unverified evidence.
 

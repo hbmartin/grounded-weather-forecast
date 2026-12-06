@@ -863,6 +863,8 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 
 *Implemented in: `reports/evidence.py::record_quality`,
 `reports/evidence.py::_with_unscored_quality_rows`,
+`reports/evidence.py::_complete_quality_overflow`,
+`reports/evidence.py::_legacy_quality_slices`,
 `reports/evidence.py::_repair_quality_semantics`,
 `backtest/scores.py::with_default_score_semantics`,
 `reports/evidence.py::quality_delta_line`,
@@ -873,7 +875,6 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 `dashboard/zones/quality_history.py::_recent_coverage_panel`,
 `dashboard/zones/quality_history.py::_recent_coverage_points`,
 `dashboard/zones/quality_history.py::_inferred_coverage_gaps`,
-`dashboard/zones/quality_history.py::_recent_coverage_history`,
 `dashboard/zones/quality_history.py::_stale_dates`,
 `dashboard/zones/quality_history.py::_latest_quality_evaluations`,
 `dashboard/zones/quality_history.py::_quality_evaluation_points`,
@@ -925,16 +926,18 @@ An attempted expected bucket that failed clears the pending change, including
 earlier failures followed by an omission on the same date. A final omission
 after such a failure starts a new confirmation streak. The confirming
 evaluation contributes a point, and any earlier gap remains.
-In H6, a contributing slice with non-finite interval coverage makes the
-method's evaluation for that variable incomplete. Weight comes from a positive
-recent count, with a fallback to the full count for a null recent count. If a
-variable has no usable point or interval scores, H6 marks the methods with
-measured coverage for that variable in the preceding 72 hours as incomplete.
-An emitted method with no usable coverage is also incomplete if it provided
-usable coverage for that variable in the preceding 72 hours. A same-day run
-of another variable cannot erase that gap. Current method coverage is the
-weighted mean of complete, fresh variable measurements, including measurements
-from different evaluations.
+H6 charts and assesses one series per product, variable, and method. An
+evaluation's coverage is a weighted mean across its contributing lead-bucket
+slices. Weight comes from a positive recent count, with a fallback to the full
+count for a null recent count. A contributing non-finite value leaves a gap.
+Any reported interval with positive weight establishes an expectation for the
+method, including a non-finite result. If the variable has no usable point or
+interval scores, its expected interval methods are incomplete. If the variable
+has usable scores, an expected method it emitted without usable coverage is
+incomplete and an omitted method is retired. An explicit interval or inferred
+gap renews the method's expectation for 72 hours from that evaluation, including
+the boundary. A run that omits a variable leaves its expectations and current
+assessment in effect until they expire.
 
 Incomplete evaluations are labeled gaps with visible markers for the remaining
 points. The line bridges ordinary missing dates. A current incomplete
@@ -946,10 +949,10 @@ verification status and bridge ordinary missing dates in either series.
 A current verified H1 point turns amber when it exceeds 1.15 times the median
 of up to seven prior verified
 points with the same scope and contributing bucket set. H6 counts
-every current method whose coverage differs from 0.80 by more than 0.10, with
+every current series whose coverage differs from 0.80 by more than 0.10, with
 an absolute tolerance of $10^{-9}$. A breach turns the panel amber once the
-assessment window contains two dates of usable coverage. Before two dates, the
-count is informational.
+assessment window contains two dates of usable coverage across all series,
+including those outside the chart. Before two dates, the count is informational.
 
 A series with one finite value has a dot about 4 px across. In fully verified
 charts, series with multiple finite values and no incomplete evaluations use a
