@@ -87,6 +87,24 @@ class TestColdContext:
 
 
 class TestBacktestTrend:
+    def test_first_verified_evaluation_has_a_visible_point(self, tmp_path):
+        ctx = context_with(tmp_path, QUALITY_LEDGER, quality_rows(evaluations=1))
+        panel = build_zone(ctx).panels[0]
+        assert panel.chart is not None
+        (dataset,) = panel.chart.config["data"]["datasets"]
+        assert dataset["data"] == [1.0]
+        assert dataset["pointRadius"] == 2
+
+    def test_new_variable_has_a_visible_point_on_an_existing_chart(self, tmp_path):
+        rows = quality_rows(evaluations=3)
+        rows.append({**rows[-1], "variable": "new_variable", "recent_mae": 2.0})
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.chart is not None
+        datasets = {row["label"]: row for row in panel.chart.config["data"]["datasets"]}
+        assert datasets["hourly.new_variable"]["data"] == [None, None, 2.0]
+        assert datasets["hourly.new_variable"]["pointRadius"] == 2
+        assert datasets["hourly.var0"]["pointRadius"] == 0
+
     def test_series_capped_at_eight(self, tmp_path):
         ctx = context_with(tmp_path, QUALITY_LEDGER, quality_rows(n_variables=12))
         panel = build_zone(ctx).panels[0]
@@ -128,6 +146,7 @@ class TestBacktestTrend:
         assert datasets[1]["label"].endswith("(overflow unverified)")
         assert datasets[1]["data"] == [0.1, 0.1, None, None]
         assert datasets[1]["pointRadius"] == 2
+        assert datasets[1]["borderDash"] == [4, 4]
 
     def test_unverified_latest_point_keeps_the_trend_informational(self, tmp_path):
         rows = quality_rows(evaluations=4, worsen=True)
