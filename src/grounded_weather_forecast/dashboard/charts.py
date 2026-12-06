@@ -62,6 +62,25 @@ def _options(
     return options
 
 
+def _line_data(
+    labels: Sequence[str],
+    values: Sequence[float | None],
+    gaps: Collection[str],
+    counterpart: Sequence[float | None] | None,
+) -> list[float | None] | list[dict[str, str | float | None]]:
+    if not gaps:
+        return list(values)
+    # Chart.js connects consecutive dataset entries across unused category labels.
+    # Explicit null entries break the line at incomplete or differently verified dates.
+    return [
+        {"x": label, "y": value}
+        for index, (label, value) in enumerate(zip(labels, values, strict=True))
+        if value is not None
+        or label in gaps
+        or (counterpart is not None and counterpart[index] is not None)
+    ]
+
+
 def line_chart(
     labels: Sequence[str],
     series: Series,
@@ -69,25 +88,25 @@ def line_chart(
     y_label: str,
     reference: tuple[str, float] | None = None,
     unverified: Mapping[str, Sequence[float | None]] | None = None,
-    break_gaps: Collection[str] = (),
+    break_gaps: Mapping[str, Collection[str]] | None = None,
 ) -> ChartSpec:
     """Category-axis chart with an optional guide, labeled unverified points, and gaps."""
     datasets: list[dict[str, object]] = []
     for index, (name, values) in enumerate(series):
         older = (unverified or {}).get(name)
-        has_gaps = name in break_gaps
+        gaps = (break_gaps or {}).get(name, ())
         point_count = sum(
             value is not None and math.isfinite(value) for value in values
         )
         dataset = {
             "label": name,
-            "data": list(values),
+            "data": _line_data(labels, values, gaps, older),
             "borderColor": series_token(index),
             "backgroundColor": series_token(index),
             "borderWidth": 2,
-            "pointRadius": 2 if unverified or has_gaps or point_count == 1 else 0,
+            "pointRadius": 2 if unverified or gaps or point_count == 1 else 0,
             "pointHitRadius": 8,
-            "spanGaps": older is None and not has_gaps,
+            "spanGaps": older is None and not gaps,
         }
         if older is None or point_count:
             datasets.append(dataset)
@@ -96,7 +115,7 @@ def line_chart(
                 {
                     **dataset,
                     "label": f"{name} (overflow unverified)",
-                    "data": list(older),
+                    "data": _line_data(labels, older, gaps, values),
                     "borderDash": [4, 4],
                 }
             )

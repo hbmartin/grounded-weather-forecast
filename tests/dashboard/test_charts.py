@@ -62,6 +62,38 @@ def test_line_chart_marks_a_single_finite_value(nonfinite):
     assert dataset["pointRadius"] == 2
 
 
+def test_line_chart_bridges_ordinary_gaps_and_breaks_at_incomplete_dates():
+    labels = list("ABCDEFGH")
+    spec = line_chart(
+        labels,
+        [("s", [1.0, None, 2.0, None, 3.0, None, 4.0, None])],
+        y_label="MAE",
+        break_gaps={"s": {"D"}},
+        unverified={"s": [None, None, None, None, None, None, None, 4.1]},
+    )
+    payload = json.loads(json.dumps(json_safe(spec.config), allow_nan=False))
+    assert payload["data"]["labels"] == labels
+    verified, unverified = payload["data"]["datasets"]
+    assert verified["data"] == [
+        {"x": "A", "y": 1.0},
+        {"x": "C", "y": 2.0},
+        {"x": "D", "y": None},
+        {"x": "E", "y": 3.0},
+        {"x": "G", "y": 4.0},
+        {"x": "H", "y": None},
+    ]
+    assert unverified["data"] == [
+        {"x": "A", "y": None},
+        {"x": "C", "y": None},
+        {"x": "D", "y": None},
+        {"x": "E", "y": None},
+        {"x": "G", "y": None},
+        {"x": "H", "y": 4.1},
+    ]
+    assert verified["spanGaps"] is unverified["spanGaps"] is False
+    assert verified["pointRadius"] == unverified["pointRadius"] == 2
+
+
 def test_sequential_class_buckets():
     assert sequential_class(0.0, 0.0, 1.0) == "heat-0"
     assert sequential_class(0.99, 0.0, 1.0) == "heat-4"
