@@ -368,6 +368,18 @@ def coverage_rows(coverage80, method_id="conformal_gew", evaluations=2):
 
 
 class TestRecentCoveragePanel:
+    def test_first_evaluation_shows_the_point_and_coverage_target(self, tmp_path):
+        ctx = context_with(tmp_path, QUALITY_LEDGER, coverage_rows(0.62, evaluations=1))
+        panel = build_zone(ctx).panels[5]
+        assert panel.chart is not None
+        data = panel.chart.config["data"]
+        assert len(data["labels"]) == 1
+        series, guide = data["datasets"]
+        assert series["pointRadius"] == 2
+        assert guide["data"] == [0.80]
+        assert guide["pointStyle"] == "line"
+        assert guide["pointRadius"] == 5
+
     def test_off_target_is_amber_with_reference_line(self, tmp_path):
         ctx = context_with(tmp_path, QUALITY_LEDGER, coverage_rows(0.62))
         panel = build_zone(ctx).panels[5]
@@ -376,7 +388,8 @@ class TestRecentCoveragePanel:
         assert panel.chart is not None
         guide = panel.chart.config["data"]["datasets"][-1]
         assert guide["borderDash"] == [4, 4]
-        assert guide["data"][0] == 0.80
+        assert guide["data"] == [0.80, 0.80]
+        assert guide["pointRadius"] == 0
 
     def test_on_target_is_ok(self, tmp_path):
         ctx = context_with(tmp_path, QUALITY_LEDGER, coverage_rows(0.79))

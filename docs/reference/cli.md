@@ -1050,6 +1050,10 @@ preserves the existing ledger, and continues generating its other outputs.
 data payload are inlined — so it opens from `file://` with no server. See
 [Operator dashboard](../dashboard.md).
 
+Line charts show a marker for a series with one finite value. A reference guide
+appears as a horizontal tick when the chart has one x-axis label and a dashed
+line when it has multiple labels.
+
 PIT and PoP reliability failures appear as amber warnings in their respective
 dashboard panels. Successful leaderboards, winners, and other calibration
 diagnostics remain available; a calibration-only failure does not mark live
