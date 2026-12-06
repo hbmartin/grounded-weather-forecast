@@ -68,7 +68,7 @@ def _line_data(
     gaps: Collection[str],
     counterpart: Sequence[float | None] | None,
 ) -> list[float | None] | list[dict[str, str | float | None]]:
-    if not gaps:
+    if not gaps and counterpart is None:
         return list(values)
     # Chart.js connects consecutive dataset entries across unused category labels.
     # Explicit null entries break the line at incomplete or differently verified dates.

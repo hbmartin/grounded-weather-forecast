@@ -141,14 +141,17 @@ report: recent-window backtest MAE per variable, selection churn between
 consecutive promoted releases, served MAE against its backtest promise, A/B
 verdict shares over time (quantile-recalibration wins and promotion-gate
 agreement), e-process wealth trajectories against the promotion threshold,
-and recent-window interval coverage against its nominal target. H1 and H6
-assess every series on each product's latest live evaluation and name current
-problems outside the chart. H1 needs verified MAE from two evaluations with
-matching buckets and configuration. A previously contributing bucket with no
-usable MAE leaves a gap. H6 needs two usable coverage dates in the assessment
-window before an off-target method turns the panel amber. The charts bridge
-ordinary missing dates and break at labeled incomplete evaluations. The empty
-state explains when all displayed evaluations are incomplete.
+and recent-window interval coverage against its nominal target. H1 assesses
+the latest recorded live attempt for each variable. A partial run refreshes
+the variables it scored. H6 assesses each product's latest live evaluation.
+Both panels name current problems outside the chart and date stale evidence.
+An evaluation more than 72 hours old becomes history for alert purposes.
+H1 needs verified MAE from two evaluations with matching scope and buckets.
+A lost bucket leaves a gap until it recovers or two matching evaluation dates
+confirm an unrecorded change. H6 needs two usable coverage dates in the
+assessment window before an off-target method turns the panel amber. The
+charts bridge ordinary missing dates and break at incomplete evaluations and
+between verified and unverified evidence.
 
 **I — Operations.** The pipeline's edges, where the two historical
 week-long silent failures lived (a dead station logger; a predict job

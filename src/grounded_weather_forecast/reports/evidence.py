@@ -623,10 +623,29 @@ def _recent_quantile_metrics(
     return pl.DataFrame(rows, schema_overrides=dict(empty.schema)).select(empty.columns)
 
 
+def _with_unscored_quality_rows(
+    rows: pl.DataFrame, scores: pl.DataFrame, identity: list[str]
+) -> pl.DataFrame:
+    """Preserve attempts even when their board metrics are unavailable."""
+    if _first(scores, "source_kind") != "live":
+        return rows
+    attempted = (
+        scores.filter(pl.col("lead_bucket").is_not_null())
+        .select(
+            pl.col([key for key in identity if key != "truth_semantics"]),
+            pl.col("semantics").alias("truth_semantics"),
+        )
+        .unique()
+        .cast(dict.fromkeys(identity, pl.String))
+        .join(rows.select(identity), on=identity, how="anti", nulls_equal=True)
+    )
+    return pl.concat([rows, attempted], how="diagonal")
+
+
 def quality_rows(
     scores: pl.DataFrame, board: pl.DataFrame, *, now: datetime
 ) -> pl.DataFrame:
-    """One quality row per board slice x method, with the recent-window MAE.
+    """Record recent-window quality and the identities of unscored live slices.
 
     A scores file normally holds exactly one evaluation, so the in-scope
     board is reused verbatim; a pooled multi-evaluation frame is filtered to
@@ -641,12 +660,12 @@ def quality_rows(
         newest_evaluation,
     )
 
-    if scores.is_empty() or board.is_empty():
+    if scores.is_empty():
         return pl.DataFrame(schema=QUALITY_SCHEMA)
     if scores["evaluation_id"].n_unique() > 1:
         scores = newest_evaluation(scores)
         board = leaderboard(scores, references=())
-        if board.is_empty():
+        if scores.is_empty():
             return pl.DataFrame(schema=QUALITY_SCHEMA)
     identity = ["product", "variable", "truth_semantics", "lead_bucket", "method_id"]
     metric_columns = [
@@ -668,8 +687,17 @@ def quality_rows(
         and not scores["prediction_overflow"].has_nulls()
         else pl.lit(None)
     )
-    rows = board.drop_nulls("mae").select(
-        *identity, *metric_columns, overflow.alias("n_overflow")
+    rows = (
+        pl.DataFrame(
+            schema={
+                key: QUALITY_SCHEMA[key]
+                for key in [*identity, *metric_columns, "n_overflow"]
+            }
+        )
+        if board.is_empty()
+        else board.drop_nulls("mae").select(
+            *identity, *metric_columns, overflow.alias("n_overflow")
+        )
     )
     anchor = scores["valid_time"].max()
     recent = pl.DataFrame(
@@ -699,9 +727,11 @@ def quality_rows(
             # and ledger keep their public string schema.
             .with_columns(pl.col(identity).cast(pl.String))
         )
+    measured = rows.join(recent, on=identity, how="left").join(
+        recent_quantile, on=identity, how="left"
+    )
     return (
-        rows.join(recent, on=identity, how="left")
-        .join(recent_quantile, on=identity, how="left")
+        _with_unscored_quality_rows(measured, scores, identity)
         .with_columns(
             pl.lit(now).alias("recorded_at"),
             pl.lit(_first(scores, "evaluation_id")).alias("evaluation_id"),
@@ -1482,7 +1512,8 @@ def quality_delta_line(config: Config) -> str | None:
     """Compare best MAE on the clean slices shared by the two newest runs."""
     try:
         frame = load_ledger(ledger_path(config, QUALITY_LEDGER), QUALITY_SCHEMA).filter(
-            pl.col("source_kind") == "live"
+            pl.col("source_kind") == "live",
+            pl.col("mae").is_not_null(),
         )
         if frame.is_empty():
             return None

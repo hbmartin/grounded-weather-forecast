@@ -596,8 +596,10 @@ def test_report_writes_overflow_only_board_without_making_a_quality_claim(tmp_pa
     report = (config.reports_dir / "leaderboard_hourly_live.md").read_text()
     assert "n_overflow" in report
     assert "equal_weight" in report
-    quality = config.artifacts_dir / "history" / "quality.parquet"
-    assert not quality.exists()
+    quality = pl.read_parquet(config.artifacts_dir / "history" / "quality.parquet")
+    assert quality["method_id"].unique().to_list() == ["equal_weight"]
+    assert quality["mae"].null_count() == quality.height
+    assert quality["recent_mae"].null_count() == quality.height
 
 
 def test_report_without_scores_still_records_pipeline_health(tmp_path, capsys):
