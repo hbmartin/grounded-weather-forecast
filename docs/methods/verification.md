@@ -863,6 +863,8 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 
 *Implemented in: `reports/evidence.py::record_quality`,
 `reports/evidence.py::_with_unscored_quality_rows`,
+`reports/evidence.py::_repair_quality_semantics`,
+`backtest/scores.py::with_default_score_semantics`,
 `reports/evidence.py::quality_delta_line`,
 `dashboard/zones/quality_history.py::_backtest_trend_panel`,
 `dashboard/zones/quality_history.py::_backtest_trend_points`,
@@ -870,29 +872,45 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 `dashboard/zones/quality_history.py::_backtest_worsening`,
 `dashboard/zones/quality_history.py::_recent_coverage_panel`,
 `dashboard/zones/quality_history.py::_recent_coverage_points`,
+`dashboard/zones/quality_history.py::_inferred_coverage_gaps`,
+`dashboard/zones/quality_history.py::_recent_coverage_history`,
+`dashboard/zones/quality_history.py::_stale_dates`,
 `dashboard/zones/quality_history.py::_latest_quality_evaluations`,
 `dashboard/zones/quality_history.py::_quality_evaluation_points`,
+`dashboard/zones/quality_history.py::_recent_quality_window`,
 `dashboard/zones/quality_history.py::_trend_evaluation_windows`,
 `dashboard/zones/quality_history.py::_top_quality_series`,
 `dashboard/charts.py::line_chart`, and `dashboard/charts.py::_line_data`*
 
 The quality ledger's overflow count is filled from the same retained
 evaluation, provenance, slice, and method when the file carries the flag.
-The ledger also retains live score-row identities with null metrics when the
-board has no usable entry. Best-MAE trends exclude recorded overflow. The CLI
-compares verified slices shared by the two newest scored live evaluations.
+Unscored live attempts carry verified board counts when available, including
+`n=0` for overflow-only rows. Their MAE and recent metrics remain null. Null
+score semantics default to `inst` for the board, attempt identities and both
+recent metric calculations. On replay, retained null-semantics scores can
+recompute a matching row's recent metrics and remove the redundant placeholder.
+Repair uses evaluation ID, creation time, source kind, product, variable, lead
+bucket, method, dataset and config fingerprints, and code version. The
+canonical row retains its recording time and full-window metrics. If only the
+placeholder exists, the canonical row uses the placeholder's recording time.
+Best-MAE trends exclude recorded overflow. The
+CLI compares verified slices shared by the two newest live evaluations with
+recorded MAE for the selected product.
 H1 selects the latest recorded live attempt for each product and variable.
 An omitted variable keeps its previous assessment. A variable with emitted
-scores and no usable recent MAE is incomplete. H6 selects each product's
-latest live evaluation before filtering interval metrics. In both panels,
+scores and no usable recent MAE is incomplete. H6 also selects each variable's
+latest live attempt. Omitted variables retain their prior assessments. In both panels,
 the latest timestamp and then greatest evaluation ID determine recency.
 An evaluation remains eligible for alerts for 72 hours from its UTC
-creation time, including the boundary. Older evidence is dated as stale.
+creation time, including the boundary. Older evidence is dated as stale when
+it falls within the 60-date chart window before series ranking.
 Within the last 60 evaluation dates, both charts show up to eight series. Current
 breaches rank first, then current incomplete series, then other current series,
 then history. Within each group, total sample weight ranks descending and
-series name breaks ties ascending. The axis uses dates from the selected
-series. Current issues outside the chart are named in the panel.
+series name breaks ties ascending. The chart shows the latest point per series
+and date and uses dates from the selected series. H1 assessment retains the
+final point per scope and date for comparable history. Current issues outside
+the chart are named in the panel.
 
 H1 uses methods with at least eight scored cases, positive recent sample
 counts, and no recorded overflow. Each product, variable, configuration,
@@ -903,11 +921,20 @@ An expected bucket without finite eligible MAE leaves a gap. An eligible
 non-finite MAE without a finite peer also leaves a gap. A changed nonempty
 set becomes expected after two consecutive evaluation dates in the same
 scope. Only the final evaluation on a UTC date counts toward confirmation.
-An attempted expected bucket that failed clears the pending change. The
-confirming evaluation contributes a point, and any earlier gap remains.
+An attempted expected bucket that failed clears the pending change, including
+earlier failures followed by an omission on the same date. A final omission
+after such a failure starts a new confirmation streak. The confirming
+evaluation contributes a point, and any earlier gap remains.
 In H6, a contributing slice with non-finite interval coverage makes the
-method's evaluation incomplete. Its positive weight comes from the recent
-count, with a fallback to the full count for a null recent count.
+method's evaluation for that variable incomplete. Weight comes from a positive
+recent count, with a fallback to the full count for a null recent count. If a
+variable has no usable point or interval scores, H6 marks the methods with
+measured coverage for that variable in the preceding 72 hours as incomplete.
+An emitted method with no usable coverage is also incomplete if it provided
+usable coverage for that variable in the preceding 72 hours. A same-day run
+of another variable cannot erase that gap. Current method coverage is the
+weighted mean of complete, fresh variable measurements, including measurements
+from different evaluations.
 
 Incomplete evaluations are labeled gaps with visible markers for the remaining
 points. The line bridges ordinary missing dates. A current incomplete

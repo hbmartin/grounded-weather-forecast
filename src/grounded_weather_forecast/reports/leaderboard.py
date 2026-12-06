@@ -16,6 +16,7 @@ import numpy as np
 import polars as pl
 from scipy import stats
 
+from grounded_weather_forecast.backtest.scores import with_default_score_semantics
 from grounded_weather_forecast.contracts import MINUTELY_REFERENCES, TruthSemantics
 from grounded_weather_forecast.selection_decisions import (
     ELIGIBILITY,
@@ -121,17 +122,6 @@ _PROBABILISTIC_EMPTY: Mapping[str, float | None] = {
     "pit_chi2_p": None,
     "sharpness": None,
 }
-
-
-def _with_default_semantics(scores: pl.DataFrame) -> pl.DataFrame:
-    """Treat missing semantic values as the legacy instantaneous target."""
-    if "semantics" not in scores.columns:
-        return scores
-    return scores.with_columns(
-        pl.col("semantics")
-        .fill_null(TruthSemantics.INSTANTANEOUS.value)
-        .alias("semantics")
-    )
 
 
 def _level_index(levels: Sequence[float], target: float) -> int | None:
@@ -367,7 +357,7 @@ def leaderboard(
         "quantiles_json",
     )
     scores = scores.select([name for name in columns if name in scores.columns])
-    scores = _with_default_semantics(scores)
+    scores = with_default_score_semantics(scores)
     # A row without finite truth is not a score case for any method. Current
     # runners drop these rows at the source, but historical persisted frames
     # may still contain them; exclude them before defining n_total/coverage or
@@ -1027,7 +1017,9 @@ def slice_winners(
         if "truth_semantics" in board.columns:
             empty_keys.insert(2, "truth_semantics")
         return _empty_winners(empty_keys)
-    normalized_scores = _with_default_semantics(scores) if scores is not None else None
+    normalized_scores = (
+        with_default_score_semantics(scores) if scores is not None else None
+    )
     settings = _GateSettings(
         rule=rule,
         alpha=alpha,

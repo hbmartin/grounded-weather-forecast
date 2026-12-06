@@ -540,11 +540,12 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
         ),
         thresholds=(
             "Live rows only, >=20 recent quantile rows per slice. Incomplete "
-            "evaluations leave gaps. Count every off-target method on its "
-            "product's latest live evaluation for 72 hours, including methods "
+            "evaluations leave gaps. For each variable, use its latest live "
+            "attempt for 72 hours. Count every off-target method from its "
+            "complete current measurements, including methods "
             "outside the chart. Amber when coverage is more than 0.10 from the "
             "0.80 target and the last 60 evaluation dates include two dates with "
-            "usable coverage. Stale evaluations are dated in the panel."
+            "usable coverage. Stale evaluations within those dates are named."
         ),
     ),
     "i1": PanelCopy(

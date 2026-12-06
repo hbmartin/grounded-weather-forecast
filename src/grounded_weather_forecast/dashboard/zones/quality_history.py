@@ -44,6 +44,8 @@ _COVERAGE_BOUNDARY_TOLERANCE = 1e-9
 _QUALITY_MAX_AGE = timedelta(hours=72)
 _EVALUATION_KEYS = ("evaluation_created_at", "evaluation_id")
 _TREND_IDENTITY = ("product", "variable")
+_VARIABLE_EVALUATION = (*_TREND_IDENTITY, *_EVALUATION_KEYS)
+_COVERAGE_IDENTITY = (*_TREND_IDENTITY, "method_id")
 _TREND_KEYS = (*_EVALUATION_KEYS, *_TREND_IDENTITY, "config_fingerprint", "window")
 _BUCKET_KEYS = ("truth_semantics", "lead_bucket")
 _BUCKET_SCOPE = (*_TREND_IDENTITY, "config_fingerprint", "window", "truth_scope")
@@ -66,7 +68,10 @@ def _series_is_worsening(points: Sequence[float]) -> bool:
 
 def _recent_quality_window(points: pl.DataFrame) -> pl.DataFrame:
     labels = list(dict.fromkeys(points["label"].to_list()))[-_MAX_POINTS:]
-    return points.filter(pl.col("label").is_in(labels))
+    # Keep the last point per displayed date without reducing the scoped history.
+    return points.filter(pl.col("label").is_in(labels)).unique(
+        ["series", "label"], keep="last", maintain_order=True
+    )
 
 
 def _live_quality(quality: pl.DataFrame) -> pl.DataFrame:
@@ -107,17 +112,16 @@ def _quality_evaluation_points(
             pl.col("evaluation_created_at").dt.date().cast(pl.String).alias("label"),
         )
         .drop("latest", "stale")
-        # Last wins on a chart date, with evaluation ID breaking timestamp ties.
         .sort(*_EVALUATION_KEYS)
-        .unique(["series", "label"], keep="last", maintain_order=True)
     )
 
 
-def _stale_dates(latest: pl.DataFrame, name: pl.Expr) -> dict[str, str]:
+def _stale_dates(latest: pl.DataFrame, recent: pl.DataFrame) -> dict[str, str]:
     return dict(
         latest.filter(pl.col("stale"))
+        .join(recent, on=_VARIABLE_EVALUATION, how="semi")
         .select(
-            name.alias("name"),
+            (pl.col("product") + "." + pl.col("variable")).alias("name"),
             pl.col("evaluation_created_at").dt.date().cast(pl.String),
         )
         .sort("name")
@@ -208,8 +212,9 @@ def _mark_missing_buckets(points: pl.DataFrame) -> pl.DataFrame:
         buckets,
         attempts,
         invalid,
+        final_on_date,
     ) in points.select(
-        *_BUCKET_SCOPE, "buckets", "attempted", "incomplete"
+        *_BUCKET_SCOPE, "buckets", "attempted", "incomplete", "final_on_date"
     ).iter_rows():
         key = (product, variable, config, window, tuple(semantics))
         contributing = _bucket_set(buckets)
@@ -217,7 +222,10 @@ def _mark_missing_buckets(points: pl.DataFrame) -> pl.DataFrame:
         missing = prior - contributing
         if invalid or not contributing or missing & _bucket_set(attempts):
             pending.pop(key, None)
-            incomplete.append(True)
+            if final_on_date:
+                incomplete.append(True)
+            continue
+        if not final_on_date:
             continue
         if not prior or pending.get(key) == contributing:
             expected[key] = contributing
@@ -227,10 +235,15 @@ def _mark_missing_buckets(points: pl.DataFrame) -> pl.DataFrame:
         else:
             pending[key] = contributing
         incomplete.append(bool(missing))
-    return points.with_columns(
-        pl.Series("incomplete", incomplete, dtype=pl.Boolean)
-    ).with_columns(
-        pl.when(~pl.col("incomplete")).then(pl.col("recent_mae")).alias("recent_mae")
+    return (
+        points.filter(pl.col("final_on_date"))
+        .drop("final_on_date")
+        .with_columns(pl.Series("incomplete", incomplete, dtype=pl.Boolean))
+        .with_columns(
+            pl.when(~pl.col("incomplete"))
+            .then(pl.col("recent_mae"))
+            .alias("recent_mae")
+        )
     )
 
 
@@ -292,7 +305,7 @@ def _backtest_trend_points(
             ),
         )
     )
-    # Choose the final evaluation on each UTC date within a comparable scope.
+    # Flag the final evaluation of each UTC date for comparison and confirmation.
     # Retain the attempted buckets even when no method provided a usable value.
     points = (
         live.select(*_TREND_KEYS, *_BUCKET_KEYS)
@@ -310,7 +323,13 @@ def _backtest_trend_points(
             pl.col("evaluation_created_at").dt.date().alias("date"),
         )
         .sort(*_EVALUATION_KEYS)
-        .unique([*_BUCKET_SCOPE, "date"], keep="last", maintain_order=True)
+        .with_columns(
+            pl.struct(*_EVALUATION_KEYS)
+            .eq_missing(
+                pl.struct(*_EVALUATION_KEYS).last().over(*_BUCKET_SCOPE, "date")
+            )
+            .alias("final_on_date")
+        )
     )
     return _quality_evaluation_points(
         _mark_missing_buckets(points), latest, _TREND_IDENTITY
@@ -408,7 +427,7 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
             current,
             "Current worsening",
             {name: name for name in worsening},
-            _stale_dates(latest, pl.col("product") + "." + pl.col("variable")),
+            _stale_dates(latest, recent),
         ),
         empty_reason=_ALL_INCOMPLETE,
         chart=(
@@ -731,29 +750,88 @@ def _short_pair(pair_key: str) -> str:
     return f"{variable}.{bucket} {candidate}~{reference}"
 
 
-def _recent_coverage_points(live: pl.DataFrame, latest: pl.DataFrame) -> pl.DataFrame:
-    finite = pl.col("recent_coverage80").is_finite()
-    points = (
-        live.filter(pl.col("recent_coverage80").is_not_null())
-        .with_columns(pl.col("recent_n").fill_null(pl.col("n")).alias("weight"))
-        .filter(pl.col("weight") > 0)
-        .group_by([*_EVALUATION_KEYS, "product", "method_id"])
+def _inferred_coverage_gaps(methods: pl.DataFrame) -> pl.DataFrame:
+    """Find missing interval evidence using only prior, recently measured scopes."""
+    measured = methods.filter(pl.col("coverage80").is_not_null())
+    interval_methods = measured.select(*_COVERAGE_IDENTITY).unique()
+    evaluation_method = ["evaluation_order", *_COVERAGE_IDENTITY]
+    failed_variables = (
+        methods.group_by("evaluation_order", *_VARIABLE_EVALUATION)
         .agg(
-            (
-                (
-                    pl.col("recent_coverage80").filter(finite)
-                    * pl.col("weight").filter(finite)
-                ).sum()
-                / pl.col("weight").filter(finite).sum()
-            ).alias("coverage80"),
-            pl.col("weight").filter(finite).sum().alias("weight"),
-            (~finite.all()).alias("incomplete"),
+            (pl.col("has_point") | pl.col("coverage80").is_not_null())
+            .any()
+            .alias("usable")
+        )
+        .filter(~pl.col("usable"))
+        .join(interval_methods, on=_TREND_IDENTITY)
+    )
+    missing_methods = methods.filter(~pl.col("has_interval")).join(
+        interval_methods, on=_COVERAGE_IDENTITY, how="semi"
+    )
+    prior = measured.select(
+        *_COVERAGE_IDENTITY,
+        pl.col("evaluation_order").alias("prior_order"),
+        pl.col("evaluation_created_at").alias("prior_created_at"),
+    )
+    fields = [*evaluation_method, *_EVALUATION_KEYS]
+    return (
+        pl.concat([failed_variables.select(fields), missing_methods.select(fields)])
+        .unique()
+        .join(methods.filter(pl.col("has_interval")), on=evaluation_method, how="anti")
+        .sort("evaluation_order")
+        .join_asof(
+            prior.sort("prior_order"),
+            left_on="evaluation_order",
+            right_on="prior_order",
+            by=_COVERAGE_IDENTITY,
+            allow_exact_matches=False,
+            check_sortedness=False,
+        )
+        .filter(
+            pl.col("prior_created_at")
+            >= pl.col("evaluation_created_at") - _QUALITY_MAX_AGE
+        )
+        .select(*_VARIABLE_EVALUATION, "method_id")
+        .with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("coverage80"),
+            pl.lit(0, dtype=pl.Int64).alias("weight"),
+            pl.lit(value=True).alias("incomplete"),
+        )
+    )
+
+
+def _recent_coverage_points(live: pl.DataFrame, latest: pl.DataFrame) -> pl.DataFrame:
+    evaluations = (
+        live.select(*_VARIABLE_EVALUATION)
+        .unique()
+        .sort(*_EVALUATION_KEYS)
+        .with_row_index("evaluation_order")
+    )
+    weight = pl.col("recent_n").fill_null(pl.col("n"))
+    coverage = pl.col("recent_coverage80")
+    reported = coverage.is_not_null() & (weight > 0)
+    finite = reported & coverage.is_finite()
+    methods = (
+        live.join(evaluations, on=_VARIABLE_EVALUATION, nulls_equal=True)
+        .group_by("evaluation_order", "method_id")
+        .agg(
+            (coverage.filter(finite) * weight.filter(finite)).sum().alias("covered"),
+            weight.filter(finite).sum().alias("weight"),
+            reported.any().alias("has_interval"),
+            (reported & ~coverage.is_finite()).any().alias("incomplete"),
+            ((pl.col("n") > 0) & pl.col("mae").is_finite()).any().alias("has_point"),
+        )
+        .join(evaluations, on="evaluation_order")
+        .with_columns(
+            pl.when(pl.col("weight") > 0)
+            .then(pl.col("covered") / pl.col("weight"))
+            .alias("coverage80")
         )
         .with_columns(
-            (pl.col("incomplete") | ~pl.col("coverage80").is_finite()).alias(
-                "incomplete"
-            ),
-            (pl.col("product") + "." + pl.col("method_id")).alias("series"),
+            (
+                pl.col("incomplete")
+                | ~pl.col("coverage80").is_finite().fill_null(value=True)
+            ).alias("incomplete")
         )
         .with_columns(
             pl.when(~pl.col("incomplete"))
@@ -761,19 +839,87 @@ def _recent_coverage_points(live: pl.DataFrame, latest: pl.DataFrame) -> pl.Data
             .alias("coverage80")
         )
     )
-    return _quality_evaluation_points(points, latest, ("product",))
+    fields = [*_VARIABLE_EVALUATION, "method_id", "coverage80", "weight", "incomplete"]
+    points = pl.concat(
+        [
+            methods.filter(pl.col("has_interval")).select(fields),
+            _inferred_coverage_gaps(methods),
+        ]
+    ).with_columns((pl.col("product") + "." + pl.col("method_id")).alias("series"))
+    return _quality_evaluation_points(points, latest, _TREND_IDENTITY)
+
+
+def _weighted_coverage() -> pl.Expr:
+    return (
+        (pl.col("coverage80") * pl.col("weight")).sum() / pl.col("weight").sum()
+    ).alias("coverage80")
+
+
+def _coverage_history(points: pl.DataFrame) -> pl.DataFrame:
+    return (
+        points.group_by(*_EVALUATION_KEYS, "series", "label")
+        .agg(
+            _weighted_coverage(),
+            pl.col("weight").sum(),
+            pl.col("incomplete", "current").any(),
+            pl.col("variable")
+            .filter(pl.col("incomplete"))
+            .unique()
+            .sort()
+            .alias("failed_variables"),
+        )
+        .with_columns(
+            pl.when(~pl.col("incomplete"))
+            .then(pl.col("coverage80"))
+            .alias("coverage80")
+        )
+        .sort(*_EVALUATION_KEYS)
+    )
+
+
+def _recent_coverage_history(points: pl.DataFrame) -> pl.DataFrame:
+    # A later same-day run of a different variable cannot erase the gap.
+    gaps = (
+        points.unique(["series", "variable", "label"], keep="last", maintain_order=True)
+        .filter(pl.col("incomplete"))
+        .group_by("series", "label")
+        .agg(pl.col("variable").unique().sort().alias("failed_variables"))
+    )
+    return (
+        _recent_quality_window(_coverage_history(points))
+        .drop("failed_variables")
+        .join(gaps, on=["series", "label"], how="left", maintain_order="left")
+        .with_columns(pl.col("failed_variables").is_not_null().alias("incomplete"))
+        .with_columns(
+            pl.when(~pl.col("incomplete"))
+            .then(pl.col("coverage80"))
+            .alias("coverage80")
+        )
+    )
+
+
+def _coverage_gap_details(points: pl.DataFrame) -> pl.DataFrame:
+    return points.with_columns(
+        pl.when(pl.col("incomplete"))
+        .then(
+            pl.format(
+                "{} · {}", pl.col("label"), pl.col("failed_variables").list.join(", ")
+            )
+        )
+        .otherwise(pl.col("label"))
+        .alias("label")
+    )
 
 
 def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
     quality = ctx.evidence_history.get("quality", pl.DataFrame())
-    per_method = pl.DataFrame()
+    points = pl.DataFrame()
     latest = pl.DataFrame()
     if "recent_coverage80" in quality.columns:
         live = _live_quality(quality)
-        # A point-only evaluation also supersedes a prior interval evaluation.
-        latest = _latest_quality_evaluations(live, ("product",), ctx.now)
-        per_method = _recent_coverage_points(live, latest)
-    if per_method.is_empty():
+        latest = _latest_quality_evaluations(live, _TREND_IDENTITY, ctx.now)
+        points = _recent_coverage_points(live, latest)
+    if points.is_empty():
         return empty_panel(
             "h6",
             "h6",
@@ -781,14 +927,18 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
             "info",
             "No usable recent-window coverage in the quality ledger yet.",
         )
-    recent = _recent_quality_window(per_method)
+    recent = _recent_coverage_history(points)
     finite_points = recent.filter(pl.col("coverage80").is_not_null())
     enough_dates = finite_points["label"].n_unique() >= 2
-    current = per_method.filter(pl.col("current"))
+    current_points = points.filter(pl.col("current"))
+    current = _coverage_history(current_points)
     current_labels = current["series"].to_list()
     incomplete = current.filter(pl.col("incomplete"))["series"].to_list()
     current_coverage = dict(
-        current.filter(pl.col("coverage80").is_not_null())
+        current_points.filter(pl.col("coverage80").is_not_null())
+        .group_by("series")
+        .agg(_weighted_coverage())
+        .filter(pl.col("coverage80").is_finite())
         .select("series", "coverage80")
         .iter_rows()
     )
@@ -806,7 +956,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
     gaps = _incomplete_dates(shown)
     for name in top:
         rows = shown.filter(pl.col("series") == name)
-        points = dict(rows.select("label", "coverage80").iter_rows())
+        values = dict(rows.select("label", "coverage80").iter_rows())
         label = name
         if name in incomplete:
             label = f"{name} (latest evaluation incomplete)"
@@ -814,7 +964,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
             label = f"{name} (history only)"
         if name in gaps:
             break_gaps[label] = gaps[name]
-        series.append((label, _densify(labels, points)))
+        series.append((label, _densify(labels, values)))
     status: PanelStatus = (
         "amber"
         if enough_dates and off_target
@@ -832,13 +982,12 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
             Stat("off target", str(len(off_target)), status),
         ),
         intro=_quality_intro(
-            shown,
-            current,
+            _coverage_gap_details(shown),
+            _coverage_gap_details(current),
             "Current off target",
             off_target,
             _stale_dates(
-                latest.join(per_method.select("product").unique(), on="product"),
-                pl.col("product"),
+                latest, points.filter(pl.col("label").is_in(recent["label"].to_list()))
             ),
         ),
         empty_reason=_ALL_INCOMPLETE,

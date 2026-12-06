@@ -27,7 +27,11 @@ from grounded_weather_forecast.backtest.score_receipt import (
     write_receipt,
 )
 from grounded_weather_forecast.backtest.score_storage import score_parquet_destination
-from grounded_weather_forecast.contracts import FloatArray, MixedProvenanceError
+from grounded_weather_forecast.contracts import (
+    FloatArray,
+    MixedProvenanceError,
+    TruthSemantics,
+)
 
 if TYPE_CHECKING:
     import pyarrow.parquet as pq
@@ -62,6 +66,16 @@ SCORES_SCHEMA: pl.Schema = pl.Schema(
     }
 )
 REQUIRED_SCORE_COLUMNS = frozenset(SCORES_SCHEMA) - {"prediction_overflow"}
+
+
+def with_default_score_semantics(scores: pl.DataFrame) -> pl.DataFrame:
+    """Treat null semantic values as the legacy instantaneous target."""
+    if "semantics" not in scores.columns or not scores["semantics"].has_nulls():
+        return scores
+    return scores.with_columns(
+        pl.col("semantics").fill_null(TruthSemantics.INSTANTANEOUS.value)
+    )
+
 
 # Operational limits must not enter Config, whose fingerprint identifies fits.
 SCORE_BATCH_ROWS = 65_536

@@ -413,6 +413,23 @@ class TestQualityRows:
         evidence.record_quality(config, unpaired, self.board_for(unpaired), now=NOW)
         assert quality_delta_line(config) is None
 
+    def test_quality_delta_selects_the_two_newest_measured_evaluations(self, tmp_path):
+        config = write_config(tmp_path)
+        for age, mae in [(2, 1.0), (1, 2.0)]:
+            scored = scores_frame(
+                f"scored-{age}", created=NOW - timedelta(days=age)
+            ).with_columns(
+                (pl.col("y_true") + mae).alias("y_pred"),
+                pl.lit(False).alias("prediction_overflow"),
+            )
+            evidence.record_quality(config, scored, self.board_for(scored), now=NOW)
+        unscored = scores_frame("unscored", created=NOW).with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("y_pred"),
+            pl.lit(True).alias("prediction_overflow"),
+        )
+        evidence.record_quality(config, unscored, self.board_for(unscored), now=NOW)
+        assert "1.000 -> 2.000 (+100.0%) over 1 slices" in quality_delta_line(config)
+
     def test_multi_evaluation_frame_uses_newest_only(self):
         old = scores_frame("evalOld", created=NOW - timedelta(days=1))
         new = scores_frame("evalNew", created=NOW)
@@ -435,7 +452,41 @@ class TestQualityRows:
         assert row["variable"] == scores["variable"][0]
         assert row["truth_semantics"] == "mean"
         assert row["lead_bucket"] == "0-1h"
-        assert row["mae"] is row["recent_mae"] is row["recent_n"] is None
+        assert (
+            row["mae"]
+            is row["recent_mae"]
+            is row["recent_n"]
+            is row["n_overflow"]
+            is None
+        )
+
+    def test_retained_overflow_only_scores_complete_unscored_counts(self, tmp_path):
+        config = write_config(tmp_path)
+        path = ledger_path(config, QUALITY_LEDGER)
+        scores = scores_frame(
+            "overflow-only", created=NOW - timedelta(days=1)
+        ).with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("y_pred"),
+            pl.lit(True).alias("prediction_overflow"),
+        )
+        legacy = scores.drop("prediction_overflow")
+        evidence.record_quality(config, legacy, self.board_for(legacy), now=NOW)
+        prior = read_ledger(path, QUALITY_SCHEMA)
+        assert prior["n_overflow"].to_list() == [None]
+
+        board = self.board_for(scores)
+        fresh = quality_rows(scores, board, now=NOW)
+        assert fresh["n"].to_list() == [0]
+        assert fresh["n_overflow"].to_list() == [scores.height]
+        assert fresh["mae"].to_list() == fresh["recent_mae"].to_list() == [None]
+        for observed in (scores, scores, legacy):
+            evidence.record_quality(
+                config, observed, self.board_for(observed), now=NOW + timedelta(hours=1)
+            )
+        repaired = read_ledger(path, QUALITY_SCHEMA)
+        assert repaired["n_overflow"].to_list() == [scores.height]
+        assert repaired["n"].to_list() == [0]
+        assert repaired.drop("n", "n_overflow").equals(prior.drop("n", "n_overflow"))
 
     def test_retained_scores_restore_missing_attempts_idempotently(self, tmp_path):
         config = write_config(tmp_path)
@@ -496,6 +547,131 @@ class TestRecentQuantileMetrics:
         assert row["recent_crps"] is not None and row["recent_crps"] > 0.0
         # the pooled board metric drowns the recent repair in the old era
         assert row["coverage80"] < row["recent_coverage80"]
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    def test_legacy_null_semantics_uses_one_instantaneous_slice(self, mixed):
+        scores = quantile_scores_frame().with_columns(
+            pl.when((pl.col("valid_time").dt.hour() == 0) & pl.lit(mixed))
+            .then(pl.lit("inst"))
+            .otherwise(None)
+            .cast(pl.Categorical)
+            .alias("semantics")
+        )
+        rows = quality_rows(scores, self.board_for(scores), now=NOW)
+        expected = quality_rows(
+            scores.with_columns(pl.col("semantics").fill_null("inst")),
+            self.board_for(scores),
+            now=NOW,
+        )
+        assert rows.height == 1
+        assert rows["truth_semantics"].to_list() == ["inst"]
+        assert rows["recent_n"].to_list() == [56]
+        assert rows["recent_coverage80"].to_list() == [0.75]
+        assert rows.equals(expected)
+
+    @pytest.mark.parametrize("original_shape", ["both", "placeholder", "canonical"])
+    def test_replay_repairs_only_the_recent_metrics_and_null_identity(
+        self, tmp_path, original_shape
+    ):
+        config = write_config(tmp_path)
+        path = ledger_path(config, QUALITY_LEDGER)
+        original_time = NOW - timedelta(hours=1)
+        scores = quantile_scores_frame().with_columns(
+            pl.when(pl.col("valid_time").dt.hour() == 0)
+            .then(pl.lit("inst"))
+            .otherwise(None)
+            .alias("semantics")
+        )
+        board = self.board_for(scores)
+        expected = quality_rows(scores, board, now=original_time)
+        canonical = expected.with_columns(
+            pl.lit(14, dtype=pl.Int64).alias("recent_n"),
+            pl.lit(10.0).alias("recent_mae"),
+            pl.lit(None, dtype=pl.Float64).alias("recent_coverage80"),
+            pl.lit(123.0).alias("rmse"),
+        )
+        placeholder = expected.with_columns(
+            pl.lit(None, dtype=pl.String).alias("truth_semantics"),
+            pl.lit(None, dtype=pl.Float64).alias("mae"),
+        )
+        original = {
+            "both": pl.concat([canonical, placeholder]),
+            "placeholder": placeholder,
+            "canonical": canonical,
+        }[original_shape]
+        path.parent.mkdir(parents=True)
+        original.write_parquet(path)
+
+        for moment in (NOW, NOW + timedelta(minutes=1)):
+            evidence.record_quality(config, scores, board, now=moment)
+            repaired = read_ledger(path, QUALITY_SCHEMA)
+            assert repaired.height == 1
+            assert repaired["recorded_at"].to_list() == [original_time]
+            assert repaired.equals(
+                expected
+                if original_shape == "placeholder"
+                else expected.with_columns(pl.lit(123.0).alias("rmse"))
+            )
+
+    @pytest.mark.parametrize(
+        ("provenance", "wrong"),
+        [
+            ("config_fingerprint", "different"),
+            ("dataset_fingerprint", "different"),
+            ("code_version", None),
+            ("evaluation_created_at", NOW - timedelta(days=1)),
+        ],
+    )
+    def test_replay_leaves_conflicting_or_unverified_provenance(
+        self, tmp_path, provenance, wrong
+    ):
+        config = write_config(tmp_path)
+        path = ledger_path(config, QUALITY_LEDGER)
+        scores = quantile_scores_frame().with_columns(
+            pl.lit(None, dtype=pl.String).alias("semantics")
+        )
+        board = self.board_for(scores)
+        expected = quality_rows(scores, board, now=NOW)
+        canonical = expected.with_columns(
+            pl.lit(wrong, dtype=QUALITY_SCHEMA[provenance]).alias(provenance),
+            pl.lit(None, dtype=pl.Float64).alias("recent_mae"),
+        )
+        placeholder = expected.with_columns(
+            pl.lit(None, dtype=pl.String).alias("truth_semantics")
+        )
+        original = pl.concat([canonical, placeholder])
+        path.parent.mkdir(parents=True)
+        original.write_parquet(path)
+        evidence.record_quality(config, scores, board, now=NOW)
+        assert read_ledger(path, QUALITY_SCHEMA).equals(original)
+
+    def test_replay_skips_an_instantaneous_slice_with_mixed_score_provenance(
+        self, tmp_path
+    ):
+        config = write_config(tmp_path)
+        path = ledger_path(config, QUALITY_LEDGER)
+        instant = pl.col("valid_time").dt.hour() != 0
+        scores = quantile_scores_frame().with_columns(
+            pl.when(instant).then(pl.lit("inst")).otherwise(None).alias("semantics"),
+            pl.when(instant)
+            .then(pl.lit("other_code"))
+            .otherwise(pl.col("code_version"))
+            .alias("code_version"),
+        )
+        board = self.board_for(scores)
+        canonical = quality_rows(scores, board, now=NOW).with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("recent_mae")
+        )
+        placeholder = canonical.with_columns(
+            pl.lit(None, dtype=pl.String).alias("truth_semantics")
+        )
+        original = pl.concat([canonical, placeholder])
+        path.parent.mkdir(parents=True)
+        original.write_parquet(path)
+
+        evidence.record_quality(config, scores, board, now=NOW)
+
+        assert read_ledger(path, QUALITY_SCHEMA).equals(original)
 
     def test_point_only_method_stays_null(self):
         scores = scores_frame()
