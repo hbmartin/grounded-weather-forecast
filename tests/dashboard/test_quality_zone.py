@@ -120,8 +120,9 @@ class TestBacktestTrend:
             {
                 **rows[-1],
                 "variable": "hidden",
-                "evaluation_id": "latest",
-                "evaluation_created_at": NOW,
+                "evaluation_id": "older",
+                "evaluation_created_at": rows[0]["evaluation_created_at"]
+                - timedelta(days=1),
                 "recent_n": 1,
             }
         )
@@ -132,15 +133,22 @@ class TestBacktestTrend:
 
     def test_series_ranking_excludes_weight_outside_the_window(self, tmp_path):
         rows = quality_rows(n_variables=8, evaluations=60)
-        rows.append(
-            {
-                **rows[0],
-                "variable": "retired",
-                "evaluation_id": "old",
-                "evaluation_created_at": rows[0]["evaluation_created_at"]
-                - timedelta(days=1),
-                "recent_n": 100_000,
-            }
+        rows.extend(
+            (
+                {
+                    **rows[-1],
+                    "variable": "low_weight",
+                    "recent_n": 1,
+                },
+                {
+                    **rows[0],
+                    "variable": "low_weight",
+                    "evaluation_id": "old",
+                    "evaluation_created_at": rows[0]["evaluation_created_at"]
+                    - timedelta(days=1),
+                    "recent_n": 100_000,
+                },
+            )
         )
         panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
         assert panel.chart is not None
@@ -161,6 +169,71 @@ class TestBacktestTrend:
         ctx = context_with(tmp_path, QUALITY_LEDGER, quality_rows(evaluations=4))
         assert build_zone(ctx).panels[0].status == "ok"
 
+    @pytest.mark.parametrize("retired_mae", [math.inf, 5.0])
+    def test_retired_series_is_history_only_for_status(self, tmp_path, retired_mae):
+        active = quality_rows()
+        retired = [
+            {
+                **row,
+                "variable": "retired",
+                "evaluation_id": f"retired-{row['evaluation_id']}",
+                "evaluation_created_at": row["evaluation_created_at"]
+                - timedelta(days=8),
+                "recent_mae": mae,
+            }
+            for row, mae in zip(active, [1.0, retired_mae], strict=True)
+        ]
+        panel = build_zone(
+            context_with(tmp_path, QUALITY_LEDGER, active + retired)
+        ).panels[0]
+        assert panel.status == "ok"
+        assert panel.stats[2].value == "0"
+        assert "hourly.retired" in {
+            dataset["label"] for dataset in panel.chart.config["data"]["datasets"]
+        }
+        if not math.isfinite(retired_mae):
+            assert panel.intro == "Incomplete evaluations — hourly.retired (2026-07-28)"
+
+    @pytest.mark.parametrize("evaluations", [3, 60])
+    def test_current_worsening_uses_each_products_latest_evaluation(
+        self, tmp_path, evaluations
+    ):
+        hourly = quality_rows(evaluations=evaluations)
+        daily = [
+            {
+                **row,
+                "product": "daily",
+                "evaluation_created_at": row["evaluation_created_at"]
+                - timedelta(days=evaluations),
+            }
+            for row in quality_rows(worsen=True)
+        ]
+        panel = build_zone(
+            context_with(tmp_path, QUALITY_LEDGER, hourly + daily)
+        ).panels[0]
+        assert panel.status == "amber"
+        expected = "Current worsening — daily.var0"
+        if evaluations == 60:
+            expected += " (outside chart)"
+        assert panel.intro == expected
+
+    def test_h1_counts_and_names_current_issues_outside_the_chart(self, tmp_path):
+        rows = quality_rows(n_variables=9, worsen=True)
+        rows.append({**rows[-1], "variable": "incomplete", "recent_mae": math.inf})
+        rows.append(
+            {
+                **rows[0],
+                "variable": "historical",
+                "recent_mae": math.inf,
+            }
+        )
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.status == "amber"
+        assert panel.stats[2].value == "9"
+        assert "hourly.incomplete (2026-08-05, outside chart)" in panel.intro
+        assert "hourly.var8 (outside chart)" in panel.intro
+        assert "historical" not in panel.intro
+
     def test_worsening_uses_the_median_of_an_even_history(self, tmp_path):
         rows = quality_rows(evaluations=3)
         for row, mae in zip(rows, [1.0, 3.0, 2.5], strict=True):
@@ -178,24 +251,97 @@ class TestBacktestTrend:
         assert panel.status == "info"
         assert panel.chart is not None
         (dataset,) = panel.chart.config["data"]["datasets"]
-        assert dataset["data"] == [1.0, None]
+        assert dataset["data"] == [
+            {"x": "2026-08-04", "y": 1.0},
+            {"x": "2026-08-05", "y": None},
+        ]
         assert dataset["pointRadius"] == 2
         assert dataset["spanGaps"] is False
         assert panel.intro == "Incomplete evaluations — hourly.var0 (2026-08-05)"
 
-    def test_lost_bucket_leaves_a_gap_instead_of_an_improvement(self, tmp_path):
+    @pytest.mark.parametrize(
+        "lost_bucket",
+        [
+            None,
+            {"recent_mae": math.inf},
+            {"recent_mae": None},
+            {"n_overflow": 1},
+            {"recent_n": 0},
+        ],
+        ids=["absent", "infinite", "null", "overflow", "zero-weight"],
+    )
+    def test_lost_bucket_leaves_a_gap_instead_of_an_improvement(
+        self, tmp_path, lost_bucket
+    ):
         rows = quality_rows(evaluations=3)
-        rows.extend(
-            {**row, "lead_bucket": "1-6h", "recent_mae": math.inf if i == 2 else 3.0}
-            for i, row in enumerate(rows[:])
-        )
+        bucket = [{**row, "lead_bucket": "1-6h", "recent_mae": 3.0} for row in rows]
+        rows.extend(bucket[:-1])
+        if lost_bucket is not None:
+            rows.append({**bucket[-1], **lost_bucket})
         panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
         assert panel.status == "info"
         assert panel.chart is not None
         (dataset,) = panel.chart.config["data"]["datasets"]
-        assert dataset["data"] == [2.0, 2.0, None]
+        assert dataset["data"] == [
+            {"x": "2026-08-03", "y": 2.0},
+            {"x": "2026-08-04", "y": 2.0},
+            {"x": "2026-08-05", "y": None},
+        ]
         assert dataset["spanGaps"] is False
         assert dataset["pointRadius"] == 2
+
+    def test_bucket_loss_stays_incomplete_until_the_bucket_recovers(self, tmp_path):
+        rows = quality_rows(evaluations=4)
+        rows.extend(
+            {**rows[index], "lead_bucket": "1-6h", "recent_mae": 3.0}
+            for index in (0, 3)
+        )
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.status == "ok"
+        assert (
+            panel.intro
+            == "Incomplete evaluations — hourly.var0 (2026-08-03, 2026-08-04)"
+        )
+        (dataset,) = panel.chart.config["data"]["datasets"]
+        assert [entry["y"] for entry in dataset["data"]] == [2.0, None, None, 2.0]
+
+    def test_h1_resets_its_bucket_baseline_on_config_change(self, tmp_path):
+        rows = quality_rows(evaluations=3)
+        rows[-1].update(config_fingerprint="new", recent_mae=8.0)
+        rows.extend(
+            {**row, "lead_bucket": "1-6h", "recent_mae": 3.0} for row in rows[:-1]
+        )
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.status == "info"
+        assert panel.intro is None
+        (dataset,) = panel.chart.config["data"]["datasets"]
+        assert dataset["data"] == [2.0, 2.0, 8.0]
+
+    def test_h1_does_not_compare_two_different_complete_bucket_sets(self, tmp_path):
+        rows = quality_rows()
+        rows.append({**rows[-1], "truth_semantics": "inst", "recent_mae": 9.0})
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.status == "info"
+        assert panel.intro is None
+        (dataset,) = panel.chart.config["data"]["datasets"]
+        assert dataset["data"] == [1.0, 5.0]
+
+    def test_h1_skips_zero_weight_when_it_has_no_established_bucket(self, tmp_path):
+        rows = [{**row, "recent_n": 0} for row in quality_rows()]
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.chart is None
+        assert panel.intro is None
+        assert panel.empty_reason == "No usable live scores in the quality ledger yet."
+
+    def test_h1_explains_why_all_incomplete_points_cannot_be_plotted(self, tmp_path):
+        rows = [{**row, "recent_mae": math.inf} for row in quality_rows()]
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.chart is None
+        assert panel.empty_reason == "All displayed evaluations are incomplete."
+        assert (
+            panel.intro
+            == "Incomplete evaluations — hourly.var0 (2026-08-04, 2026-08-05)"
+        )
 
     def test_valid_method_covers_a_failed_peer_in_the_same_bucket(self, tmp_path):
         rows = quality_rows(evaluations=3, worsen=True)
@@ -203,7 +349,7 @@ class TestBacktestTrend:
         rows.append({**rows[-1], "lead_bucket": "1-6h", "recent_mae": None})
         panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
         assert panel.status == "amber"
-        assert panel.intro is None
+        assert panel.intro == "Current worsening — hourly.var0"
         assert panel.chart is not None
         (dataset,) = panel.chart.config["data"]["datasets"]
         assert dataset["data"] == [1.0, 1.0, 5.0]
@@ -517,11 +663,14 @@ class TestRecentCoveragePanel:
         assert panel.intro and "Incomplete evaluations" in panel.intro
         if not expected_points:
             assert panel.chart is None
-            assert panel.empty_reason
+            assert panel.empty_reason == "All displayed evaluations are incomplete."
         else:
             assert panel.chart is not None
             series, _guide = panel.chart.config["data"]["datasets"]
-            assert tuple(series["data"]) == expected_points
+            assert tuple(point["y"] for point in series["data"]) == expected_points
+            assert (
+                series["label"] == "hourly.conformal_gew (latest evaluation incomplete)"
+            )
 
     def test_lost_coverage_bucket_leaves_a_gap_for_the_method(self, tmp_path):
         rows = coverage_rows(0.80, evaluations=3)
@@ -537,7 +686,11 @@ class TestRecentCoveragePanel:
         assert panel.status == "info"
         assert panel.chart is not None
         series, _guide = panel.chart.config["data"]["datasets"]
-        assert series["data"] == pytest.approx([0.71, 0.71, None])
+        assert series["data"] == [
+            {"x": "2026-08-03", "y": pytest.approx(0.71)},
+            {"x": "2026-08-04", "y": pytest.approx(0.71)},
+            {"x": "2026-08-05", "y": None},
+        ]
         assert series["spanGaps"] is False
         assert (
             panel.intro == "Incomplete evaluations — hourly.conformal_gew (2026-08-05)"
@@ -588,6 +741,54 @@ class TestRecentCoveragePanel:
         assert data["labels"][-1] == (NOW - timedelta(days=1)).date().isoformat()
         assert data["datasets"][0]["label"] == "hourly.current"
         assert {stat.label: stat.value for stat in panel.stats}["off target"] == "0"
+
+    def test_low_weight_coverage_breach_gets_chart_priority(self, tmp_path):
+        healthy = [
+            row for i in range(8) for row in coverage_rows(0.80, method_id=f"ok{i}")
+        ]
+        breach = [
+            {**row, "recent_n": 1} for row in coverage_rows(0.40, method_id="breach")
+        ]
+        panel = build_zone(
+            context_with(tmp_path, QUALITY_LEDGER, healthy + breach)
+        ).panels[5]
+        assert panel.status == "amber"
+        assert panel.stats[1].value == "1"
+        assert panel.intro == "Current off target — hourly.breach (40.00%)"
+        assert panel.chart.config["data"]["datasets"][0]["label"] == "hourly.breach"
+
+    def test_h6_counts_hidden_breaches_and_uses_all_usable_dates(self, tmp_path):
+        breaches = [
+            row
+            for i in range(9)
+            for row in coverage_rows(0.4, method_id=f"breach{i}", evaluations=1)
+        ]
+        historic, _latest = coverage_rows(0.8, method_id="healthy")
+        incomplete = {
+            **breaches[0],
+            "method_id": "incomplete",
+            "recent_coverage80": math.inf,
+        }
+        panel = build_zone(
+            context_with(tmp_path, QUALITY_LEDGER, breaches + [historic, incomplete])
+        ).panels[5]
+        assert panel.status == "amber"
+        assert panel.stats[1].value == "9"
+        assert len(panel.chart.config["data"]["labels"]) == 1
+        assert "hourly.breach8 (40.00%) (outside chart)" in panel.intro
+        assert "hourly.incomplete (2026-08-05, outside chart)" in panel.intro
+
+    @pytest.mark.parametrize(
+        ("recent_n", "n", "is_usable"),
+        [(0, 100, False), (None, 0, False), (None, 100, True)],
+    )
+    def test_h6_requires_positive_weight_and_preserves_legacy_fallback(
+        self, tmp_path, recent_n, n, is_usable
+    ):
+        rows = [{**row, "recent_n": recent_n, "n": n} for row in coverage_rows(0.62)]
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[5]
+        assert (panel.chart is not None) is is_usable
+        assert panel.status == ("amber" if is_usable else "info")
 
     @pytest.mark.parametrize("reverse_input", [False, True])
     def test_same_timestamp_breaks_ties_by_evaluation_id(self, tmp_path, reverse_input):

@@ -142,11 +142,13 @@ consecutive promoted releases, served MAE against its backtest promise, A/B
 verdict shares over time (quantile-recalibration wins and promotion-gate
 agreement), e-process wealth trajectories against the promotion threshold,
 and recent-window interval coverage against its nominal target. H1 and H6
-label incomplete evaluations and leave gaps in their charts. H1 requires two
-verified points, including the latest evaluation shown for the series. H6
-requires two dates with usable coverage and assesses only coverage from each
-product's latest live evaluation. A panel shows an informational placeholder
-when usable history is unavailable.
+assess every series on each product's latest live evaluation and name current
+problems outside the chart. H1 needs verified MAE from two evaluations with
+matching buckets and configuration. A previously contributing bucket with no
+usable MAE leaves a gap. H6 needs two usable coverage dates in the assessment
+window before an off-target method turns the panel amber. The charts bridge
+ordinary missing dates and break at labeled incomplete evaluations. The empty
+state explains when all displayed evaluations are incomplete.
 
 **I — Operations.** The pipeline's edges, where the two historical
 week-long silent failures lived (a dead station logger; a predict job

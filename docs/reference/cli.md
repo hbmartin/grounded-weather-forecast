@@ -1054,11 +1054,15 @@ Dashboard trend lines mark a series with one finite value. A single-label
 reference guide keeps its horizontal tick on hover and uses a dashed line when
 there are multiple labels. F2 stacks selection reasons in a bar for one served
 date and in an area chart for multiple dates. H1 and H6 rank up to eight series
-within the last 60 evaluation dates and label gaps caused by incomplete
-evaluations. H1 needs two finite, verified MAE points, including the latest
-evaluation shown for the series. H6 needs two dates with usable coverage and
-compares coverage from each product's latest live evaluation with the target.
-Older coverage is shown as history only.
+within the last 60 evaluation dates and prioritize current problems. Both
+panels assess all series on each product's latest live evaluation and name
+current issues outside the chart. H1 needs two finite, verified MAE points
+from evaluations with matching configurations and lead-bucket coverage. If a
+previously contributing bucket loses all usable MAE, the evaluation has an
+incomplete gap. H6 counts all current off-target methods and can turn amber
+once the window contains two dates with usable coverage. Older evaluations
+remain visible as history. The lines bridge ordinary missing dates and break
+at labeled incomplete dates.
 
 PIT and PoP reliability failures appear as amber warnings in their respective
 dashboard panels. Successful leaderboards, winners, and other calibration
