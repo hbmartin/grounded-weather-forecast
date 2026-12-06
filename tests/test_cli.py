@@ -598,6 +598,7 @@ def test_report_writes_overflow_only_board_without_making_a_quality_claim(tmp_pa
     assert "equal_weight" in report
     quality = pl.read_parquet(config.artifacts_dir / "history" / "quality.parquet")
     assert quality["method_id"].unique().to_list() == ["equal_weight"]
+    assert quality["n"].unique().to_list() == [0]
     assert quality["n_overflow"].sum() == board.height
     assert quality["mae"].null_count() == quality.height
     assert quality["recent_mae"].null_count() == quality.height

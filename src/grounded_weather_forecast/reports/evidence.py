@@ -42,7 +42,9 @@ import numpy as np
 import polars as pl
 from filelock import Timeout
 
+from grounded_weather_forecast.backtest.scores import with_default_score_semantics
 from grounded_weather_forecast.config import Config
+from grounded_weather_forecast.contracts import TruthSemantics
 from grounded_weather_forecast.evaluation import code_identity, config_fingerprint
 from grounded_weather_forecast.metrics.probabilistic import (
     crps_ensemble,
@@ -247,6 +249,23 @@ QUALITY_LEDGER = LedgerSpec(
         "method_id",
     ),
     max_rows=2_000_000,
+)
+_QUALITY_PROVENANCE = (
+    "evaluation_created_at",
+    "dataset_fingerprint",
+    "config_fingerprint",
+    "code_version",
+)
+_QUALITY_SLICE = tuple(
+    key for key in QUALITY_LEDGER.dedupe_keys if key != "truth_semantics"
+)
+_QUALITY_REPLAY_KEYS = (*_QUALITY_SLICE, *_QUALITY_PROVENANCE)
+_RECENT_QUALITY_METRICS = (
+    "recent_n",
+    "recent_mae",
+    "recent_coverage80",
+    "recent_coverage90",
+    "recent_crps",
 )
 CHURN_LEDGER = LedgerSpec(
     name="churn",
@@ -477,18 +496,19 @@ def prune_ledger(
 def _complete_quality_overflow(
     existing: pl.DataFrame, fresh: pl.DataFrame
 ) -> pl.DataFrame:
-    """Fill counts proved by a retained evaluation, preserving its original metrics."""
-    if not existing["n_overflow"].has_nulls():
+    """Fill counts proved by a retained evaluation, preserving quality metrics."""
+    if not (existing["n_overflow"].has_nulls() or existing["n"].has_nulls()):
         return existing
-    match = (
-        *QUALITY_LEDGER.dedupe_keys,
-        "evaluation_created_at",
-        "dataset_fingerprint",
-        "config_fingerprint",
-        "code_version",
+    match = (*QUALITY_LEDGER.dedupe_keys, *_QUALITY_PROVENANCE)
+    counts = (
+        fresh.select(
+            *match,
+            pl.col("n_overflow").alias("computed_overflow"),
+            pl.when(pl.col("n") == 0).then(pl.col("n")).alias("computed_zero"),
+        )
+        .drop_nulls([*match, "computed_overflow"])
+        .unique()
     )
-    counts = fresh.select(*match, pl.col("n_overflow").alias("computed_overflow"))
-    counts = counts.drop_nulls().unique()
     if counts.is_empty():
         return existing
     return (
@@ -496,9 +516,64 @@ def _complete_quality_overflow(
             counts, on=match, how="left", validate="m:1", maintain_order="left"
         )
         .with_columns(
-            pl.coalesce("n_overflow", "computed_overflow").alias("n_overflow")
+            pl.coalesce("n_overflow", "computed_overflow").alias("n_overflow"),
+            pl.coalesce("n", "computed_zero").alias("n"),
         )
         .select(existing.columns)
+    )
+
+
+def _repair_quality_semantics(
+    existing: pl.DataFrame, fresh: pl.DataFrame, legacy_slices: pl.DataFrame
+) -> pl.DataFrame:
+    """Replay only slices proved to contain null semantics in the retained file."""
+    instantaneous = pl.col("truth_semantics") == TruthSemantics.INSTANTANEOUS.value
+    proof = (
+        fresh.filter(instantaneous)
+        .join(legacy_slices, on=_QUALITY_REPLAY_KEYS, how="semi")
+        .filter(~pl.struct(*_QUALITY_SLICE).is_duplicated())
+    )
+    if proof.is_empty():
+        return existing
+    candidates = (
+        existing.with_row_index("_position")
+        .filter(instantaneous | pl.col("truth_semantics").is_null())
+        .join(proof.select(*_QUALITY_SLICE), on=_QUALITY_SLICE, how="semi")
+    )
+    if candidates.is_empty():
+        return existing
+    # A collision on any existing natural key leaves that slice untouched.
+    blockers = pl.concat(
+        [
+            candidates.join(proof, on=_QUALITY_REPLAY_KEYS, how="anti"),
+            candidates.filter(pl.struct(*QUALITY_LEDGER.dedupe_keys).is_duplicated()),
+        ]
+    ).select(*_QUALITY_SLICE)
+    matched = candidates.join(blockers, on=_QUALITY_SLICE, how="anti")
+    if matched.is_empty():
+        return existing
+    canonical = matched.filter(instantaneous)
+    updated = canonical.join(
+        proof.select(*_QUALITY_REPLAY_KEYS, *_RECENT_QUALITY_METRICS),
+        on=_QUALITY_REPLAY_KEYS,
+        suffix="_replayed",
+    ).with_columns(
+        pl.col(f"{column}_replayed").alias(column) for column in _RECENT_QUALITY_METRICS
+    )
+    move = (
+        matched.filter(pl.col("truth_semantics").is_null())
+        .join(canonical, on=_QUALITY_REPLAY_KEYS, how="anti")
+        .select(*_QUALITY_REPLAY_KEYS, "_position", "recorded_at")
+        .join(proof.drop("recorded_at"), on=_QUALITY_REPLAY_KEYS)
+    )
+    untouched = existing.with_row_index("_position").join(
+        matched, on=QUALITY_LEDGER.dedupe_keys, how="anti", nulls_equal=True
+    )
+    columns = ["_position", *existing.columns]
+    return (
+        pl.concat([untouched, updated.select(columns), move.select(columns)])
+        .sort("_position")
+        .drop("_position")
     )
 
 
@@ -508,8 +583,9 @@ def append_ledger(
     spec: LedgerSpec,
     *,
     now: datetime | None = None,
+    legacy_quality_slices: pl.DataFrame | None = None,
 ) -> None:
-    """Append novel rows and complete missing quality overflow counts when verified."""
+    """Append novel rows and repair quality evidence when retained scores prove it."""
     try:
         if fresh.is_empty():
             return
@@ -529,6 +605,10 @@ def append_ledger(
         with locked_path(path, timeout=_LOCK_TIMEOUT_SECONDS):
             existing = load_ledger(path, spec.schema)
             if spec is QUALITY_LEDGER:
+                if legacy_quality_slices is not None:
+                    existing = _repair_quality_semantics(
+                        existing, fresh, legacy_quality_slices
+                    )
                 existing = _complete_quality_overflow(existing, fresh)
             novel = fresh.join(
                 existing,
@@ -671,6 +751,7 @@ def quality_rows(
         board = leaderboard(scores, references=())
         if scores.is_empty():
             return pl.DataFrame(schema=QUALITY_SCHEMA)
+    scores = with_default_score_semantics(scores)
     identity = ["product", "variable", "truth_semantics", "lead_bucket", "method_id"]
     metric_columns = [
         "n",
@@ -737,7 +818,7 @@ def quality_rows(
         .join(recent_quantile, on=identity, how="left")
     )
     unscored_counts = rows.filter(pl.col("mae").is_null()).select(
-        *identity, "n_overflow"
+        *identity, "n", "n_overflow"
     )
     return (
         _with_unscored_quality_rows(measured, scores, identity, unscored_counts)
@@ -1067,6 +1148,32 @@ def served_quality_rows(
     )
 
 
+def _legacy_quality_slices(scores: pl.DataFrame) -> pl.DataFrame | None:
+    if (
+        "semantics" not in scores.columns
+        or not scores["semantics"].has_nulls()
+        or not set(_QUALITY_REPLAY_KEYS) <= set(scores.columns)
+    ):
+        return None
+    return (
+        scores.filter(
+            pl.col("semantics").is_null()
+            | (pl.col("semantics") == TruthSemantics.INSTANTANEOUS.value)
+        )
+        .select(*_QUALITY_REPLAY_KEYS, pl.col("semantics").is_null().alias("legacy"))
+        .cast({name: QUALITY_SCHEMA[name] for name in _QUALITY_REPLAY_KEYS})
+        .group_by(*_QUALITY_SLICE)
+        .agg(
+            pl.struct(*_QUALITY_PROVENANCE).n_unique().alias("provenance_count"),
+            pl.col(*_QUALITY_PROVENANCE).first(),
+            pl.col("legacy").any(),
+        )
+        .filter(pl.col("legacy") & (pl.col("provenance_count") == 1))
+        .select(*_QUALITY_REPLAY_KEYS)
+        .drop_nulls()
+    )
+
+
 def record_quality(
     config: Config,
     scores: pl.DataFrame,
@@ -1078,7 +1185,11 @@ def record_quality(
         moment = now or datetime.now(tz=UTC)
         fresh = quality_rows(scores, board, now=moment)
         append_ledger(
-            fresh, ledger_path(config, QUALITY_LEDGER), QUALITY_LEDGER, now=moment
+            fresh,
+            ledger_path(config, QUALITY_LEDGER),
+            QUALITY_LEDGER,
+            now=moment,
+            legacy_quality_slices=_legacy_quality_slices(scores),
         )
     except _RECORDER_ERRORS:
         return
@@ -1315,11 +1426,10 @@ _NBM_VERDICT_NAMES = (
 def _paired_nbm_rows(scores: pl.DataFrame, board: pl.DataFrame) -> pl.DataFrame:
     """Best eligible rival against NBM on their finite, pairwise-common cases."""
     from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
-        _with_default_semantics,
         eligible_board_rows,
     )
 
-    normalized = _with_default_semantics(scores)
+    normalized = with_default_score_semantics(scores)
     keys = ("variable", "truth_semantics", "lead_bucket")
     rows: list[dict[str, object]] = []
     for variable, semantics, lead_bucket in board.select(keys).unique().iter_rows():

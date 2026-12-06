@@ -39,6 +39,7 @@ import numpy as np
 import polars as pl
 from scipy.stats import norm
 
+from grounded_weather_forecast.backtest.scores import with_default_score_semantics
 from grounded_weather_forecast.reports.mcs import (
     _block_indices,
     collapsed_loss_matrix,
@@ -240,11 +241,7 @@ def winner_curse_adjusted(
             if name not in winners.columns
         ]
         return winners.with_columns(empty) if empty else winners
-    from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
-        _with_default_semantics,
-    )
-
-    normalized = _with_default_semantics(scores)
+    normalized = with_default_score_semantics(scores)
     alpha = promotion.alpha if promotion is not None else _DEFAULT_ALPHA
     n_bootstrap = (
         promotion.mcs_bootstrap if promotion is not None else _DEFAULT_BOOTSTRAP
@@ -326,10 +323,6 @@ def should_retain_incumbent(
     """
     if scores is None:
         return False
-    from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
-        _with_default_semantics,
-    )
-
     columns = (
         "product",
         "variable",
@@ -341,7 +334,7 @@ def should_retain_incumbent(
         "y_pred",
         "y_true",
     )
-    slice_scores = _with_default_semantics(
+    slice_scores = with_default_score_semantics(
         scores.select([name for name in columns if name in scores.columns])
     ).filter(
         (pl.col("product") == winner_row["product"])
