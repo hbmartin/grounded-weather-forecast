@@ -862,6 +862,7 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 ### Backtest quality history
 
 *Implemented in: `reports/evidence.py::record_quality`,
+`reports/evidence.py::_with_unscored_quality_rows`,
 `reports/evidence.py::quality_delta_line`,
 `dashboard/zones/quality_history.py::_backtest_trend_panel`,
 `dashboard/zones/quality_history.py::_backtest_trend_points`,
@@ -869,31 +870,41 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 `dashboard/zones/quality_history.py::_backtest_worsening`,
 `dashboard/zones/quality_history.py::_recent_coverage_panel`,
 `dashboard/zones/quality_history.py::_recent_coverage_points`,
+`dashboard/zones/quality_history.py::_latest_quality_evaluations`,
 `dashboard/zones/quality_history.py::_quality_evaluation_points`,
+`dashboard/zones/quality_history.py::_trend_evaluation_windows`,
 `dashboard/zones/quality_history.py::_top_quality_series`,
 `dashboard/charts.py::line_chart`, and `dashboard/charts.py::_line_data`*
 
 The quality ledger's overflow count is filled from the same retained
 evaluation, provenance, slice, and method when the file carries the flag.
-Best-MAE trends exclude recorded overflow. The CLI compares verified slices
-shared by the two newest live evaluations. H1 and H6 assess every series on
-each product's latest live ledger evaluation, selected before filtering
-metrics. The latest timestamp and then the greatest evaluation ID determine
-both that evaluation and the point plotted for each series on a date. Within
-the last 60 evaluation dates, both charts show up to eight series. Current
+The ledger also retains live score-row identities with null metrics when the
+board has no usable entry. Best-MAE trends exclude recorded overflow. The CLI
+compares verified slices shared by the two newest scored live evaluations.
+H1 selects the latest recorded live attempt for each product and variable.
+An omitted variable keeps its previous assessment. A variable with emitted
+scores and no usable recent MAE is incomplete. H6 selects each product's
+latest live evaluation before filtering interval metrics. In both panels,
+the latest timestamp and then greatest evaluation ID determine recency.
+An evaluation remains eligible for alerts for 72 hours from its UTC
+creation time, including the boundary. Older evidence is dated as stale.
+Within the last 60 evaluation dates, both charts show up to eight series. Current
 breaches rank first, then current incomplete series, then other current series,
 then history. Within each group, total sample weight ranks descending and
 series name breaks ties ascending. The axis uses dates from the selected
 series. Current issues outside the chart are named in the panel.
 
 H1 uses methods with at least eight scored cases, positive recent sample
-counts, and no recorded overflow. For each product, variable, and
-configuration fingerprint, the previous complete evaluation defines the
-expected truth-semantics and lead-bucket pairs. Each expected bucket must
-have a finite recent MAE from at least one eligible method. A bucket with an
-eligible non-finite MAE and no finite peer also makes the evaluation incomplete.
-An incomplete evaluation leaves the expected bucket set in place. A first
-evaluation for a configuration can establish the set from its usable buckets.
+counts, and no recorded overflow. Each product, variable, configuration,
+truth-semantics set, and backtest window has its own expected bucket set.
+The evaluation catalog supplies the window. An unmatched evaluation uses
+the unknown-window scope. The first usable evaluation establishes the set.
+An expected bucket without finite eligible MAE leaves a gap. An eligible
+non-finite MAE without a finite peer also leaves a gap. A changed nonempty
+set becomes expected after two consecutive evaluation dates in the same
+scope. Only the final evaluation on a UTC date counts toward confirmation.
+An attempted expected bucket that failed clears the pending change. The
+confirming evaluation contributes a point, and any earlier gap remains.
 In H6, a contributing slice with non-finite interval coverage makes the
 method's evaluation incomplete. Its positive weight comes from the recent
 count, with a fallback to the full count for a null recent count.
@@ -903,9 +914,11 @@ points. The line bridges ordinary missing dates. A current incomplete
 evaluation gets informational status unless complete evidence warrants amber.
 
 H1 shows historical points affected by unknown overflow counts in a labeled
-series with a dashed line and visible markers. A current verified H1 point
-turns amber when it exceeds 1.15 times the median of up to seven prior verified
-points with the same configuration and contributing bucket set. H6 counts
+series with a dashed line and visible markers. Lines break at changes in
+verification status and bridge ordinary missing dates in either series.
+A current verified H1 point turns amber when it exceeds 1.15 times the median
+of up to seven prior verified
+points with the same scope and contributing bucket set. H6 counts
 every current method whose coverage differs from 0.80 by more than 0.10, with
 an absolute tolerance of $10^{-9}$. A breach turns the panel amber once the
 assessment window contains two dates of usable coverage. Before two dates, the

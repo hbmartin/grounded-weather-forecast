@@ -8,6 +8,7 @@ placeholder. Unreadable ledger files surface separately through
 
 import math
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta
 from statistics import median
 
 import polars as pl
@@ -40,10 +41,15 @@ _MIN_TREND_N = 8
 _COVERAGE_TARGET = 0.80
 _COVERAGE_AMBER = 0.10
 _COVERAGE_BOUNDARY_TOLERANCE = 1e-9
+_QUALITY_MAX_AGE = timedelta(hours=72)
 _EVALUATION_KEYS = ("evaluation_created_at", "evaluation_id")
-_TREND_KEYS = (*_EVALUATION_KEYS, "product", "variable", "config_fingerprint")
+_TREND_IDENTITY = ("product", "variable")
+_TREND_KEYS = (*_EVALUATION_KEYS, *_TREND_IDENTITY, "config_fingerprint", "window")
 _BUCKET_KEYS = ("truth_semantics", "lead_bucket")
+_BUCKET_SCOPE = (*_TREND_IDENTITY, "config_fingerprint", "window", "truth_scope")
 _ALL_INCOMPLETE = "All displayed evaluations are incomplete."
+type _BucketSet = frozenset[tuple[str | None, str | None]]
+type _BucketScope = tuple[str, str, str | None, str | None, tuple[str | None, ...]]
 
 
 def _densify(labels: Sequence[str], values: Mapping[str, float]) -> list[float | None]:
@@ -70,28 +76,52 @@ def _live_quality(quality: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def _quality_evaluation_points(
-    points: pl.DataFrame, live: pl.DataFrame
+def _latest_quality_evaluations(
+    live: pl.DataFrame, identity: tuple[str, ...], now: datetime
 ) -> pl.DataFrame:
-    # Establish currency before dropping metrics. A point-only evaluation also
-    # supersedes the previous evaluation's interval coverage.
-    latest = (
-        live.select("product", *_EVALUATION_KEYS)
+    return (
+        live.select(*identity, *_EVALUATION_KEYS)
         .unique()
         .sort(*_EVALUATION_KEYS)
-        .group_by("product")
-        .agg(pl.struct(*_EVALUATION_KEYS).last().alias("latest"))
-    )
-    return (
-        points.join(latest, on="product")
+        .unique(identity, keep="last")
         .with_columns(
-            (pl.struct(*_EVALUATION_KEYS) == pl.col("latest")).alias("current"),
+            (pl.col("evaluation_created_at") < now - _QUALITY_MAX_AGE).alias("stale")
+        )
+    )
+
+
+def _quality_evaluation_points(
+    points: pl.DataFrame, latest: pl.DataFrame, identity: tuple[str, ...]
+) -> pl.DataFrame:
+    return (
+        points.join(
+            latest.select(
+                *identity, pl.struct(*_EVALUATION_KEYS).alias("latest"), "stale"
+            ),
+            on=identity,
+        )
+        .with_columns(
+            (
+                (pl.struct(*_EVALUATION_KEYS) == pl.col("latest")) & ~pl.col("stale")
+            ).alias("current"),
             pl.col("evaluation_created_at").dt.date().cast(pl.String).alias("label"),
         )
-        .drop("latest")
+        .drop("latest", "stale")
         # Last wins on a chart date, with evaluation ID breaking timestamp ties.
         .sort(*_EVALUATION_KEYS)
         .unique(["series", "label"], keep="last", maintain_order=True)
+    )
+
+
+def _stale_dates(latest: pl.DataFrame, name: pl.Expr) -> dict[str, str]:
+    return dict(
+        latest.filter(pl.col("stale"))
+        .select(
+            name.alias("name"),
+            pl.col("evaluation_created_at").dt.date().cast(pl.String),
+        )
+        .sort("name")
+        .iter_rows()
     )
 
 
@@ -133,6 +163,7 @@ def _quality_intro(
     current: pl.DataFrame,
     breach_title: str,
     breaches: Mapping[str, str],
+    stale: Mapping[str, str],
 ) -> str | None:
     shown_names = shown["series"].unique().to_list()
     gaps = _incomplete_dates(shown)
@@ -152,40 +183,73 @@ def _quality_intro(
         messages.append(f"Incomplete evaluations — {', '.join(gap_details)}")
     if breach_details:
         messages.append(f"{breach_title} — {', '.join(breach_details)}")
+    if stale:
+        details = ", ".join(f"{name} ({date})" for name, date in stale.items())
+        messages.append(f"Stale evaluations — {details}")
     return ". ".join(messages) or None
 
 
-def _mark_missing_buckets(points: pl.DataFrame) -> pl.DataFrame:
-    expected: dict[tuple[str, str, str | None], set[tuple[str | None, str | None]]] = {}
-    incomplete: list[bool] = []
-    for product, variable, config, buckets, invalid in points.select(
-        "product", "variable", "config_fingerprint", "buckets", "incomplete"
-    ).iter_rows():
-        key = (product, variable, config)
-        contributing = {
-            (bucket["truth_semantics"], bucket["lead_bucket"])
-            for bucket in buckets or ()
-        }
-        prior = expected.get(key)
-        missing = invalid or (prior is not None and not prior.issubset(contributing))
-        incomplete.append(missing)
-        if contributing and not missing:
-            expected[key] = contributing
-    return (
-        points.with_columns(pl.Series("incomplete", incomplete, dtype=pl.Boolean))
-        .with_columns(
-            pl.when(~pl.col("incomplete"))
-            .then(pl.col("recent_mae"))
-            .alias("recent_mae")
-        )
-        .filter(pl.col("incomplete") | pl.col("recent_mae").is_not_null())
+def _bucket_set(buckets: Sequence[Mapping[str, str | None]] | None) -> _BucketSet:
+    return frozenset(
+        (bucket["truth_semantics"], bucket["lead_bucket"]) for bucket in buckets or ()
     )
 
 
-def _backtest_trend_points(quality: pl.DataFrame) -> pl.DataFrame:
-    if quality.is_empty():
-        return quality
-    live = _live_quality(quality)
+def _mark_missing_buckets(points: pl.DataFrame) -> pl.DataFrame:
+    expected: dict[_BucketScope, _BucketSet] = {}
+    pending: dict[_BucketScope, _BucketSet] = {}
+    incomplete: list[bool] = []
+    for (
+        product,
+        variable,
+        config,
+        window,
+        semantics,
+        buckets,
+        attempts,
+        invalid,
+    ) in points.select(
+        *_BUCKET_SCOPE, "buckets", "attempted", "incomplete"
+    ).iter_rows():
+        key = (product, variable, config, window, tuple(semantics))
+        contributing = _bucket_set(buckets)
+        prior = expected.get(key, frozenset())
+        missing = prior - contributing
+        if invalid or not contributing or missing & _bucket_set(attempts):
+            pending.pop(key, None)
+            incomplete.append(True)
+            continue
+        if not prior or pending.get(key) == contributing:
+            expected[key] = contributing
+            missing = frozenset()
+        if expected[key] == contributing:
+            pending.pop(key, None)
+        else:
+            pending[key] = contributing
+        incomplete.append(bool(missing))
+    return points.with_columns(
+        pl.Series("incomplete", incomplete, dtype=pl.Boolean)
+    ).with_columns(
+        pl.when(~pl.col("incomplete")).then(pl.col("recent_mae")).alias("recent_mae")
+    )
+
+
+def _trend_evaluation_windows(
+    live: pl.DataFrame, catalog: pl.DataFrame
+) -> pl.DataFrame:
+    if catalog.is_empty():
+        return live.with_columns(pl.lit(None, dtype=pl.String).alias("window"))
+    keys = ("evaluation_id", "product", "source_kind")
+    windows = catalog.select(*keys, "window").filter(
+        pl.col("window").is_in(["expanding", "rolling"])
+    )
+    return live.join(windows, on=keys, how="left")
+
+
+def _backtest_trend_points(
+    live: pl.DataFrame, catalog: pl.DataFrame, latest: pl.DataFrame
+) -> pl.DataFrame:
+    live = _trend_evaluation_windows(live, catalog)
     finite = pl.col("recent_mae").is_finite()
     usable = (
         without_recorded_overflow(live)
@@ -196,7 +260,7 @@ def _backtest_trend_points(quality: pl.DataFrame) -> pl.DataFrame:
         )
         .with_columns(
             pl.col("n_overflow").is_null().alias("unverified")
-            if "n_overflow" in quality.columns
+            if "n_overflow" in live.columns
             else pl.lit(value=True).alias("unverified")
         )
     )
@@ -228,20 +292,29 @@ def _backtest_trend_points(quality: pl.DataFrame) -> pl.DataFrame:
             ),
         )
     )
-    # Keep evaluation identities even if every method or an entire bucket was
-    # filtered out. The established bucket set can then detect the loss.
+    # Choose the final evaluation on each UTC date within a comparable scope.
+    # Retain the attempted buckets even when no method provided a usable value.
     points = (
-        live.select(*_TREND_KEYS)
+        live.select(*_TREND_KEYS, *_BUCKET_KEYS)
         .unique()
+        .group_by(_TREND_KEYS)
+        .agg(
+            pl.struct(*_BUCKET_KEYS).alias("attempted"),
+            pl.col("truth_semantics").unique().sort().alias("truth_scope"),
+        )
         .join(per_variable, on=_TREND_KEYS, how="left", nulls_equal=True)
         .with_columns(
             pl.col("incomplete", "unverified").fill_null(value=False),
             pl.col("weight").fill_null(0),
             (pl.col("product") + "." + pl.col("variable")).alias("series"),
+            pl.col("evaluation_created_at").dt.date().alias("date"),
         )
         .sort(*_EVALUATION_KEYS)
+        .unique([*_BUCKET_SCOPE, "date"], keep="last", maintain_order=True)
     )
-    return _quality_evaluation_points(_mark_missing_buckets(points), live)
+    return _quality_evaluation_points(
+        _mark_missing_buckets(points), latest, _TREND_IDENTITY
+    )
 
 
 def _backtest_worsening(points: pl.DataFrame) -> tuple[bool, list[str]]:
@@ -257,15 +330,16 @@ def _backtest_worsening(points: pl.DataFrame) -> tuple[bool, list[str]]:
             continue
         verified = [
             mae
-            for mae, buckets in rows.filter(
+            for mae, buckets, semantics in rows.filter(
                 ~pl.col("current"),
                 ~pl.col("unverified"),
                 pl.col("recent_mae").is_not_null(),
                 pl.col("config_fingerprint").eq_missing(latest["config_fingerprint"]),
+                pl.col("window").eq_missing(latest["window"]),
             )
-            .select("recent_mae", "buckets")
+            .select("recent_mae", "buckets", "truth_scope")
             .iter_rows()
-            if buckets == latest["buckets"]
+            if buckets == latest["buckets"] and semantics == latest["truth_scope"]
         ]
         if verified:
             assessable = True
@@ -275,10 +349,9 @@ def _backtest_worsening(points: pl.DataFrame) -> tuple[bool, list[str]]:
 
 
 def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
-    per_variable = _backtest_trend_points(
-        ctx.evidence_history.get("quality", pl.DataFrame())
-    )
-    if per_variable.is_empty():
+    quality = ctx.evidence_history.get("quality", pl.DataFrame())
+    live = _live_quality(quality) if not quality.is_empty() else quality
+    if live.is_empty():
         return empty_panel(
             "h1",
             "h1",
@@ -286,6 +359,10 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
             "info",
             "No usable live scores in the quality ledger yet.",
         )
+    latest = _latest_quality_evaluations(live, _TREND_IDENTITY, ctx.now)
+    per_variable = _backtest_trend_points(
+        live, ctx.evidence_history.get("evaluations", pl.DataFrame()), latest
+    )
     recent = _recent_quality_window(per_variable)
     current = per_variable.filter(pl.col("current"))
     incomplete = current.filter(pl.col("incomplete"))["series"].to_list()
@@ -327,7 +404,11 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
             Stat("worsening", str(len(worsening)), status),
         ),
         intro=_quality_intro(
-            shown, current, "Current worsening", {name: name for name in worsening}
+            shown,
+            current,
+            "Current worsening",
+            {name: name for name in worsening},
+            _stale_dates(latest, pl.col("product") + "." + pl.col("variable")),
         ),
         empty_reason=_ALL_INCOMPLETE,
         chart=(
@@ -650,10 +731,7 @@ def _short_pair(pair_key: str) -> str:
     return f"{variable}.{bucket} {candidate}~{reference}"
 
 
-def _recent_coverage_points(quality: pl.DataFrame) -> pl.DataFrame:
-    if "recent_coverage80" not in quality.columns:
-        return pl.DataFrame()
-    live = _live_quality(quality)
+def _recent_coverage_points(live: pl.DataFrame, latest: pl.DataFrame) -> pl.DataFrame:
     finite = pl.col("recent_coverage80").is_finite()
     points = (
         live.filter(pl.col("recent_coverage80").is_not_null())
@@ -683,13 +761,18 @@ def _recent_coverage_points(quality: pl.DataFrame) -> pl.DataFrame:
             .alias("coverage80")
         )
     )
-    return _quality_evaluation_points(points, live)
+    return _quality_evaluation_points(points, latest, ("product",))
 
 
 def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
-    per_method = _recent_coverage_points(
-        ctx.evidence_history.get("quality", pl.DataFrame())
-    )
+    quality = ctx.evidence_history.get("quality", pl.DataFrame())
+    per_method = pl.DataFrame()
+    latest = pl.DataFrame()
+    if "recent_coverage80" in quality.columns:
+        live = _live_quality(quality)
+        # A point-only evaluation also supersedes a prior interval evaluation.
+        latest = _latest_quality_evaluations(live, ("product",), ctx.now)
+        per_method = _recent_coverage_points(live, latest)
     if per_method.is_empty():
         return empty_panel(
             "h6",
@@ -748,7 +831,16 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
             Stat("interval methods", str(len(series))),
             Stat("off target", str(len(off_target)), status),
         ),
-        intro=_quality_intro(shown, current, "Current off target", off_target),
+        intro=_quality_intro(
+            shown,
+            current,
+            "Current off target",
+            off_target,
+            _stale_dates(
+                latest.join(per_method.select("product").unique(), on="product"),
+                pl.col("product"),
+            ),
+        ),
         empty_reason=_ALL_INCOMPLETE,
         chart=(
             line_chart(

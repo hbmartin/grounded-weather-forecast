@@ -452,12 +452,12 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
             "ledger catches."
         ),
         thresholds=(
-            "Assess each product's latest live evaluation. A previously usable "
-            "bucket with no usable MAE leaves an incomplete gap. Amber when "
-            "verified MAE exceeds 1.15x the median of up to seven prior verified "
-            "points with the same configuration and buckets. The chart shows up "
-            "to eight series across the last 60 evaluation dates and prioritizes "
-            "current problems. The panel names current problems outside the chart."
+            "Assess each variable's latest live attempt for 72 hours. Lost "
+            "buckets leave a gap until recovery or two matching evaluation "
+            "dates without a recorded failure. Amber when verified MAE exceeds "
+            "1.15x the median of up to seven prior verified points in the same "
+            "scope and buckets. The chart prioritizes current problems. The panel "
+            "names stale evaluations and current problems outside the chart."
         ),
     ),
     "h2": PanelCopy(
@@ -541,9 +541,10 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
         thresholds=(
             "Live rows only, >=20 recent quantile rows per slice. Incomplete "
             "evaluations leave gaps. Count every off-target method on its "
-            "product's latest live evaluation, including methods outside the "
-            "chart. Amber when coverage is more than 0.10 from the 0.80 target "
-            "and the last 60 evaluation dates include two dates with usable coverage."
+            "product's latest live evaluation for 72 hours, including methods "
+            "outside the chart. Amber when coverage is more than 0.10 from the "
+            "0.80 target and the last 60 evaluation dates include two dates with "
+            "usable coverage. Stale evaluations are dated in the panel."
         ),
     ),
     "i1": PanelCopy(

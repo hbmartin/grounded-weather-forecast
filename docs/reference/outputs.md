@@ -124,6 +124,9 @@ show diagnostic finite-case metrics after the ranked entries. Scored rows in
 `history/quality.parquet` carry the count. A null count means the overflow
 status is unknown. `report` can fill that field from matching retained score
 evidence with the stored flag, preserving the original metrics and timestamp.
+It also records live variable and bucket attempts with null metrics when the
+score rows yield no usable board entry. Reprocessing retained score files can
+fill missing attempt identities in an older ledger.
 
 These files are the bulk of the disk footprint. `prune-scores` manages them.
 It does not repair corruption or remove uncataloged evidence. Follow the

@@ -94,6 +94,31 @@ def test_line_chart_bridges_ordinary_gaps_and_breaks_at_incomplete_dates():
     assert verified["pointRadius"] == unverified["pointRadius"] == 2
 
 
+def test_line_chart_with_unverified_history_bridges_ordinary_gaps():
+    spec = line_chart(
+        list("ABCDEFG"),
+        [("s", [None, None, None, 1.0, None, 2.0, None])],
+        y_label="MAE",
+        unverified={"s": [2.0, None, 3.0, None, None, None, 4.0]},
+    )
+    verified, unverified = spec.config["data"]["datasets"]
+    assert verified["data"] == [
+        {"x": "A", "y": None},
+        {"x": "C", "y": None},
+        {"x": "D", "y": 1.0},
+        {"x": "F", "y": 2.0},
+        {"x": "G", "y": None},
+    ]
+    assert unverified["data"] == [
+        {"x": "A", "y": 2.0},
+        {"x": "C", "y": 3.0},
+        {"x": "D", "y": None},
+        {"x": "F", "y": None},
+        {"x": "G", "y": 4.0},
+    ]
+    assert verified["spanGaps"] is unverified["spanGaps"] is False
+
+
 def test_sequential_class_buckets():
     assert sequential_class(0.0, 0.0, 1.0) == "heat-0"
     assert sequential_class(0.99, 0.0, 1.0) == "heat-4"

@@ -421,10 +421,39 @@ class TestQualityRows:
         )
         assert set(rows["evaluation_id"]) == {"evalNew"}
 
-    def test_empty_inputs_yield_empty_frame(self):
-        scores = scores_frame()
+    def test_empty_scores_yield_empty_frame(self):
         assert quality_rows(pl.DataFrame(), pl.DataFrame(), now=NOW).is_empty()
-        assert quality_rows(scores, pl.DataFrame(), now=NOW).is_empty()
+
+    def test_unscored_live_attempts_keep_their_identity_and_no_metrics(self):
+        scores = scores_frame().with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("y_pred")
+        )
+        board = self.board_for(scores)
+        assert board.is_empty()
+        row = quality_rows(scores, board, now=NOW).row(0, named=True)
+        assert row["evaluation_id"] == scores["evaluation_id"][0]
+        assert row["variable"] == scores["variable"][0]
+        assert row["truth_semantics"] == "mean"
+        assert row["lead_bucket"] == "0-1h"
+        assert row["mae"] is row["recent_mae"] is row["recent_n"] is None
+
+    def test_retained_scores_restore_missing_attempts_idempotently(self, tmp_path):
+        config = write_config(tmp_path)
+        scores = scores_frame()
+        unscored = scores.with_columns(
+            pl.lit("attempted").alias("variable"),
+            pl.lit(None, dtype=pl.Float64).alias("y_pred"),
+        )
+        evidence.record_quality(config, scores, self.board_for(scores), now=NOW)
+        combined = pl.concat([scores, unscored])
+        for _ in range(2):
+            evidence.record_quality(config, combined, self.board_for(combined), now=NOW)
+        ledger = read_ledger(ledger_path(config, QUALITY_LEDGER), QUALITY_SCHEMA)
+        assert ledger.height == 2
+        assert ledger.filter(pl.col("variable") == "attempted")[
+            "recent_mae"
+        ].to_list() == [None]
+        assert ledger["mae"].null_count() == 1
 
 
 def quantile_scores_frame(periods=120, step_hours=6, miss_every=4):
