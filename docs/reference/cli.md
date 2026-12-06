@@ -1050,9 +1050,12 @@ preserves the existing ledger, and continues generating its other outputs.
 data payload are inlined — so it opens from `file://` with no server. See
 [Operator dashboard](../dashboard.md).
 
-Line charts show a marker for a series with one finite value. A reference guide
-appears as a horizontal tick when the chart has one x-axis label and a dashed
-line when it has multiple labels.
+Dashboard trend lines mark a series with one finite value. A single-label
+reference guide keeps its horizontal tick on hover and uses a dashed line when
+there are multiple labels. F2 stacks selection reasons in a bar for one served
+date and in an area chart for multiple dates. H1 needs two finite, verified MAE
+points, including the latest plotted point, to assess a series. H6 needs two
+plotted dates and compares each method's latest finite coverage with the target.
 
 PIT and PoP reliability failures appear as amber warnings in their respective
 dashboard panels. Successful leaderboards, winners, and other calibration

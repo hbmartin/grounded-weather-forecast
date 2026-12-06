@@ -45,42 +45,29 @@ def _densify(labels: Sequence[str], values: Mapping[str, float]) -> list[float |
     return [values.get(label) for label in labels]
 
 
-def _series_is_worsening(points: Sequence[float | None]) -> bool:
-    finite = [point for point in points if point is not None]
-    if len(finite) < 2:
-        return False
-    prior = finite[-8:-1]
-    if not prior:
-        return False
+def _series_is_worsening(points: Sequence[float]) -> bool:
+    """Compare the latest of at least two verified points with its history."""
+    prior = points[-8:-1]
     median = sorted(prior)[len(prior) // 2]
-    return median > 0.0 and finite[-1] > _TREND_AMBER * median
+    return median > 0.0 and points[-1] > _TREND_AMBER * median
 
 
-def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
-    quality = ctx.evidence_history.get("quality", pl.DataFrame())
+def _backtest_trend_points(quality: pl.DataFrame) -> pl.DataFrame:
+    if quality.is_empty():
+        return quality
     usable = (
         without_recorded_overflow(quality)
         .filter(
             (pl.col("source_kind") == "live")
             & (pl.col("n") >= _MIN_TREND_N)
-            & pl.col("recent_mae").is_not_null()
+            & pl.col("recent_mae").is_finite()
         )
         .with_columns(
             pl.col("n_overflow").is_null().alias("unverified")
             if "n_overflow" in quality.columns
             else pl.lit(value=True).alias("unverified")
         )
-        if not quality.is_empty()
-        else quality
     )
-    if usable.is_empty():
-        return empty_panel(
-            "h1",
-            "h1",
-            "Recent-window backtest MAE",
-            "info",
-            "No usable live scores in the quality ledger yet.",
-        )
     per_slice = usable.group_by(
         [
             "evaluation_id",
@@ -95,7 +82,7 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
         pl.col("recent_n").max().alias("bucket_n"),
         pl.col("unverified").any(),
     )
-    per_variable = (
+    return (
         per_slice.drop_nulls(["bucket_best", "bucket_n"])
         .group_by(["evaluation_id", "evaluation_created_at", "product", "variable"])
         .agg(
@@ -106,12 +93,27 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
             pl.col("bucket_n").sum().alias("weight"),
             pl.col("unverified").any(),
         )
+        .filter(pl.col("recent_mae").is_finite())
         .with_columns(
             (pl.col("product") + "." + pl.col("variable")).alias("series"),
             pl.col("evaluation_created_at").dt.date().cast(pl.String).alias("label"),
         )
         .sort("evaluation_created_at", "evaluation_id")
     )
+
+
+def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
+    per_variable = _backtest_trend_points(
+        ctx.evidence_history.get("quality", pl.DataFrame())
+    )
+    if per_variable.is_empty():
+        return empty_panel(
+            "h1",
+            "h1",
+            "Recent-window backtest MAE",
+            "info",
+            "No usable live scores in the quality ledger yet.",
+        )
     labels = list(dict.fromkeys(per_variable["label"].to_list()))[-_MAX_POINTS:]
     top = (
         per_variable.group_by("series")
@@ -148,13 +150,10 @@ def _backtest_trend_panel(ctx: DashboardContext) -> Panel:
         latest = next(
             (points[label] for label in reversed(labels) if label in points), None
         )
-        if (
-            latest is not None
-            and not latest[1]
-            and sum(value is not None for value in values) >= 2
-        ):
+        verified = [value for value in values if value is not None]
+        if latest is not None and not latest[1] and len(verified) >= 2:
             assessable += 1
-            worsening += int(_series_is_worsening(values))
+            worsening += int(_series_is_worsening(verified))
         series.append((name, values))
     status: PanelStatus = "info" if not assessable else "amber" if worsening else "ok"
     return Panel(
@@ -479,26 +478,14 @@ def _short_pair(pair_key: str) -> str:
     return f"{variable}.{bucket} {candidate}~{reference}"
 
 
-def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
-    quality = ctx.evidence_history.get("quality", pl.DataFrame())
-    usable = (
+def _recent_coverage_points(quality: pl.DataFrame) -> pl.DataFrame:
+    if "recent_coverage80" not in quality.columns:
+        return pl.DataFrame()
+    return (
         quality.filter(
-            (pl.col("source_kind") == "live")
-            & pl.col("recent_coverage80").is_not_null()
+            (pl.col("source_kind") == "live") & pl.col("recent_coverage80").is_finite()
         )
-        if "recent_coverage80" in quality.columns
-        else pl.DataFrame()
-    )
-    if usable.is_empty():
-        return empty_panel(
-            "h6",
-            "h6",
-            "Recent-window interval coverage",
-            "info",
-            "young history — no recent-window coverage recorded yet",
-        )
-    per_method = (
-        usable.with_columns(pl.col("recent_n").fill_null(pl.col("n")).alias("weight"))
+        .with_columns(pl.col("recent_n").fill_null(pl.col("n")).alias("weight"))
         .group_by(["evaluation_id", "evaluation_created_at", "product", "method_id"])
         .agg(
             (
@@ -507,13 +494,27 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
             ).alias("coverage80"),
             pl.col("weight").sum().alias("weight"),
         )
+        .filter(pl.col("coverage80").is_finite())
         .with_columns(
             (pl.col("product") + "." + pl.col("method_id")).alias("series"),
             pl.col("evaluation_created_at").dt.date().cast(pl.String).alias("label"),
         )
         .sort("evaluation_created_at")
     )
-    labels = list(dict.fromkeys(per_method["label"].to_list()))[-_MAX_POINTS:]
+
+
+def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
+    per_method = _recent_coverage_points(
+        ctx.evidence_history.get("quality", pl.DataFrame())
+    )
+    if per_method.is_empty():
+        return empty_panel(
+            "h6",
+            "h6",
+            "Recent-window interval coverage",
+            "info",
+            "No usable recent-window coverage in the quality ledger yet.",
+        )
     top = (
         per_method.group_by("series")
         .agg(pl.col("weight").sum().alias("total"))
@@ -521,11 +522,13 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
         .head(_MAX_SERIES)["series"]
         .to_list()
     )
+    shown = per_method.filter(pl.col("series").is_in(top))
+    labels = list(dict.fromkeys(shown["label"].to_list()))[-_MAX_POINTS:]
     series = []
     off_target = 0
     for name in top:
         points = dict(
-            per_method.filter(pl.col("series") == name)
+            shown.filter(pl.col("series") == name)
             .select("label", "coverage80")
             .iter_rows()
         )

@@ -390,7 +390,10 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
         ),
     ),
     "f2": PanelCopy(
-        what="Served slices per day, stacked by selection reason.",
+        what=(
+            "Served slices per day, stacked by selection reason. A bar shows "
+            "the first day and an area chart shows multiple days."
+        ),
         why=(
             "A persistently 100%-degraded system is expected on a young "
             "live archive; the reasons say whether that is cold start, "
@@ -449,9 +452,10 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
             "ledger catches."
         ),
         thresholds=(
-            "Top 8 series by sample count, last 60 evaluation dates. Amber when "
-            "the latest point is verified and exceeds 1.15x the median of up to "
-            "seven prior verified points. "
+            "Top 8 series by sample count, last 60 evaluation dates with finite "
+            "MAE. A trend requires two finite, verified points, including the "
+            "latest plotted point. Amber when it exceeds 1.15x the median of "
+            "up to seven prior verified points. "
             "Provenance columns keep trends segmentable across fingerprint "
             "resets."
         ),
@@ -535,9 +539,9 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
             "now rather than eventually."
         ),
         thresholds=(
-            "Live rows only, >=20 recent quantile rows per slice; amber "
-            "when a method's newest point sits more than 0.10 from the "
-            "0.80 target."
+            "Live rows only, >=20 recent quantile rows per slice. After two "
+            "plotted dates, amber when a method's latest finite coverage is "
+            "more than 0.10 from the 0.80 target."
         ),
     ),
     "i1": PanelCopy(
