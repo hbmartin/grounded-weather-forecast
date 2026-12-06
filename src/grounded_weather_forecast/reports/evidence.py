@@ -624,7 +624,10 @@ def _recent_quantile_metrics(
 
 
 def _with_unscored_quality_rows(
-    rows: pl.DataFrame, scores: pl.DataFrame, identity: list[str]
+    rows: pl.DataFrame,
+    scores: pl.DataFrame,
+    identity: list[str],
+    unscored_counts: pl.DataFrame,
 ) -> pl.DataFrame:
     """Preserve attempts even when their board metrics are unavailable."""
     if _first(scores, "source_kind") != "live":
@@ -638,6 +641,7 @@ def _with_unscored_quality_rows(
         .unique()
         .cast(dict.fromkeys(identity, pl.String))
         .join(rows.select(identity), on=identity, how="anti", nulls_equal=True)
+        .join(unscored_counts, on=identity, how="left", nulls_equal=True)
     )
     return pl.concat([rows, attempted], how="diagonal")
 
@@ -695,8 +699,8 @@ def quality_rows(
             }
         )
         if board.is_empty()
-        else board.drop_nulls("mae").select(
-            *identity, *metric_columns, overflow.alias("n_overflow")
+        else board.select(
+            *identity, *metric_columns, overflow.cast(pl.Int64).alias("n_overflow")
         )
     )
     anchor = scores["valid_time"].max()
@@ -727,11 +731,16 @@ def quality_rows(
             # and ledger keep their public string schema.
             .with_columns(pl.col(identity).cast(pl.String))
         )
-    measured = rows.join(recent, on=identity, how="left").join(
-        recent_quantile, on=identity, how="left"
+    measured = (
+        rows.drop_nulls("mae")
+        .join(recent, on=identity, how="left")
+        .join(recent_quantile, on=identity, how="left")
+    )
+    unscored_counts = rows.filter(pl.col("mae").is_null()).select(
+        *identity, "n_overflow"
     )
     return (
-        _with_unscored_quality_rows(measured, scores, identity)
+        _with_unscored_quality_rows(measured, scores, identity, unscored_counts)
         .with_columns(
             pl.lit(now).alias("recorded_at"),
             pl.lit(_first(scores, "evaluation_id")).alias("evaluation_id"),
@@ -1509,7 +1518,7 @@ def _winner_bias_note(config: Config, product: str) -> str:
 
 
 def quality_delta_line(config: Config) -> str | None:
-    """Compare best MAE on the clean slices shared by the two newest runs."""
+    """Compare shared verified slices from the product's two newest live runs with MAE."""
     try:
         frame = load_ledger(ledger_path(config, QUALITY_LEDGER), QUALITY_SCHEMA).filter(
             pl.col("source_kind") == "live",

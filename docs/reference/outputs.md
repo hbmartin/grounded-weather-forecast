@@ -120,8 +120,9 @@ retained. An ordinary `NaN` abstention also has null `y_pred` and carries a fals
 flag. Readers supply false for files without the flag. Per-slice leaderboards
 report the recorded count as `n_overflow`.
 The aggregate leaderboard sums `n_overflow` across slices. Its overflow rows
-show diagnostic finite-case metrics after the ranked entries. Scored rows in
-`history/quality.parquet` carry the count. A null count means the overflow
+show diagnostic finite-case metrics after the ranked entries. Rows in
+`history/quality.parquet` carry the count when verified by matching stored
+score flags and leaderboard counts, including on unscored attempts. A null count means the overflow
 status is unknown. `report` can fill that field from matching retained score
 evidence with the stored flag, preserving the original metrics and timestamp.
 It also records live variable and bucket attempts with null metrics when the

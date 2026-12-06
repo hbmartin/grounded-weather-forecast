@@ -147,8 +147,11 @@ the variables it scored. H6 assesses each product's latest live evaluation.
 Both panels name current problems outside the chart and date stale evidence.
 An evaluation more than 72 hours old becomes history for alert purposes.
 H1 needs verified MAE from two evaluations with matching scope and buckets.
+It keeps history from each scope for assessment and plots the latest point
+per series and date.
 A lost bucket leaves a gap until it recovers or two matching evaluation dates
-confirm an unrecorded change. H6 needs two usable coverage dates in the
+confirm an unrecorded change. A recorded failure restarts confirmation even
+when a later run that day omits the bucket. H6 needs two usable coverage dates in the
 assessment window before an off-target method turns the panel amber. The
 charts bridge ordinary missing dates and break at incomplete evaluations and
 between verified and unverified evidence.

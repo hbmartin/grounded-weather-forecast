@@ -66,7 +66,10 @@ def _series_is_worsening(points: Sequence[float]) -> bool:
 
 def _recent_quality_window(points: pl.DataFrame) -> pl.DataFrame:
     labels = list(dict.fromkeys(points["label"].to_list()))[-_MAX_POINTS:]
-    return points.filter(pl.col("label").is_in(labels))
+    # Keep the last point per displayed date without reducing the scoped history.
+    return points.filter(pl.col("label").is_in(labels)).unique(
+        ["series", "label"], keep="last", maintain_order=True
+    )
 
 
 def _live_quality(quality: pl.DataFrame) -> pl.DataFrame:
@@ -107,9 +110,7 @@ def _quality_evaluation_points(
             pl.col("evaluation_created_at").dt.date().cast(pl.String).alias("label"),
         )
         .drop("latest", "stale")
-        # Last wins on a chart date, with evaluation ID breaking timestamp ties.
         .sort(*_EVALUATION_KEYS)
-        .unique(["series", "label"], keep="last", maintain_order=True)
     )
 
 
@@ -208,8 +209,9 @@ def _mark_missing_buckets(points: pl.DataFrame) -> pl.DataFrame:
         buckets,
         attempts,
         invalid,
+        final_on_date,
     ) in points.select(
-        *_BUCKET_SCOPE, "buckets", "attempted", "incomplete"
+        *_BUCKET_SCOPE, "buckets", "attempted", "incomplete", "final_on_date"
     ).iter_rows():
         key = (product, variable, config, window, tuple(semantics))
         contributing = _bucket_set(buckets)
@@ -217,7 +219,10 @@ def _mark_missing_buckets(points: pl.DataFrame) -> pl.DataFrame:
         missing = prior - contributing
         if invalid or not contributing or missing & _bucket_set(attempts):
             pending.pop(key, None)
-            incomplete.append(True)
+            if final_on_date:
+                incomplete.append(True)
+            continue
+        if not final_on_date:
             continue
         if not prior or pending.get(key) == contributing:
             expected[key] = contributing
@@ -227,10 +232,15 @@ def _mark_missing_buckets(points: pl.DataFrame) -> pl.DataFrame:
         else:
             pending[key] = contributing
         incomplete.append(bool(missing))
-    return points.with_columns(
-        pl.Series("incomplete", incomplete, dtype=pl.Boolean)
-    ).with_columns(
-        pl.when(~pl.col("incomplete")).then(pl.col("recent_mae")).alias("recent_mae")
+    return (
+        points.filter(pl.col("final_on_date"))
+        .drop("final_on_date")
+        .with_columns(pl.Series("incomplete", incomplete, dtype=pl.Boolean))
+        .with_columns(
+            pl.when(~pl.col("incomplete"))
+            .then(pl.col("recent_mae"))
+            .alias("recent_mae")
+        )
     )
 
 
@@ -292,7 +302,7 @@ def _backtest_trend_points(
             ),
         )
     )
-    # Choose the final evaluation on each UTC date within a comparable scope.
+    # Flag the final evaluation of each UTC date for comparison and confirmation.
     # Retain the attempted buckets even when no method provided a usable value.
     points = (
         live.select(*_TREND_KEYS, *_BUCKET_KEYS)
@@ -310,7 +320,13 @@ def _backtest_trend_points(
             pl.col("evaluation_created_at").dt.date().alias("date"),
         )
         .sort(*_EVALUATION_KEYS)
-        .unique([*_BUCKET_SCOPE, "date"], keep="last", maintain_order=True)
+        .with_columns(
+            pl.struct(*_EVALUATION_KEYS)
+            .eq_missing(
+                pl.struct(*_EVALUATION_KEYS).last().over(*_BUCKET_SCOPE, "date")
+            )
+            .alias("final_on_date")
+        )
     )
     return _quality_evaluation_points(
         _mark_missing_buckets(points), latest, _TREND_IDENTITY

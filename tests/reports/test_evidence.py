@@ -413,6 +413,23 @@ class TestQualityRows:
         evidence.record_quality(config, unpaired, self.board_for(unpaired), now=NOW)
         assert quality_delta_line(config) is None
 
+    def test_quality_delta_selects_the_two_newest_measured_evaluations(self, tmp_path):
+        config = write_config(tmp_path)
+        for age, mae in [(2, 1.0), (1, 2.0)]:
+            scored = scores_frame(
+                f"scored-{age}", created=NOW - timedelta(days=age)
+            ).with_columns(
+                (pl.col("y_true") + mae).alias("y_pred"),
+                pl.lit(False).alias("prediction_overflow"),
+            )
+            evidence.record_quality(config, scored, self.board_for(scored), now=NOW)
+        unscored = scores_frame("unscored", created=NOW).with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("y_pred"),
+            pl.lit(True).alias("prediction_overflow"),
+        )
+        evidence.record_quality(config, unscored, self.board_for(unscored), now=NOW)
+        assert "1.000 -> 2.000 (+100.0%) over 1 slices" in quality_delta_line(config)
+
     def test_multi_evaluation_frame_uses_newest_only(self):
         old = scores_frame("evalOld", created=NOW - timedelta(days=1))
         new = scores_frame("evalNew", created=NOW)
@@ -435,7 +452,39 @@ class TestQualityRows:
         assert row["variable"] == scores["variable"][0]
         assert row["truth_semantics"] == "mean"
         assert row["lead_bucket"] == "0-1h"
-        assert row["mae"] is row["recent_mae"] is row["recent_n"] is None
+        assert (
+            row["mae"]
+            is row["recent_mae"]
+            is row["recent_n"]
+            is row["n_overflow"]
+            is None
+        )
+
+    def test_retained_overflow_only_scores_complete_unscored_counts(self, tmp_path):
+        config = write_config(tmp_path)
+        path = ledger_path(config, QUALITY_LEDGER)
+        scores = scores_frame(
+            "overflow-only", created=NOW - timedelta(days=1)
+        ).with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("y_pred"),
+            pl.lit(True).alias("prediction_overflow"),
+        )
+        legacy = scores.drop("prediction_overflow")
+        evidence.record_quality(config, legacy, self.board_for(legacy), now=NOW)
+        prior = read_ledger(path, QUALITY_SCHEMA)
+        assert prior["n_overflow"].to_list() == [None]
+
+        board = self.board_for(scores)
+        fresh = quality_rows(scores, board, now=NOW)
+        assert fresh["n_overflow"].to_list() == [scores.height]
+        assert fresh["mae"].to_list() == fresh["recent_mae"].to_list() == [None]
+        for observed in (scores, scores, legacy):
+            evidence.record_quality(
+                config, observed, self.board_for(observed), now=NOW + timedelta(hours=1)
+            )
+        repaired = read_ledger(path, QUALITY_SCHEMA)
+        assert repaired["n_overflow"].to_list() == [scores.height]
+        assert repaired.drop("n_overflow").equals(prior.drop("n_overflow"))
 
     def test_retained_scores_restore_missing_attempts_idempotently(self, tmp_path):
         config = write_config(tmp_path)

@@ -1001,8 +1001,9 @@ Best-MAE benchmarks and H1 exclude flagged methods. H1 labels points affected
 by unknown overflow counts as unverified and shows a marker when a series has
 only one value. Its amber trend uses verified points and requires the latest
 point for that series to be verified. The quality delta
-compares verified slices shared by the two newest live evaluations. Methods with recorded
-overflow cannot win automatic promotion on that evidence. A stored `NaN` or
+compares verified slices shared by the two newest live evaluations with
+recorded MAE for the selected product. Methods with recorded overflow cannot
+win automatic promotion on that evidence. A stored `NaN` or
 infinity in `y_pred` makes the file an invalid score board.
 In the quality history section, `dataset/` in a score path refers to
 `[dataset].dir` in the active configuration.
@@ -1060,9 +1061,12 @@ prior assessments in effect until they expire. H6 uses each product's latest
 live evaluation and counts all current off-target methods. Both panels name
 current issues outside the chart. Evidence older than 72 hours is dated as
 stale and stops setting alerts. H1 needs two verified points with matching
-configuration, truth semantics, backtest window, and bucket coverage. A lost
-bucket leaves a gap until recovery or two consecutive evaluation dates confirm
-a revised set without a recorded failure. H6 can turn amber once the window
+configuration, truth semantics, backtest window, and bucket coverage. Assessment
+keeps the final evaluation per scope and date. The chart shows the latest point
+per series and date across scopes. A lost bucket leaves a gap until recovery or
+two consecutive evaluation dates confirm a revised set. A recorded failure
+restarts confirmation even if a later run on the same date omits that bucket.
+H6 can turn amber once the window
 contains two dates with usable coverage. The lines bridge ordinary missing dates
 and break at incomplete dates and verification boundaries.
 

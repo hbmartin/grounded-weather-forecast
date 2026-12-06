@@ -390,6 +390,43 @@ class TestBacktestTrend:
             new_mae,
         ]
 
+    def test_same_day_bucket_failure_restarts_confirmation_before_later_omission(
+        self, tmp_path
+    ):
+        seed, first_omission, failed, next_date = quality_rows(evaluations=4)
+        rows = [
+            seed,
+            {**seed, "lead_bucket": "1-6h", "recent_mae": 3.0},
+            first_omission,
+            failed,
+            {
+                **failed,
+                "lead_bucket": "1-6h",
+                "recent_mae": 3.0,
+                "n_overflow": 1,
+            },
+            {
+                **failed,
+                "evaluation_id": "same-day-omission",
+                "evaluation_created_at": failed["evaluation_created_at"]
+                + timedelta(hours=1),
+            },
+        ]
+        panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[0]
+        assert panel.status == "info"
+        assert (
+            panel.intro
+            == "Incomplete evaluations — hourly.var0 (2026-08-03, 2026-08-04)"
+        )
+        (dataset,) = panel.chart.config["data"]["datasets"]
+        assert [entry["y"] for entry in dataset["data"]] == [2.0, None, None]
+
+        updated = build_zone(
+            context_with(tmp_path, QUALITY_LEDGER, [next_date])
+        ).panels[0]
+        (dataset,) = updated.chart.config["data"]["datasets"]
+        assert [entry["y"] for entry in dataset["data"]] == [2.0, None, None, 1.0]
+
     def test_one_extra_bucket_does_not_change_the_expected_set(self, tmp_path):
         rows = quality_rows(evaluations=6)
         rows.append({**rows[2], "lead_bucket": "1-6h", "recent_mae": 3.0})
@@ -429,6 +466,35 @@ class TestBacktestTrend:
         assert panel.intro is None
         (dataset,) = panel.chart.config["data"]["datasets"]
         assert dataset["data"] == [2.0, 1.0, 2.0, 1.0, 2.0, 1.0]
+
+    def test_h1_uses_same_day_rolling_history_behind_expanding_chart_points(
+        self, tmp_path
+    ):
+        rolling = quality_rows(evaluations=3, worsen=True)
+        expanding = [
+            {
+                **row,
+                "evaluation_id": f"expanding-{row['evaluation_id']}",
+                "evaluation_created_at": row["evaluation_created_at"]
+                + timedelta(hours=1),
+                "recent_mae": 5.0,
+            }
+            for row in rolling[:-1]
+        ]
+        catalog = [{**row, "window": "rolling"} for row in rolling] + [
+            {**row, "window": "expanding"} for row in expanding
+        ]
+        context_with(tmp_path, QUALITY_LEDGER, rolling + expanding)
+        panel = build_zone(context_with(tmp_path, EVALUATIONS_LEDGER, catalog)).panels[
+            0
+        ]
+        assert panel.status == "amber"
+        assert panel.stats[-1].value == "1"
+        assert panel.intro == "Current worsening — hourly.var0"
+        chart = panel.chart.config["data"]
+        assert chart["labels"] == ["2026-08-03", "2026-08-04", "2026-08-05"]
+        (dataset,) = chart["datasets"]
+        assert dataset["data"] == [5.0, 5.0, 5.0]
 
     def test_h1_resets_its_bucket_baseline_on_config_change(self, tmp_path):
         rows = quality_rows(evaluations=3)
