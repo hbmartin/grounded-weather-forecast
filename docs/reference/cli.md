@@ -1070,13 +1070,21 @@ A reported interval, including a non-finite result, establishes a 72-hour
 expectation. The first inferred gap within that window starts one fixed 72-hour
 grace period for chart gaps. A usable run that omits a method preserves its
 deadline and removes it from inferred attribution until a recorded return.
-When grace expires, inferred gaps become history. Recorded attempts within
-72 hours of one another can still show **Coverage unavailable** while the
-latest evaluation is fresh. H6 names a wholly failed evaluation of a variable
-with interval history if no method can be identified and lists historical gaps
-separately. Both panels name current issues outside the chart. Evidence older than 72 hours stops setting
-alerts and is dated as stale within the 60-date window. H1 needs two verified
-points with matching configuration, truth semantics, backtest window, and bucket coverage. Assessment
+By default, the first recorded missing interval for a method with interval
+history starts a separate 72-hour notice. Missing results during the notice can
+update its date. A new interval report or a pause of more than 72 hours between
+recorded attempts allows a new notice. A restart with interval evidence more
+than 72 hours old shows **Coverage unconfirmed**. A subset run preserves notices
+for omitted methods until they expire or coverage returns. Set an override in
+[`[dashboard.interval_expectations]`](configuration.md#dashboardinterval_expectations)
+to keep notices active for fresh misses or disable them for a series. H6 names
+unattributed total failures only with interval evidence from the preceding
+72 hours. On amber, the off-target reason appears first. **Earlier gaps** is
+shown only for a rendered chart, and the incomplete-evaluation legend suffix
+requires a plotted break for that evaluation. Both panels name current issues
+outside the chart and date stale evidence within the 60-date window. H1 needs
+two verified points with matching configuration, truth semantics, backtest
+window, and bucket coverage. Assessment
 keeps the final evaluation per scope and date. The chart shows the latest point
 per series and date across scopes. A lost bucket leaves a gap until recovery or
 two consecutive evaluation dates confirm a revised set. A recorded failure

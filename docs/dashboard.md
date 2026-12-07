@@ -149,14 +149,18 @@ count. A partial run keeps omitted variables' evidence in effect for up to
 missing interval for up to 72 hours. Its first inferred gap starts one fixed
 72-hour grace period for chart gaps. A usable run that omits a method preserves
 its deadline and limits attribution of later failures until the method returns.
-After grace expires, recorded attempts within 72 hours of each other keep the
-latest **Coverage unavailable** notice visible while fresh. H6 names a wholly
-failed evaluation of a variable with interval history if it cannot identify a
-method. **Earlier gaps** lists historical breaks for plotted series. H6 counts
-all interval series in the 60-date window and plots up to eight. Both panels name current
-problems outside the chart and date stale evidence within the last 60
-evaluation dates. An evaluation more than 72 hours old becomes history for
-alert purposes.
+Missing-interval notices have their own 72-hour deadline from the first
+recorded missing result. After a pause, the notice says **Coverage unconfirmed**
+if the method's last interval report is more than 72 hours old. A subset run
+leaves a known outage in effect until it recovers or expires. Use
+[`[dashboard.interval_expectations]`](reference/configuration.md#dashboardinterval_expectations)
+to require intervals on every recorded attempt or disable missing-interval
+notices for a series. H6 names a wholly failed variable evaluation when it has
+recent interval evidence and cannot identify a method. On amber, **Current off
+target** comes first. **Earlier gaps** lists historical breaks only when the
+chart is drawn. H6 counts all interval series in the 60-date window and
+plots up to eight. Both panels name current problems outside the chart and date
+stale evidence within the last 60 evaluation dates.
 H1 needs verified MAE from two evaluations with matching scope and buckets.
 It keeps history from each scope for assessment and plots the latest point
 per series and date.
