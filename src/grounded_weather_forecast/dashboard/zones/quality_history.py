@@ -786,6 +786,8 @@ class _CoverageMethodHistory:
 
 
 type _CoverageGap = tuple[str, str, datetime, str | None, str, datetime]
+type _CoverageEvaluationKey = tuple[datetime, str | None]
+type _CoverageFailures = Mapping[tuple[str, str], _CoverageEvaluationKey]
 
 
 def _coverage_evaluations(attempts: pl.DataFrame) -> Iterator[_CoverageEvaluation]:
@@ -850,7 +852,8 @@ def _record_coverage_attempt(
         return
     if required is False or state.last_interval is None:
         return
-    # Retain an expired episode until the method reports an interval or pauses.
+    # Consecutive misses cannot renew an expired notice. A pause can start a new
+    # notice if the last interval report is still within the 30-day lookback.
     episode = state.missing
     if episode is None or previous is None or created > previous + _QUALITY_MAX_AGE:
         interval_age = created - state.last_interval
@@ -912,7 +915,9 @@ def _replay_coverage_attempts(
     scope: tuple[str, str],
     policies: Mapping[str, bool],
     now: datetime,
-) -> tuple[list[_CoverageGap], dict[str, _CoverageNotice], str | None]:
+) -> tuple[
+    list[_CoverageGap], dict[str, _CoverageNotice], _CoverageEvaluationKey | None
+]:
     expected: dict[str, _CoverageExpectation] = {}
     history: dict[str, _CoverageMethodHistory] = {}
     attributable: set[str] = set()
@@ -945,7 +950,7 @@ def _replay_coverage_attempts(
 
     notices = _current_coverage_notices(history, now)
     failed = (
-        latest.created.date().isoformat()
+        (latest.created, latest.evaluation_id)
         if latest is not None
         and _unattributed_coverage_failure(
             latest, last_usable, history, policies, notices, now
@@ -957,7 +962,7 @@ def _replay_coverage_attempts(
 
 def _coverage_attempts(
     methods: pl.DataFrame, now: datetime, expectations: Mapping[str, bool]
-) -> tuple[pl.DataFrame, dict[str, _CoverageNotice], dict[str, str]]:
+) -> tuple[pl.DataFrame, dict[str, _CoverageNotice], _CoverageFailures]:
     usable_coverage = pl.col("coverage80").is_not_null()
     attempts = (
         methods.group_by(*_VARIABLE_EVALUATION)
@@ -971,7 +976,7 @@ def _coverage_attempts(
     )
     gaps: list[_CoverageGap] = []
     notices: dict[str, _CoverageNotice] = {}
-    failed: dict[str, str] = {}
+    failed: dict[tuple[str, str], _CoverageEvaluationKey] = {}
     for (product, variable), rows in attempts.group_by(*_TREND_IDENTITY):
         scope = f"{product}.{variable}"
         prefix = f"{scope}."
@@ -986,7 +991,7 @@ def _coverage_attempts(
         gaps.extend(inferred)
         notices.update({f"{prefix}{name}": notice for name, notice in current.items()})
         if failure is not None:
-            failed[scope] = failure
+            failed[product, variable] = failure
     identity = methods.select(*_VARIABLE_EVALUATION, "method_id").schema
     schema = {**identity, "inferred_until": identity["evaluation_created_at"]}
     gap_points = pl.DataFrame(gaps, schema=schema, orient="row").with_columns(
@@ -1002,7 +1007,7 @@ def _recent_coverage_points(
     latest: pl.DataFrame,
     now: datetime,
     expectations: Mapping[str, bool],
-) -> tuple[pl.DataFrame, dict[str, _CoverageNotice], dict[str, str]]:
+) -> tuple[pl.DataFrame, dict[str, _CoverageNotice], _CoverageFailures]:
     weight = pl.col("recent_n").fill_null(pl.col("n"))
     coverage = pl.col("recent_coverage80")
     reported = coverage.is_not_null() & (weight > 0)
@@ -1046,23 +1051,32 @@ def _recent_coverage_points(
 
 
 def _coverage_gap_dates(
-    recent: pl.DataFrame, notices: Mapping[str, _CoverageNotice], now: datetime
+    recent: pl.DataFrame,
+    notices: Mapping[str, _CoverageNotice],
+    failed: _CoverageFailures,
+    now: datetime,
 ) -> tuple[list[str], dict[str, list[str]]]:
-    """Group plotted gaps against the displayed notice for each series."""
+    """Group plotted gaps without repeating a displayed variable failure."""
     current: list[str] = []
     earlier: dict[str, list[str]] = {}
     gaps = recent.filter(pl.col("incomplete"))
-    for name, label, created, evaluation_id, inferred_until in gaps.select(
-        "series", "label", *_EVALUATION_KEYS, "inferred_until"
+    for (
+        product,
+        variable,
+        name,
+        label,
+        created,
+        evaluation_id,
+        inferred_until,
+    ) in gaps.select(
+        *_TREND_IDENTITY, "series", "label", *_EVALUATION_KEYS, "inferred_until"
     ).iter_rows():
+        key = (created, evaluation_id)
         notice = notices.get(name)
-        if notice is not None and (notice.created, notice.evaluation_id) == (
-            created,
-            evaluation_id,
-        ):
+        if notice is not None and (notice.created, notice.evaluation_id) == key:
             if inferred_until is None or now <= inferred_until:
                 current.append(name)
-        else:
+        elif failed.get((product, variable)) != key:
             earlier.setdefault(name, []).append(label)
     return current, earlier
 
@@ -1070,7 +1084,7 @@ def _coverage_gap_dates(
 def _coverage_intro(
     shown_names: Sequence[str],
     notices: Mapping[str, _CoverageNotice],
-    failed: Mapping[str, str],
+    failed: _CoverageFailures,
     off_target: Mapping[str, str],
     stale: Mapping[str, str],
     earlier_gaps: Mapping[str, Sequence[str]],
@@ -1092,7 +1106,10 @@ def _coverage_intro(
         if details:
             messages.append(f"{title} — {', '.join(details)}")
     if failed:
-        failures = [f"{name} ({date})" for name, date in sorted(failed.items())]
+        failures = [
+            f"{product}.{variable} ({created.date().isoformat()})"
+            for (product, variable), (created, _) in sorted(failed.items())
+        ]
         messages.append(f"Evaluation failed — {', '.join(failures)}")
     if off_target:
         breaches = [
@@ -1150,11 +1167,15 @@ def _coverage_chart(
 
 
 def _unmatched_interval_overrides(
-    live: pl.DataFrame, expectations: Mapping[str, bool]
+    quality: pl.DataFrame, expectations: Mapping[str, bool]
 ) -> list[str]:
-    if not expectations or live.is_empty():
+    if not expectations or quality.is_empty():
         return []
-    identities = live.select(*_COVERAGE_IDENTITY).drop_nulls()
+    identities = (
+        quality.filter(pl.col("source_kind") == "live")
+        .select(*_COVERAGE_IDENTITY)
+        .drop_nulls()
+    )
     names = (
         identities.filter(pl.all_horizontal(pl.col(*_COVERAGE_IDENTITY) != ""))
         .select(pl.concat_str(_COVERAGE_IDENTITY, separator=".").unique())
@@ -1173,7 +1194,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
         )
     live = _live_quality(quality)
     expectations = ctx.config.interval_expectations
-    unmatched = _unmatched_interval_overrides(live, expectations)
+    unmatched = _unmatched_interval_overrides(quality, expectations)
     latest = _latest_quality_evaluations(live, _TREND_IDENTITY, ctx.now)
     points, notices, failed = _recent_coverage_points(
         live, latest, ctx.now, expectations
@@ -1192,7 +1213,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
         if abs(value - _COVERAGE_TARGET)
         > _COVERAGE_AMBER + _COVERAGE_BOUNDARY_TOLERANCE
     }
-    active_gaps, earlier_gaps = _coverage_gap_dates(recent, notices, ctx.now)
+    active_gaps, earlier_gaps = _coverage_gap_dates(recent, notices, failed, ctx.now)
     top = _top_quality_series(recent, list(off_target), active_gaps)
     chart = _coverage_chart(
         recent.filter(pl.col("series").is_in(top)),
@@ -1200,7 +1221,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
         set(current_coverage),
         active_gaps,
     )
-    status: PanelStatus = (
+    coverage_status: PanelStatus = (
         "amber"
         if enough_dates and off_target
         else "info"
@@ -1210,11 +1231,11 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
     return Panel(
         panel_id="h6",
         title="Recent-window interval coverage",
-        status=status,
+        status="info" if unmatched and coverage_status == "ok" else coverage_status,
         copy=PANEL_COPY["h6"],
         stats=(
             Stat("interval series", str(recent["series"].n_unique())),
-            Stat("off target", str(len(off_target)), status),
+            Stat("off target", str(len(off_target)), coverage_status),
         ),
         intro=_coverage_intro(
             top if chart is not None else (),
@@ -1223,7 +1244,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
             off_target,
             _stale_dates(latest, recent),
             earlier_gaps,
-            amber=status == "amber",
+            amber=coverage_status == "amber",
             unmatched=unmatched,
         ),
         empty_reason=empty_coverage if points.is_empty() else _ALL_INCOMPLETE,

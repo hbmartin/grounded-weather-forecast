@@ -1238,17 +1238,71 @@ class TestRecentCoveragePanel:
             == "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-03)"
         )
 
+        earlier_gap = "Earlier gaps — hourly.temp_c.conformal_gew (2026-08-03)"
         for timestamp in (notice_deadline + timedelta(microseconds=1), NOW):
             panel = build_zone(replace(ctx, now=timestamp)).panels[5]
             assert panel.status == ("ok" if point_only else "info")
-            assert (
-                "Evaluation failed — hourly.temp_c (2026-08-03)" in panel.intro
-            ) is (not point_only)
-            assert "Coverage unavailable" not in panel.intro
+            assert panel.intro == (
+                earlier_gap
+                if point_only
+                else "Evaluation failed — hourly.temp_c (2026-08-03)"
+            )
+            assert panel.chart is not None
+            affected = next(
+                series
+                for series in panel.chart.config["data"]["datasets"]
+                if series["label"].startswith("hourly.temp_c.")
+            )
+            assert affected["label"] == "hourly.temp_c.conformal_gew (history only)"
+            assert affected["data"][-1] == {"x": "2026-08-03", "y": None}
 
         stale = build_zone(replace(ctx, now=NOW + timedelta(microseconds=1))).panels[5]
         assert stale.status == "ok"
-        assert "Evaluation failed" not in stale.intro
+        assert (
+            stale.intro
+            == f"Stale evaluations — hourly.temp_c (2026-08-03). {earlier_gap}"
+        )
+
+    def test_earlier_gap_suppression_requires_the_exact_failure_identity(self):
+        gap = {
+            "product": "hourly",
+            "variable": "temp_c",
+            "evaluation_created_at": NOW,
+            "evaluation_id": "failed",
+            "label": NOW.date().isoformat(),
+            "inferred_until": None,
+            "incomplete": True,
+        }
+        points = pl.DataFrame(
+            [
+                {**gap, "series": "hourly.temp_c.failed"},
+                {**gap, "series": "hourly.temp_c.other_id", "evaluation_id": "other"},
+                {
+                    **gap,
+                    "series": "hourly.temp_c.other_time",
+                    "evaluation_created_at": NOW - timedelta(hours=1),
+                },
+                {**gap, "series": "daily.temp_c.other_product", "product": "daily"},
+                {
+                    **gap,
+                    "series": "hourly.wind_speed.other_variable",
+                    "variable": "wind_speed",
+                },
+            ]
+        )
+        current, earlier = quality_history._coverage_gap_dates(
+            points, {}, {("hourly", "temp_c"): (NOW, "failed")}, NOW
+        )
+        assert current == []
+        assert earlier == {
+            name: [NOW.date().isoformat()]
+            for name in (
+                "hourly.temp_c.other_id",
+                "hourly.temp_c.other_time",
+                "daily.temp_c.other_product",
+                "hourly.wind_speed.other_variable",
+            )
+        }
 
     @pytest.mark.parametrize(
         ("age", "override", "expected"),
@@ -1816,7 +1870,13 @@ class TestRecentCoveragePanel:
             == f"Coverage unavailable — {series} (2026-08-06, outside chart)"
         )
 
-    def test_unmatched_overrides_consider_all_retained_live_series(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("coverage", "panel_status", "stat_tone"),
+        [(0.8, "info", "ok"), (0.62, "amber", "amber")],
+    )
+    def test_unmatched_overrides_consider_all_retained_live_series(
+        self, tmp_path, coverage, panel_status, stat_tone
+    ):
         config = write_config(
             tmp_path,
             extra_toml=(
@@ -1824,10 +1884,11 @@ class TestRecentCoveragePanel:
                 '"hourly.wind_speed.synthetic_only" = false\n'
                 '"hourly.temp_c.conformal_gw" = false\n'
                 '"daily.temp_min_c.legacy" = false\n'
+                '"daily.temp_min_c.undated" = false\n'
                 '"hourly.temp_c.conformal_gew" = true\n'
             ),
         )
-        rows = coverage_rows(0.8, evaluations=61)
+        rows = coverage_rows(coverage, evaluations=61)
         historic = {
             **rows[0],
             "evaluation_id": "historic",
@@ -1842,20 +1903,62 @@ class TestRecentCoveragePanel:
             "method_id": "synthetic_only",
             "source_kind": "synthetic",
         }
+        undated = {
+            **historic,
+            "evaluation_id": "undated",
+            "evaluation_created_at": None,
+            "method_id": "undated",
+        }
         ctx = context_with(
-            tmp_path, QUALITY_LEDGER, [*rows, historic, synthetic], config=config
+            tmp_path,
+            QUALITY_LEDGER,
+            [*rows, historic, synthetic, undated],
+            config=config,
         )
 
         panel = build_zone(ctx).panels[5]
-        assert panel.status == "ok"
-        assert panel.intro == (
+        assert panel.status == panel_status
+        assert panel.stats[1].status == stat_tone
+        assert panel.stats[1].value == ("1" if panel_status == "amber" else "0")
+        unmatched = (
             "Unmatched interval overrides — hourly.temp_c.conformal_gw, "
             "hourly.wind_speed.synthetic_only"
         )
+        if panel_status == "amber":
+            assert panel.intro == (
+                "Current off target — hourly.temp_c.conformal_gew (62.00%). "
+                f"{unmatched}"
+            )
+        else:
+            assert panel.intro == unmatched
         assert panel.chart is not None
         assert (
             historic["evaluation_created_at"].date().isoformat()
             not in panel.chart.config["data"]["labels"]
+        )
+        assert [
+            series["label"] for series in panel.chart.config["data"]["datasets"]
+        ] == ["hourly.temp_c.conformal_gew", "target 0.80"]
+
+    def test_undated_live_identity_is_enough_to_check_overrides_without_a_chart(
+        self, tmp_path
+    ):
+        config = write_config(
+            tmp_path,
+            extra_toml=(
+                "[dashboard.interval_expectations]\n"
+                '"hourly.temp_c.conformal_gew" = true\n'
+                '"hourly.temp_c.conformal_gw" = true\n'
+            ),
+        )
+        row = {**coverage_rows(0.8)[0], "evaluation_created_at": None}
+        panel = build_zone(
+            context_with(tmp_path, QUALITY_LEDGER, [row], config=config)
+        ).panels[5]
+        assert panel.status == "info"
+        assert panel.chart is None
+        assert (
+            panel.intro == "Unmatched interval overrides — hourly.temp_c.conformal_gw"
         )
 
     def test_point_only_ledger_shows_the_unmatched_override_without_a_chart(
@@ -1880,7 +1983,9 @@ class TestRecentCoveragePanel:
             == "No usable recent-window coverage in the quality ledger yet."
         )
 
-    @pytest.mark.parametrize("ledger", ["missing", "empty", "unreadable"])
+    @pytest.mark.parametrize(
+        "ledger", ["missing", "empty", "unreadable", "synthetic-only"]
+    )
     def test_unmatched_overrides_require_readable_live_evidence(self, tmp_path, ledger):
         config = write_config(
             tmp_path,
@@ -1891,6 +1996,11 @@ class TestRecentCoveragePanel:
             path.parent.mkdir(parents=True, exist_ok=True)
             if ledger == "empty":
                 pl.DataFrame(schema=QUALITY_LEDGER.schema).write_parquet(path)
+            elif ledger == "synthetic-only":
+                rows = [
+                    {**row, "source_kind": "synthetic"} for row in coverage_rows(0.8)
+                ]
+                pl.DataFrame(rows, schema=QUALITY_LEDGER.schema).write_parquet(path)
             else:
                 path.write_text("not parquet")
 
