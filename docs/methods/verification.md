@@ -884,6 +884,7 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 `dashboard/zones/quality_history.py::_coverage_gap_dates`,
 `dashboard/zones/quality_history.py::_coverage_intro`,
 `dashboard/zones/quality_history.py::_coverage_chart`,
+`dashboard/zones/quality_history.py::_unmatched_interval_overrides`,
 `dashboard/zones/quality_history.py::_stale_dates`,
 `dashboard/zones/quality_history.py::_latest_quality_evaluations`,
 `dashboard/zones/quality_history.py::_quality_evaluation_points`,
@@ -948,12 +949,13 @@ an expected method can have an inferred gap if it appeared in the last usable
 evaluation of that variable or in a subsequent recorded attempt. Omitted
 methods keep their deadlines.
 
-Missing-interval notices use the method's recorded attempts. If it previously
-reported a positive-weight interval, its first recorded miss starts a fixed
-72-hour notice. H6 uses **Coverage unavailable** when the last report was
-within 72 hours and **Coverage unconfirmed** when it was older. Subsequent
-misses inside the fixed period update the date. A new interval report or more
-than 72 hours between recorded attempts allows a new notice. A non-finite
+Missing-interval notices use the method's recorded attempts. By default, its
+first recorded miss starts a fixed 72-hour notice when the last positive-weight
+interval report was at most 30 elapsed days earlier. H6 uses **Coverage
+unavailable** when the last report was within 72 hours and **Coverage unconfirmed**
+when it was older. Subsequent misses inside the fixed period update the date.
+A new report or more than 72 hours between attempts allows a new notice within
+the same lookback. The 30-day limit applies when a notice opens. A non-finite
 interval with positive weight is a direct incomplete measurement and starts
 fresh evidence. A subset run that omits the method preserves its notice and
 deadline. Attributed chart gaps can also supply a notice within chart grace.
@@ -963,16 +965,20 @@ A `true` [interval expectation](../reference/configuration.md#dashboardinterval_
 keeps **Coverage unavailable** current for 72 hours after each recorded miss.
 A `false` expectation suppresses missing-interval notices and removes that
 method from the variable-level fallback. If a fresh variable evaluation has
-no usable scores and no current method notice for that evaluation, H6 reports
+no usable scores and no active method notice for that exact evaluation, H6 reports
 **Evaluation failed** when a monitored method reported an interval in the
-preceding 72 hours or a required method appeared in a usable evaluation of that
-variable within 72 hours.
+preceding 72 hours or a required method appeared in that variable's last usable
+evaluation within 72 hours. A total failure can become visible when a method
+notice expires before the latest evaluation reaches 72 hours of age.
 
 On amber, **Current off target** comes first. An active notice gets the
 incomplete-evaluation legend suffix and chart priority when its evaluation
 appears as a gap after per-date chart deduplication and any chart grace still
-applies. **Earlier gaps** lists plotted breaks that do not have a current
-notice for the same evaluation.
+applies. H6 displays one current notice per series. **Earlier gaps** includes
+plotted breaks the displayed notice supersedes, even when their original
+deadlines are still open. An override is unmatched when its product, variable,
+and method are absent from a readable quality ledger with live series. H6 checks
+all retained live attempts for a match.
 
 Incomplete evaluations are labeled gaps with visible markers for the remaining
 points. The line bridges ordinary missing dates. A current incomplete

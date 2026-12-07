@@ -902,19 +902,25 @@ def _predict(raw: Mapping[str, Any], dataset_dir: Path) -> PredictConfig:
 
 
 def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
-    section = _section(_section(raw, "dashboard"), "interval_expectations")
+    context = "dashboard.interval_expectations"
+    section = _section(raw, "dashboard").get("interval_expectations", {})
+    if not isinstance(section, dict):
+        msg = f"[{context}] must be a table"
+        raise ConfigError(msg)
     products = {product.value for product in Product}
     expectations: dict[str, bool] = {}
     for key, value in section.items():
-        parts = key.split(".")
+        parts = key.split(".", 2)
         if (
             len(parts) != 3
             or parts[0] not in products
             or any(not part or any(char.isspace() for char in part) for part in parts)
         ):
-            msg = f"[dashboard.interval_expectations] key {key!r} must be product.variable.method"
+            msg = f"[{context}] key {key!r} must be product.variable.method"
+            if isinstance(value, dict):
+                msg += ' (quote the full key, e.g. "hourly.temp_c.conformal_gew")'
             raise ConfigError(msg)
-        expectations[key] = _strict_bool(value, key, "dashboard.interval_expectations")
+        expectations[key] = _strict_bool(value, key, context)
     return MappingProxyType(expectations)
 
 
