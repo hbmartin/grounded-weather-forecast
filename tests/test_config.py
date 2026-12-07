@@ -84,12 +84,14 @@ class TestIntervalExpectations:
                 tmp_path,
                 MINIMAL + "\n[dashboard.interval_expectations]\n"
                 '"hourly.temp_c.conformal_gew" = true\n'
-                '"daily.temp_max_c.idr" = false\n',
+                '"daily.temp_max_c.idr" = false\n'
+                '"minutely.temp_c.minutely_anchor_tau_0.5h" = false\n',
             )
         )
         assert dict(config.interval_expectations) == {
             "hourly.temp_c.conformal_gew": True,
             "daily.temp_max_c.idr": False,
+            "minutely.temp_c.minutely_anchor_tau_0.5h": False,
         }
         assert config_fingerprint(config) == config_fingerprint(baseline)
 
@@ -100,13 +102,26 @@ class TestIntervalExpectations:
             ('"weekly.temp_c.idr" = true', "must be product.variable.method"),
             ('"hourly..idr" = true', "must be product.variable.method"),
             ('"hourly.temp c.idr" = true', "must be product.variable.method"),
+            ('"hourly.temp_c." = true', "must be product.variable.method"),
             ('"hourly.temp_c.idr" = "true"', "must be true or false"),
             ('"hourly.temp_c.idr" = 1', "must be true or false"),
+            ('"hourly.temp_c.idr" = { }', "must be true or false"),
+            (
+                "hourly.temp_c.idr = true",
+                r'\[dashboard\.interval_expectations\].*quote the full key, e\.g\. "hourly\.temp_c\.conformal_gew"',
+            ),
         ],
     )
     def test_invalid_monitoring_overrides(self, tmp_path, entry, error):
         text = MINIMAL + f"\n[dashboard.interval_expectations]\n{entry}\n"
         with pytest.raises(ConfigError, match=error):
+            load_config(write(tmp_path, text))
+
+    def test_non_table_error_names_the_full_section(self, tmp_path):
+        text = MINIMAL + "\n[dashboard]\ninterval_expectations = false\n"
+        with pytest.raises(
+            ConfigError, match=r"\[dashboard\.interval_expectations\] must be a table"
+        ):
             load_config(write(tmp_path, text))
 
 

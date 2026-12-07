@@ -44,6 +44,7 @@ _COVERAGE_TARGET = 0.80
 _COVERAGE_AMBER = 0.10
 _COVERAGE_BOUNDARY_TOLERANCE = 1e-9
 _QUALITY_MAX_AGE = timedelta(hours=72)
+_INTERVAL_HISTORY_MAX_AGE = timedelta(days=30)
 _EVALUATION_KEYS = ("evaluation_created_at", "evaluation_id")
 _TREND_IDENTITY = ("product", "variable")
 _VARIABLE_EVALUATION = (*_TREND_IDENTITY, *_EVALUATION_KEYS)
@@ -852,9 +853,9 @@ def _record_coverage_attempt(
     # Retain an expired episode until the method reports an interval or pauses.
     episode = state.missing
     if episode is None or previous is None or created > previous + _QUALITY_MAX_AGE:
-        state.missing = replace(
-            notice, unconfirmed=created > state.last_interval + _QUALITY_MAX_AGE
-        )
+        interval_age = created - state.last_interval
+        if interval_age <= _INTERVAL_HISTORY_MAX_AGE:
+            state.missing = replace(notice, unconfirmed=interval_age > _QUALITY_MAX_AGE)
     elif created <= episode.deadline:
         state.missing = replace(
             episode, created=created, evaluation_id=evaluation.evaluation_id
@@ -883,15 +884,14 @@ def _unattributed_coverage_failure(
     last_usable: _CoverageEvaluation | None,
     history: Mapping[str, _CoverageMethodHistory],
     policies: Mapping[str, bool],
+    notices: Mapping[str, _CoverageNotice],
     now: datetime,
 ) -> bool:
     if latest.usable or latest.created < now - _QUALITY_MAX_AGE:
         return False
     if any(
         (notice.created, notice.evaluation_id) == (latest.created, latest.evaluation_id)
-        for state in history.values()
-        for notice in (state.missing, state.incomplete)
-        if notice is not None
+        for notice in notices.values()
     ):
         return False
     cutoff = latest.created - _QUALITY_MAX_AGE
@@ -947,7 +947,9 @@ def _replay_coverage_attempts(
     failed = (
         latest.created.date().isoformat()
         if latest is not None
-        and _unattributed_coverage_failure(latest, last_usable, history, policies, now)
+        and _unattributed_coverage_failure(
+            latest, last_usable, history, policies, notices, now
+        )
         else None
     )
     return gaps, notices, failed
@@ -1046,6 +1048,7 @@ def _recent_coverage_points(
 def _coverage_gap_dates(
     recent: pl.DataFrame, notices: Mapping[str, _CoverageNotice], now: datetime
 ) -> tuple[list[str], dict[str, list[str]]]:
+    """Group plotted gaps against the displayed notice for each series."""
     current: list[str] = []
     earlier: dict[str, list[str]] = {}
     gaps = recent.filter(pl.col("incomplete"))
@@ -1073,6 +1076,7 @@ def _coverage_intro(
     earlier_gaps: Mapping[str, Sequence[str]],
     *,
     amber: bool,
+    unmatched: Sequence[str],
 ) -> str | None:
     messages: list[str] = []
     for unconfirmed, title in (
@@ -1101,6 +1105,8 @@ def _coverage_intro(
     if stale:
         details = ", ".join(f"{name} ({date})" for name, date in stale.items())
         messages.append(f"Stale evaluations — {details}")
+    if unmatched:
+        messages.append(f"Unmatched interval overrides — {', '.join(unmatched)}")
     earlier = [
         f"{name} ({', '.join(dates)})"
         for name, dates in sorted(earlier_gaps.items())
@@ -1143,6 +1149,21 @@ def _coverage_chart(
     )
 
 
+def _unmatched_interval_overrides(
+    live: pl.DataFrame, expectations: Mapping[str, bool]
+) -> list[str]:
+    if not expectations or live.is_empty():
+        return []
+    identities = live.select(*_COVERAGE_IDENTITY).drop_nulls()
+    names = (
+        identities.filter(pl.all_horizontal(pl.col(*_COVERAGE_IDENTITY) != ""))
+        .select(pl.concat_str(_COVERAGE_IDENTITY, separator=".").unique())
+        .to_series()
+        .to_list()
+    )
+    return sorted(expectations.keys() - set(names)) if names else []
+
+
 def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
     quality = ctx.evidence_history.get("quality", pl.DataFrame())
     empty_coverage = "No usable recent-window coverage in the quality ledger yet."
@@ -1151,11 +1172,13 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
             "h6", "h6", "Recent-window interval coverage", "info", empty_coverage
         )
     live = _live_quality(quality)
+    expectations = ctx.config.interval_expectations
+    unmatched = _unmatched_interval_overrides(live, expectations)
     latest = _latest_quality_evaluations(live, _TREND_IDENTITY, ctx.now)
     points, notices, failed = _recent_coverage_points(
-        live, latest, ctx.now, ctx.config.interval_expectations
+        live, latest, ctx.now, expectations
     )
-    if points.is_empty() and not (notices or failed):
+    if points.is_empty() and not (notices or failed or unmatched):
         return empty_panel(
             "h6", "h6", "Recent-window interval coverage", "info", empty_coverage
         )
@@ -1201,6 +1224,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
             _stale_dates(latest, recent),
             earlier_gaps,
             amber=status == "amber",
+            unmatched=unmatched,
         ),
         empty_reason=empty_coverage if points.is_empty() else _ALL_INCOMPLETE,
         chart=chart,

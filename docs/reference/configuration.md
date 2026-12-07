@@ -410,12 +410,14 @@ See [Outputs](outputs.md) for what lands in each.
 
 ## `[dashboard.interval_expectations]`
 
-Set a Boolean per H6 series. Quote each key as `product.variable.method`.
+Set a Boolean per H6 series. Quote the full `product.variable.method` key,
+including any dots in the method ID.
 
 ```toml
 [dashboard.interval_expectations]
 "hourly.temp_c.conformal_gew" = true
 "daily.temp_max_c.idr" = false
+"minutely.temp_c.minutely_anchor_tau_0.5h" = false
 ```
 
 `true` expects an interval when that method is evaluated. A missing interval
@@ -424,12 +426,16 @@ most 72 hours old. `false` disables missing-interval notices for the method
 and excludes its evidence from the variable-level failure fallback. H6 still
 shows actual interval measurements, invalid measurements, and bounded chart gaps.
 
-An omitted setting uses interval history. A recorded attempt with no interval
-can start a fixed 72-hour notice if that method has reported one before. This
-also covers a restart after a pause. A run that omits the method keeps existing
-evidence until it expires. These settings apply whenever the dashboard is
-generated, including by `report`. They preserve the configuration fingerprint
-used for evaluation and approvals.
+An omitted setting uses interval history. A recorded miss can start a fixed
+72-hour notice when the method last reported an interval at most 30 days
+earlier, including after a pause. A run that omits the method keeps existing
+evidence until it expires.
+
+H6 lists **Unmatched interval overrides** when the quality ledger contains live
+series but none match the configured key. Matching uses the full retained live
+ledger, including unscored attempts and rows outside the chart window. These
+settings apply whenever the dashboard is generated, including by `report`.
+They preserve the configuration fingerprint used for evaluation and approvals.
 
 ---
 

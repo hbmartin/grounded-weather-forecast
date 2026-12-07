@@ -8,6 +8,7 @@ import polars as pl
 import pytest
 from conftest import write_config
 
+from grounded_weather_forecast.backtest.minutely import AnchorTau
 from grounded_weather_forecast.dashboard.context import collect_context
 from grounded_weather_forecast.dashboard.derive import derive
 from grounded_weather_forecast.dashboard.zones import quality_history
@@ -25,8 +26,9 @@ from grounded_weather_forecast.reports.evidence import (
 NOW = datetime(2026, 8, 6, 12, 0, tzinfo=UTC)
 
 
-def context_with(tmp_path, spec, rows):
-    config = write_config(tmp_path)
+def context_with(tmp_path, spec, rows, *, config=None):
+    if config is None:
+        config = write_config(tmp_path)
     # schema= so row dicts predating newer ledger columns null-fill them.
     frame = pl.DataFrame(rows, schema=dict(spec.schema)).select(spec.schema.names())
     append_ledger(frame, ledger_path(config, spec), spec, now=NOW)
@@ -1126,11 +1128,11 @@ class TestRecentCoveragePanel:
         assert "hourly.temp_c.conformal_gew (latest evaluation incomplete)" in {
             entry["label"] for entry in current.chart.config["data"]["datasets"]
         }
-        assert expired.status == ("info" if required else "ok")
+        assert expired.status == "info"
         assert expired.intro == (
             "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-05, outside chart)"
             if required
-            else None
+            else "Evaluation failed — hourly.temp_c (2026-08-05)"
         )
         assert all(
             not entry["label"].startswith("hourly.temp_c.")
@@ -1215,6 +1217,104 @@ class TestRecentCoveragePanel:
         assert panel.intro.endswith(
             "Earlier gaps — hourly.temp_c.conformal_gew (2026-07-30, 2026-08-01)"
         )
+
+    @pytest.mark.parametrize("point_only", [False, True], ids=["failed", "point-only"])
+    def test_notice_expiry_keeps_only_a_fresh_total_failure_visible(
+        self, tmp_path, point_only
+    ):
+        seed = coverage_rows(0.8)[0]
+        seed["evaluation_created_at"] = NOW - timedelta(hours=74)
+        first = failed_coverage(seed, "first", NOW - timedelta(hours=73))
+        latest = failed_coverage(seed, "latest", NOW - timedelta(hours=72))
+        if point_only:
+            latest.update(n=100, n_overflow=0, mae=1.0)
+        healthy = [{**row, "variable": "wind_speed"} for row in coverage_rows(0.8)]
+        ctx = context_with(tmp_path, QUALITY_LEDGER, [seed, first, latest, *healthy])
+        notice_deadline = first["evaluation_created_at"] + timedelta(hours=72)
+        active = build_zone(replace(ctx, now=notice_deadline)).panels[5]
+        assert active.status == "info"
+        assert (
+            active.intro
+            == "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-03)"
+        )
+
+        for timestamp in (notice_deadline + timedelta(microseconds=1), NOW):
+            panel = build_zone(replace(ctx, now=timestamp)).panels[5]
+            assert panel.status == ("ok" if point_only else "info")
+            assert (
+                "Evaluation failed — hourly.temp_c (2026-08-03)" in panel.intro
+            ) is (not point_only)
+            assert "Coverage unavailable" not in panel.intro
+
+        stale = build_zone(replace(ctx, now=NOW + timedelta(microseconds=1))).panels[5]
+        assert stale.status == "ok"
+        assert "Evaluation failed" not in stale.intro
+
+    @pytest.mark.parametrize(
+        ("age", "override", "expected"),
+        [
+            (timedelta(days=30), "", "Coverage unconfirmed"),
+            (timedelta(days=30, microseconds=1), "", None),
+            (timedelta(days=40), "", None),
+            (
+                timedelta(days=40),
+                '"hourly.temp_c.conformal_gew" = true',
+                "Coverage unavailable",
+            ),
+        ],
+        ids=["inclusive", "over-boundary", "old-report", "required"],
+    )
+    def test_restart_notices_require_recent_interval_history_by_default(
+        self, tmp_path, age, override, expected
+    ):
+        seed = coverage_rows(0.8)[0]
+        seed["evaluation_created_at"] = NOW - age
+        earlier = failed_coverage(seed, "earlier", NOW - timedelta(days=5))
+        restarted = failed_coverage(seed, "restart", NOW)
+        for row in (earlier, restarted):
+            row.update(n=100, n_overflow=0, mae=1.0)
+        healthy = [{**row, "variable": "wind_speed"} for row in coverage_rows(0.8)]
+        config = write_config(
+            tmp_path, extra_toml=f"[dashboard.interval_expectations]\n{override}"
+        )
+        ctx = context_with(
+            tmp_path,
+            QUALITY_LEDGER,
+            [seed, earlier, restarted, *healthy],
+            config=config,
+        )
+
+        panel = build_zone(ctx).panels[5]
+        assert panel.status == ("info" if expected else "ok")
+        assert panel.intro == (
+            f"{expected} — hourly.temp_c.conformal_gew (2026-08-06)"
+            if expected
+            else None
+        )
+
+    def test_open_default_notice_keeps_its_deadline_after_interval_lookback_passes(
+        self, tmp_path
+    ):
+        seed = coverage_rows(0.8)[0]
+        seed["evaluation_created_at"] = NOW - timedelta(days=31)
+        first = failed_coverage(seed, "first", NOW - timedelta(days=1))
+        latest = failed_coverage(seed, "latest", NOW)
+        for row in (first, latest):
+            row.update(n=100, n_overflow=0, mae=1.0)
+        healthy = [{**row, "variable": "wind_speed"} for row in coverage_rows(0.8)]
+        ctx = context_with(tmp_path, QUALITY_LEDGER, [seed, first, latest, *healthy])
+        deadline = first["evaluation_created_at"] + timedelta(hours=72)
+
+        active = build_zone(replace(ctx, now=deadline)).panels[5]
+        assert active.status == "info"
+        assert (
+            active.intro
+            == "Coverage unconfirmed — hourly.temp_c.conformal_gew (2026-08-06)"
+        )
+        expired = build_zone(
+            replace(ctx, now=deadline + timedelta(microseconds=1))
+        ).panels[5]
+        assert "Coverage unconfirmed" not in (expired.intro or "")
 
     def test_required_method_is_reported_without_any_interval_history(self, tmp_path):
         row = failed_coverage(coverage_rows(0.8)[-1], "first-attempt", NOW)
@@ -1396,6 +1496,38 @@ class TestRecentCoveragePanel:
         )
         assert affected["label"] == "hourly.temp_c.conformal_gew (history only)"
         assert affected["data"][-1] == {"x": "2026-08-06", "y": None}
+
+    def test_newer_active_notice_leaves_the_superseded_break_in_earlier_gaps(
+        self, tmp_path
+    ):
+        seed = coverage_rows(0.8)[0]
+        seed["evaluation_created_at"] = NOW - timedelta(days=3)
+        recorded = failed_coverage(seed, "recorded", NOW - timedelta(days=2))
+        recorded.update(n=100, n_overflow=0, mae=1.0)
+        inferred = failed_coverage(
+            {**seed, "method_id": "point_only"}, "inferred", NOW - timedelta(days=1)
+        )
+        healthy = [{**row, "variable": "wind_speed"} for row in coverage_rows(0.8)]
+        ctx = context_with(
+            tmp_path, QUALITY_LEDGER, [seed, recorded, inferred, *healthy]
+        )
+
+        panel = build_zone(ctx).panels[5]
+        assert panel.status == "info"
+        assert panel.intro == (
+            "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-05). "
+            "Earlier gaps — hourly.temp_c.conformal_gew (2026-08-04)"
+        )
+        assert panel.chart is not None
+        affected = next(
+            series
+            for series in panel.chart.config["data"]["datasets"]
+            if series["label"].startswith("hourly.temp_c.")
+        )
+        assert affected["data"][-2:] == [
+            {"x": "2026-08-04", "y": None},
+            {"x": "2026-08-05", "y": None},
+        ]
 
     @pytest.mark.parametrize("kept_has_interval", [False, True])
     def test_total_failure_uses_recorded_methods_and_the_last_usable_run(
@@ -1664,6 +1796,110 @@ class TestRecentCoveragePanel:
         assert panel.chart is not None
         series, _guide = panel.chart.config["data"]["datasets"]
         assert series["data"] == [0.8, 0.8]
+
+    def test_dotted_method_override_matches_an_unscored_live_attempt(self, tmp_path):
+        method = AnchorTau(0.5).method_id
+        series = f"minutely.temp_c.{method}"
+        config = write_config(
+            tmp_path,
+            extra_toml=f'[dashboard.interval_expectations]\n"{series}" = true',
+        )
+        seed = {**coverage_rows(0.8)[0], "product": "minutely", "method_id": method}
+        failed = failed_coverage(seed, "first-attempt", NOW)
+        ctx = context_with(tmp_path, QUALITY_LEDGER, [failed], config=config)
+
+        panel = build_zone(ctx).panels[5]
+        assert panel.status == "info"
+        assert panel.chart is None
+        assert (
+            panel.intro
+            == f"Coverage unavailable — {series} (2026-08-06, outside chart)"
+        )
+
+    def test_unmatched_overrides_consider_all_retained_live_series(self, tmp_path):
+        config = write_config(
+            tmp_path,
+            extra_toml=(
+                "[dashboard.interval_expectations]\n"
+                '"hourly.wind_speed.synthetic_only" = false\n'
+                '"hourly.temp_c.conformal_gw" = false\n'
+                '"daily.temp_min_c.legacy" = false\n'
+                '"hourly.temp_c.conformal_gew" = true\n'
+            ),
+        )
+        rows = coverage_rows(0.8, evaluations=61)
+        historic = {
+            **rows[0],
+            "evaluation_id": "historic",
+            "evaluation_created_at": NOW - timedelta(days=200),
+            "product": "daily",
+            "variable": "temp_min_c",
+            "method_id": "legacy",
+        }
+        synthetic = {
+            **rows[-1],
+            "variable": "wind_speed",
+            "method_id": "synthetic_only",
+            "source_kind": "synthetic",
+        }
+        ctx = context_with(
+            tmp_path, QUALITY_LEDGER, [*rows, historic, synthetic], config=config
+        )
+
+        panel = build_zone(ctx).panels[5]
+        assert panel.status == "ok"
+        assert panel.intro == (
+            "Unmatched interval overrides — hourly.temp_c.conformal_gw, "
+            "hourly.wind_speed.synthetic_only"
+        )
+        assert panel.chart is not None
+        assert (
+            historic["evaluation_created_at"].date().isoformat()
+            not in panel.chart.config["data"]["labels"]
+        )
+
+    def test_point_only_ledger_shows_the_unmatched_override_without_a_chart(
+        self, tmp_path
+    ):
+        config = write_config(
+            tmp_path,
+            extra_toml=(
+                "[dashboard.interval_expectations]\n"
+                '"hourly.var0.equal_weight" = false\n'
+                '"hourly.var0.equal_weigh" = false\n'
+            ),
+        )
+        ctx = context_with(tmp_path, QUALITY_LEDGER, quality_rows(), config=config)
+
+        panel = build_zone(ctx).panels[5]
+        assert panel.status == "info"
+        assert panel.chart is None
+        assert panel.intro == "Unmatched interval overrides — hourly.var0.equal_weigh"
+        assert (
+            panel.empty_reason
+            == "No usable recent-window coverage in the quality ledger yet."
+        )
+
+    @pytest.mark.parametrize("ledger", ["missing", "empty", "unreadable"])
+    def test_unmatched_overrides_require_readable_live_evidence(self, tmp_path, ledger):
+        config = write_config(
+            tmp_path,
+            extra_toml='[dashboard.interval_expectations]\n"hourly.temp_c.conformal_gew" = false',
+        )
+        path = ledger_path(config, QUALITY_LEDGER)
+        if ledger != "missing":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if ledger == "empty":
+                pl.DataFrame(schema=QUALITY_LEDGER.schema).write_parquet(path)
+            else:
+                path.write_text("not parquet")
+
+        ctx = collect_context(config, now=NOW)
+        panel = build_zone(ctx).panels[5]
+        assert panel.status == "info"
+        assert panel.intro is None
+        if ledger == "unreadable":
+            assert "artifacts/history/quality.parquet" in ctx.unreadable_artifacts
 
     def test_point_only_history_renders_young(self, tmp_path):
         ctx = context_with(tmp_path, QUALITY_LEDGER, quality_rows())

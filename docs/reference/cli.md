@@ -1070,18 +1070,24 @@ A reported interval, including a non-finite result, establishes a 72-hour
 expectation. The first inferred gap within that window starts one fixed 72-hour
 grace period for chart gaps. A usable run that omits a method preserves its
 deadline and removes it from inferred attribution until a recorded return.
-By default, the first recorded missing interval for a method with interval
-history starts a separate 72-hour notice. Missing results during the notice can
-update its date. A new interval report or a pause of more than 72 hours between
-recorded attempts allows a new notice. A restart with interval evidence more
-than 72 hours old shows **Coverage unconfirmed**. A subset run preserves notices
-for omitted methods until they expire or coverage returns. Set an override in
+By default, the first recorded miss starts a separate 72-hour notice if the
+method reported an interval at most 30 days earlier. Missing results during
+the notice can update its date. A new interval report or a pause of more than
+72 hours between recorded attempts allows a new notice within the same 30-day
+lookback. H6 shows **Coverage unconfirmed** when the report is more than 72
+hours old. A subset run preserves notices for omitted methods until they
+expire or coverage returns. Set an override in
 [`[dashboard.interval_expectations]`](configuration.md#dashboardinterval_expectations)
-to keep notices active for fresh misses or disable them for a series. H6 names
-unattributed total failures only with interval evidence from the preceding
-72 hours. On amber, the off-target reason appears first. **Earlier gaps** is
-shown only for a rendered chart, and the incomplete-evaluation legend suffix
-requires a plotted break for that evaluation. Both panels name current issues
+to renew a series' notice after each miss or disable missing-interval notices.
+When the quality ledger contains live evidence, H6 lists overrides that match
+no retained live series. H6 shows **Evaluation failed** for a fresh total
+failure when it has interval evidence from the preceding 72 hours and no active
+method notice covers that evaluation. A required method in the most recent
+usable evaluation within 72 hours also counts as interval evidence. On amber,
+the off-target reason appears first. **Earlier gaps** lists breaks on the
+rendered chart, including breaks superseded by the latest displayed notice.
+The incomplete-evaluation legend suffix requires a plotted break for that
+evaluation. Both panels name current issues
 outside the chart and date stale evidence within the 60-date window. H1 needs
 two verified points with matching configuration, truth semantics, backtest
 window, and bucket coverage. Assessment
