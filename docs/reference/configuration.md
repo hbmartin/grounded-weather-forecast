@@ -411,7 +411,8 @@ See [Outputs](outputs.md) for what lands in each.
 ## `[dashboard.interval_expectations]`
 
 Set a Boolean per H6 series. Quote the full `product.variable.method` key,
-including any dots in the method ID.
+including any dots in the method ID. Each dot-separated segment must be
+nonempty and contain no whitespace.
 
 ```toml
 [dashboard.interval_expectations]
@@ -432,9 +433,11 @@ earlier, including after a pause. A run that omits the method keeps existing
 evidence until it expires.
 
 H6 lists **Unmatched interval overrides** when the quality ledger contains live
-series but none match the configured key. Matching uses the full retained live
-ledger, including unscored attempts and rows outside the chart window. These
-settings apply whenever the dashboard is generated, including by `report`.
+series but none match the configured key. It checks live rows with a complete
+product, variable, and method, including unscored attempts, rows without an
+evaluation timestamp, and rows outside the chart window. Unmatched keys set H6
+to `info` unless coverage warrants amber. These settings apply whenever the
+dashboard is generated, including by `report`.
 They preserve the configuration fingerprint used for evaluation and approvals.
 
 ---

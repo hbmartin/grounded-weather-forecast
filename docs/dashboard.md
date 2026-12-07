@@ -155,13 +155,16 @@ report is more than 72 hours old. A subset run leaves a known outage in effect
 until it recovers or expires. Use
 [`[dashboard.interval_expectations]`](reference/configuration.md#dashboardinterval_expectations)
 to renew the notice after every miss or disable missing-interval notices for a
-series. **Unmatched interval overrides** lists configured series absent from
-the retained live quality ledger when it contains live evidence. H6 names a
-wholly failed variable evaluation when it has recent interval evidence and no
-active method notice covers that evaluation. On amber, **Current off target**
-comes first. **Earlier gaps** lists historical breaks only when the chart is
-drawn, including breaks superseded by the latest displayed notice. H6 counts
-all interval series in the 60-date window and
+series. When the quality ledger contains live series, **Unmatched interval
+overrides** lists keys absent from those series and sets H6 to `info` unless
+coverage warrants amber. Undated live rows can match an override. H6 names a
+wholly failed variable evaluation up to 72 hours old when no active method
+notice covers it and the preceding 72 hours include a monitored interval
+report or a required method in the variable's last usable evaluation. On amber,
+**Current off target** comes first. **Earlier gaps** lists breaks on a rendered
+chart, including breaks superseded by the latest displayed notice. H6 skips
+breaks from the exact evaluation already named under **Evaluation failed**
+in that list. H6 counts all interval series in the 60-date window and
 plots up to eight. Both panels name current problems outside the chart and date
 stale evidence within the last 60 evaluation dates.
 H1 needs verified MAE from two evaluations with matching scope and buckets.

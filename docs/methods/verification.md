@@ -976,9 +976,13 @@ incomplete-evaluation legend suffix and chart priority when its evaluation
 appears as a gap after per-date chart deduplication and any chart grace still
 applies. H6 displays one current notice per series. **Earlier gaps** includes
 plotted breaks the displayed notice supersedes, even when their original
-deadlines are still open. An override is unmatched when its product, variable,
-and method are absent from a readable quality ledger with live series. H6 checks
-all retained live attempts for a match.
+deadlines are still open. A displayed **Evaluation failed** message suppresses
+**Earlier gaps** entries for the same product, variable, evaluation timestamp,
+and evaluation ID. The break remains on the chart. An override is unmatched
+when a readable ledger contains live series and none has that product,
+variable, and method. H6 checks all retained live attempts with a complete
+series identity, including those without a timestamp. Unmatched overrides make
+H6 informational when coverage would otherwise give it an `ok` status.
 
 Incomplete evaluations are labeled gaps with visible markers for the remaining
 points. The line bridges ordinary missing dates. A current incomplete

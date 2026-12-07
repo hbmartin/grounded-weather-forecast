@@ -1079,13 +1079,17 @@ hours old. A subset run preserves notices for omitted methods until they
 expire or coverage returns. Set an override in
 [`[dashboard.interval_expectations]`](configuration.md#dashboardinterval_expectations)
 to renew a series' notice after each miss or disable missing-interval notices.
-When the quality ledger contains live evidence, H6 lists overrides that match
-no retained live series. H6 shows **Evaluation failed** for a fresh total
-failure when it has interval evidence from the preceding 72 hours and no active
-method notice covers that evaluation. A required method in the most recent
-usable evaluation within 72 hours also counts as interval evidence. On amber,
+When the quality ledger contains live series, H6 lists overrides that match no
+retained live series. Undated live rows can match an override. An unmatched
+override sets H6 to `info` unless coverage warrants amber. H6 shows **Evaluation
+failed** for a fresh total failure when it has interval evidence from the
+preceding 72 hours and no active method notice covers that evaluation. A
+required method in the most recent usable evaluation within 72 hours also
+counts as interval evidence. On amber,
 the off-target reason appears first. **Earlier gaps** lists breaks on the
 rendered chart, including breaks superseded by the latest displayed notice.
+A break from an evaluation listed under **Evaluation failed** stays on the
+chart and is omitted from **Earlier gaps** while that failure is displayed.
 The incomplete-evaluation legend suffix requires a plotted break for that
 evaluation. Both panels name current issues
 outside the chart and date stale evidence within the 60-date window. H1 needs
