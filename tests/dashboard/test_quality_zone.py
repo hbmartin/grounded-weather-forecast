@@ -866,7 +866,7 @@ class TestRecentCoveragePanel:
             row["recent_coverage80"] = value
         panel = build_zone(context_with(tmp_path, QUALITY_LEDGER, rows)).panels[5]
         assert panel.status == expected_status
-        assert panel.intro and "Incomplete evaluations" in panel.intro
+        assert panel.intro and "Coverage unavailable" in panel.intro
         if not expected_points:
             assert panel.chart is None
             assert panel.empty_reason == "All displayed evaluations are incomplete."
@@ -901,7 +901,7 @@ class TestRecentCoveragePanel:
         assert series["spanGaps"] is False
         assert (
             panel.intro
-            == "Incomplete evaluations — hourly.temp_c.conformal_gew (2026-08-05)"
+            == "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-05)"
         )
 
     def test_latest_point_only_evaluation_for_same_variable_leaves_history_only(
@@ -944,7 +944,7 @@ class TestRecentCoveragePanel:
         assert panel.status == "info"
         assert panel.stats[1].value == "0"
         assert panel.intro == (
-            "Incomplete evaluations — hourly.temp_c.conformal_gew (2026-08-06)"
+            "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-06)"
         )
         chart = panel.chart.config["data"]
         hourly_series = next(
@@ -991,7 +991,8 @@ class TestRecentCoveragePanel:
 
         assert panel.status == "info"
         assert panel.intro == (
-            "Incomplete evaluations — hourly.temp_c.conformal_gew (2026-08-05, 2026-08-06)"
+            "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-06). "
+            "Earlier gaps — hourly.temp_c.conformal_gew (2026-08-05)"
         )
         datasets = {
             entry["label"]: entry["data"]
@@ -1019,11 +1020,11 @@ class TestRecentCoveragePanel:
 
         panel = build_zone(ctx).panels[5]
 
-        assert panel.status == ("ok" if beyond_boundary else "info")
+        assert panel.status == "info"
         assert panel.intro == (
-            None
+            "Evaluation failed — hourly.temp_c (2026-08-06)"
             if beyond_boundary
-            else "Incomplete evaluations — hourly.temp_c.conformal_gew (2026-08-06)"
+            else "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-06)"
         )
 
     @pytest.mark.parametrize("point_only", [False, True], ids=["failed", "point-only"])
@@ -1043,11 +1044,16 @@ class TestRecentCoveragePanel:
 
         panel = build_zone(ctx).panels[5]
 
-        assert panel.status == "ok"
+        assert panel.status == "info"
+        assert panel.intro == (
+            "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-06). "
+            "Earlier gaps — hourly.temp_c.conformal_gew (2026-07-28, 2026-07-29, 2026-07-30, 2026-07-31)"
+        )
         series = next(
             entry
             for entry in panel.chart.config["data"]["datasets"]
-            if entry["label"] == "hourly.temp_c.conformal_gew (history only)"
+            if entry["label"]
+            == "hourly.temp_c.conformal_gew (latest evaluation incomplete)"
         )
         assert [point["x"] for point in series["data"] if point["y"] is None] == [
             "2026-07-28",
@@ -1061,13 +1067,23 @@ class TestRecentCoveragePanel:
             "evaluation_id": "recovered",
             "evaluation_created_at": NOW + timedelta(hours=1),
         }
+        recovered = context_with(tmp_path, QUALITY_LEDGER, [recovery])
+        panel = build_zone(
+            replace(recovered, now=recovery["evaluation_created_at"])
+        ).panels[5]
+        assert panel.status == "ok"
+        assert panel.intro.startswith("Earlier gaps — hourly.temp_c.conformal_gew")
+
         retry = failed_coverage(seed, "failed-after-recovery", NOW + timedelta(hours=2))
-        refreshed = context_with(tmp_path, QUALITY_LEDGER, [recovery, retry])
+        refreshed = context_with(tmp_path, QUALITY_LEDGER, [retry])
         panel = build_zone(
             replace(refreshed, now=retry["evaluation_created_at"])
         ).panels[5]
         assert panel.status == "info"
-        assert panel.intro.endswith("2026-07-31, 2026-08-06)")
+        assert panel.intro.startswith(
+            "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-06)"
+        )
+        assert panel.intro.endswith("2026-07-30, 2026-07-31)")
 
     def test_grace_expires_at_the_dashboard_clock_without_a_new_run(self, tmp_path):
         seed = coverage_rows(0.80, evaluations=1)[0]
@@ -1090,8 +1106,10 @@ class TestRecentCoveragePanel:
         assert "hourly.temp_c.conformal_gew (latest evaluation incomplete)" in {
             entry["label"] for entry in current.chart.config["data"]["datasets"]
         }
-        assert expired.status == "ok"
-        assert expired.intro is None
+        assert expired.status == "info"
+        assert expired.intro == (
+            "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-05, outside chart)"
+        )
         assert all(
             not entry["label"].startswith("hourly.temp_c.")
             for entry in expired.chart.config["data"]["datasets"]
@@ -1133,11 +1151,86 @@ class TestRecentCoveragePanel:
         assert panel.intro == (
             None
             if beyond_boundary
-            else "Incomplete evaluations — hourly.temp_c.conformal_gew (2026-08-06)"
+            else "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-06)"
         )
         labels = {entry["label"] for entry in panel.chart.config["data"]["datasets"]}
         marker = "history only" if beyond_boundary else "latest evaluation incomplete"
         assert f"hourly.temp_c.conformal_gew ({marker})" in labels
+
+    @pytest.mark.parametrize("beyond_boundary", [False, True])
+    def test_observed_attempts_preserve_an_outage_for_72_hours_after_grace(
+        self, tmp_path, beyond_boundary
+    ):
+        seed = coverage_rows(0.80, evaluations=1)[0]
+        seed["evaluation_created_at"] = NOW - timedelta(days=9)
+        attempts = [
+            {
+                **seed,
+                "evaluation_id": f"point-{i}",
+                "evaluation_created_at": at,
+                "recent_coverage80": None,
+                "mae": 1.0,
+            }
+            for i, at in enumerate(
+                (
+                    NOW - timedelta(days=7),
+                    NOW - timedelta(days=5),
+                    NOW - timedelta(hours=72, microseconds=int(beyond_boundary)),
+                    NOW,
+                )
+            )
+        ]
+        healthy = [{**row, "variable": "wind_speed"} for row in coverage_rows(0.80)]
+        panel = build_zone(
+            context_with(tmp_path, QUALITY_LEDGER, [seed, *attempts, *healthy])
+        ).panels[5]
+
+        assert panel.status == ("ok" if beyond_boundary else "info")
+        assert (
+            "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-06)"
+            in panel.intro
+        ) is (not beyond_boundary)
+        assert panel.intro.endswith(
+            "Earlier gaps — hourly.temp_c.conformal_gew (2026-07-30, 2026-08-01)"
+        )
+
+    @pytest.mark.parametrize("kept_has_interval", [False, True])
+    def test_total_failure_uses_recorded_methods_and_the_last_usable_run(
+        self, tmp_path, kept_has_interval
+    ):
+        seed = coverage_rows(0.80, evaluations=1)[0]
+        seed["evaluation_created_at"] = NOW - timedelta(days=2)
+        kept = {
+            **seed,
+            "evaluation_id": "subset",
+            "evaluation_created_at": NOW - timedelta(days=1),
+            "method_id": "kept",
+            "recent_coverage80": 0.8 if kept_has_interval else None,
+            "mae": 1.0,
+        }
+        failed = failed_coverage(kept, "failed", NOW - timedelta(hours=2))
+        healthy = [{**row, "variable": "wind_speed"} for row in coverage_rows(0.80)]
+        panel = build_zone(
+            context_with(tmp_path, QUALITY_LEDGER, [seed, kept, failed, *healthy])
+        ).panels[5]
+        assert panel.status == "info"
+        assert panel.intro == (
+            "Coverage unavailable — hourly.temp_c.kept (2026-08-06)"
+            if kept_has_interval
+            else "Evaluation failed — hourly.temp_c (2026-08-06)"
+        )
+
+        # An explicit return restores attribution even when no method produced scores.
+        returning = failed_coverage(seed, "returns", NOW - timedelta(hours=1))
+        retry = failed_coverage(kept, "fails-after-return", NOW)
+        panel = build_zone(
+            context_with(tmp_path, QUALITY_LEDGER, [returning, retry])
+        ).panels[5]
+        assert panel.status == "info"
+        assert panel.intro.startswith(
+            "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-06)"
+        )
+        assert "Earlier gaps" not in panel.intro
 
     @pytest.mark.parametrize("other_method", ["point_only", "conformal_gew"])
     def test_partial_run_preserves_omitted_coverage_until_it_expires(
@@ -1194,7 +1287,7 @@ class TestRecentCoveragePanel:
         assert panel.status == "amber"
         assert panel.stats[1].value == "1"
         assert panel.intro == (
-            "Incomplete evaluations — hourly.wind_speed.conformal_gew (2026-08-06). "
+            "Coverage unavailable — hourly.wind_speed.conformal_gew (2026-08-06). "
             "Current off target — hourly.temp_c.conformal_gew (62.00%)"
         )
 
@@ -1214,7 +1307,7 @@ class TestRecentCoveragePanel:
         ).panels[5]
         assert panel.status == "info"
         assert panel.intro == (
-            "Incomplete evaluations — hourly.temp_c.conformal_gew (2026-08-06)"
+            "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-06)"
         )
         datasets = {
             entry["label"]: entry["data"]

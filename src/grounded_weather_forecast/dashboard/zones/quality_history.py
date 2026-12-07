@@ -169,23 +169,28 @@ def _quality_intro(
     breach_title: str,
     breaches: Mapping[str, str],
     stale: Mapping[str, str],
+    *,
+    gap_messages: Sequence[str] | None = None,
 ) -> str | None:
     shown_names = shown["series"].unique().to_list()
-    gaps = _incomplete_dates(shown)
-    hidden_gaps = _incomplete_dates(
-        current.filter(~pl.col("series").is_in(shown_names))
-    )
-    gap_details = [f"{name} ({', '.join(dates)})" for name, dates in gaps.items()] + [
-        f"{name} ({', '.join(dates)}, outside chart)"
-        for name, dates in hidden_gaps.items()
-    ]
+    messages = list(gap_messages or ())
+    if gap_messages is None:
+        gaps = _incomplete_dates(shown)
+        hidden_gaps = _incomplete_dates(
+            current.filter(~pl.col("series").is_in(shown_names))
+        )
+        gap_details = [
+            f"{name} ({', '.join(dates)})" for name, dates in gaps.items()
+        ] + [
+            f"{name} ({', '.join(dates)}, outside chart)"
+            for name, dates in hidden_gaps.items()
+        ]
+        if gap_details:
+            messages.append(f"Incomplete evaluations — {', '.join(gap_details)}")
     breach_details = [
         f"{detail} (outside chart)" if name not in shown_names else detail
         for name, detail in sorted(breaches.items())
     ]
-    messages: list[str] = []
-    if gap_details:
-        messages.append(f"Incomplete evaluations — {', '.join(gap_details)}")
     if breach_details:
         messages.append(f"{breach_title} — {', '.join(breach_details)}")
     if stale:
@@ -757,71 +762,101 @@ class _CoverageExpectation:
     in_grace: bool = False
 
 
-def _inferred_coverage_gaps(methods: pl.DataFrame) -> pl.DataFrame:
-    """Infer gaps within an interval expectation and its one grace period."""
-    attempts = (
-        methods.group_by(*_VARIABLE_EVALUATION)
-        .agg(
+def _coverage_attempts(
+    methods: pl.DataFrame, latest: pl.DataFrame, now: datetime
+) -> tuple[pl.DataFrame, dict[str, str], dict[str, str]]:
+    """Track chart gaps, currently observed outages, and unattributed failures."""
+    attempts = _quality_evaluation_points(
+        methods.group_by(*_VARIABLE_EVALUATION).agg(
             pl.col("method_id").alias("emitted"),
             pl.col("method_id").filter(pl.col("has_interval")).alias("reported"),
             (pl.col("has_point") | pl.col("coverage80").is_not_null())
             .any()
             .alias("usable"),
-        )
-        .sort(*_EVALUATION_KEYS)
+        ),
+        latest,
+        _TREND_IDENTITY,
     )
-    expected: dict[tuple[str, str], dict[str, _CoverageExpectation]] = {}
     gaps: list[tuple[str, str, datetime, str | None, str, datetime]] = []
-    for (
-        product,
-        variable,
-        created,
-        evaluation_id,
-        emitted,
-        reported,
-        usable,
-    ) in attempts.iter_rows():
-        scope = (product, variable)
-        active = {
-            method: expectation
-            for method, expectation in expected.get(scope, {}).items()
-            if created <= expectation.deadline
-        }
-        # A failed variable cannot tell us which of its methods would have run.
-        candidates = active.keys() & emitted if usable else active.keys()
-        for method in candidates - set(reported):
-            expectation = active[method]
-            if not expectation.in_grace:
-                expectation = _CoverageExpectation(
-                    created + _QUALITY_MAX_AGE, in_grace=True
-                )
-                active[method] = expectation
-            gaps.append(
-                (
-                    product,
-                    variable,
-                    created,
-                    evaluation_id,
-                    method,
-                    expectation.deadline,
-                )
-            )
-        active.update(
-            dict.fromkeys(reported, _CoverageExpectation(created + _QUALITY_MAX_AGE))
+    observed: dict[str, str] = {}
+    failed: dict[str, str] = {}
+    for (product, variable), rows in attempts.group_by(*_TREND_IDENTITY):
+        expected: dict[str, _CoverageExpectation] = {}
+        last_attempt: dict[str, datetime] = {}
+        attributable: set[str] = set()
+        seen_interval = False
+        evidence = rows.select(
+            *_EVALUATION_KEYS, "emitted", "reported", "usable", "current", "label"
         )
-        expected[scope] = active
+        for (
+            created,
+            evaluation_id,
+            emitted_ids,
+            reported_ids,
+            usable,
+            current,
+            label,
+        ) in evidence.iter_rows():
+            emitted, reported = set(emitted_ids), set(reported_ids)
+            seen_interval |= bool(reported)
+            # Omissions in a usable run restrict later attribution. A recorded
+            # return restores it, even in a wholly failed run.
+            attributable = emitted if usable else attributable | emitted
+            expected = {
+                method: expectation
+                for method, expectation in expected.items()
+                if created <= expectation.deadline
+            }
+            last_attempt = {
+                method: attempted
+                for method, attempted in last_attempt.items()
+                if attempted >= created - _QUALITY_MAX_AGE
+            }
+            missing = (emitted - reported) & (last_attempt.keys() | expected.keys())
+            last_attempt.update(dict.fromkeys(reported | missing, created))
+
+            gap_methods = (attributable & expected.keys()) - reported
+            deadline = created + _QUALITY_MAX_AGE
+            for method in gap_methods:
+                expectation = expected[method]
+                if not expectation.in_grace:
+                    expectation = _CoverageExpectation(deadline, in_grace=True)
+                    expected[method] = expectation
+                gaps.append(
+                    (
+                        product,
+                        variable,
+                        created,
+                        evaluation_id,
+                        method,
+                        expectation.deadline,
+                    )
+                )
+            expected.update(dict.fromkeys(reported, _CoverageExpectation(deadline)))
+
+            if current:
+                observed.update(
+                    {f"{product}.{variable}.{method}": label for method in missing}
+                )
+                named_failure = bool(reported or missing) or any(
+                    now <= expected[method].deadline for method in gap_methods
+                )
+                if not usable and seen_interval and not named_failure:
+                    failed[f"{product}.{variable}"] = label
+
     identity = methods.select(*_VARIABLE_EVALUATION, "method_id").schema
     schema = {**identity, "inferred_until": identity["evaluation_created_at"]}
-    return pl.DataFrame(gaps, schema=schema, orient="row").with_columns(
+    gap_points = pl.DataFrame(gaps, schema=schema, orient="row").with_columns(
         pl.lit(None, dtype=pl.Float64).alias("coverage80"),
         pl.lit(0, dtype=pl.Int64).alias("weight"),
         pl.lit(value=True).alias("incomplete"),
     )
+    return gap_points, observed, failed
 
 
 def _recent_coverage_points(
     live: pl.DataFrame, latest: pl.DataFrame, now: datetime
-) -> pl.DataFrame:
+) -> tuple[pl.DataFrame, dict[str, str], dict[str, str]]:
     weight = pl.col("recent_n").fill_null(pl.col("n"))
     coverage = pl.col("recent_coverage80")
     reported = coverage.is_not_null() & (weight > 0)
@@ -853,14 +888,12 @@ def _recent_coverage_points(
         )
     )
     fields = [*_VARIABLE_EVALUATION, "method_id", "coverage80", "weight", "incomplete"]
+    gaps, observed, failed = _coverage_attempts(methods, latest, now)
     points = pl.concat(
-        [
-            methods.filter(pl.col("has_interval")).select(fields),
-            _inferred_coverage_gaps(methods),
-        ],
+        [methods.filter(pl.col("has_interval")).select(fields), gaps],
         how="diagonal",
     ).with_columns(pl.concat_str(_COVERAGE_IDENTITY, separator=".").alias("series"))
-    return (
+    points = (
         _quality_evaluation_points(points, latest, _TREND_IDENTITY)
         .with_columns(
             (
@@ -870,16 +903,45 @@ def _recent_coverage_points(
         )
         .drop("inferred_until")
     )
+    return points, observed, failed
+
+
+def _coverage_gap_messages(
+    shown_names: Sequence[str],
+    unavailable: Mapping[str, str],
+    failed: Mapping[str, str],
+    plotted_gaps: Mapping[str, Sequence[str]],
+) -> list[str]:
+    messages: list[str] = []
+    if unavailable:
+        latest = [
+            f"{name} ({date}{'' if name in shown_names else ', outside chart'})"
+            for name, date in sorted(unavailable.items())
+        ]
+        messages.append(f"Coverage unavailable — {', '.join(latest)}")
+    if failed:
+        failures = [f"{name} ({date})" for name, date in sorted(failed.items())]
+        messages.append(f"Evaluation failed — {', '.join(failures)}")
+    earlier = [
+        f"{name} ({', '.join(dates)})"
+        for name, gaps in plotted_gaps.items()
+        if (dates := [date for date in gaps if date != unavailable.get(name)])
+    ]
+    if earlier:
+        messages.append(f"Earlier gaps — {', '.join(earlier)}")
+    return messages
 
 
 def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
     quality = ctx.evidence_history.get("quality", pl.DataFrame())
     points = pl.DataFrame()
     latest = pl.DataFrame()
+    observed: dict[str, str] = {}
+    failed: dict[str, str] = {}
     if "recent_coverage80" in quality.columns:
         live = _live_quality(quality)
         latest = _latest_quality_evaluations(live, _TREND_IDENTITY, ctx.now)
-        points = _recent_coverage_points(live, latest, ctx.now)
+        points, observed, failed = _recent_coverage_points(live, latest, ctx.now)
     if points.is_empty():
         return empty_panel(
             "h6",
@@ -893,7 +955,8 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
     enough_dates = finite_points["label"].n_unique() >= 2
     current = points.filter(pl.col("current"))
     current_labels = set(current["series"].to_list())
-    incomplete = current.filter(pl.col("incomplete"))["series"].to_list()
+    current_gaps = _incomplete_dates(current)
+    unavailable = {name: dates[0] for name, dates in current_gaps.items()} | observed
     current_coverage = dict(
         current.drop_nulls("coverage80").select("series", "coverage80").iter_rows()
     )
@@ -903,7 +966,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
         if abs(value - _COVERAGE_TARGET)
         > _COVERAGE_AMBER + _COVERAGE_BOUNDARY_TOLERANCE
     }
-    top = _top_quality_series(recent, list(off_target), incomplete)
+    top = _top_quality_series(recent, list(off_target), list(current_gaps))
     shown = recent.filter(pl.col("series").is_in(top))
     labels = list(dict.fromkeys(shown["label"].to_list()))
     series: list[tuple[str, list[float | None]]] = []
@@ -913,7 +976,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
         rows = shown.filter(pl.col("series") == name)
         values = dict(rows.select("label", "coverage80").iter_rows())
         label = name
-        if name in incomplete:
+        if name in unavailable:
             label = f"{name} (latest evaluation incomplete)"
         elif name not in current_labels:
             label = f"{name} (history only)"
@@ -924,7 +987,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
         "amber"
         if enough_dates and off_target
         else "info"
-        if not enough_dates or not current_coverage or incomplete
+        if not enough_dates or not current_coverage or unavailable or failed
         else "ok"
     )
     return Panel(
@@ -942,6 +1005,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
             "Current off target",
             off_target,
             _stale_dates(latest, recent),
+            gap_messages=_coverage_gap_messages(top, unavailable, failed, gaps),
         ),
         empty_reason=_ALL_INCOMPLETE,
         chart=(

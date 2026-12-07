@@ -874,7 +874,8 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 `dashboard/zones/quality_history.py::_backtest_worsening`,
 `dashboard/zones/quality_history.py::_recent_coverage_panel`,
 `dashboard/zones/quality_history.py::_recent_coverage_points`,
-`dashboard/zones/quality_history.py::_inferred_coverage_gaps`,
+`dashboard/zones/quality_history.py::_coverage_attempts`,
+`dashboard/zones/quality_history.py::_coverage_gap_messages`,
 `dashboard/zones/quality_history.py::_stale_dates`,
 `dashboard/zones/quality_history.py::_latest_quality_evaluations`,
 `dashboard/zones/quality_history.py::_quality_evaluation_points`,
@@ -930,17 +931,27 @@ H6 charts and assesses one series per product, variable, and method. An
 evaluation's coverage is a weighted mean across its contributing lead-bucket
 slices. Weight comes from a positive recent count, with a fallback to the full
 count for a null recent count. A contributing non-finite value leaves a gap.
-Any reported interval with positive weight establishes an expectation for the
-method for 72 hours, including a non-finite result. If the variable has no
-usable point or interval scores, all its expected interval methods are
-incomplete. If the variable has usable scores, an expected method it emitted
-without usable coverage is incomplete. Omitted methods keep their deadlines
-and leave no gap for the omission. The first inferred gap starts one fixed
-72-hour grace period, with no extension from later inferred gaps. Both
-deadlines are inclusive. A new explicit interval starts a fresh expectation.
-Inferred gaps past their grace deadline remain history for the chart but stop
-contributing to current status and chart priority. A run that omits a variable
-leaves its expectations and current assessment in effect until they expire.
+Any reported interval with positive weight establishes a 72-hour expectation
+for its method, including a non-finite result. The first inferred gap starts
+one fixed 72-hour grace period for chart gaps. A newly reported interval
+resets the expectation. A usable evaluation can leave inferred gaps only for
+methods it emitted. If an evaluation has no usable point or interval scores,
+an expected method can have an inferred gap if it appeared in the last usable
+evaluation of that variable or in a subsequent recorded attempt. Omitted
+methods keep their deadlines.
+
+A recorded attempt from an expected method, or within 72 hours of its last
+qualifying recorded attempt, continues its observed evidence. An attempt
+without usable coverage in the variable's latest evaluation is reported as
+**Coverage unavailable** for up to 72 hours from that evaluation, including
+after chart grace expires. Chart gaps and chart priority still follow the grace
+deadline. All 72-hour boundaries are inclusive. After a break beyond both
+windows, a new interval report is required for another method-level notice.
+A fresh evaluation of a variable with interval history and no usable point or
+interval scores gets **Evaluation failed** when the failure cannot be attributed
+to a method. A run that omits a variable leaves its expectations and current
+assessment in effect until they expire. Historical gaps for plotted series
+appear under **Earlier gaps** and do not affect status.
 
 Incomplete evaluations are labeled gaps with visible markers for the remaining
 points. The line bridges ordinary missing dates. A current incomplete
