@@ -146,8 +146,12 @@ the latest recorded live attempt for each variable. H6 charts and assesses
 coverage by product, variable, and method, weighting lead buckets by sample
 count. A partial run keeps omitted variables' evidence in effect for up to
 72 hours from their latest attempt. Failed interval attempts leave gaps and
-name the affected series and dates. Consecutive failures renew the gap when
-they occur at most 72 hours apart. Both panels name current
+name the affected series and dates. After a reported interval, H6 can infer a
+missing interval for up to 72 hours. Its first inferred gap starts one fixed
+72-hour grace period. A usable run that omits a method preserves that method's
+deadline and leaves no gap for the omission. After grace expires, earlier gaps
+remain in the chart history. H6 counts all interval series in the 60-date
+window and plots up to eight. Both panels name current
 problems outside the chart and date stale evidence within the last 60
 evaluation dates. An evaluation more than 72 hours old becomes history for
 alert purposes.

@@ -8,6 +8,7 @@ placeholder. Unreadable ledger files surface separately through
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from statistics import median
 
@@ -750,8 +751,14 @@ def _short_pair(pair_key: str) -> str:
     return f"{variable}.{bucket} {candidate}~{reference}"
 
 
+@dataclass(frozen=True, slots=True)
+class _CoverageExpectation:
+    deadline: datetime
+    in_grace: bool = False
+
+
 def _inferred_coverage_gaps(methods: pl.DataFrame) -> pl.DataFrame:
-    """Carry interval expectations forward through nearby failed attempts."""
+    """Infer gaps within an interval expectation and its one grace period."""
     attempts = (
         methods.group_by(*_VARIABLE_EVALUATION)
         .agg(
@@ -763,8 +770,8 @@ def _inferred_coverage_gaps(methods: pl.DataFrame) -> pl.DataFrame:
         )
         .sort(*_EVALUATION_KEYS)
     )
-    expected: dict[tuple[str, str], dict[str, datetime]] = {}
-    gaps: list[tuple[str, str, datetime, str | None, str]] = []
+    expected: dict[tuple[str, str], dict[str, _CoverageExpectation]] = {}
+    gaps: list[tuple[str, str, datetime, str | None, str, datetime]] = []
     for (
         product,
         variable,
@@ -775,30 +782,46 @@ def _inferred_coverage_gaps(methods: pl.DataFrame) -> pl.DataFrame:
         usable,
     ) in attempts.iter_rows():
         scope = (product, variable)
-        previous = expected.get(scope, {})
-        cutoff = created - _QUALITY_MAX_AGE
+        active = {
+            method: expectation
+            for method, expectation in expected.get(scope, {}).items()
+            if created <= expectation.deadline
+        }
         # A failed variable cannot tell us which of its methods would have run.
-        candidates = set(emitted if usable else previous).difference(reported)
-        inferred = [
-            method
-            for method in candidates
-            if method in previous and previous[method] >= cutoff
-        ]
-        gaps.extend(
-            (product, variable, created, evaluation_id, method) for method in inferred
+        candidates = active.keys() & emitted if usable else active.keys()
+        for method in candidates - set(reported):
+            expectation = active[method]
+            if not expectation.in_grace:
+                expectation = _CoverageExpectation(
+                    created + _QUALITY_MAX_AGE, in_grace=True
+                )
+                active[method] = expectation
+            gaps.append(
+                (
+                    product,
+                    variable,
+                    created,
+                    evaluation_id,
+                    method,
+                    expectation.deadline,
+                )
+            )
+        active.update(
+            dict.fromkeys(reported, _CoverageExpectation(created + _QUALITY_MAX_AGE))
         )
-        # Explicit or inferred attempts renew the expectation. A usable run
-        # retires methods it omitted.
-        expected[scope] = dict.fromkeys([*reported, *inferred], created)
+        expected[scope] = active
     identity = methods.select(*_VARIABLE_EVALUATION, "method_id").schema
-    return pl.DataFrame(gaps, schema=identity, orient="row").with_columns(
+    schema = {**identity, "inferred_until": identity["evaluation_created_at"]}
+    return pl.DataFrame(gaps, schema=schema, orient="row").with_columns(
         pl.lit(None, dtype=pl.Float64).alias("coverage80"),
         pl.lit(0, dtype=pl.Int64).alias("weight"),
         pl.lit(value=True).alias("incomplete"),
     )
 
 
-def _recent_coverage_points(live: pl.DataFrame, latest: pl.DataFrame) -> pl.DataFrame:
+def _recent_coverage_points(
+    live: pl.DataFrame, latest: pl.DataFrame, now: datetime
+) -> pl.DataFrame:
     weight = pl.col("recent_n").fill_null(pl.col("n"))
     coverage = pl.col("recent_coverage80")
     reported = coverage.is_not_null() & (weight > 0)
@@ -834,9 +857,19 @@ def _recent_coverage_points(live: pl.DataFrame, latest: pl.DataFrame) -> pl.Data
         [
             methods.filter(pl.col("has_interval")).select(fields),
             _inferred_coverage_gaps(methods),
-        ]
+        ],
+        how="diagonal",
     ).with_columns(pl.concat_str(_COVERAGE_IDENTITY, separator=".").alias("series"))
-    return _quality_evaluation_points(points, latest, _TREND_IDENTITY)
+    return (
+        _quality_evaluation_points(points, latest, _TREND_IDENTITY)
+        .with_columns(
+            (
+                pl.col("current")
+                & (pl.col("inferred_until") >= now).fill_null(value=True)
+            ).alias("current")
+        )
+        .drop("inferred_until")
+    )
 
 
 def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
@@ -846,7 +879,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
     if "recent_coverage80" in quality.columns:
         live = _live_quality(quality)
         latest = _latest_quality_evaluations(live, _TREND_IDENTITY, ctx.now)
-        points = _recent_coverage_points(live, latest)
+        points = _recent_coverage_points(live, latest, ctx.now)
     if points.is_empty():
         return empty_panel(
             "h6",
@@ -900,7 +933,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
         status=status,
         copy=PANEL_COPY["h6"],
         stats=(
-            Stat("interval series", str(len(series))),
+            Stat("interval series", str(recent["series"].n_unique())),
             Stat("off target", str(len(off_target)), status),
         ),
         intro=_quality_intro(
