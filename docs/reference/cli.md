@@ -1068,9 +1068,13 @@ by product, variable, and method. It counts all interval series in the 60-date
 window and all current off-target series, even when they fall outside the chart.
 A reported interval, including a non-finite result, establishes a 72-hour
 expectation. The first inferred gap within that window starts one fixed 72-hour
-grace period. An otherwise usable run that omits a method preserves its deadline
-without creating a gap. When grace expires, inferred gaps become history.
-Both panels name current issues outside the chart. Evidence older than 72 hours stops setting
+grace period for chart gaps. A usable run that omits a method preserves its
+deadline and removes it from inferred attribution until a recorded return.
+When grace expires, inferred gaps become history. Recorded attempts within
+72 hours of one another can still show **Coverage unavailable** while the
+latest evaluation is fresh. H6 names a wholly failed evaluation of a variable
+with interval history if no method can be identified and lists historical gaps
+separately. Both panels name current issues outside the chart. Evidence older than 72 hours stops setting
 alerts and is dated as stale within the 60-date window. H1 needs two verified
 points with matching configuration, truth semantics, backtest window, and bucket coverage. Assessment
 keeps the final evaluation per scope and date. The chart shows the latest point

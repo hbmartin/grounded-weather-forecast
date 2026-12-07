@@ -542,14 +542,16 @@ PANEL_COPY: Mapping[str, PanelCopy] = {
         thresholds=(
             "Live rows only, >=20 recent quantile rows per slice. Incomplete "
             "evaluations leave gaps. The first inferred gap within 72 hours of a "
-            "reported interval starts a fixed 72-hour grace period. A run that "
-            "omits a method leaves its deadline in place. For each variable, use "
-            "its latest live attempt for up to 72 hours, within the grace period "
-            "for inferred gaps. Count all interval series in the last 60 evaluation "
-            "dates and all current off-target series, including those outside the "
-            "chart. Amber when coverage is more than 0.10 from the 0.80 target "
-            "and those dates include two with usable coverage. Stale evaluations "
-            "within those dates are named."
+            "reported interval starts a fixed 72-hour grace period. A usable run "
+            "that omits a method preserves its deadline. After grace, recorded "
+            "attempts within 72 hours of each other keep coverage outages visible. "
+            "For each variable, use its latest live attempt for up to 72 hours. "
+            "Name wholly failed evaluations of variables with interval history when "
+            "no method can be identified. List earlier gaps separately. Count all "
+            "interval series in the last 60 evaluation dates and all current "
+            "off-target series, including those outside the chart. Amber when "
+            "coverage is more than 0.10 from the 0.80 target and those dates include "
+            "two with usable coverage. Stale evaluations within those dates are named."
         ),
     ),
     "i1": PanelCopy(
