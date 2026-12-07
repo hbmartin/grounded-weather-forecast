@@ -931,13 +931,16 @@ evaluation's coverage is a weighted mean across its contributing lead-bucket
 slices. Weight comes from a positive recent count, with a fallback to the full
 count for a null recent count. A contributing non-finite value leaves a gap.
 Any reported interval with positive weight establishes an expectation for the
-method, including a non-finite result. If the variable has no usable point or
-interval scores, its expected interval methods are incomplete. If the variable
-has usable scores, an expected method it emitted without usable coverage is
-incomplete and an omitted method is retired. An explicit interval or inferred
-gap renews the method's expectation for 72 hours from that evaluation, including
-the boundary. A run that omits a variable leaves its expectations and current
-assessment in effect until they expire.
+method for 72 hours, including a non-finite result. If the variable has no
+usable point or interval scores, all its expected interval methods are
+incomplete. If the variable has usable scores, an expected method it emitted
+without usable coverage is incomplete. Omitted methods keep their deadlines
+and leave no gap for the omission. The first inferred gap starts one fixed
+72-hour grace period, with no extension from later inferred gaps. Both
+deadlines are inclusive. A new explicit interval starts a fresh expectation.
+Inferred gaps past their grace deadline remain history for the chart but stop
+contributing to current status and chart priority. A run that omits a variable
+leaves its expectations and current assessment in effect until they expire.
 
 Incomplete evaluations are labeled gaps with visible markers for the remaining
 points. The line bridges ordinary missing dates. A current incomplete
@@ -948,8 +951,10 @@ series with a dashed line and visible markers. Lines break at changes in
 verification status and bridge ordinary missing dates in either series.
 A current verified H1 point turns amber when it exceeds 1.15 times the median
 of up to seven prior verified
-points with the same scope and contributing bucket set. H6 counts
-every current series whose coverage differs from 0.80 by more than 0.10, with
+points with the same scope and contributing bucket set. H6 counts all distinct
+interval series in the last 60 evaluation dates, including those outside the
+eight-series chart. It also counts every current series whose coverage differs
+from 0.80 by more than 0.10, with
 an absolute tolerance of $10^{-9}$. A breach turns the panel amber once the
 assessment window contains two dates of usable coverage across all series,
 including those outside the chart. Before two dates, the count is informational.
