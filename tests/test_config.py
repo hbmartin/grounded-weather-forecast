@@ -3,7 +3,11 @@ from pathlib import Path
 
 import pytest
 
-from grounded_weather_forecast.config import ConfigError, load_config
+from grounded_weather_forecast.config import (
+    ConfigError,
+    config_fingerprint,
+    load_config,
+)
 
 MINIMAL = """
 [station]
@@ -70,6 +74,40 @@ def write(tmp_path, text):
     path = tmp_path / "config.toml"
     path.write_text(text, encoding="utf-8")
     return path
+
+
+class TestIntervalExpectations:
+    def test_monitoring_overrides_preserve_evaluation_identity(self, tmp_path):
+        baseline = load_config(write(tmp_path, MINIMAL))
+        config = load_config(
+            write(
+                tmp_path,
+                MINIMAL + "\n[dashboard.interval_expectations]\n"
+                '"hourly.temp_c.conformal_gew" = true\n'
+                '"daily.temp_max_c.idr" = false\n',
+            )
+        )
+        assert dict(config.interval_expectations) == {
+            "hourly.temp_c.conformal_gew": True,
+            "daily.temp_max_c.idr": False,
+        }
+        assert config_fingerprint(config) == config_fingerprint(baseline)
+
+    @pytest.mark.parametrize(
+        ("entry", "error"),
+        [
+            ('"hourly.temp_c" = true', "must be product.variable.method"),
+            ('"weekly.temp_c.idr" = true', "must be product.variable.method"),
+            ('"hourly..idr" = true', "must be product.variable.method"),
+            ('"hourly.temp c.idr" = true', "must be product.variable.method"),
+            ('"hourly.temp_c.idr" = "true"', "must be true or false"),
+            ('"hourly.temp_c.idr" = 1', "must be true or false"),
+        ],
+    )
+    def test_invalid_monitoring_overrides(self, tmp_path, entry, error):
+        text = MINIMAL + f"\n[dashboard.interval_expectations]\n{entry}\n"
+        with pytest.raises(ConfigError, match=error):
+            load_config(write(tmp_path, text))
 
 
 class TestMinimalConfig:
@@ -268,6 +306,7 @@ class TestErrors:
         assert cfg.promotion.mcs_bootstrap == 500
         assert cfg.promotion.mcs_block_length == 0
         assert dict(cfg.promotion.references) == {}
+        assert dict(cfg.interval_expectations) == {}
 
     @pytest.mark.parametrize("alpha", [0.0, 1.0])
     def test_promotion_alpha_endpoints_rejected(self, tmp_path, alpha):

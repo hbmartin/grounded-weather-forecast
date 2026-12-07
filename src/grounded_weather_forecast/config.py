@@ -15,7 +15,7 @@ from types import MappingProxyType
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from grounded_weather_forecast.contracts import OROGRAPHIC_SCALE_BOUNDS
+from grounded_weather_forecast.contracts import OROGRAPHIC_SCALE_BOUNDS, Product
 
 
 class ConfigError(ValueError):
@@ -317,6 +317,10 @@ class Config:
     artifacts_dir: Path
     neighbors: NeighborsConfig = NeighborsConfig()
     orographic_prior: OrographicPrior | None = None
+    # Report presentation settings do not change the evidence fingerprint.
+    interval_expectations: Mapping[str, bool] = field(
+        default_factory=lambda: MappingProxyType({}), repr=False
+    )
 
     def orographic_prior_at(self, instant: datetime | None) -> OrographicPrior | None:
         prior = self.orographic_prior
@@ -897,6 +901,23 @@ def _predict(raw: Mapping[str, Any], dataset_dir: Path) -> PredictConfig:
     )
 
 
+def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
+    section = _section(_section(raw, "dashboard"), "interval_expectations")
+    products = {product.value for product in Product}
+    expectations: dict[str, bool] = {}
+    for key, value in section.items():
+        parts = key.split(".")
+        if (
+            len(parts) != 3
+            or parts[0] not in products
+            or any(not part or any(char.isspace() for char in part) for part in parts)
+        ):
+            msg = f"[dashboard.interval_expectations] key {key!r} must be product.variable.method"
+            raise ConfigError(msg)
+        expectations[key] = _strict_bool(value, key, "dashboard.interval_expectations")
+    return MappingProxyType(expectations)
+
+
 def load_config(path: Path) -> Config:
     """Load and validate a config file; raises :class:`ConfigError` on problems."""
     try:
@@ -922,4 +943,5 @@ def load_config(path: Path) -> Config:
         artifacts_dir=Path(str(_section(raw, "artifacts").get("dir", "artifacts"))),
         neighbors=_neighbors(raw),
         orographic_prior=_orographic_prior(raw),
+        interval_expectations=_interval_expectations(raw),
     )

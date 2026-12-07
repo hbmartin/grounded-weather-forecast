@@ -408,6 +408,31 @@ See [Outputs](outputs.md) for what lands in each.
 
 ---
 
+## `[dashboard.interval_expectations]`
+
+Set a Boolean per H6 series. Quote each key as `product.variable.method`.
+
+```toml
+[dashboard.interval_expectations]
+"hourly.temp_c.conformal_gew" = true
+"daily.temp_max_c.idr" = false
+```
+
+`true` expects an interval when that method is evaluated. A missing interval
+keeps **Coverage unavailable** active while its latest recorded attempt is at
+most 72 hours old. `false` disables missing-interval notices for the method
+and excludes its evidence from the variable-level failure fallback. H6 still
+shows actual interval measurements, invalid measurements, and bounded chart gaps.
+
+An omitted setting uses interval history. A recorded attempt with no interval
+can start a fixed 72-hour notice if that method has reported one before. This
+also covers a restart after a pause. A run that omits the method keeps existing
+evidence until it expires. These settings apply whenever the dashboard is
+generated, including by `report`. They preserve the configuration fingerprint
+used for evaluation and approvals.
+
+---
+
 ## Keeping `config.toml` out of git
 
 `config.toml` holds your station's real coordinates and local paths.
