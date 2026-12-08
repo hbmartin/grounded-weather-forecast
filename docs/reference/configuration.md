@@ -413,8 +413,10 @@ See [Outputs](outputs.md) for what lands in each.
 Set a Boolean per H6 series. Quote the full `product.variable.method` key,
 including any dots in the method ID. Each dot-separated segment must be
 nonempty and contain no whitespace. TOML can parse a partially quoted key as
-a nested table, which triggers a Boolean error with a reminder to quote the
-full key.
+a nested table. A parsed key with a valid shape gets a Boolean-value error.
+An incomplete or invalid parsed key gets a `product.variable.method` error.
+Both report the table's immediate keys when present and suggest checking the
+quoting.
 
 ```toml
 [dashboard.interval_expectations]

@@ -909,24 +909,27 @@ def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
         _section(raw, "dashboard"), "interval_expectations", context=context
     )
     products = {product.value for product in Product}
-    quote_hint = ' (quote the full key, e.g. "hourly.temp_c.conformal_gew")'
     expectations: dict[str, bool] = {}
     for key, value in section.items():
         parts = key.split(".")
+        key_error = None
         if (
             len(parts) < 3
             or parts[0] not in products
             or any(not part or any(char.isspace() for char in part) for part in parts)
         ):
-            msg = f"[{context}] key {key!r} must be product.variable.method"
-            match value:
-                case dict():
-                    msg += quote_hint
-            raise ConfigError(msg)
+            key_error = f"[{context}] key {key!r} must be product.variable.method"
         match value:
-            case dict():
-                msg = f"[{context}].{key} must be true or false{quote_hint}"
+            case dict() as table:
+                msg = key_error or f"[{context}].{key} must be true or false"
+                msg += ". Found a table"
+                if table:
+                    keys = ", ".join(repr(child) for child in table)
+                    msg += f" with nested keys {keys}"
+                msg += ". If you meant a dotted override key, quote the full key."
                 raise ConfigError(msg)
+            case _ if key_error is not None:
+                raise ConfigError(key_error)
         expectations[key] = _strict_bool(value, key, context)
     return MappingProxyType(expectations)
 
