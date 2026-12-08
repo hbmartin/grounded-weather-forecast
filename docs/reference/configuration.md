@@ -413,13 +413,18 @@ See [Outputs](outputs.md) for what lands in each.
 Set a Boolean per H6 series. Quote the full `product.variable.method` key,
 including any dots in the method ID. Each dot-separated segment must be
 nonempty and contain no whitespace. TOML can parse an unquoted or partially
-quoted key as a nested table. A table error reports the immediate child keys
-when present. If one nested path leads to a Boolean and forms a valid key
-that has no other entry in the section, the error prints the full quoted
-assignment on its own line, preserving `true` or `false` from that path.
-Check the original line before using the suggestion. If the key had an
-unquoted dot, replace the line with the quoted assignment. If you wrote a
-table explicitly, use a quoted series key and choose `true` or `false`.
+quoted key as a nested table. The error reports the immediate child keys when
+present. It prints a copyable assignment if the parent key is incomplete and a
+single path forms a valid series key and leads to a Boolean. The error gives
+guidance in prose when the parent or a nested key already has a valid series-key
+shape. If another entry already uses the recovered key or two nested entries
+lead to the same key, it names the conflict.
+
+Check the original entry. If TOML split a dotted key, quote the complete series
+key. If you wrote a table explicitly, use a quoted series key and choose `true`
+or `false`. Remove the malformed entry or nested subtable and put the corrected
+entries under `[dashboard.interval_expectations]`. If adding that header, move
+any other interval overrides into it too.
 
 ```toml
 [dashboard.interval_expectations]

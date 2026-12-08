@@ -107,8 +107,9 @@ Global: `--config PATH` (default `config.toml`), `--version`. Exit codes: `0` ok
 too short or test truth is still future at the observation snapshot cutoff, `75` lock contention (retry later).
 
 Configuration errors identify the offending setting. For example, `max_step = 1`
-under `[qc]` reports `[qc.max_step] must be a table`. If an interval override
-parses as a table, the error can show a quoted entry using the parsed key and Boolean.
+under `[qc]` reports `[qc.max_step] must be a table`. Interval override errors
+show how to correct entries under `[dashboard.interval_expectations]` and flag
+conflicting entries for the same series.
 
 Backtests own promotions and live-gate method changes. Prediction reads approved
 choices across compatible rebuilds: code, config, product sources, features, and
