@@ -60,8 +60,11 @@ removed after the stage and does not replace the durable run journal.
 | `3` | evaluation pending: validated, applicable inputs cannot yet reach the first test origin, or usable training awaits future test truth at the snapshot cutoff; also returned for partial product completion while any applicable requested product is pending |
 | `75` | pipeline, dataset-publication, score-directory, or automatic-recovery lock contention (EX_TEMPFAIL — retry later) |
 
-Configuration errors for nested tables name the full section path, such as
-`[qc.max_step]` when `max_step` under `[qc]` is given as a number.
+If `max_step` under `[qc]` is given as a number, the error is
+`[qc.max_step] must be a table`. Map settings can name the key and section
+separately, as in `'bounds' in [qc] must be a table`. Table-valued
+`[dashboard.interval_expectations]` errors show how to use a Boolean value and
+quote the full override key if TOML split it.
 
 Note that `truth-qc` returns `0` even when it finds no evaluable checks. A cold
 start is not a fault, and an operator's cron should not page on one.
