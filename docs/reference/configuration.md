@@ -416,23 +416,27 @@ nonempty and contain no whitespace. TOML can parse an unquoted or partially
 quoted key as a nested table. The error reports the immediate child keys when
 present. It prints a copyable assignment if the malformed table has a single
 unbranched path to a valid series key and a Boolean, every intermediate parsed
-key prefix is incomplete, and the recovered key is available. If a prefix is
-already a valid series key, the error identifies the first complete prefix as
-a possible explicit-table key and describes the split-key repair in prose. A
-nested key that is itself a valid series key requires a manual repair.
+key prefix is incomplete, and the recovered key is available. The error checks
+both the recovered key and its first complete prefix for other entries. If
+the prefix is available, it can be the key for an explicit-table repair. If
+another entry already claims it, resolve that overlap before using the prefix.
+A nested key that is itself a valid series key requires a manual repair.
 
-The error names collisions with existing values or nested paths, including
-paths within the same table and paths with non-Boolean values. If a table
-occupies the TOML path for a recovered key, check which series the entries
-target. Choose one Boolean if they target the same series. If they target
-distinct series, keep a quoted Boolean assignment for each series.
+The error shows which entries would use the same repaired key, including
+collisions within and across tables. It quotes each parsed path segment
+separately and shows whether the entry is a table, a Boolean, or has a
+non-Boolean value. If a top-level or nested table occupies a recovered key,
+check which series the entries target. Choose one Boolean if they target the
+same series. If they target distinct series, give each series its own quoted
+Boolean assignment.
 
 Check the original entry. If TOML split a dotted key, quote the complete series
 key. If you wrote a table explicitly, use a quoted series key and choose `true`
-or `false`. For an empty table with a complete key, replace its value with a
-Boolean. For an incomplete key, replace the entire entry with a complete quoted
-key and a Boolean. Preserve the original Boolean of each nonconflicting
-override before removing a malformed entry with several branches. Put the
+or `false`. For an empty table with an available complete key, replace its
+value with a Boolean. For an incomplete key, replace the entire entry with a
+complete quoted key and a Boolean. Preserve the value of each nonconflicting
+Boolean override and choose an explicit Boolean for each non-Boolean override
+you intend to keep before removing a malformed entry. Put the
 corrected entries under `[dashboard.interval_expectations]`. If adding that
 header, move any other interval overrides into it too.
 
