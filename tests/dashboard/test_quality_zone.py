@@ -1948,6 +1948,7 @@ class TestRecentCoveragePanel:
             extra_toml=(
                 "[dashboard.interval_expectations]\n"
                 f'"hourly.temp_c.conformal_gew" = {str(required).lower()}\n'
+                '"hourly.temp_c.conformal_gw" = true\n'
             ),
         )
         row = {**coverage_rows(0.8)[0], "evaluation_created_at": None}
@@ -1956,9 +1957,9 @@ class TestRecentCoveragePanel:
         ).panels[5]
         assert panel.status == "info"
         assert panel.chart is None
-        assert (
-            panel.intro
-            == "Interval overrides without a dated evaluation — hourly.temp_c.conformal_gew"
+        assert panel.intro == (
+            "Unmatched interval overrides — hourly.temp_c.conformal_gw. "
+            "Interval overrides without a dated evaluation — hourly.temp_c.conformal_gew"
         )
 
     def test_only_a_dated_live_attempt_clears_the_undated_override_note(self, tmp_path):

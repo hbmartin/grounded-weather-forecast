@@ -108,11 +108,6 @@ class TestIntervalExpectations:
             ('"hourly.temp_c.idr..variant" = true', "must be product.variable.method"),
             ('"hourly.temp_c.idr" = "true"', "must be true or false"),
             ('"hourly.temp_c.idr" = 1', "must be true or false"),
-            ('"hourly.temp_c.idr" = { }', "must be true or false"),
-            (
-                "hourly.temp_c.idr = true",
-                r'\[dashboard\.interval_expectations\].*quote the full key, e\.g\. "hourly\.temp_c\.conformal_gew"',
-            ),
         ],
     )
     def test_invalid_monitoring_overrides(self, tmp_path, entry, error):
@@ -121,20 +116,51 @@ class TestIntervalExpectations:
             load_config(write(tmp_path, text))
 
     @pytest.mark.parametrize(
-        "entry",
+        ("entry", "reason", "nested_keys"),
         [
-            '"minutely.temp_c.minutely_anchor_tau_0".5h = false',
-            '"minutely.temp_c.minutely_anchor_tau_0" = { 5h = false }',
+            (
+                '"hourly.temp_c.conformal_gew" = { enabled = true }',
+                ".hourly.temp_c.conformal_gew must be true or false",
+                " with nested keys 'enabled'",
+            ),
+            (
+                '"minutely.temp_c.minutely_anchor_tau_0".5h = false',
+                ".minutely.temp_c.minutely_anchor_tau_0 must be true or false",
+                " with nested keys '5h'",
+            ),
+            (
+                '"hourly.temp_c".conformal_gew = true',
+                " key 'hourly.temp_c' must be product.variable.method",
+                " with nested keys 'conformal_gew'",
+            ),
+            (
+                "hourly.temp_c.idr = true",
+                " key 'hourly' must be product.variable.method",
+                " with nested keys 'temp_c'",
+            ),
+            (
+                '"hourly.temp_c.idr" = {}',
+                ".hourly.temp_c.idr must be true or false",
+                "",
+            ),
         ],
-        ids=["partially-quoted-key", "inline-table"],
+        ids=[
+            "inline-table",
+            "unquoted-decimal-suffix",
+            "unquoted-method",
+            "unquoted-key",
+            "empty-table",
+        ],
     )
-    def test_table_valued_override_suggests_quoting_the_full_key(self, tmp_path, entry):
+    def test_table_valued_override_reports_the_parsed_keys(
+        self, tmp_path, entry, reason, nested_keys
+    ):
         text = MINIMAL + f"\n[dashboard.interval_expectations]\n{entry}\n"
         with pytest.raises(ConfigError) as exc:
             load_config(write(tmp_path, text))
         assert str(exc.value) == (
-            "[dashboard.interval_expectations].minutely.temp_c.minutely_anchor_tau_0 "
-            'must be true or false (quote the full key, e.g. "hourly.temp_c.conformal_gew")'
+            f"[dashboard.interval_expectations]{reason}. Found a table{nested_keys}. "
+            "If you meant a dotted override key, quote the full key."
         )
 
     def test_non_table_error_names_the_full_section(self, tmp_path):

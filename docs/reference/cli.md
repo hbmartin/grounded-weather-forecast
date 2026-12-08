@@ -60,6 +60,9 @@ removed after the stage and does not replace the durable run journal.
 | `3` | evaluation pending: validated, applicable inputs cannot yet reach the first test origin, or usable training awaits future test truth at the snapshot cutoff; also returned for partial product completion while any applicable requested product is pending |
 | `75` | pipeline, dataset-publication, score-directory, or automatic-recovery lock contention (EX_TEMPFAIL — retry later) |
 
+Configuration errors for nested tables name the full section path, such as
+`[qc.max_step]` when `max_step` under `[qc]` is given as a number.
+
 Note that `truth-qc` returns `0` even when it finds no evaluable checks. A cold
 start is not a fault, and an operator's cron should not page on one.
 
