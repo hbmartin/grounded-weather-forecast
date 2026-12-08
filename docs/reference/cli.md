@@ -67,10 +67,12 @@ override, put the corrected entries under `[dashboard.interval_expectations]`.
 When adding that header, move any other interval overrides into it. The error
 prints a copyable assignment when the malformed table has a single unbranched
 path to a valid key and a Boolean, every intermediate key prefix is incomplete,
-and the target key is clear of conflicts and existing tables. Resolve any
-reported conflicts and preserve the original Boolean for each other override
-before removing the malformed table. For an empty table with a complete key,
-replace its value with `true` or `false`. See
+and the target key is clear of conflicting values and table paths. The error
+identifies conflicting entries by parsed path and shows their Boolean values
+when available. Resolve any conflicts, preserve the values of other Boolean
+overrides, and choose a Boolean for each non-Boolean entry you intend to keep.
+For an empty table with an available complete key, replace its value with
+`true` or `false`. See
 [interval expectations](configuration.md#dashboardinterval_expectations) for the
 quoting and repair rules.
 
