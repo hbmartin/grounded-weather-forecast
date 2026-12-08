@@ -116,79 +116,91 @@ class TestIntervalExpectations:
             load_config(write(tmp_path, text))
 
     @pytest.mark.parametrize(
-        ("entry", "reason", "nested_keys", "repair"),
+        ("entry", "reason", "nested_keys", "repair", "boolean_advice_count"),
         [
             (
                 '"hourly.temp_c.conformal_gew" = { enabled = true }',
                 ".hourly.temp_c.conformal_gew has a table value",
                 " with nested keys 'enabled'",
                 None,
+                1,
             ),
             (
                 '"minutely.temp_c.minutely_anchor_tau_0".5h = false',
                 ".minutely.temp_c.minutely_anchor_tau_0 has a table value",
                 " with nested keys '5h'",
                 None,
+                1,
             ),
             (
                 '"hourly.temp_c".conformal_gew = true',
                 " key 'hourly.temp_c' must be product.variable.method. Found a table",
                 " with nested keys 'conformal_gew'",
                 ("hourly.temp_c.conformal_gew", True),
+                1,
             ),
             (
                 "hourly.temp_c.idr = true",
                 " key 'hourly' must be product.variable.method. Found a table",
                 " with nested keys 'temp_c'",
                 ("hourly.temp_c.idr", True),
+                1,
             ),
             (
                 r'hourly.temp_c."méthode😀\"\\tail\u007f" = true',
                 " key 'hourly' must be product.variable.method. Found a table",
                 " with nested keys 'temp_c'",
                 ('hourly.temp_c.méthode😀"\\tail\x7f', True),
+                1,
             ),
             (
                 '"hourly.temp_c" = { idr = true, conformal_gew = false }',
                 " key 'hourly.temp_c' must be product.variable.method. Found a table",
                 " with nested keys 'idr', 'conformal_gew'",
                 None,
+                1,
             ),
             (
                 '"hourly.temp_c.idr".before = true\n"hourly.temp_c.idr".after = false',
                 ".hourly.temp_c.idr has a table value",
                 " with nested keys 'before', 'after'",
                 None,
+                1,
             ),
             (
                 '"hourly.temp_c".idr = 1',
                 " key 'hourly.temp_c' must be product.variable.method. Found a table",
                 " with nested keys 'idr'",
                 None,
+                2,
             ),
             (
                 'hourly.temp_c.idr = false\nhourly.temp_c.invalid = "yes"',
                 " key 'hourly' must be product.variable.method. Found a table",
                 " with nested keys 'temp_c'",
                 None,
+                2,
             ),
             (
                 '"minutely.temp_c.minutely_anchor_tau_0".5h = "false"',
                 ".minutely.temp_c.minutely_anchor_tau_0 has a table value",
                 " with nested keys '5h'",
                 None,
+                2,
             ),
             (
                 '"hourly.temp_c"."id r" = true',
                 " key 'hourly.temp_c' must be product.variable.method. Found a table",
                 " with nested keys 'id r'",
                 None,
+                1,
             ),
             (
                 'hourly.temp_c."daily.temp_max_c.idr" = false',
                 " key 'hourly' must be product.variable.method. Found a table",
                 " with nested keys 'temp_c'",
                 None,
+                1,
             ),
         ],
         ids=[
@@ -207,7 +219,7 @@ class TestIntervalExpectations:
         ],
     )
     def test_table_valued_override_reports_the_parsed_keys(
-        self, tmp_path, entry, reason, nested_keys, repair
+        self, tmp_path, entry, reason, nested_keys, repair, boolean_advice_count
     ):
         section = MINIMAL + "\n[dashboard.interval_expectations]\n"
         with pytest.raises(ConfigError) as exc:
@@ -216,7 +228,7 @@ class TestIntervalExpectations:
         assert details.startswith(
             f"[dashboard.interval_expectations]{reason}{nested_keys}. "
         )
-        assert "true or false" in details
+        assert details.count("true or false") == boolean_advice_count
         assert "If you wrote a table" in details
         assert "Remove the malformed entry or nested subtable" in details
         assert (
@@ -268,6 +280,65 @@ class TestIntervalExpectations:
             'If you wrote a table for "hourly.temp_c.idr", replace it with true or false.'
         ) in message
         assert "\n" not in message
+
+    def test_conflicted_deeper_prefix_keeps_first_prefix_advice(self, tmp_path):
+        text = (
+            MINIMAL + "\n[dashboard.interval_expectations]\n"
+            'hourly.temp_c.idr.a.b = true\n"hourly.temp_c.idr.a" = false\n'
+        )
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, text))
+        message = str(exc.value)
+        assert (
+            'A table path can form the same series key "hourly.temp_c.idr.a".'
+            in message
+        )
+        assert 'quote "hourly.temp_c.idr.a.b" and keep the value true.' in message
+        assert (
+            'If you wrote a table for "hourly.temp_c.idr", replace it with true or false.'
+            in message
+        )
+        assert 'If you wrote a table for "hourly.temp_c.idr.a"' not in message
+        assert "\n" not in message
+
+    @pytest.mark.parametrize(
+        "other_entry",
+        [
+            '"hourly.temp_c.idr.variant" = false',
+            "hourly.temp_c.idr.variant = false",
+        ],
+        ids=["quoted-leaf", "split-leaf-with-shared-prefix"],
+    )
+    def test_conflicted_leaf_keeps_available_explicit_table_repair(
+        self, tmp_path, other_entry
+    ):
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
+        entries = f'"hourly.temp_c.idr" = {{ variant = true }}\n{other_entry}\n'
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, section + entries))
+        message = str(exc.value)
+        assert message.count('Possible conflict for "hourly.temp_c.idr.variant".') == 1
+        assert "A table path can form the same series key" not in message
+        assert (
+            message.count(
+                'If you wrote a table for "hourly.temp_c.idr", replace it with true or false.'
+            )
+            == 1
+        )
+        assert 'quote "hourly.temp_c.idr.variant" and keep the value' not in message
+        assert "\n" not in message
+
+        repaired = load_config(
+            write(
+                tmp_path,
+                section
+                + '"hourly.temp_c.idr" = true\n"hourly.temp_c.idr.variant" = false\n',
+            )
+        )
+        assert dict(repaired.interval_expectations) == {
+            "hourly.temp_c.idr": True,
+            "hourly.temp_c.idr.variant": False,
+        }
 
     @pytest.mark.parametrize(
         "first_entry",
@@ -699,6 +770,59 @@ class TestIntervalExpectations:
         assert "choose one Boolean value" in message
         assert "Replace the empty table with" not in message
         assert "\n" not in message
+
+    @pytest.mark.parametrize(
+        "reverse", [False, True], ids=["empty-first", "split-first"]
+    )
+    def test_empty_table_shares_prefix_with_distinct_override(self, tmp_path, reverse):
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
+        entries = ['"hourly.temp_c.idr" = {}', "hourly.temp_c.idr.x = true"]
+        if reverse:
+            entries.reverse()
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, section + "\n".join(entries)))
+        message = str(exc.value)
+        assert "A table path can form the same series key" not in message
+        assert 'If you wrote a table for "hourly.temp_c.idr"' not in message
+        if reverse:
+            assert 'quote "hourly.temp_c.idr.x" and keep the value true.' in message
+        else:
+            assert "Replace the empty table with true or false for this key." in message
+        assert "\n" not in message
+
+        repaired = load_config(
+            write(
+                tmp_path,
+                section + '"hourly.temp_c.idr" = false\n"hourly.temp_c.idr.x" = true\n',
+            )
+        )
+        assert dict(repaired.interval_expectations) == {
+            "hourly.temp_c.idr": False,
+            "hourly.temp_c.idr.x": True,
+        }
+
+    def test_shared_table_prefix_allows_distinct_repair_keys(self, tmp_path):
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
+        entries = 'hourly.temp_c.idr.a = true\n"hourly.temp_c".idr.b = false\n'
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, section + entries))
+        message = str(exc.value)
+        assert "A table path can form the same series key" not in message
+        assert "Possible conflict" not in message
+        assert 'quote "hourly.temp_c.idr.a" and keep the value true.' in message
+        assert "\n" not in message
+
+        repaired = load_config(
+            write(
+                tmp_path,
+                section
+                + '"hourly.temp_c.idr.a" = true\n"hourly.temp_c.idr.b" = false\n',
+            )
+        )
+        assert dict(repaired.interval_expectations) == {
+            "hourly.temp_c.idr.a": True,
+            "hourly.temp_c.idr.b": False,
+        }
 
     def test_non_table_error_names_the_full_section(self, tmp_path):
         text = MINIMAL + "\n[dashboard]\ninterval_expectations = false\n"

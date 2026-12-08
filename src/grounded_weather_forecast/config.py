@@ -942,20 +942,27 @@ def _interval_expectation_paths(
                 branched,
                 series_prefix,
             )
-        if isinstance(value, dict):
-            branched = branched or len(value) > 1
-            if series_prefix is None and valid:
-                series_prefix = key
-            for child, child_value in reversed(cast("dict[str, Any]", value).items()):
-                if not _valid_interval_expectation_key(child):
-                    pending.append(
-                        ((*parts, child), child_value, branched, series_prefix)
-                    )
+        match value:
+            case dict() as children:
+                branched = branched or len(children) > 1
+                if series_prefix is None and valid:
+                    series_prefix = key
+                for child, child_value in reversed(
+                    cast("dict[str, Any]", children).items()
+                ):
+                    if not _valid_interval_expectation_key(child):
+                        pending.append(
+                            ((*parts, child), child_value, branched, series_prefix)
+                        )
 
 
 def _quote_interval_expectation_key(key: str) -> str:
     # TOML requires DEL to be escaped and uses scalar Unicode escapes.
     return json.dumps(key, ensure_ascii=False).replace("\x7f", r"\u007f")
+
+
+def _toml_boolean(*, enabled: bool) -> str:
+    return "true" if enabled else "false"
 
 
 def _describe_interval_expectation_path(path: _IntervalExpectationPath) -> str:
@@ -964,8 +971,7 @@ def _describe_interval_expectation_path(path: _IntervalExpectationPath) -> str:
         return f"{source} (table)"
     if path.enabled is None:
         return f"{source} (non-Boolean value)"
-    boolean = "true" if path.enabled else "false"
-    return f"{source} ({boolean})"
+    return f"{source} ({_toml_boolean(enabled=path.enabled)})"
 
 
 def _interval_expectation_key_conflict(
@@ -1002,9 +1008,10 @@ def _interval_expectation_repairs(
         if path.parts[0] == key:
             local_paths.append(path)
     conflicts = {
-        full_key: by_key[full_key]
+        full_key: matches
         for full_key in dict.fromkeys(path.key for path in local_paths)
-        if len(by_key[full_key]) > 1
+        if len(matches := by_key[full_key]) > 1
+        and any(not path.is_table for path in matches)
     }
     affected_sources = {key}
     for matches in conflicts.values():
@@ -1069,11 +1076,20 @@ def _interval_expectation_table_error(
         return ConfigError(f"{msg} {correction} {placement}")
 
     remove = "Remove the malformed entry or nested subtable after preserving the intended overrides."
-    candidate = (
-        leaves[0]
-        if len(leaves) == 1 and not leaves[0].branched and leaves[0].enabled is not None
-        else None
-    )
+    candidate = leaves[0] if len(leaves) == 1 and not leaves[0].branched else None
+    prefix = candidate.series_prefix if candidate is not None else None
+    if prefix is None and key_error is None:
+        prefix = key
+    prefix_fix = ""
+    if (
+        prefix is not None
+        and prefix not in conflicts
+        and (prefix == key or prefix not in section)
+    ):
+        prefix_fix = (
+            f" If you wrote a table for {_quote_interval_expectation_key(prefix)}, "
+            "replace it with true or false."
+        )
     value_advice = _interval_expectation_value_advice(invalid, conflicts)
     if conflicts:
         diagnostics = " ".join(
@@ -1085,36 +1101,40 @@ def _interval_expectation_table_error(
             "target distinct series, keep a quoted Boolean assignment for each series."
         )
         split = "If TOML split a key, quote the full series key."
-        if candidate is not None and candidate.key not in conflicts:
-            split = _interval_expectation_split_advice(candidate)
+        if (
+            candidate is not None
+            and candidate.enabled is not None
+            and candidate.key not in conflicts
+        ):
+            split = _interval_expectation_split_advice(
+                candidate.key, enabled=candidate.enabled
+            )
         return ConfigError(
-            f"{msg} {diagnostics} {repair} {split} Preserve the values of nonconflicting "
-            f"Boolean overrides.{value_advice} {remove} {placement}"
+            f"{msg} {diagnostics} {repair} {split}{prefix_fix} Preserve the values of "
+            f"nonconflicting Boolean overrides.{value_advice} {remove} {placement}"
         )
-    if candidate is None:
+    if candidate is None or candidate.enabled is None:
         return ConfigError(
             f"{msg} If TOML split the key, quote each full key in the form "
             f'"product.variable.method" and give each a Boolean value. {table_fix}{value_advice} {remove} {placement}'
         )
 
-    quoted = _quote_interval_expectation_key(candidate.key)
-    boolean = "true" if candidate.enabled else "false"
     if candidate.series_prefix is not None:
-        prefix = _quote_interval_expectation_key(candidate.series_prefix)
-        return ConfigError(
-            f"{msg} {_interval_expectation_split_advice(candidate)} "
-            f"If you wrote a table for {prefix}, replace it with true or false. {remove} {placement}"
+        split = _interval_expectation_split_advice(
+            candidate.key, enabled=candidate.enabled
         )
+        return ConfigError(f"{msg} {split}{prefix_fix} {remove} {placement}")
+    quoted = _quote_interval_expectation_key(candidate.key)
+    boolean = _toml_boolean(enabled=candidate.enabled)
     return ConfigError(
         f"{msg} If TOML split the key, use the quoted assignment below. "
         f"{table_fix} {remove} {placement}\n{quoted} = {boolean}"
     )
 
 
-def _interval_expectation_split_advice(candidate: _IntervalExpectationPath) -> str:
-    quoted = _quote_interval_expectation_key(candidate.key)
-    boolean = "true" if candidate.enabled else "false"
-    return f"If TOML split the key, quote {quoted} and keep the value {boolean}."
+def _interval_expectation_split_advice(key: str, *, enabled: bool) -> str:
+    quoted = _quote_interval_expectation_key(key)
+    return f"If TOML split the key, quote {quoted} and keep the value {_toml_boolean(enabled=enabled)}."
 
 
 def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
