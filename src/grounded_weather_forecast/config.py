@@ -926,7 +926,10 @@ def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
                 if table:
                     keys = ", ".join(repr(child) for child in table)
                     msg += f" with nested keys {keys}"
-                msg += ". If you meant a dotted override key, quote the full key."
+                msg += (
+                    ". Use true or false as the override value. If TOML split a dotted "
+                    'key, quote the full key, for example "hourly.temp_c.idr" = true.'
+                )
                 raise ConfigError(msg)
             case _ if key_error is not None:
                 raise ConfigError(key_error)

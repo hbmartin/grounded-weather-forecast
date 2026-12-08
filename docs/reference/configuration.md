@@ -415,8 +415,10 @@ including any dots in the method ID. Each dot-separated segment must be
 nonempty and contain no whitespace. TOML can parse a partially quoted key as
 a nested table. A parsed key with a valid shape gets a Boolean-value error.
 An incomplete or invalid parsed key gets a `product.variable.method` error.
-Both report the table's immediate keys when present and suggest checking the
-quoting.
+Both report the table's immediate keys when present and show a quoted Boolean
+entry, such as `"hourly.temp_c.idr" = true`. If the key is already fully quoted,
+replace the table with `true` or `false`. If TOML split the key, enclose the full
+key in one pair of double quotes.
 
 ```toml
 [dashboard.interval_expectations]

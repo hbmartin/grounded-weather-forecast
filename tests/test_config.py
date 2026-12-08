@@ -119,8 +119,8 @@ class TestIntervalExpectations:
         ("entry", "reason", "nested_keys"),
         [
             (
-                '"hourly.temp_c.conformal_gew" = { enabled = true }',
-                ".hourly.temp_c.conformal_gew must be true or false",
+                '"hourly.temp_c.idr" = { enabled = true }',
+                ".hourly.temp_c.idr must be true or false",
                 " with nested keys 'enabled'",
             ),
             (
@@ -160,7 +160,8 @@ class TestIntervalExpectations:
             load_config(write(tmp_path, text))
         assert str(exc.value) == (
             f"[dashboard.interval_expectations]{reason}. Found a table{nested_keys}. "
-            "If you meant a dotted override key, quote the full key."
+            "Use true or false as the override value. If TOML split a dotted key, "
+            'quote the full key, for example "hourly.temp_c.idr" = true.'
         )
 
     def test_non_table_error_names_the_full_section(self, tmp_path):
