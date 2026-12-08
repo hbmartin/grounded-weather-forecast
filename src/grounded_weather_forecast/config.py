@@ -913,27 +913,85 @@ def _valid_interval_expectation_key(key: str) -> bool:
     )
 
 
-def _interval_expectation_assignment(
-    key: str, table: Mapping[str, Any], section: Mapping[str, Any]
-) -> str | None:
+def _interval_expectation_candidate(key: str, value: Any) -> tuple[str, bool] | None:
     parts = [key]
-    value: Any = table
     while True:
         match value:
             case dict() as nested if len(nested) == 1:
                 ((child, value),) = nested.items()
-                parts.append(child)
-            case bool() as enabled:
-                full_key = ".".join(parts)
-                if not _valid_interval_expectation_key(full_key) or full_key in section:
+                if _valid_interval_expectation_key(child):
                     return None
-                # TOML requires DEL to be escaped and uses scalar Unicode escapes.
-                quoted = json.dumps(full_key, ensure_ascii=False).replace(
-                    "\x7f", r"\u007f"
-                )
-                return f"{quoted} = {'true' if enabled else 'false'}"
+                parts.append(child)
+            case bool() as enabled if len(parts) > 1:
+                full_key = ".".join(parts)
+                if _valid_interval_expectation_key(full_key):
+                    return full_key, enabled
+                return None
             case _:
                 return None
+
+
+def _interval_expectation_table_error(
+    key: str,
+    table: Mapping[str, Any],
+    section: Mapping[str, Any],
+    context: str,
+    key_error: str | None,
+) -> ConfigError:
+    if key_error is None:
+        msg = f"[{context}].{key} has a table value"
+        table_fix = "If you wrote a table explicitly, use true or false for this key."
+    else:
+        msg = f"{key_error}. Found a table"
+        table_fix = (
+            "If you wrote a table explicitly, use a quoted product.variable.method key "
+            "with a true or false value."
+        )
+    if table:
+        keys = ", ".join(repr(child) for child in table)
+        msg += f" with nested keys {keys}"
+
+    placement = (
+        f"Put the corrected entries under [{context}]. "
+        "If adding that header, move any other interval overrides into it too."
+    )
+    candidate = _interval_expectation_candidate(key, table)
+    if candidate is None:
+        return ConfigError(
+            f"{msg}. If TOML split the key, quote each full key in the form "
+            f'"product.variable.method" and give each a Boolean value. {table_fix} {placement}'
+        )
+
+    full_key, enabled = candidate
+    # TOML requires DEL to be escaped and uses scalar Unicode escapes.
+    quoted = json.dumps(full_key, ensure_ascii=False).replace("\x7f", r"\u007f")
+    if full_key in section:
+        return ConfigError(
+            f"{msg}. An entry already exists for {quoted}. "
+            f"Resolve the conflict and keep one Boolean entry for this series. {placement}"
+        )
+    other_candidates = (
+        _interval_expectation_candidate(other_key, value)
+        for other_key, value in section.items()
+        if other_key != key
+    )
+    if any(other is not None and other[0] == full_key for other in other_candidates):
+        return ConfigError(
+            f"{msg}. Multiple table entries can form {quoted}. "
+            f"Resolve the conflict and keep one Boolean entry for this series. {placement}"
+        )
+
+    boolean = "true" if enabled else "false"
+    remove = "Remove the malformed entry or nested subtable."
+    if key_error is None:
+        return ConfigError(
+            f"{msg}. If TOML split the key, quote {quoted} and keep the value {boolean}. "
+            f"{table_fix} {remove} {placement}"
+        )
+    return ConfigError(
+        f"{msg}. If TOML split the key, use the quoted assignment below. "
+        f"{table_fix} {remove} {placement}\n{quoted} = {boolean}"
+    )
 
 
 def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
@@ -948,25 +1006,9 @@ def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
             key_error = f"[{context}] key {key!r} must be product.variable.method"
         match value:
             case dict() as table:
-                if key_error is None:
-                    msg = f"[{context}].{key} has a table value"
-                    table_fix = "use true or false for this key"
-                else:
-                    msg = f"{key_error}. Found a table"
-                    table_fix = "use a quoted product.variable.method key with a true or false value"
-                if table:
-                    keys = ", ".join(repr(child) for child in table)
-                    msg += f" with nested keys {keys}"
-                assignment = _interval_expectation_assignment(key, table, section)
-                if assignment is None:
-                    msg += f". To replace the table, {table_fix}."
-                else:
-                    msg += (
-                        ". If the original line had an unquoted dot, quote the full key "
-                        f"as shown below. If you wrote a table explicitly, {table_fix}.\n"
-                        f"{assignment}"
-                    )
-                raise ConfigError(msg)
+                raise _interval_expectation_table_error(
+                    key, table, section, context, key_error
+                )
             case _ if key_error is not None:
                 raise ConfigError(key_error)
         expectations[key] = _strict_bool(value, key, context)

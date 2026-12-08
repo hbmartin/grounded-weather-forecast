@@ -122,13 +122,13 @@ class TestIntervalExpectations:
                 '"hourly.temp_c.conformal_gew" = { enabled = true }',
                 ".hourly.temp_c.conformal_gew has a table value",
                 " with nested keys 'enabled'",
-                ("hourly.temp_c.conformal_gew.enabled", True),
+                None,
             ),
             (
                 '"minutely.temp_c.minutely_anchor_tau_0".5h = false',
                 ".minutely.temp_c.minutely_anchor_tau_0 has a table value",
                 " with nested keys '5h'",
-                ("minutely.temp_c.minutely_anchor_tau_0.5h", False),
+                None,
             ),
             (
                 '"hourly.temp_c".conformal_gew = true',
@@ -161,9 +161,21 @@ class TestIntervalExpectations:
                 None,
             ),
             (
+                '"hourly.temp_c.idr".before = true\n"hourly.temp_c.idr".after = false',
+                ".hourly.temp_c.idr has a table value",
+                " with nested keys 'before', 'after'",
+                None,
+            ),
+            (
                 '"hourly.temp_c".idr = 1',
                 " key 'hourly.temp_c' must be product.variable.method. Found a table",
                 " with nested keys 'idr'",
+                None,
+            ),
+            (
+                '"minutely.temp_c.minutely_anchor_tau_0".5h = "false"',
+                ".minutely.temp_c.minutely_anchor_tau_0 has a table value",
+                " with nested keys '5h'",
                 None,
             ),
             (
@@ -173,7 +185,7 @@ class TestIntervalExpectations:
                 None,
             ),
             (
-                'hourly.temp_c.idr = false\n"hourly.temp_c.idr" = true',
+                'hourly.temp_c."daily.temp_max_c.idr" = false',
                 " key 'hourly' must be product.variable.method. Found a table",
                 " with nested keys 'temp_c'",
                 None,
@@ -187,9 +199,11 @@ class TestIntervalExpectations:
             "escaped-unicode-key",
             "empty-table",
             "ambiguous-table",
+            "branched-valid-parent",
             "non-boolean-leaf",
+            "non-boolean-valid-parent",
             "invalid-reconstructed-key",
-            "existing-override",
+            "nested-full-key",
         ],
     )
     def test_table_valued_override_reports_the_parsed_keys(
@@ -203,17 +217,137 @@ class TestIntervalExpectations:
             f"[dashboard.interval_expectations]{reason}{nested_keys}. "
         )
         assert details.count("true or false") == 1
+        assert "If you wrote a table explicitly" in details
+        assert (
+            "Put the corrected entries under [dashboard.interval_expectations]"
+            in details
+        )
         if repair is None:
             assert not newline
-            assert "To replace the table" in details
+            assert "If TOML split the key, quote " in details
         else:
-            assert details.index("quote the full key") < details.index("true or false")
-            assert "If the original line had an unquoted dot" in details
-            assert "If you wrote a table explicitly" in details
+            assert "If TOML split the key, use the quoted assignment below" in details
             assert newline == "\n"
             key, enabled = repair
             repaired = load_config(write(tmp_path, f"{section}{assignment}\n"))
             assert dict(repaired.interval_expectations) == {key: enabled}
+
+    def test_already_valid_parent_gets_conditional_prose(self, tmp_path):
+        text = (
+            MINIMAL + "\n[dashboard.interval_expectations]\n"
+            '"minutely.temp_c.minutely_anchor_tau_0".5h = false\n'
+        )
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, text))
+        message = str(exc.value)
+        assert (
+            'If TOML split the key, quote "minutely.temp_c.minutely_anchor_tau_0.5h" '
+            "and keep the value false."
+        ) in message
+        assert (
+            "If you wrote a table explicitly, use true or false for this key."
+            in message
+        )
+        assert "\n" not in message
+
+    @pytest.mark.parametrize(
+        ("source", "malformed"),
+        [
+            (
+                'dashboard.interval_expectations."daily.temp_max_c.idr" = true\n{}',
+                "dashboard.interval_expectations.hourly.temp_c.idr = false",
+            ),
+            (
+                '[dashboard]\ninterval_expectations."daily.temp_max_c.idr" = true\n{}',
+                "interval_expectations.hourly.temp_c.idr = false",
+            ),
+            (
+                '[dashboard.interval_expectations]\n"daily.temp_max_c.idr" = true\n{}',
+                "[dashboard.interval_expectations.hourly.temp_c]\nidr = false",
+            ),
+            (
+                '[dashboard.interval_expectations]\n"daily.temp_max_c.idr" = true\n{}',
+                "hourly.temp_c.idr = false",
+            ),
+        ],
+        ids=["file-root", "dashboard-table", "nested-header", "canonical-table"],
+    )
+    def test_repair_belongs_in_interval_expectations_section(
+        self, tmp_path, source, malformed
+    ):
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, source.format(malformed) + MINIMAL))
+        details, newline, assignment = str(exc.value).partition("\n")
+        assert "Remove the malformed entry or nested subtable" in details
+        assert (
+            "Put the corrected entries under [dashboard.interval_expectations]"
+            in details
+        )
+        assert (
+            "If adding that header, move any other interval overrides into it too"
+            in details
+        )
+        assert newline == "\n"
+
+        remaining = load_config(write(tmp_path, source.format("") + MINIMAL))
+        assert dict(remaining.interval_expectations) == {"daily.temp_max_c.idr": True}
+        repaired = load_config(
+            write(
+                tmp_path,
+                MINIMAL + "\n[dashboard.interval_expectations]\n"
+                f'"daily.temp_max_c.idr" = true\n{assignment}\n',
+            )
+        )
+        assert dict(repaired.interval_expectations) == {
+            "daily.temp_max_c.idr": True,
+            "hourly.temp_c.idr": False,
+        }
+
+    @pytest.mark.parametrize(
+        ("entries", "message"),
+        [
+            (
+                'hourly.temp_c.idr = false\n"hourly.temp_c.idr" = true',
+                'An entry already exists for "hourly.temp_c.idr"',
+            ),
+            (
+                '"hourly.temp_c.idr" = true\nhourly.temp_c.idr = false',
+                'An entry already exists for "hourly.temp_c.idr"',
+            ),
+            (
+                'hourly.temp_c.idr = false\n"hourly.temp_c".idr = true',
+                'Multiple table entries can form "hourly.temp_c.idr"',
+            ),
+            (
+                '"hourly.temp_c".idr = true\nhourly.temp_c.idr = false',
+                'Multiple table entries can form "hourly.temp_c.idr"',
+            ),
+            (
+                'hourly.temp_c.idr.variant = true\n"hourly.temp_c.idr".variant = false',
+                'Multiple table entries can form "hourly.temp_c.idr.variant"',
+            ),
+        ],
+        ids=[
+            "existing-after",
+            "existing-before",
+            "split",
+            "split-reversed",
+            "valid-parent",
+        ],
+    )
+    def test_conflicting_interval_repairs_name_the_series(
+        self, tmp_path, entries, message
+    ):
+        with pytest.raises(ConfigError) as exc:
+            load_config(
+                write(
+                    tmp_path,
+                    MINIMAL + f"\n[dashboard.interval_expectations]\n{entries}\n",
+                )
+            )
+        assert message in str(exc.value)
+        assert "keep one Boolean entry for this series" in str(exc.value)
+        assert "\n" not in str(exc.value)
 
     def test_non_table_error_names_the_full_section(self, tmp_path):
         text = MINIMAL + "\n[dashboard]\ninterval_expectations = false\n"
