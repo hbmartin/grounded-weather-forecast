@@ -1091,6 +1091,7 @@ def _coverage_intro(
     *,
     amber: bool,
     unmatched: Sequence[str],
+    undated: Sequence[str],
 ) -> str | None:
     messages: list[str] = []
     for unconfirmed, title in (
@@ -1124,6 +1125,10 @@ def _coverage_intro(
         messages.append(f"Stale evaluations — {details}")
     if unmatched:
         messages.append(f"Unmatched interval overrides — {', '.join(unmatched)}")
+    if undated:
+        messages.append(
+            f"Interval overrides without a dated evaluation — {', '.join(undated)}"
+        )
     earlier = [
         f"{name} ({', '.join(dates)})"
         for name, dates in sorted(earlier_gaps.items())
@@ -1166,23 +1171,31 @@ def _coverage_chart(
     )
 
 
-def _unmatched_interval_overrides(
+def _interval_override_notes(
     quality: pl.DataFrame, expectations: Mapping[str, bool]
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     if not expectations or quality.is_empty():
-        return []
-    identities = (
+        return [], []
+    live = (
         quality.filter(pl.col("source_kind") == "live")
-        .select(*_COVERAGE_IDENTITY)
-        .drop_nulls()
+        .select(*_COVERAGE_IDENTITY, "evaluation_created_at")
+        .drop_nulls(_COVERAGE_IDENTITY)
     )
-    names = (
-        identities.filter(pl.all_horizontal(pl.col(*_COVERAGE_IDENTITY) != ""))
-        .select(pl.concat_str(_COVERAGE_IDENTITY, separator=".").unique())
-        .to_series()
-        .to_list()
+    has_dated_evaluation: dict[str, bool] = dict(
+        live.filter(pl.all_horizontal(pl.col(*_COVERAGE_IDENTITY) != ""))
+        .group_by(series=pl.concat_str(_COVERAGE_IDENTITY, separator="."))
+        .agg(pl.col("evaluation_created_at").is_not_null().any())
+        .iter_rows()
     )
-    return sorted(expectations.keys() - set(names)) if names else []
+    unmatched = (
+        sorted(expectations.keys() - has_dated_evaluation.keys())
+        if has_dated_evaluation
+        else []
+    )
+    undated = sorted(
+        key for key in expectations if has_dated_evaluation.get(key) is False
+    )
+    return unmatched, undated
 
 
 def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
@@ -1194,12 +1207,12 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
         )
     live = _live_quality(quality)
     expectations = ctx.config.interval_expectations
-    unmatched = _unmatched_interval_overrides(quality, expectations)
+    unmatched, undated = _interval_override_notes(quality, expectations)
     latest = _latest_quality_evaluations(live, _TREND_IDENTITY, ctx.now)
     points, notices, failed = _recent_coverage_points(
         live, latest, ctx.now, expectations
     )
-    if points.is_empty() and not (notices or failed or unmatched):
+    if points.is_empty() and not (notices or failed or unmatched or undated):
         return empty_panel(
             "h6", "h6", "Recent-window interval coverage", "info", empty_coverage
         )
@@ -1246,6 +1259,7 @@ def _recent_coverage_panel(ctx: DashboardContext) -> Panel:
             earlier_gaps,
             amber=coverage_status == "amber",
             unmatched=unmatched,
+            undated=undated,
         ),
         empty_reason=empty_coverage if points.is_empty() else _ALL_INCOMPLETE,
         chart=chart,

@@ -157,8 +157,10 @@ until it recovers or expires. Use
 to renew the notice after every miss or disable missing-interval notices for a
 series. When the quality ledger contains live series, **Unmatched interval
 overrides** lists keys absent from those series and sets H6 to `info` unless
-coverage warrants amber. Undated live rows can match an override. H6 names a
-wholly failed variable evaluation up to 72 hours old when no active method
+coverage warrants amber. **Interval overrides without a dated evaluation** lists
+keys seen only in undated live rows. The note clears for a series when any dated
+live attempt appears and has no effect on panel status. H6 names a wholly
+failed variable evaluation up to 72 hours old when no active method
 notice covers it and the preceding 72 hours include a monitored interval
 report or a required method in the variable's last usable evaluation. On amber,
 **Current off target** comes first. **Earlier gaps** lists breaks on a rendered

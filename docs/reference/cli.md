@@ -1080,9 +1080,11 @@ expire or coverage returns. Set an override in
 [`[dashboard.interval_expectations]`](configuration.md#dashboardinterval_expectations)
 to renew a series' notice after each miss or disable missing-interval notices.
 When the quality ledger contains live series, H6 lists overrides that match no
-retained live series. Undated live rows can match an override. An unmatched
-override sets H6 to `info` unless coverage warrants amber. H6 shows **Evaluation
-failed** for a fresh total failure when it has interval evidence from the
+retained live series. An unmatched override sets H6 to `info` unless coverage
+warrants amber. **Interval overrides without a dated evaluation** lists keys
+seen only in undated live rows. A dated live attempt clears the note for its
+series. The note has no effect on panel status. H6 shows **Evaluation failed**
+for a fresh total failure when it has interval evidence from the
 preceding 72 hours and no active method notice covers that evaluation. A
 required method in the most recent usable evaluation within 72 hours also
 counts as interval evidence. On amber,

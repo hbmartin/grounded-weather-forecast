@@ -412,7 +412,9 @@ See [Outputs](outputs.md) for what lands in each.
 
 Set a Boolean per H6 series. Quote the full `product.variable.method` key,
 including any dots in the method ID. Each dot-separated segment must be
-nonempty and contain no whitespace.
+nonempty and contain no whitespace. TOML can parse a partially quoted key as
+a nested table, which triggers a Boolean error with a reminder to quote the
+full key.
 
 ```toml
 [dashboard.interval_expectations]
@@ -436,8 +438,11 @@ H6 lists **Unmatched interval overrides** when the quality ledger contains live
 series but none match the configured key. It checks live rows with a complete
 product, variable, and method, including unscored attempts, rows without an
 evaluation timestamp, and rows outside the chart window. Unmatched keys set H6
-to `info` unless coverage warrants amber. These settings apply whenever the
-dashboard is generated, including by `report`.
+to `info` unless coverage warrants amber. **Interval overrides without a dated
+evaluation** lists keys found only in undated live rows. Those rows establish
+the series identity. A dated live attempt, including an unscored attempt,
+clears the note. The note itself has no effect on H6 status. These settings
+apply whenever the dashboard is generated, including by `report`.
 They preserve the configuration fingerprint used for evaluation and approvals.
 
 ---

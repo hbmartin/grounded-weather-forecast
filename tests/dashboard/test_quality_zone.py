@@ -1920,17 +1920,18 @@ class TestRecentCoveragePanel:
         assert panel.status == panel_status
         assert panel.stats[1].status == stat_tone
         assert panel.stats[1].value == ("1" if panel_status == "amber" else "0")
-        unmatched = (
+        override_notes = (
             "Unmatched interval overrides — hourly.temp_c.conformal_gw, "
-            "hourly.wind_speed.synthetic_only"
+            "hourly.wind_speed.synthetic_only. "
+            "Interval overrides without a dated evaluation — daily.temp_min_c.undated"
         )
         if panel_status == "amber":
             assert panel.intro == (
                 "Current off target — hourly.temp_c.conformal_gew (62.00%). "
-                f"{unmatched}"
+                f"{override_notes}"
             )
         else:
-            assert panel.intro == unmatched
+            assert panel.intro == override_notes
         assert panel.chart is not None
         assert (
             historic["evaluation_created_at"].date().isoformat()
@@ -1940,15 +1941,13 @@ class TestRecentCoveragePanel:
             series["label"] for series in panel.chart.config["data"]["datasets"]
         ] == ["hourly.temp_c.conformal_gew", "target 0.80"]
 
-    def test_undated_live_identity_is_enough_to_check_overrides_without_a_chart(
-        self, tmp_path
-    ):
+    @pytest.mark.parametrize("required", [True, False])
+    def test_undated_override_note_without_a_chart(self, tmp_path, required):
         config = write_config(
             tmp_path,
             extra_toml=(
                 "[dashboard.interval_expectations]\n"
-                '"hourly.temp_c.conformal_gew" = true\n'
-                '"hourly.temp_c.conformal_gw" = true\n'
+                f'"hourly.temp_c.conformal_gew" = {str(required).lower()}\n'
             ),
         )
         row = {**coverage_rows(0.8)[0], "evaluation_created_at": None}
@@ -1958,7 +1957,40 @@ class TestRecentCoveragePanel:
         assert panel.status == "info"
         assert panel.chart is None
         assert (
-            panel.intro == "Unmatched interval overrides — hourly.temp_c.conformal_gw"
+            panel.intro
+            == "Interval overrides without a dated evaluation — hourly.temp_c.conformal_gew"
+        )
+
+    def test_only_a_dated_live_attempt_clears_the_undated_override_note(self, tmp_path):
+        config = write_config(
+            tmp_path,
+            extra_toml=(
+                '[dashboard.interval_expectations]\n"hourly.temp_c.conformal_gew" = true'
+            ),
+        )
+        undated = {**coverage_rows(0.8)[0], "evaluation_created_at": None}
+        healthy = [{**row, "variable": "wind_speed"} for row in coverage_rows(0.8)]
+        synthetic = {
+            **failed_coverage(undated, "synthetic-attempt", NOW),
+            "source_kind": "synthetic",
+        }
+        before = context_with(
+            tmp_path, QUALITY_LEDGER, [undated, synthetic, *healthy], config=config
+        )
+        panel = build_zone(before).panels[5]
+        assert panel.status == "ok"
+        assert panel.chart is not None
+        assert (
+            panel.intro
+            == "Interval overrides without a dated evaluation — hourly.temp_c.conformal_gew"
+        )
+
+        unscored = failed_coverage(undated, "live-attempt", NOW)
+        after = context_with(tmp_path, QUALITY_LEDGER, [unscored], config=config)
+        panel = build_zone(after).panels[5]
+        assert panel.status == "info"
+        assert panel.intro == (
+            "Coverage unavailable — hourly.temp_c.conformal_gew (2026-08-06, outside chart)"
         )
 
     def test_point_only_ledger_shows_the_unmatched_override_without_a_chart(
