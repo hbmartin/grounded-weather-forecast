@@ -63,15 +63,16 @@ removed after the stage and does not replace the durable run journal.
 If `max_step` under `[qc]` is given as a number, the error is
 `[qc.max_step] must be a table`. Map settings can name the key and section
 separately, as in `'bounds' in [qc] must be a table`. For a malformed interval
-override, remove the malformed entry or nested subtable and put the corrected
-entry under `[dashboard.interval_expectations]`. When adding that header, move
-any other interval overrides into it. The error prints a copyable assignment
-when a single path reaches a Boolean, every key prefix is incomplete, and the
-target key is clear of conflicts and existing tables. A branch that could map
-to the same series is reported as a possible conflict. For an explicit table,
-choose `true` or `false` as the value. See
-[interval expectations](configuration.md#dashboardinterval_expectations) for
-the quoting rules.
+override, put the corrected entries under `[dashboard.interval_expectations]`.
+When adding that header, move any other interval overrides into it. The error
+prints a copyable assignment when the malformed table has a single unbranched
+path to a valid key and a Boolean, every intermediate key prefix is incomplete,
+and the target key is clear of conflicts and existing tables. Resolve any
+reported conflicts and preserve the original Boolean for each other override
+before removing the malformed table. For an empty table with a complete key,
+replace its value with `true` or `false`. See
+[interval expectations](configuration.md#dashboardinterval_expectations) for the
+quoting and repair rules.
 
 Note that `truth-qc` returns `0` even when it finds no evaluable checks. A cold
 start is not a fault, and an operator's cron should not page on one.

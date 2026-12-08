@@ -167,6 +167,12 @@ class TestIntervalExpectations:
                 None,
             ),
             (
+                'hourly.temp_c.idr = false\nhourly.temp_c.invalid = "yes"',
+                " key 'hourly' must be product.variable.method. Found a table",
+                " with nested keys 'temp_c'",
+                None,
+            ),
+            (
                 '"minutely.temp_c.minutely_anchor_tau_0".5h = "false"',
                 ".minutely.temp_c.minutely_anchor_tau_0 has a table value",
                 " with nested keys '5h'",
@@ -194,6 +200,7 @@ class TestIntervalExpectations:
             "ambiguous-table",
             "branched-valid-parent",
             "non-boolean-leaf",
+            "boolean-leaf-with-invalid-sibling",
             "non-boolean-valid-parent",
             "invalid-reconstructed-key",
             "nested-full-key",
@@ -210,7 +217,7 @@ class TestIntervalExpectations:
             f"[dashboard.interval_expectations]{reason}{nested_keys}. "
         )
         assert details.count("true or false") == 1
-        assert "If you wrote a table explicitly" in details
+        assert "If you wrote a table" in details
         assert "Remove the malformed entry or nested subtable" in details
         assert (
             "Put the corrected entries under [dashboard.interval_expectations]"
@@ -239,9 +246,27 @@ class TestIntervalExpectations:
             "and keep the value false."
         ) in message
         assert (
-            "If you wrote a table explicitly, use true or false for this key."
-            in message
-        )
+            'If you wrote a table for "minutely.temp_c.minutely_anchor_tau_0", '
+            "replace it with true or false."
+        ) in message
+        assert "\n" not in message
+
+    @pytest.mark.parametrize(
+        "entry",
+        ['"hourly.temp_c.idr".a.b = true', "hourly.temp_c.idr.a.b = true"],
+        ids=["quoted-prefix", "unquoted-prefix"],
+    )
+    def test_first_complete_prefix_gets_explicit_table_advice(self, tmp_path, entry):
+        text = MINIMAL + f"\n[dashboard.interval_expectations]\n{entry}\n"
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, text))
+        message = str(exc.value)
+        assert (
+            'If TOML split the key, quote "hourly.temp_c.idr.a.b" and keep the value true.'
+        ) in message
+        assert (
+            'If you wrote a table for "hourly.temp_c.idr", replace it with true or false.'
+        ) in message
         assert "\n" not in message
 
     @pytest.mark.parametrize(
@@ -289,6 +314,7 @@ class TestIntervalExpectations:
         details = str(exc.value)
         assert message in details
         assert "true or false" in details
+        assert "Remove the malformed entry" not in details
         assert "split" not in details
         assert "\n" not in details
 
@@ -380,6 +406,10 @@ class TestIntervalExpectations:
                 '"hourly.temp_c" = { idr = true, conformal_gew = true }\n"hourly.temp_c.idr" = false',
                 'Possible conflict for "hourly.temp_c.idr"',
             ),
+            (
+                'hourly."temp_c.idr" = true\nhourly.temp_c.idr = false',
+                'Possible conflict for "hourly.temp_c.idr". Multiple paths within one table',
+            ),
         ],
         ids=[
             "existing-after",
@@ -390,6 +420,7 @@ class TestIntervalExpectations:
             "branched",
             "branched-first",
             "branched-and-direct",
+            "same-table-aliases",
         ],
     )
     def test_conflicting_interval_repairs_name_the_series(
@@ -407,40 +438,130 @@ class TestIntervalExpectations:
         assert "\n" not in str(exc.value)
 
     @pytest.mark.parametrize(
-        ("first", "second", "hint"),
+        "entries",
         [
-            (
-                "hourly.temp_c.idr = false",
-                '"hourly.temp_c.idr".variant = true',
-                'A table already occupies the TOML path for "hourly.temp_c.idr".',
-            ),
-            (
-                '"hourly.temp_c.idr".variant = true',
-                "hourly.temp_c.idr = false",
-                'If TOML split the key, quote "hourly.temp_c.idr.variant" and keep the value true.',
-            ),
+            'hourly.temp_c.idr = false\n"hourly.temp_c".idr = "true"',
+            '"hourly.temp_c".idr = "true"\nhourly.temp_c.idr = false',
         ],
-        ids=["short-key-first", "long-key-first"],
+        ids=["boolean-first", "non-boolean-first"],
     )
-    def test_malformed_toml_path_blocks_assignment_for_distinct_series(
-        self, tmp_path, first, second, hint
-    ):
+    def test_nested_non_boolean_paths_take_part_in_conflicts(self, tmp_path, entries):
         section = MINIMAL + "\n[dashboard.interval_expectations]\n"
         with pytest.raises(ConfigError) as exc:
-            load_config(write(tmp_path, f"{section}{first}\n{second}\n"))
+            load_config(write(tmp_path, f"{section}{entries}\n"))
         message = str(exc.value)
-        assert hint in message
-        assert "conflict" not in message.lower()
+        assert 'Multiple table entries can form "hourly.temp_c.idr".' in message
+        assert "A matching entry has a non-Boolean value." in message
         assert "\n" not in message
 
+    def test_conflict_advice_preserves_the_other_branches(self, tmp_path):
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
+        entries = (
+            "hourly.temp_c.idr = false\n"
+            '"hourly.temp_c" = { idr = true, conformal_gew = true }\n'
+        )
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, section + entries))
+        assert "quote the full series key" in str(exc.value)
+        assert (
+            "Keep the original Boolean value for each nonconflicting override"
+            in str(exc.value)
+        )
         repaired = load_config(
             write(
                 tmp_path,
                 section
-                + '"hourly.temp_c.idr" = false\n"hourly.temp_c.idr.variant" = true\n',
+                + '"hourly.temp_c.idr" = false\n"hourly.temp_c.conformal_gew" = true\n',
             )
         )
         assert dict(repaired.interval_expectations) == {
+            "hourly.temp_c.idr": False,
+            "hourly.temp_c.conformal_gew": True,
+        }
+
+    def test_reports_each_collision_in_the_malformed_table(self, tmp_path):
+        text = (
+            MINIMAL
+            + "\n[dashboard.interval_expectations]\n"
+            + (
+                'hourly."temp_c.idr" = true\n'
+                "hourly.temp_c.idr = false\n"
+                "hourly.temp_c.conformal_gew = true\n"
+                '"hourly.temp_c.conformal_gew".variant = false\n'
+            )
+        )
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, text))
+        message = str(exc.value)
+        assert message.count('Possible conflict for "hourly.temp_c.idr".') == 1
+        assert (
+            message.count(
+                'A table already occupies the TOML path for "hourly.temp_c.conformal_gew".'
+            )
+            == 1
+        )
+        assert "\n" not in message
+
+    @pytest.mark.parametrize("branched", [False, True], ids=["single-path", "branched"])
+    @pytest.mark.parametrize(
+        "reverse", [False, True], ids=["recovered-first", "table-first"]
+    )
+    @pytest.mark.parametrize(
+        "occupying_table",
+        [
+            '"hourly.temp_c.idr".variant = true',
+            '"hourly.temp_c.idr" = { variant = true }',
+        ],
+        ids=["split-key", "inline-table"],
+    )
+    def test_malformed_toml_path_blocks_assignment(
+        self, tmp_path, branched, reverse, occupying_table
+    ):
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
+        recovered = "hourly.temp_c.idr = false"
+        sibling = '"hourly.temp_c.conformal_gew" = true\n' if branched else ""
+        if branched:
+            recovered += "\nhourly.temp_c.conformal_gew = true"
+        entries = [recovered, occupying_table]
+        if reverse:
+            entries.reverse()
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, section + "\n".join(entries)))
+        message = str(exc.value)
+        assert (
+            message.count(
+                'A table already occupies the TOML path for "hourly.temp_c.idr".'
+            )
+            == 1
+        )
+        assert (
+            "If the entries target the same series, choose one Boolean value."
+            in message
+        )
+        assert (
+            "If they target distinct series, keep a quoted Boolean assignment for each series."
+            in message
+        )
+        assert "\n" not in message
+
+        expected = {"hourly.temp_c.conformal_gew": True} if branched else {}
+        same_series = load_config(
+            write(tmp_path, section + sibling + '"hourly.temp_c.idr" = true\n')
+        )
+        assert dict(same_series.interval_expectations) == {
+            **expected,
+            "hourly.temp_c.idr": True,
+        }
+        distinct_series = load_config(
+            write(
+                tmp_path,
+                section
+                + sibling
+                + '"hourly.temp_c.idr" = false\n"hourly.temp_c.idr.variant" = true\n',
+            )
+        )
+        assert dict(distinct_series.interval_expectations) == {
+            **expected,
             "hourly.temp_c.idr": False,
             "hourly.temp_c.idr.variant": True,
         }
