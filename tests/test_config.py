@@ -120,12 +120,46 @@ class TestIntervalExpectations:
         with pytest.raises(ConfigError, match=error):
             load_config(write(tmp_path, text))
 
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            '"minutely.temp_c.minutely_anchor_tau_0".5h = false',
+            '"minutely.temp_c.minutely_anchor_tau_0" = { 5h = false }',
+        ],
+        ids=["partially-quoted-key", "inline-table"],
+    )
+    def test_table_valued_override_suggests_quoting_the_full_key(self, tmp_path, entry):
+        text = MINIMAL + f"\n[dashboard.interval_expectations]\n{entry}\n"
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, text))
+        assert str(exc.value) == (
+            "[dashboard.interval_expectations].minutely.temp_c.minutely_anchor_tau_0 "
+            'must be true or false (quote the full key, e.g. "hourly.temp_c.conformal_gew")'
+        )
+
     def test_non_table_error_names_the_full_section(self, tmp_path):
         text = MINIMAL + "\n[dashboard]\ninterval_expectations = false\n"
         with pytest.raises(
             ConfigError, match=r"\[dashboard\.interval_expectations\] must be a table"
         ):
             load_config(write(tmp_path, text))
+
+
+@pytest.mark.parametrize(
+    ("section", "key"),
+    [
+        ("qc", "max_step"),
+        ("qc", "flatline_minutes"),
+        ("backfill", "open_meteo"),
+        ("backfill", "dynamical"),
+        ("precipitation", "orographic_prior"),
+    ],
+)
+def test_nested_table_error_names_the_full_section(tmp_path, section, key):
+    text = MINIMAL + f"\n[{section}]\n{key} = 5\n"
+    with pytest.raises(ConfigError) as exc:
+        load_config(write(tmp_path, text))
+    assert str(exc.value) == f"[{section}.{key}] must be a table"
 
 
 class TestMinimalConfig:

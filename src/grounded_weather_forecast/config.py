@@ -609,12 +609,12 @@ def _qc(raw: Mapping[str, Any]) -> QcConfig:
     section = _section(raw, "qc")
     bounds = dict(DEFAULT_QC_BOUNDS) | _bounds_map(section.get("bounds", {}))
     max_step = dict(DEFAULT_QC_MAX_STEP)
-    max_step_section = _section(section, "max_step") if "max_step" in section else {}
+    max_step_section = _section(section, "max_step", context="qc.max_step")
     for key, value in max_step_section.items():
         max_step[str(key)] = _positive_number(value, str(key), "qc.max_step")
     flatline = dict(DEFAULT_QC_FLATLINE_MINUTES)
-    flatline_section = (
-        _section(section, "flatline_minutes") if "flatline_minutes" in section else {}
+    flatline_section = _section(
+        section, "flatline_minutes", context="qc.flatline_minutes"
     )
     for key, value in flatline_section.items():
         flatline[str(key)] = _positive_int(value, str(key), "qc.flatline_minutes")
@@ -687,12 +687,12 @@ def _optional_date(value: Any, context: str) -> date | None:
 
 def _backfill(raw: Mapping[str, Any]) -> BackfillConfig:
     section = _section(raw, "backfill")
-    open_meteo = _section(section, "open_meteo") if "open_meteo" in section else {}
+    open_meteo = _section(section, "open_meteo", context="backfill.open_meteo")
     models = open_meteo.get("models", [])
     if not isinstance(models, list) or not all(isinstance(m, str) for m in models):
         msg = "'models' in [backfill.open_meteo] must be a list of strings"
         raise ConfigError(msg)
-    dynamical = _section(section, "dynamical") if "dynamical" in section else {}
+    dynamical = _section(section, "dynamical", context="backfill.dynamical")
     return BackfillConfig(
         models=tuple(models),
         start_date=_optional_date(open_meteo.get("start_date"), "backfill.open_meteo"),
@@ -814,7 +814,7 @@ def _orographic_prior(raw: Mapping[str, Any]) -> OrographicPrior | None:
     if "orographic_prior" not in precipitation:
         return None
     context = "precipitation.orographic_prior"
-    section = _section(precipitation, "orographic_prior")
+    section = _section(precipitation, "orographic_prior", context=context)
     scale = _finite_number(_require(section, "scale", context), "scale", context)
     minimum, maximum = OROGRAPHIC_SCALE_BOUNDS
     if not minimum <= scale <= maximum:
@@ -909,6 +909,7 @@ def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
         _section(raw, "dashboard"), "interval_expectations", context=context
     )
     products = {product.value for product in Product}
+    quote_hint = ' (quote the full key, e.g. "hourly.temp_c.conformal_gew")'
     expectations: dict[str, bool] = {}
     for key, value in section.items():
         parts = key.split(".")
@@ -920,8 +921,12 @@ def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
             msg = f"[{context}] key {key!r} must be product.variable.method"
             match value:
                 case dict():
-                    msg += ' (quote the full key, e.g. "hourly.temp_c.conformal_gew")'
+                    msg += quote_hint
             raise ConfigError(msg)
+        match value:
+            case dict():
+                msg = f"[{context}].{key} must be true or false{quote_hint}"
+                raise ConfigError(msg)
         expectations[key] = _strict_bool(value, key, context)
     return MappingProxyType(expectations)
 

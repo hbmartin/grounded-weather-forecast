@@ -884,7 +884,7 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 `dashboard/zones/quality_history.py::_coverage_gap_dates`,
 `dashboard/zones/quality_history.py::_coverage_intro`,
 `dashboard/zones/quality_history.py::_coverage_chart`,
-`dashboard/zones/quality_history.py::_unmatched_interval_overrides`,
+`dashboard/zones/quality_history.py::_interval_override_notes`,
 `dashboard/zones/quality_history.py::_stale_dates`,
 `dashboard/zones/quality_history.py::_latest_quality_evaluations`,
 `dashboard/zones/quality_history.py::_quality_evaluation_points`,
@@ -982,7 +982,10 @@ and evaluation ID. The break remains on the chart. An override is unmatched
 when a readable ledger contains live series and none has that product,
 variable, and method. H6 checks all retained live attempts with a complete
 series identity, including those without a timestamp. Unmatched overrides make
-H6 informational when coverage would otherwise give it an `ok` status.
+H6 informational when coverage would otherwise give it an `ok` status. H6
+lists overrides backed only by undated live rows in a separate note. Any
+retained dated live attempt clears the note for that series. The note has no
+effect on status.
 
 Incomplete evaluations are labeled gaps with visible markers for the remaining
 points. The line bridges ordinary missing dates. A current incomplete
