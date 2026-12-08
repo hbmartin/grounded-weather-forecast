@@ -116,32 +116,67 @@ class TestIntervalExpectations:
             load_config(write(tmp_path, text))
 
     @pytest.mark.parametrize(
-        ("entry", "reason", "nested_keys"),
+        ("entry", "reason", "nested_keys", "repair"),
         [
             (
-                '"hourly.temp_c.idr" = { enabled = true }',
-                ".hourly.temp_c.idr must be true or false",
+                '"hourly.temp_c.conformal_gew" = { enabled = true }',
+                ".hourly.temp_c.conformal_gew has a table value",
                 " with nested keys 'enabled'",
+                ("hourly.temp_c.conformal_gew.enabled", True),
             ),
             (
                 '"minutely.temp_c.minutely_anchor_tau_0".5h = false',
-                ".minutely.temp_c.minutely_anchor_tau_0 must be true or false",
+                ".minutely.temp_c.minutely_anchor_tau_0 has a table value",
                 " with nested keys '5h'",
+                ("minutely.temp_c.minutely_anchor_tau_0.5h", False),
             ),
             (
                 '"hourly.temp_c".conformal_gew = true',
-                " key 'hourly.temp_c' must be product.variable.method",
+                " key 'hourly.temp_c' must be product.variable.method. Found a table",
                 " with nested keys 'conformal_gew'",
+                ("hourly.temp_c.conformal_gew", True),
             ),
             (
                 "hourly.temp_c.idr = true",
-                " key 'hourly' must be product.variable.method",
+                " key 'hourly' must be product.variable.method. Found a table",
                 " with nested keys 'temp_c'",
+                ("hourly.temp_c.idr", True),
             ),
             (
-                '"hourly.temp_c.idr" = {}',
-                ".hourly.temp_c.idr must be true or false",
+                r'hourly.temp_c."méthode😀\"\\tail\u007f" = true',
+                " key 'hourly' must be product.variable.method. Found a table",
+                " with nested keys 'temp_c'",
+                ('hourly.temp_c.méthode😀"\\tail\x7f', True),
+            ),
+            (
+                '"daily.temp_max_c.idr" = {}',
+                ".daily.temp_max_c.idr has a table value",
                 "",
+                None,
+            ),
+            (
+                '"hourly.temp_c" = { idr = true, conformal_gew = false }',
+                " key 'hourly.temp_c' must be product.variable.method. Found a table",
+                " with nested keys 'idr', 'conformal_gew'",
+                None,
+            ),
+            (
+                '"hourly.temp_c".idr = 1',
+                " key 'hourly.temp_c' must be product.variable.method. Found a table",
+                " with nested keys 'idr'",
+                None,
+            ),
+            (
+                '"hourly.temp_c"."id r" = true',
+                " key 'hourly.temp_c' must be product.variable.method. Found a table",
+                " with nested keys 'id r'",
+                None,
+            ),
+            (
+                'hourly.temp_c.idr = false\n"hourly.temp_c.idr" = true',
+                " key 'hourly' must be product.variable.method. Found a table",
+                " with nested keys 'temp_c'",
+                None,
             ),
         ],
         ids=[
@@ -149,20 +184,36 @@ class TestIntervalExpectations:
             "unquoted-decimal-suffix",
             "unquoted-method",
             "unquoted-key",
+            "escaped-unicode-key",
             "empty-table",
+            "ambiguous-table",
+            "non-boolean-leaf",
+            "invalid-reconstructed-key",
+            "existing-override",
         ],
     )
     def test_table_valued_override_reports_the_parsed_keys(
-        self, tmp_path, entry, reason, nested_keys
+        self, tmp_path, entry, reason, nested_keys, repair
     ):
-        text = MINIMAL + f"\n[dashboard.interval_expectations]\n{entry}\n"
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
         with pytest.raises(ConfigError) as exc:
-            load_config(write(tmp_path, text))
-        assert str(exc.value) == (
-            f"[dashboard.interval_expectations]{reason}. Found a table{nested_keys}. "
-            "Use true or false as the override value. If TOML split a dotted key, "
-            'quote the full key, for example "hourly.temp_c.idr" = true.'
+            load_config(write(tmp_path, f"{section}{entry}\n"))
+        details, newline, assignment = str(exc.value).partition("\n")
+        assert details.startswith(
+            f"[dashboard.interval_expectations]{reason}{nested_keys}. "
         )
+        assert details.count("true or false") == 1
+        if repair is None:
+            assert not newline
+            assert "To replace the table" in details
+        else:
+            assert details.index("quote the full key") < details.index("true or false")
+            assert "If the original line had an unquoted dot" in details
+            assert "If you wrote a table explicitly" in details
+            assert newline == "\n"
+            key, enabled = repair
+            repaired = load_config(write(tmp_path, f"{section}{assignment}\n"))
+            assert dict(repaired.interval_expectations) == {key: enabled}
 
     def test_non_table_error_names_the_full_section(self, tmp_path):
         text = MINIMAL + "\n[dashboard]\ninterval_expectations = false\n"

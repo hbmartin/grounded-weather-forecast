@@ -5,6 +5,7 @@ station column/unit mappings) so the codebase itself stays station-agnostic.
 """
 
 import hashlib
+import json
 import math
 import tomllib
 from collections.abc import Mapping
@@ -903,33 +904,68 @@ def _predict(raw: Mapping[str, Any], dataset_dir: Path) -> PredictConfig:
     )
 
 
+def _valid_interval_expectation_key(key: str) -> bool:
+    parts = key.split(".")
+    return (
+        len(parts) >= 3
+        and parts[0] in Product
+        and all(part and not any(char.isspace() for char in part) for part in parts)
+    )
+
+
+def _interval_expectation_assignment(
+    key: str, table: Mapping[str, Any], section: Mapping[str, Any]
+) -> str | None:
+    parts = [key]
+    value: Any = table
+    while True:
+        match value:
+            case dict() as nested if len(nested) == 1:
+                ((child, value),) = nested.items()
+                parts.append(child)
+            case bool() as enabled:
+                full_key = ".".join(parts)
+                if not _valid_interval_expectation_key(full_key) or full_key in section:
+                    return None
+                # TOML requires DEL to be escaped and uses scalar Unicode escapes.
+                quoted = json.dumps(full_key, ensure_ascii=False).replace(
+                    "\x7f", r"\u007f"
+                )
+                return f"{quoted} = {'true' if enabled else 'false'}"
+            case _:
+                return None
+
+
 def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
     context = "dashboard.interval_expectations"
     section = _section(
         _section(raw, "dashboard"), "interval_expectations", context=context
     )
-    products = {product.value for product in Product}
     expectations: dict[str, bool] = {}
     for key, value in section.items():
-        parts = key.split(".")
         key_error = None
-        if (
-            len(parts) < 3
-            or parts[0] not in products
-            or any(not part or any(char.isspace() for char in part) for part in parts)
-        ):
+        if not _valid_interval_expectation_key(key):
             key_error = f"[{context}] key {key!r} must be product.variable.method"
         match value:
             case dict() as table:
-                msg = key_error or f"[{context}].{key} must be true or false"
-                msg += ". Found a table"
+                if key_error is None:
+                    msg = f"[{context}].{key} has a table value"
+                    table_fix = "use true or false for this key"
+                else:
+                    msg = f"{key_error}. Found a table"
+                    table_fix = "use a quoted product.variable.method key with a true or false value"
                 if table:
                     keys = ", ".join(repr(child) for child in table)
                     msg += f" with nested keys {keys}"
-                msg += (
-                    ". Use true or false as the override value. If TOML split a dotted "
-                    'key, quote the full key, for example "hourly.temp_c.idr" = true.'
-                )
+                assignment = _interval_expectation_assignment(key, table, section)
+                if assignment is None:
+                    msg += f". To replace the table, {table_fix}."
+                else:
+                    msg += (
+                        ". If the original line had an unquoted dot, quote the full key "
+                        f"as shown below. If you wrote a table explicitly, {table_fix}.\n"
+                        f"{assignment}"
+                    )
                 raise ConfigError(msg)
             case _ if key_error is not None:
                 raise ConfigError(key_error)
