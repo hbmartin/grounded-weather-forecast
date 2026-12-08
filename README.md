@@ -108,8 +108,8 @@ too short or test truth is still future at the observation snapshot cutoff, `75`
 
 Configuration errors identify the offending setting. For example, `max_step = 1`
 under `[qc]` reports `[qc.max_step] must be a table`. Interval override errors
-show how to correct entries under `[dashboard.interval_expectations]` and flag
-conflicting entries for the same series.
+show how to correct entries under `[dashboard.interval_expectations]`, flag
+possible conflicts, and print a copyable assignment for an unambiguous repair.
 
 Backtests own promotions and live-gate method changes. Prediction reads approved
 choices across compatible rebuilds: code, config, product sources, features, and

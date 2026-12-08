@@ -66,10 +66,12 @@ separately, as in `'bounds' in [qc] must be a table`. For a malformed interval
 override, remove the malformed entry or nested subtable and put the corrected
 entry under `[dashboard.interval_expectations]`. When adding that header, move
 any other interval overrides into it. The error prints a copyable assignment
-when an incomplete key has a single recoverable Boolean path and there is no
-key ambiguity or conflict. For an explicit table, choose `true` or `false` as
-the value. See [interval expectations](configuration.md#dashboardinterval_expectations)
-for the quoting rules.
+when a single path reaches a Boolean, every key prefix is incomplete, and the
+target key is clear of conflicts and existing tables. A branch that could map
+to the same series is reported as a possible conflict. For an explicit table,
+choose `true` or `false` as the value. See
+[interval expectations](configuration.md#dashboardinterval_expectations) for
+the quoting rules.
 
 Note that `truth-qc` returns `0` even when it finds no evaluable checks. A cold
 start is not a fault, and an operator's cron should not page on one.

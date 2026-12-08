@@ -149,12 +149,6 @@ class TestIntervalExpectations:
                 ('hourly.temp_c.méthode😀"\\tail\x7f', True),
             ),
             (
-                '"daily.temp_max_c.idr" = {}',
-                ".daily.temp_max_c.idr has a table value",
-                "",
-                None,
-            ),
-            (
                 '"hourly.temp_c" = { idr = true, conformal_gew = false }',
                 " key 'hourly.temp_c' must be product.variable.method. Found a table",
                 " with nested keys 'idr', 'conformal_gew'",
@@ -197,7 +191,6 @@ class TestIntervalExpectations:
             "unquoted-method",
             "unquoted-key",
             "escaped-unicode-key",
-            "empty-table",
             "ambiguous-table",
             "branched-valid-parent",
             "non-boolean-leaf",
@@ -218,6 +211,7 @@ class TestIntervalExpectations:
         )
         assert details.count("true or false") == 1
         assert "If you wrote a table explicitly" in details
+        assert "Remove the malformed entry or nested subtable" in details
         assert (
             "Put the corrected entries under [dashboard.interval_expectations]"
             in details
@@ -249,6 +243,54 @@ class TestIntervalExpectations:
             in message
         )
         assert "\n" not in message
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "hourly.temp_c.conformal_gew = { enabled = true }",
+            '"hourly.temp_c".conformal_gew = { enabled = true }',
+            "hourly.temp_c.conformal_gew.enabled = true",
+        ],
+        ids=["unquoted", "partially-quoted", "nested-dotted-key"],
+    )
+    def test_valid_nested_prefix_gets_conditional_prose(self, tmp_path, entry):
+        text = MINIMAL + f"\n[dashboard.interval_expectations]\n{entry}\n"
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, text))
+        message = str(exc.value)
+        assert (
+            'If TOML split the key, quote "hourly.temp_c.conformal_gew.enabled" '
+            "and keep the value true."
+        ) in message
+        assert (
+            'If you wrote a table for "hourly.temp_c.conformal_gew", replace it with true or false.'
+            in message
+        )
+        assert "\n" not in message
+
+    @pytest.mark.parametrize(
+        ("entry", "message"),
+        [
+            (
+                '"daily.temp_max_c.idr" = {}',
+                "Replace the empty table with true or false for this key.",
+            ),
+            (
+                '"hourly.temp_c" = {}',
+                "key 'hourly.temp_c' must be product.variable.method",
+            ),
+        ],
+        ids=["valid-key", "incomplete-key"],
+    )
+    def test_empty_table_explains_boolean_replacement(self, tmp_path, entry, message):
+        text = MINIMAL + f"\n[dashboard.interval_expectations]\n{entry}\n"
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, text))
+        details = str(exc.value)
+        assert message in details
+        assert "true or false" in details
+        assert "split" not in details
+        assert "\n" not in details
 
     @pytest.mark.parametrize(
         ("source", "malformed"),
@@ -326,6 +368,18 @@ class TestIntervalExpectations:
                 'hourly.temp_c.idr.variant = true\n"hourly.temp_c.idr".variant = false',
                 'Multiple table entries can form "hourly.temp_c.idr.variant"',
             ),
+            (
+                'hourly.temp_c.idr = false\n"hourly.temp_c" = { idr = true, conformal_gew = true }',
+                'Possible conflict for "hourly.temp_c.idr"',
+            ),
+            (
+                '"hourly.temp_c" = { idr = true, conformal_gew = true }\nhourly.temp_c.idr = false',
+                'Possible conflict for "hourly.temp_c.idr"',
+            ),
+            (
+                '"hourly.temp_c" = { idr = true, conformal_gew = true }\n"hourly.temp_c.idr" = false',
+                'Possible conflict for "hourly.temp_c.idr"',
+            ),
         ],
         ids=[
             "existing-after",
@@ -333,6 +387,9 @@ class TestIntervalExpectations:
             "split",
             "split-reversed",
             "valid-parent",
+            "branched",
+            "branched-first",
+            "branched-and-direct",
         ],
     )
     def test_conflicting_interval_repairs_name_the_series(
@@ -346,8 +403,47 @@ class TestIntervalExpectations:
                 )
             )
         assert message in str(exc.value)
-        assert "keep one Boolean entry for this series" in str(exc.value)
+        assert "keep one Boolean entry per intended series" in str(exc.value)
         assert "\n" not in str(exc.value)
+
+    @pytest.mark.parametrize(
+        ("first", "second", "hint"),
+        [
+            (
+                "hourly.temp_c.idr = false",
+                '"hourly.temp_c.idr".variant = true',
+                'A table already occupies the TOML path for "hourly.temp_c.idr".',
+            ),
+            (
+                '"hourly.temp_c.idr".variant = true',
+                "hourly.temp_c.idr = false",
+                'If TOML split the key, quote "hourly.temp_c.idr.variant" and keep the value true.',
+            ),
+        ],
+        ids=["short-key-first", "long-key-first"],
+    )
+    def test_malformed_toml_path_blocks_assignment_for_distinct_series(
+        self, tmp_path, first, second, hint
+    ):
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, f"{section}{first}\n{second}\n"))
+        message = str(exc.value)
+        assert hint in message
+        assert "conflict" not in message.lower()
+        assert "\n" not in message
+
+        repaired = load_config(
+            write(
+                tmp_path,
+                section
+                + '"hourly.temp_c.idr" = false\n"hourly.temp_c.idr.variant" = true\n',
+            )
+        )
+        assert dict(repaired.interval_expectations) == {
+            "hourly.temp_c.idr": False,
+            "hourly.temp_c.idr.variant": True,
+        }
 
     def test_non_table_error_names_the_full_section(self, tmp_path):
         text = MINIMAL + "\n[dashboard]\ninterval_expectations = false\n"
