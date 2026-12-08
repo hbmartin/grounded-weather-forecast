@@ -8,12 +8,12 @@ import hashlib
 import json
 import math
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from grounded_weather_forecast.contracts import OROGRAPHIC_SCALE_BOUNDS, Product
@@ -913,22 +913,71 @@ def _valid_interval_expectation_key(key: str) -> bool:
     )
 
 
-def _interval_expectation_candidate(key: str, value: Any) -> tuple[str, bool] | None:
-    parts = [key]
-    while True:
+@dataclass(frozen=True, slots=True)
+class _IntervalExpectationCandidate:
+    key: str
+    enabled: bool
+    branched: bool
+    series_prefix: str | None
+
+
+def _interval_expectation_candidates(
+    key: str, table: Mapping[str, Any]
+) -> Iterator[_IntervalExpectationCandidate]:
+    pending: list[tuple[str, Any, bool, str | None]] = [(key, table, False, None)]
+    while pending:
+        path, value, branched, series_prefix = pending.pop()
         match value:
-            case dict() as nested if len(nested) == 1:
-                ((child, value),) = nested.items()
-                if _valid_interval_expectation_key(child):
-                    return None
-                parts.append(child)
-            case bool() as enabled if len(parts) > 1:
-                full_key = ".".join(parts)
-                if _valid_interval_expectation_key(full_key):
-                    return full_key, enabled
-                return None
-            case _:
-                return None
+            case dict() as nested:
+                branched = branched or len(nested) > 1
+                if _valid_interval_expectation_key(path):
+                    series_prefix = path
+                for child, child_value in reversed(
+                    cast("dict[str, Any]", nested).items()
+                ):
+                    if not _valid_interval_expectation_key(child):
+                        pending.append(
+                            (f"{path}.{child}", child_value, branched, series_prefix)
+                        )
+            case bool() as enabled if _valid_interval_expectation_key(path):
+                yield _IntervalExpectationCandidate(
+                    path, enabled, branched, series_prefix
+                )
+
+
+def _quote_interval_expectation_key(key: str) -> str:
+    # TOML requires DEL to be escaped and uses scalar Unicode escapes.
+    return json.dumps(key, ensure_ascii=False).replace("\x7f", r"\u007f")
+
+
+def _interval_expectation_conflict(
+    key: str,
+    candidates: list[_IntervalExpectationCandidate],
+    section: Mapping[str, Any],
+) -> str | None:
+    other_candidates: dict[str, bool] = {}
+    for other_key, value in section.items():
+        if other_key == key:
+            continue
+        match value:
+            case dict() as table:
+                for other in _interval_expectation_candidates(other_key, table):
+                    other_candidates[other.key] = (
+                        other_candidates.get(other.key, False) or other.branched
+                    )
+
+    for candidate in candidates:
+        full_key = candidate.key
+        quoted = _quote_interval_expectation_key(full_key)
+        if full_key in section and not isinstance(section[full_key], dict):
+            if candidate.branched:
+                return f"Possible conflict for {quoted}. A table branch matches an existing entry."
+            return f"An entry already exists for {quoted}."
+        if full_key in other_candidates:
+            if candidate.branched or other_candidates[full_key]:
+                return f"Possible conflict for {quoted}. A branch and another table path form the same series key."
+            return f"Multiple table entries can form {quoted}."
+    return None
 
 
 def _interval_expectation_table_error(
@@ -955,35 +1004,44 @@ def _interval_expectation_table_error(
         f"Put the corrected entries under [{context}]. "
         "If adding that header, move any other interval overrides into it too."
     )
-    candidate = _interval_expectation_candidate(key, table)
-    if candidate is None:
+    remove = "Remove the malformed entry or nested subtable."
+    if not table:
+        correction = (
+            "Replace the empty table with true or false for this key."
+            if key_error is None
+            else "Use a quoted product.variable.method key with a true or false value."
+        )
+        return ConfigError(f"{msg}. {remove} {correction} {placement}")
+
+    if (candidates := list(_interval_expectation_candidates(key, table))) and (
+        conflict := _interval_expectation_conflict(key, candidates, section)
+    ):
+        return ConfigError(
+            f"{msg}. {conflict} Check the original entries and keep one Boolean "
+            f"entry per intended series. {remove} {placement}"
+        )
+    if not candidates or candidates[0].branched:
         return ConfigError(
             f"{msg}. If TOML split the key, quote each full key in the form "
-            f'"product.variable.method" and give each a Boolean value. {table_fix} {placement}'
+            f'"product.variable.method" and give each a Boolean value. {table_fix} {remove} {placement}'
         )
 
-    full_key, enabled = candidate
-    # TOML requires DEL to be escaped and uses scalar Unicode escapes.
-    quoted = json.dumps(full_key, ensure_ascii=False).replace("\x7f", r"\u007f")
-    if full_key in section:
+    (candidate,) = candidates
+    quoted = _quote_interval_expectation_key(candidate.key)
+    boolean = "true" if candidate.enabled else "false"
+    if isinstance(section.get(candidate.key), dict):
         return ConfigError(
-            f"{msg}. An entry already exists for {quoted}. "
-            f"Resolve the conflict and keep one Boolean entry for this series. {placement}"
+            f"{msg}. A table already occupies the TOML path for {quoted}. "
+            f"If TOML split this key, quote {quoted} and keep the value {boolean}. "
+            f"If the existing table represents a different series, repair both "
+            f"entries and keep a quoted Boolean assignment for each. {remove} {placement}"
         )
-    other_candidates = (
-        _interval_expectation_candidate(other_key, value)
-        for other_key, value in section.items()
-        if other_key != key
-    )
-    if any(other is not None and other[0] == full_key for other in other_candidates):
-        return ConfigError(
-            f"{msg}. Multiple table entries can form {quoted}. "
-            f"Resolve the conflict and keep one Boolean entry for this series. {placement}"
-        )
-
-    boolean = "true" if enabled else "false"
-    remove = "Remove the malformed entry or nested subtable."
-    if key_error is None:
+    if candidate.series_prefix is not None:
+        if candidate.series_prefix != key:
+            prefix = _quote_interval_expectation_key(candidate.series_prefix)
+            table_fix = (
+                f"If you wrote a table for {prefix}, replace it with true or false."
+            )
         return ConfigError(
             f"{msg}. If TOML split the key, quote {quoted} and keep the value {boolean}. "
             f"{table_fix} {remove} {placement}"

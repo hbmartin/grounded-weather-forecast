@@ -414,11 +414,18 @@ Set a Boolean per H6 series. Quote the full `product.variable.method` key,
 including any dots in the method ID. Each dot-separated segment must be
 nonempty and contain no whitespace. TOML can parse an unquoted or partially
 quoted key as a nested table. The error reports the immediate child keys when
-present. It prints a copyable assignment if the parent key is incomplete and a
-single path forms a valid series key and leads to a Boolean. The error gives
-guidance in prose when the parent or a nested key already has a valid series-key
-shape. If another entry already uses the recovered key or two nested entries
-lead to the same key, it names the conflict.
+present. It prints a copyable assignment if a single path leads to a valid
+series key and a Boolean, every key prefix along that path is incomplete,
+and the recovered key is available. If a prefix is already a valid series
+key, the error describes the repair in prose because the prefix may be the
+intended key. A nested key that is itself a valid series key also requires a
+manual repair.
+
+The error names conflicts with existing values or other nested paths. If the
+matching path comes from a branched table, it reports a possible conflict.
+If a table occupies the TOML path for a recovered key, repair it before
+placing the quoted assignment. If the table represents a different series,
+keep a quoted Boolean entry for each series.
 
 Check the original entry. If TOML split a dotted key, quote the complete series
 key. If you wrote a table explicitly, use a quoted series key and choose `true`
