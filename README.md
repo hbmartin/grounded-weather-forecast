@@ -105,8 +105,10 @@ That works on day one. Everything else needs an archive with some history — se
 Global: `--config PATH` (default `config.toml`), `--version`. Exit codes: `0` ok,
 `1` command failure, `2` config error, `3` evaluation pending because history is
 too short or test truth is still future at the observation snapshot cutoff, `75` lock contention (retry later).
-For example, `max_step = 1` under `[qc]` reports `[qc.max_step] must be a table`.
-Table-valued interval override errors show how to write a quoted Boolean entry.
+
+Configuration errors identify the offending setting. For example, `max_step = 1`
+under `[qc]` reports `[qc.max_step] must be a table`. If an interval override
+parses as a table, the error can show a quoted entry using the parsed key and Boolean.
 
 Backtests own promotions and live-gate method changes. Prediction reads approved
 choices across compatible rebuilds: code, config, product sources, features, and
