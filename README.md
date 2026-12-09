@@ -109,10 +109,11 @@ too short or test truth is still future at the observation snapshot cutoff, `75`
 Configuration errors identify the offending setting. For example, `max_step = 1`
 under `[qc]` reports `[qc.max_step] must be a table`. Interval override errors
 show how to correct entries under `[dashboard.interval_expectations]` and flag
-duplicate empty paths and keys already occupied by another entry. Remove empty
-paths and any wrappers they leave empty. Assign a Boolean only for an intended
-override, and preserve intended child and sibling overrides when resolving an
-occupied key. A single unbranched Boolean path can yield a copyable repair.
+duplicate empty paths and keys already occupied by another entry. Delete empty
+tables and any wrappers they leave empty if you intended no override. To set a
+Boolean at an occupied key, first preserve the intended child and sibling
+overrides and resolve the old table paths. A single unbranched Boolean path can
+yield a copyable repair.
 
 Backtests own promotions and live-gate method changes. Prediction reads approved
 choices across compatible rebuilds: code, config, product sources, features, and
