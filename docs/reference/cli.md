@@ -72,16 +72,15 @@ checks all complete paths, including deeper prefixes, and reports conflicts
 when a value shares a key with another value or table path. If multiple empty
 tables form the same key, remove the listed paths and any enclosing tables that
 become empty. Keep sibling overrides. Add a Boolean at that key only if you
-intended to set it. The error identifies any separate entry occupying the quoted
-key. Move intended child overrides to their own quoted assignments before
-replacing the table path. Tables with distinct overrides can share a prefix.
-For a single unbranched leaf, the error can suggest replacing the first complete
-prefix when the key has no conflict and no other entry forms a non-empty table
-there. Reconcile any empty alias before assigning a Boolean at the shorter
-key. Give each intended override its own quoted assignment and choose a Boolean
-for each non-Boolean entry you intend to keep. For a lone empty table with an
-available complete key, replace its value with `true` or `false`. Remove an
-incomplete empty table if you intended no override. See
+intended to set it. The error identifies the table occupying the quoted key.
+Move intended child overrides to their own quoted assignments before replacing
+the table path. The error identifies non-Boolean children of the named tables
+so you can choose Boolean values for the overrides you intend to keep. Tables
+with distinct overrides can share a prefix. For a single unbranched leaf, the
+first complete prefix can be a shorter override key. Resolve any listed empty
+aliases and other table paths before assigning a Boolean there. For a lone empty
+table, delete it if you intended no override. To set an override, use a complete
+quoted key and a Boolean after resolving any other table paths at that key. See
 [interval expectations](configuration.md#dashboardinterval_expectations) for the
 quoting and repair rules.
 

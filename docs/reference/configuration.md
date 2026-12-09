@@ -424,27 +424,26 @@ prefixes. It reports collisions within and across tables when multiple paths
 form the same key and at least one has a value. If two or more empty paths form
 the same key, remove the listed empty paths and any enclosing tables that become
 empty. Preserve sibling overrides and add a Boolean at the shared key only if
-you intended to set it. The error identifies a separate non-empty table that
+you intended to set it. The error identifies any non-empty table that
 occupies the quoted key, whether the competing path is a value or an empty
 table. Before assigning a Boolean at a key with table paths, move any intended
 child overrides to their own quoted assignments and remove those paths. Tables
 can share a prefix while holding overrides for distinct series. The error
 shows which paths occur in the same or different entries, quotes each segment
 separately, and shows whether the path holds a table, a Boolean, or a
-non-Boolean value. Choose one Boolean if the entries target the same series.
+non-Boolean value. It also names non-Boolean children under the tables it asks
+you to resolve. Choose one Boolean if the entries target the same series.
 Give distinct series their own quoted assignments.
 
 Check the original entry. If TOML split a dotted key, quote the complete series
 key. If you wrote a table explicitly and it has a single unbranched leaf, the
-error suggests the first complete prefix for a Boolean replacement when the
-shorter key has no conflict and no other entry forms a non-empty table at that
-key. This option can apply even when the longer key conflicts or the leaf value
-is invalid. Reconcile any empty alias at the shorter key first. For an invalid
-leaf under an incomplete prefix, the error names the full key to quote if you
-intend to keep the override. For a lone empty table with an available complete
-key, replace its value with a Boolean. Remove an incomplete empty table if you
-intended no override. To set an override there, use a complete quoted key and a
-Boolean.
+first complete prefix can be the key for a Boolean replacement. This option can
+apply even when the longer key conflicts or the leaf value is invalid. Resolve
+any empty aliases and other table paths at the shorter key before assigning a
+Boolean there. For an invalid leaf under an incomplete prefix, the error names
+the full key to quote if you intend to keep the override. For a lone empty
+table, delete it if you intended no override. To set an override, use a complete
+quoted key and a Boolean after resolving any other table paths at that key.
 For a branched table, give each intended override its own quoted assignment.
 Preserve the value of each nonconflicting Boolean override and choose an
 explicit Boolean for each non-Boolean override you intend to keep before

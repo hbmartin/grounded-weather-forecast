@@ -926,9 +926,10 @@ class _IntervalExpectationPath:
 
 @dataclass(frozen=True, slots=True)
 class _IntervalExpectationRepairs:
-    leaves: list[_IntervalExpectationPath]
+    candidate: _IntervalExpectationPath | None
     paths_by_key: dict[str, list[_IntervalExpectationPath]]
     conflicts: dict[str, list[_IntervalExpectationPath]]
+    replacement_blockers: list[_IntervalExpectationPath]
     invalid: list[_IntervalExpectationPath]
 
 
@@ -979,7 +980,12 @@ def _toml_boolean(*, enabled: bool) -> str:
 def _describe_interval_expectation_path(path: _IntervalExpectationPath) -> str:
     source = ".".join(_quote_interval_expectation_key(part) for part in path.parts)
     if path.is_table:
-        return f"{source} (table)"
+        kind = (
+            "table occupying the quoted key"
+            if len(path.parts) == 1 and not path.is_empty_table
+            else "table"
+        )
+        return f"{source} ({kind})"
     if path.enabled is None:
         return f"{source} (non-Boolean value)"
     return f"{source} ({_toml_boolean(enabled=path.enabled)})"
@@ -1008,27 +1014,27 @@ def _interval_expectation_literal_table(
     )
 
 
+_INTERVAL_EXPECTATION_CHILD_REPAIR = (
+    " Before assigning a Boolean at this key, move any intended child overrides "
+    "to their own quoted assignments and remove these table paths."
+)
+
+
+def _interval_expectation_nonempty_tables(
+    paths: list[_IntervalExpectationPath],
+) -> list[_IntervalExpectationPath]:
+    return [path for path in paths if path.is_table and not path.is_empty_table]
+
+
 def _interval_expectation_table_path_advice(
     paths: list[_IntervalExpectationPath],
 ) -> str:
-    occupied = _interval_expectation_literal_table(paths)
-    message = ""
-    if occupied is not None:
-        entry = _describe_interval_expectation_path(occupied)
-        message = f" The separate entry {entry} occupies the quoted key."
-    prefixes = [
-        _describe_interval_expectation_path(path)
-        for path in paths
-        if path.is_table and not path.is_empty_table and path != occupied
-    ]
-    if prefixes:
-        message += f" Other table paths at this key are {', '.join(prefixes)}."
-    if message:
-        message += (
-            " Before assigning a Boolean at this key, move any intended child overrides "
-            "to their own quoted assignments and remove these table paths."
+    if tables := _interval_expectation_nonempty_tables(paths):
+        entries = ", ".join(
+            _describe_interval_expectation_path(path) for path in tables
         )
-    return message
+        return f" Other table paths at this key are {entries}.{_INTERVAL_EXPECTATION_CHILD_REPAIR}"
+    return ""
 
 
 def _interval_expectation_empty_conflict(
@@ -1066,12 +1072,35 @@ def _interval_expectation_key_conflict(
     )
     locations = _interval_expectation_path_locations(paths)
     entries = ", ".join(_describe_interval_expectation_path(path) for path in paths)
-    table_advice = _interval_expectation_table_path_advice(paths)
+    table_advice = (
+        _INTERVAL_EXPECTATION_CHILD_REPAIR
+        if _interval_expectation_nonempty_tables(paths)
+        else ""
+    )
     return (
         f"{message}{locations} The entries are {entries}.{table_advice} If the entries "
         "target the same series, choose one Boolean value. If they target distinct "
         "series, keep a quoted Boolean assignment for each series."
     )
+
+
+def _interval_expectation_conflicts(
+    local_paths: list[_IntervalExpectationPath],
+    by_key: Mapping[str, list[_IntervalExpectationPath]],
+) -> dict[str, list[_IntervalExpectationPath]]:
+    conflicts: dict[str, list[_IntervalExpectationPath]] = {}
+    for full_key in dict.fromkeys(path.key for path in local_paths):
+        matches = by_key[full_key]
+        if len(matches) < 2:
+            continue
+        if all(path.is_table for path in matches):
+            empty_paths = [path for path in matches if path.is_empty_table]
+            occupied = _interval_expectation_literal_table(matches)
+            if not empty_paths or (len(empty_paths) == 1 and occupied is None):
+                continue
+            matches = empty_paths
+        conflicts[full_key] = matches
+    return conflicts
 
 
 def _interval_expectation_repairs(
@@ -1084,33 +1113,51 @@ def _interval_expectation_repairs(
         by_key.setdefault(path.key, []).append(path)
         if path.parts[0] == key:
             local_paths.append(path)
-    conflicts: dict[str, list[_IntervalExpectationPath]] = {}
+    conflicts = _interval_expectation_conflicts(local_paths, by_key)
+    leaves = [path for path in local_paths if not path.is_table]
+    candidate = leaves[0] if len(leaves) == 1 and not leaves[0].branched else None
+    replacement_key = candidate.series_prefix if candidate is not None else None
+    if not section[key]:
+        replacement_key = key
+    blockers = (
+        [
+            path
+            for path in by_key.get(replacement_key, [])
+            if path.is_table and path.parts[0] != key
+        ]
+        if replacement_key is not None and replacement_key not in conflicts
+        else []
+    )
+    reviewed_tables = {
+        path.parts
+        for full_key in conflicts
+        for path in _interval_expectation_nonempty_tables(by_key[full_key])
+    }
+    reviewed_tables.update(
+        path.parts for path in _interval_expectation_nonempty_tables(blockers)
+    )
     affected_sources = {key}
-    for full_key in dict.fromkeys(path.key for path in local_paths):
-        matches = by_key[full_key]
-        if len(matches) < 2:
-            continue
-        if all(path.is_table for path in matches):
-            empty_paths = [path for path in matches if path.is_empty_table]
-            occupied = _interval_expectation_literal_table(matches)
-            if not empty_paths or (len(empty_paths) == 1 and occupied is None):
-                continue
-            matches = empty_paths
-            if occupied is not None:
-                affected_sources.add(occupied.parts[0])
-        conflicts[full_key] = matches
-        affected_sources.update(path.parts[0] for path in matches)
+    affected_sources.update(
+        path.parts[0] for matches in conflicts.values() for path in matches
+    )
     invalid = [
         path
         for path in paths
-        if path.parts[0] in affected_sources
-        and not path.is_table
+        if not path.is_table
         and path.enabled is None
+        and (
+            path.parts[0] in affected_sources
+            or any(
+                path.parts[:depth] in reviewed_tables
+                for depth in range(1, len(path.parts))
+            )
+        )
     ]
     return _IntervalExpectationRepairs(
-        leaves=[path for path in local_paths if not path.is_table],
+        candidate=candidate,
         paths_by_key=by_key,
         conflicts=conflicts,
+        replacement_blockers=blockers,
         invalid=invalid,
     )
 
@@ -1124,26 +1171,37 @@ def _interval_expectation_conflict_advice(repairs: _IntervalExpectationRepairs) 
     )
 
 
+def _interval_expectation_blocked_replacement(
+    key: str, blockers: list[_IntervalExpectationPath]
+) -> str:
+    empty_entries = ", ".join(
+        _describe_interval_expectation_path(path)
+        for path in blockers
+        if path.is_empty_table
+    )
+    empty_advice = (
+        f" Remove the empty paths {empty_entries} and any enclosing tables that become empty. "
+        "Preserve sibling overrides."
+        if empty_entries
+        else ""
+    )
+    table_advice = _interval_expectation_table_path_advice(blockers)
+    return (
+        f"{empty_advice}{table_advice} If you intended to set {_quote_interval_expectation_key(key)}, "
+        "add one quoted Boolean assignment after resolving the listed paths."
+    )
+
+
 def _interval_expectation_prefix_advice(
-    prefix: str, diagnosed_entry: str, repairs: _IntervalExpectationRepairs
+    prefix: str, repairs: _IntervalExpectationRepairs
 ) -> str:
     if prefix in repairs.conflicts:
         return ""
-    paths = repairs.paths_by_key[prefix]
-    if any(
-        path.is_table and not path.is_empty_table and path.parts[0] != diagnosed_entry
-        for path in paths
-    ):
-        return ""
+    if repairs.replacement_blockers:
+        return _interval_expectation_blocked_replacement(
+            prefix, repairs.replacement_blockers
+        )
     quoted = _quote_interval_expectation_key(prefix)
-    if empty_paths := [path for path in paths if path.is_empty_table]:
-        entries = ", ".join(
-            _describe_interval_expectation_path(path) for path in empty_paths
-        )
-        return (
-            f" If you intended to set {quoted}, reconcile the empty path {entries} "
-            "before assigning a Boolean to that key."
-        )
     return f" If you wrote a table for {quoted}, replace it with true or false."
 
 
@@ -1160,6 +1218,27 @@ def _interval_expectation_value_advice(
     ]
     review = f" Review {', '.join(unlisted)}." if unlisted else ""
     return f"{review} Choose true or false for each non-Boolean override you intend to keep."
+
+
+def _interval_expectation_empty_table_advice(
+    key: str, key_error: str | None, repairs: _IntervalExpectationRepairs
+) -> str:
+    remove = " Remove the empty table if you intended no override."
+    if key_error is not None:
+        return (
+            f"{remove} To set an override, use a complete quoted "
+            "product.variable.method key and a true or false value."
+        )
+    quoted = _quote_interval_expectation_key(key)
+    if repairs.replacement_blockers:
+        table_advice = _interval_expectation_table_path_advice(
+            repairs.replacement_blockers
+        )
+        return (
+            f"{remove}{table_advice} If you intended to set {quoted}, replace the empty "
+            "table with true or false after resolving the listed paths."
+        )
+    return f"{remove} If you intended to set {quoted}, replace the table with true or false."
 
 
 def _interval_expectation_table_error(
@@ -1183,30 +1262,22 @@ def _interval_expectation_table_error(
         "If adding that header, move any other interval overrides into it too."
     )
     repairs = _interval_expectation_repairs(key, section)
+    value_advice = _interval_expectation_value_advice(
+        repairs.invalid, repairs.conflicts
+    )
     if not table and not repairs.conflicts:
-        correction = (
-            "Replace the empty table with true or false for this key."
-            if key_error is None
-            else (
-                "Remove the empty table if you intended no override. To set an override, "
-                "use a complete quoted product.variable.method key and a true or false value."
-            )
-        )
-        return ConfigError(f"{msg} {correction} {placement}")
+        correction = _interval_expectation_empty_table_advice(key, key_error, repairs)
+        return ConfigError(f"{msg}{correction}{value_advice} {placement}")
 
     remove = "Remove the malformed entry or nested subtable after preserving the intended overrides."
     quote_each = (
         "For each override you intend to keep, quote the full series key in the form "
         '"product.variable.method" and use a Boolean value.'
     )
-    leaves = repairs.leaves
-    candidate = leaves[0] if len(leaves) == 1 and not leaves[0].branched else None
+    candidate = repairs.candidate
     prefix_advice = ""
     if candidate is not None and (prefix := candidate.series_prefix) is not None:
-        prefix_advice = _interval_expectation_prefix_advice(prefix, key, repairs)
-    value_advice = _interval_expectation_value_advice(
-        repairs.invalid, repairs.conflicts
-    )
+        prefix_advice = _interval_expectation_prefix_advice(prefix, repairs)
     if repairs.conflicts:
         diagnostics = _interval_expectation_conflict_advice(repairs)
         leaf_advice = (
