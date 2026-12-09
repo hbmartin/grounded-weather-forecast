@@ -69,13 +69,14 @@ prints a copyable assignment when the malformed table has a single unbranched
 path to a valid key and a Boolean, every intermediate key prefix is incomplete,
 and the target key is clear of conflicting values and table paths. The error
 checks all complete paths, including deeper prefixes, and reports conflicts
-when a value shares a key with another value or table path. Tables with distinct
-override keys can share a prefix. If you wrote a table explicitly, the first
-complete prefix can be used for a Boolean replacement when that key is available,
-even if the longer key conflicts. Resolve any conflicts, preserve the values of
-other Boolean overrides, and choose a Boolean for each non-Boolean entry you
-intend to keep. For an empty table with an available complete key, replace its
-value with `true` or `false`. See
+when a value shares a key with another value or table path. If multiple empty
+tables form the same key, replace them with one quoted Boolean assignment.
+Tables with distinct override keys can share a prefix. For an explicit table
+with one unbranched Boolean leaf, the error suggests its first complete prefix
+as a replacement when the key is available, even if the longer key conflicts.
+For a branched table, give each intended override its own quoted assignment.
+Choose a Boolean for each non-Boolean entry you intend to keep. For a lone empty
+table with an available complete key, replace its value with `true` or `false`. See
 [interval expectations](configuration.md#dashboardinterval_expectations) for the
 quoting and repair rules.
 
