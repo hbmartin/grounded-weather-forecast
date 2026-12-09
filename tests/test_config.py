@@ -385,7 +385,7 @@ class TestIntervalExpectations:
         ) == int(prefix_available)
         if not prefix_available:
             assert (
-                'Other table paths at this key are "hourly"."temp_c"."idr" (table).'
+                'Table paths at "hourly.temp_c.idr" are "hourly"."temp_c"."idr" (table).'
                 in message
             )
             assert (
@@ -507,6 +507,63 @@ class TestIntervalExpectations:
             == expected
         )
         assert not load_config(write(tmp_path, section)).interval_expectations
+
+    @pytest.mark.parametrize(
+        ("entry", "source", "key"),
+        [
+            ("hourly.temp_c.idr = {}", '"hourly"."temp_c"."idr"', "hourly.temp_c.idr"),
+            (
+                '"hourly.temp_c.idr".variant = {}',
+                '"hourly.temp_c.idr"."variant"',
+                "hourly.temp_c.idr.variant",
+            ),
+        ],
+        ids=["dotted", "complete-prefix"],
+    )
+    def test_lone_nested_empty_table_names_the_full_key(
+        self, tmp_path, entry, source, key
+    ):
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, section + entry + "\n"))
+        message = str(exc.value)
+        assert (
+            f"Remove the empty path {source} (table) and any enclosing tables that become empty."
+            in message
+        )
+        assert (
+            f'If you intended to set "{key}", add one quoted Boolean assignment.'
+            in message
+        )
+        assert "Table paths at" not in message
+        assert "\n" not in message
+        assert not load_config(write(tmp_path, section)).interval_expectations
+        repair = f'"{key}" = false\n'
+        assert dict(
+            load_config(write(tmp_path, section + repair)).interval_expectations
+        ) == {
+            key: False,
+        }
+
+    @pytest.mark.parametrize(
+        "sibling",
+        ["hourly.temp_c.wind = 1", "hourly.temp_c.wind = {}"],
+        ids=["non-boolean", "empty"],
+    )
+    def test_branched_empty_table_keeps_general_repair_advice(self, tmp_path, sibling):
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
+        with pytest.raises(ConfigError) as exc:
+            load_config(
+                write(tmp_path, section + f"hourly.temp_c.idr = {{}}\n{sibling}\n")
+            )
+        message = str(exc.value)
+        assert (
+            "For each override you intend to keep, quote the full series key" in message
+        )
+        assert "If you intended to set" not in message
+        assert "Remove the empty path" not in message
+        if sibling.endswith("= 1"):
+            assert '"hourly"."temp_c"."wind" (non-Boolean value)' in message
 
     @pytest.mark.parametrize(
         ("source", "malformed"),
@@ -870,9 +927,9 @@ class TestIntervalExpectations:
         assert message.count(f"{table_path} ({table_kind})") == 1
         assert message.count('"hourly"."temp_c"."idr" (false)') == 1
         assert "The separate entry" not in message
-        assert "Other table paths" not in message
+        assert "Table paths at" not in message
         assert (
-            "Before assigning a Boolean at this key, move any intended child overrides "
+            'Before assigning a Boolean to "hourly.temp_c.idr", move any intended child overrides '
             "to their own quoted assignments and remove these table paths."
         ) in message
         assert (
@@ -1006,7 +1063,7 @@ class TestIntervalExpectations:
         repair = ""
         expected = {}
         if shared_prefix:
-            assert f"Other table paths at this key are {shared_prefix}." in message
+            assert f'Table paths at "hourly.temp_c.idr" are {shared_prefix}.' in message
             assert (
                 "move any intended child overrides to their own quoted assignments"
                 in message
@@ -1014,7 +1071,7 @@ class TestIntervalExpectations:
             repair = '"hourly.temp_c.idr.x" = true\n'
             expected = {"hourly.temp_c.idr.x": True}
         else:
-            assert "Other table paths" not in message
+            assert "Table paths at" not in message
             assert "move any intended child overrides" not in message
         assert (
             dict(load_config(write(tmp_path, section + repair)).interval_expectations)
@@ -1048,7 +1105,7 @@ class TestIntervalExpectations:
         )
         assert "The separate entry" not in message
         assert '"hourly"."temp_c"."idr" (table)' in message
-        assert "Before assigning a Boolean at this key" in message
+        assert 'Before assigning a Boolean to "hourly.temp_c.idr"' in message
         assert (
             "Remove the listed empty paths and any enclosing tables that become empty. "
             "Preserve sibling overrides." in message
@@ -1095,14 +1152,14 @@ class TestIntervalExpectations:
         expected = {"hourly.temp_c.idr": True}
         if other_table:
             assert (
-                'Other table paths at this key are "hourly"."temp_c"."idr" (table).'
+                'Table paths at "hourly.temp_c.idr" are "hourly"."temp_c"."idr" (table).'
                 in message
             )
             assert "move any intended child overrides" in message
             repair += '"hourly.temp_c.idr.b" = false\n'
             expected["hourly.temp_c.idr.b"] = False
         else:
-            assert "Other table paths" not in message
+            assert "Table paths at" not in message
         assert (
             dict(load_config(write(tmp_path, section + repair)).interval_expectations)
             == expected
@@ -1121,7 +1178,7 @@ class TestIntervalExpectations:
             in message
         )
         assert (
-            'Other table paths at this key are "hourly.temp_c"."idr" (table).'
+            'Table paths at "hourly.temp_c.idr" are "hourly.temp_c"."idr" (table).'
             in message
         )
         assert 'quote "hourly.temp_c.idr.a" and keep the value true.' in message
@@ -1136,7 +1193,7 @@ class TestIntervalExpectations:
             load_config(write(tmp_path, section + entries))
         message = str(exc.value)
         assert (
-            'Other table paths at this key are "hourly.temp_c"."idr" (table).'
+            'Table paths at "hourly.temp_c.idr" are "hourly.temp_c"."idr" (table).'
             in message
         )
         assert message.count('"hourly.temp_c"."idr"."x" (non-Boolean value)') == 1
@@ -1196,7 +1253,7 @@ class TestIntervalExpectations:
         else:
             assert "Remove the empty table if you intended no override." in message
             assert (
-                'Other table paths at this key are "hourly"."temp_c"."idr" (table).'
+                'Table paths at "hourly.temp_c.idr" are "hourly"."temp_c"."idr" (table).'
                 in message
             )
             assert "move any intended child overrides" in message
@@ -1222,6 +1279,57 @@ class TestIntervalExpectations:
         }
 
     @pytest.mark.parametrize(
+        "reverse", [False, True], ids=["empty-first", "child-first"]
+    )
+    @pytest.mark.parametrize(
+        ("entry", "source"),
+        [
+            ("hourly.temp_c.idr = {}", '"hourly"."temp_c"."idr"'),
+            ('"hourly.temp_c.idr" = {}', '"hourly.temp_c.idr"'),
+        ],
+        ids=["dotted", "quoted"],
+    )
+    def test_empty_table_and_invalid_child_are_diagnosed_in_either_order(
+        self, tmp_path, reverse, entry, source
+    ):
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
+        entries = [entry, '"hourly.temp_c".idr.a = 1']
+        if reverse:
+            entries.reverse()
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, section + "\n".join(entries)))
+        message = str(exc.value)
+        assert message.count('"hourly.temp_c"."idr"."a" (non-Boolean value)') == 1
+        assert 'If you intended to set "hourly.temp_c.idr"' in message
+        assert "after resolving the listed paths." in message
+        if reverse:
+            assert f"Remove the empty paths {source} (table)" in message
+        else:
+            assert (
+                'Table paths at "hourly.temp_c.idr" are "hourly.temp_c"."idr" (table).'
+                in message
+            )
+            if source == '"hourly.temp_c.idr"':
+                assert "Remove the empty table if you intended no override." in message
+            else:
+                assert f"Remove the empty path {source} (table)" in message
+                assert "enclosing tables that become empty" in message
+        assert "\n" not in message
+
+        child = '"hourly.temp_c.idr.a" = false\n'
+        without_parent = load_config(write(tmp_path, section + child))
+        assert dict(without_parent.interval_expectations) == {
+            "hourly.temp_c.idr.a": False
+        }
+        with_parent = load_config(
+            write(tmp_path, section + child + '"hourly.temp_c.idr" = true\n')
+        )
+        assert dict(with_parent.interval_expectations) == {
+            "hourly.temp_c.idr.a": False,
+            "hourly.temp_c.idr": True,
+        }
+
+    @pytest.mark.parametrize(
         "reverse", [False, True], ids=["split-first", "partly-quoted-first"]
     )
     def test_shared_table_prefix_allows_distinct_repair_keys(self, tmp_path, reverse):
@@ -1235,9 +1343,12 @@ class TestIntervalExpectations:
         assert "A table path can form the same series key" not in message
         assert "Possible conflict" not in message
         leaf, value = ("b", "false") if reverse else ("a", "true")
-        assert (
-            f'quote "hourly.temp_c.idr.{leaf}" and keep the value {value}.' in message
+        child_advice = f'quote "hourly.temp_c.idr.{leaf}" and keep the value {value}.'
+        assert child_advice in message
+        assert message.index(child_advice) < message.index(
+            'Table paths at "hourly.temp_c.idr"'
         )
+        assert 'Before assigning a Boolean to "hourly.temp_c.idr"' in message
         assert 'If you wrote a table for "hourly.temp_c.idr"' not in message
         assert "\n" not in message
 

@@ -77,9 +77,10 @@ Move intended child overrides to their own quoted assignments before replacing
 the table path. The error identifies non-Boolean children of the named tables
 so you can choose Boolean values for the overrides you intend to keep. Tables
 with distinct overrides can share a prefix. For a single unbranched leaf, the
-first complete prefix can be a shorter override key. Resolve any listed empty
-aliases and other table paths before assigning a Boolean there. For a lone empty
-table, delete it if you intended no override. To set an override, use a complete
+first complete prefix can be a shorter override key. The error names the key
+when listing other table paths to resolve. For a lone empty table, including a
+single unbranched path to a nested empty table, delete it and any wrappers it
+leaves empty if you intended no override. To set an override, use a complete
 quoted key and a Boolean after resolving any other table paths at that key. See
 [interval expectations](configuration.md#dashboardinterval_expectations) for the
 quoting and repair rules.
