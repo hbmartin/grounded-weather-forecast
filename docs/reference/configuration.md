@@ -421,20 +421,24 @@ is itself a valid series key requires a manual repair.
 
 The error checks every complete key formed by a parsed path, including deeper
 prefixes. It reports collisions within and across tables when multiple paths
-form the same key and at least one has a value. If two or more empty tables
-form the same key, replace them with one quoted Boolean assignment. Tables can
-share a prefix while holding overrides for distinct series. The error quotes
-each conflicting path segment separately and shows whether the entry is a
-table, a Boolean, or has a non-Boolean value. Choose one Boolean if the entries
-target the same series. If they target distinct series, give each series its
-own quoted Boolean assignment.
+form the same key and at least one has a value. If two or more empty paths form
+the same key, remove only the listed empty paths and preserve siblings. An empty
+path can also match a quoted key already occupied by a non-empty table. Resolve
+that table and preserve its intended children before adding a Boolean assignment
+at the occupied key. Tables can share a prefix while holding overrides for
+distinct series. The error shows which paths occur in the same or different
+entries, quotes each segment separately, and shows whether the path holds a
+table, a Boolean, or a non-Boolean value. For each conflict, choose one Boolean
+if the entries target the same series. If they target distinct series, give each
+series its own quoted Boolean assignment.
 
 Check the original entry. If TOML split a dotted key, quote the complete series
-key. If you wrote a table explicitly and it has a single unbranched Boolean
-leaf, the error suggests the first complete prefix for a Boolean replacement
-when it has no conflict and no separate top-level entry already uses that exact
-key. This option is available even when the longer key conflicts. For a lone
-empty table with an available complete key, replace its value with a Boolean.
+key. If you wrote a table explicitly and it has a single unbranched leaf, the
+error suggests the first complete prefix for a Boolean replacement when the
+shorter key is available, even if the longer key conflicts or the leaf value is
+invalid. Reconcile any empty alias or other conflicting path at that shorter
+key first. For a lone empty table with an available complete key, replace its
+value with a Boolean.
 For an incomplete empty-table key, use a complete quoted key and a Boolean.
 For a branched table, give each intended override its own quoted assignment.
 Preserve the value of each nonconflicting Boolean override and choose an

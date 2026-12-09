@@ -116,13 +116,23 @@ class TestIntervalExpectations:
             load_config(write(tmp_path, text))
 
     @pytest.mark.parametrize(
-        ("entry", "reason", "nested_keys", "repair", "boolean_advice_count"),
+        (
+            "entry",
+            "reason",
+            "nested_keys",
+            "repair",
+            "expected_advice",
+            "expected_prefix",
+            "boolean_advice_count",
+        ),
         [
             (
                 '"hourly.temp_c.conformal_gew" = { enabled = true }',
                 ".hourly.temp_c.conformal_gew has a table value",
                 " with nested keys 'enabled'",
                 None,
+                'quote "hourly.temp_c.conformal_gew.enabled" and keep the value true.',
+                "hourly.temp_c.conformal_gew",
                 1,
             ),
             (
@@ -130,6 +140,8 @@ class TestIntervalExpectations:
                 ".minutely.temp_c.minutely_anchor_tau_0 has a table value",
                 " with nested keys '5h'",
                 None,
+                'quote "minutely.temp_c.minutely_anchor_tau_0.5h" and keep the value false.',
+                "minutely.temp_c.minutely_anchor_tau_0",
                 1,
             ),
             (
@@ -137,6 +149,8 @@ class TestIntervalExpectations:
                 " key 'hourly.temp_c' must be product.variable.method. Found a table",
                 " with nested keys 'conformal_gew'",
                 ("hourly.temp_c.conformal_gew", True),
+                "If TOML split the key, use the quoted assignment below",
+                None,
                 1,
             ),
             (
@@ -144,6 +158,8 @@ class TestIntervalExpectations:
                 " key 'hourly' must be product.variable.method. Found a table",
                 " with nested keys 'temp_c'",
                 ("hourly.temp_c.idr", True),
+                "If TOML split the key, use the quoted assignment below",
+                None,
                 1,
             ),
             (
@@ -151,12 +167,16 @@ class TestIntervalExpectations:
                 " key 'hourly' must be product.variable.method. Found a table",
                 " with nested keys 'temp_c'",
                 ('hourly.temp_c.méthode😀"\\tail\x7f', True),
+                "If TOML split the key, use the quoted assignment below",
+                None,
                 1,
             ),
             (
                 '"hourly.temp_c" = { idr = true, conformal_gew = false }',
                 " key 'hourly.temp_c' must be product.variable.method. Found a table",
                 " with nested keys 'idr', 'conformal_gew'",
+                None,
+                "For each override you intend to keep, quote the full series key",
                 None,
                 0,
             ),
@@ -165,12 +185,16 @@ class TestIntervalExpectations:
                 ".hourly.temp_c.idr has a table value",
                 " with nested keys 'before', 'after'",
                 None,
+                "For each override you intend to keep, quote the full series key",
+                None,
                 0,
             ),
             (
                 '"hourly.temp_c".idr = 1',
                 " key 'hourly.temp_c' must be product.variable.method. Found a table",
                 " with nested keys 'idr'",
+                None,
+                'quote "hourly.temp_c.idr" and choose a Boolean value.',
                 None,
                 1,
             ),
@@ -179,6 +203,8 @@ class TestIntervalExpectations:
                 " key 'hourly' must be product.variable.method. Found a table",
                 " with nested keys 'temp_c'",
                 None,
+                "For each override you intend to keep, quote the full series key",
+                None,
                 1,
             ),
             (
@@ -186,12 +212,16 @@ class TestIntervalExpectations:
                 ".minutely.temp_c.minutely_anchor_tau_0 has a table value",
                 " with nested keys '5h'",
                 None,
-                1,
+                'quote "minutely.temp_c.minutely_anchor_tau_0.5h" and choose a Boolean value.',
+                "minutely.temp_c.minutely_anchor_tau_0",
+                2,
             ),
             (
                 '"hourly.temp_c"."id r" = true',
                 " key 'hourly.temp_c' must be product.variable.method. Found a table",
                 " with nested keys 'id r'",
+                None,
+                "For each override you intend to keep, quote the full series key",
                 None,
                 0,
             ),
@@ -199,6 +229,8 @@ class TestIntervalExpectations:
                 'hourly.temp_c."daily.temp_max_c.idr" = false',
                 " key 'hourly' must be product.variable.method. Found a table",
                 " with nested keys 'temp_c'",
+                None,
+                "For each override you intend to keep, quote the full series key",
                 None,
                 0,
             ),
@@ -219,7 +251,15 @@ class TestIntervalExpectations:
         ],
     )
     def test_table_valued_override_reports_the_parsed_keys(
-        self, tmp_path, entry, reason, nested_keys, repair, boolean_advice_count
+        self,
+        tmp_path,
+        entry,
+        reason,
+        nested_keys,
+        repair,
+        expected_advice,
+        expected_prefix,
+        boolean_advice_count,
     ):
         section = MINIMAL + "\n[dashboard.interval_expectations]\n"
         with pytest.raises(ConfigError) as exc:
@@ -229,6 +269,14 @@ class TestIntervalExpectations:
             f"[dashboard.interval_expectations]{reason}{nested_keys}. "
         )
         assert details.count("true or false") == boolean_advice_count
+        assert details.count(expected_advice) == 1
+        if expected_prefix is None:
+            assert "If you wrote a table for" not in details
+        else:
+            assert (
+                f'If you wrote a table for "{expected_prefix}", replace it with true or false.'
+                in details
+            )
         assert "Remove the malformed entry or nested subtable" in details
         assert (
             "Put the corrected entries under [dashboard.interval_expectations]"
@@ -236,13 +284,7 @@ class TestIntervalExpectations:
         )
         if repair is None:
             assert not newline
-            assert (
-                'If TOML split the key, quote "' in details
-                or "For each override you intend to keep, quote the full series key"
-                in details
-            )
         else:
-            assert "If TOML split the key, use the quoted assignment below" in details
             assert newline == "\n"
             key, enabled = repair
             repaired = load_config(write(tmp_path, f"{section}{assignment}\n"))
@@ -637,24 +679,48 @@ class TestIntervalExpectations:
         }
 
     @pytest.mark.parametrize(
+        ("entry", "leaf_path"),
+        [
+            ('"hourly.temp_c.idr" = { a = "yes" }', '"hourly.temp_c.idr"."a"'),
+            ("hourly.temp_c.idr.a = 1", '"hourly"."temp_c"."idr"."a"'),
+        ],
+        ids=["inline-table", "split-key"],
+    )
+    @pytest.mark.parametrize(
         "other_entry",
         ["", '"hourly.temp_c.idr.a" = false\n'],
         ids=["only-table", "conflicting-leaf"],
     )
     def test_non_boolean_leaf_gets_value_advice_in_both_cases(
-        self, tmp_path, other_entry
+        self, tmp_path, entry, leaf_path, other_entry
     ):
         section = MINIMAL + "\n[dashboard.interval_expectations]\n"
         with pytest.raises(ConfigError) as exc:
-            load_config(
-                write(tmp_path, section + "hourly.temp_c.idr.a = 1\n" + other_entry)
-            )
+            load_config(write(tmp_path, section + entry + "\n" + other_entry))
         message = str(exc.value)
-        assert '"hourly"."temp_c"."idr"."a" (non-Boolean value)' in message
+        assert f"{leaf_path} (non-Boolean value)" in message
         assert message.count("Choose true or false for each non-Boolean override") == 1
-        assert "If you wrote a table" not in message
+        assert (
+            message.count(
+                'If you wrote a table for "hourly.temp_c.idr", replace it with true or false.'
+            )
+            == 1
+        )
+        if not other_entry:
+            assert 'quote "hourly.temp_c.idr.a" and choose a Boolean value.' in message
+        assert 'quote "hourly.temp_c.idr.a" and keep the value' not in message
         assert ("Possible conflict" in message) == bool(other_entry)
         assert "\n" not in message
+
+        repair = '"hourly.temp_c.idr" = true\n' + other_entry
+        repaired = dict(
+            load_config(write(tmp_path, section + repair)).interval_expectations
+        )
+        assert repaired == (
+            {"hourly.temp_c.idr": True, "hourly.temp_c.idr.a": False}
+            if other_entry
+            else {"hourly.temp_c.idr": True}
+        )
 
     def test_reports_each_collision_in_the_malformed_table(self, tmp_path):
         text = (
@@ -864,10 +930,15 @@ class TestIntervalExpectations:
         assert '"hourly"."temp_c"."idr" (table)' in message
         assert f"{other_empty_path} (table)" in message
         assert '"hourly.temp_c"."idr" (table)' not in message
+        assert 'Add one quoted Boolean assignment for "hourly.temp_c.idr".' in message
         assert (
-            'Replace those entries with one quoted Boolean assignment for "hourly.temp_c.idr".'
+            "Remove only the listed empty paths and preserve sibling overrides."
             in message
         )
+        if preserve_child:
+            assert "Multiple paths within one table form this series key." in message
+        else:
+            assert "Paths in different entries form this key." in message
         assert "Replace the empty table with" not in message
         assert "\n" not in message
 
@@ -879,6 +950,110 @@ class TestIntervalExpectations:
         assert (
             dict(load_config(write(tmp_path, section + repair)).interval_expectations)
             == expected
+        )
+
+    @pytest.mark.parametrize(
+        "reverse", [False, True], ids=["empty-first", "literal-first"]
+    )
+    @pytest.mark.parametrize(
+        "duplicate", [False, True], ids=["single-empty", "duplicate-empty"]
+    )
+    def test_empty_paths_warn_before_repair_at_occupied_literal_key(
+        self, tmp_path, reverse, duplicate
+    ):
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
+        empty_entries = "hourly.temp_c.idr = {}\n"
+        if duplicate:
+            empty_entries += 'hourly."temp_c.idr" = {}\n'
+        entries = [
+            empty_entries + "hourly.temp_c.sibling = true\n",
+            '"hourly.temp_c.idr" = { a = true }\n',
+        ]
+        if reverse:
+            entries.reverse()
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, section + "".join(entries)))
+        message = str(exc.value)
+        assert (
+            'A non-empty table already occupies the quoted key "hourly.temp_c.idr".'
+            in message
+        )
+        assert '"hourly"."temp_c"."idr" (table)' in message
+        assert 'before assigning a Boolean to "hourly.temp_c.idr".' in message
+        assert (
+            "Remove only the listed empty paths and preserve sibling overrides."
+            in message
+        )
+        assert (
+            'Add one quoted Boolean assignment for "hourly.temp_c.idr".' not in message
+        )
+        assert 'If you wrote a table for "hourly.temp_c.idr"' not in message
+        if reverse:
+            assert 'quote "hourly.temp_c.idr.a" and keep the value true.' in message
+        assert "\n" not in message
+
+        repair = '"hourly.temp_c.idr" = false\n"hourly.temp_c.idr.a" = true\n"hourly.temp_c.sibling" = true\n'
+        repaired = load_config(write(tmp_path, section + repair))
+        assert dict(repaired.interval_expectations) == {
+            "hourly.temp_c.idr": False,
+            "hourly.temp_c.idr.a": True,
+            "hourly.temp_c.sibling": True,
+        }
+
+    def test_empty_alias_blocks_nested_prefix_replacement(self, tmp_path):
+        text = (
+            MINIMAL + "\n[dashboard.interval_expectations]\n"
+            '"hourly.temp_c".idr.a = true\nhourly.temp_c.idr = {}\n'
+        )
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, text))
+        message = str(exc.value)
+        assert 'quote "hourly.temp_c.idr.a" and keep the value true.' in message
+        assert (
+            'If you intended to set "hourly.temp_c.idr", reconcile the empty path "hourly"."temp_c"."idr"'
+            in message
+        )
+        assert 'If you wrote a table for "hourly.temp_c.idr"' not in message
+        assert "A table path can form the same series key" not in message
+
+    def test_empty_conflict_names_diagnosed_prefix_separately(self, tmp_path):
+        text = (
+            MINIMAL + "\n[dashboard.interval_expectations]\n"
+            '"hourly.temp_c".idr.a = true\nhourly.temp_c.idr = {}\nhourly."temp_c.idr" = {}\n'
+        )
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, text))
+        message = str(exc.value)
+        assert (
+            'Empty paths are "hourly"."temp_c"."idr" (table), "hourly"."temp_c.idr" (table).'
+            in message
+        )
+        assert (
+            'The diagnosed entry shares this prefix at "hourly.temp_c"."idr" (table).'
+            in message
+        )
+        assert 'quote "hourly.temp_c.idr.a" and keep the value true.' in message
+
+    def test_each_conflict_group_has_its_own_resolution(self, tmp_path):
+        text = (
+            MINIMAL + "\n[dashboard.interval_expectations]\n"
+            'hourly.temp_c.other = true\n"hourly.temp_c.other" = false\n'
+            'hourly.temp_c.idr = {}\nhourly."temp_c.idr" = {}\n"hourly.temp_c".idr = {}\n'
+        )
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, text))
+        message = str(exc.value)
+        value_group, empty_group = message.split("Multiple empty tables")
+        assert 'Possible conflict for "hourly.temp_c.other".' in value_group
+        assert (
+            "If the entries target the same series, choose one Boolean value."
+            in value_group
+        )
+        assert "If the entries target the same series" not in empty_group
+        assert "Multiple paths within one table form this series key." in empty_group
+        assert "Paths in different entries form this key." in empty_group
+        assert (
+            'Add one quoted Boolean assignment for "hourly.temp_c.idr".' in empty_group
         )
 
     @pytest.mark.parametrize(
