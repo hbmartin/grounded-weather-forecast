@@ -70,15 +70,18 @@ path to a valid key and a Boolean, every intermediate key prefix is incomplete,
 and the target key is clear of conflicting values and table paths. The error
 checks all complete paths, including deeper prefixes, and reports conflicts
 when a value shares a key with another value or table path. If multiple empty
-tables form the same key, remove the listed empty paths and keep their siblings.
-Resolve any table occupying the quoted key before adding one Boolean assignment.
-Tables with distinct override keys can share a prefix. For an explicit table
-with one unbranched leaf, the error suggests its first complete prefix when that
-key is available, even if the longer key conflicts or the leaf value is invalid.
-Reconcile any empty alias before assigning a Boolean at the shorter key. For a
-branched table, give each intended override its own quoted assignment. Choose a
-Boolean for each non-Boolean entry you intend to keep. For a lone empty table
-with an available complete key, replace its value with `true` or `false`. See
+tables form the same key, remove the listed paths and any enclosing tables that
+become empty. Keep sibling overrides. Add a Boolean at that key only if you
+intended to set it. The error identifies any separate entry occupying the quoted
+key. Move intended child overrides to their own quoted assignments before
+replacing the table path. Tables with distinct overrides can share a prefix.
+For a single unbranched leaf, the error can suggest replacing the first complete
+prefix when the key has no conflict and no other entry forms a non-empty table
+there. Reconcile any empty alias before assigning a Boolean at the shorter
+key. Give each intended override its own quoted assignment and choose a Boolean
+for each non-Boolean entry you intend to keep. For a lone empty table with an
+available complete key, replace its value with `true` or `false`. Remove an
+incomplete empty table if you intended no override. See
 [interval expectations](configuration.md#dashboardinterval_expectations) for the
 quoting and repair rules.
 
