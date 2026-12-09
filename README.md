@@ -111,9 +111,11 @@ under `[qc]` reports `[qc.max_step] must be a table`. Interval override errors
 show how to correct entries under `[dashboard.interval_expectations]` and flag
 duplicate empty paths and keys already occupied by another entry. Delete a lone
 empty table, including one nested under a dotted key, and any wrappers it leaves
-empty if you intended no override. To set a Boolean at an occupied key, first
-preserve the intended child and sibling overrides and resolve the table paths at
-that key. A single unbranched Boolean path can yield a copyable repair.
+empty if you intended no override. Use a complete key for an intended override.
+For an explicit table with a single nested empty path, the first complete prefix
+may be the intended key. Before assigning a Boolean at either key, resolve its
+empty aliases and table paths while preserving intended child and sibling
+overrides. A single unbranched Boolean path can yield a copyable repair.
 
 Backtests own promotions and live-gate method changes. Prediction reads approved
 choices across compatible rebuilds: code, config, product sources, features, and

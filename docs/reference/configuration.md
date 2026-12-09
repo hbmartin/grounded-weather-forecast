@@ -436,17 +436,18 @@ you to resolve. Choose one Boolean if the entries target the same series.
 Give distinct series their own quoted assignments.
 
 Check the original entry. If TOML split a dotted key, quote the complete series
-key. If you wrote a table explicitly and it has a single unbranched leaf, the
-first complete prefix can be the key for a Boolean replacement. This option can
-apply even when the longer key conflicts or the leaf value is invalid. Resolve
-any empty aliases and other table paths at the shorter key before assigning a
-Boolean there. For an invalid leaf under an incomplete prefix, the error names
-the full key to quote if you intend to keep the override. For a lone empty
-table, including a single unbranched path to a nested empty table, delete it and
-any wrappers it leaves empty if you intended no override. To set an override,
-use the empty table's complete quoted key and a Boolean after resolving any
-other table paths at that key. If the empty path has an incomplete key, supply
-a complete key for the series you intended to override.
+key. If you wrote a table explicitly and it has a single unbranched path to a
+value or empty table, the first complete prefix can be the key for a Boolean
+replacement. This option can apply even when the longer key conflicts or the
+leaf value is invalid. Resolve any empty aliases and other table paths at the
+shorter key before assigning a Boolean there. For an invalid leaf under an
+incomplete prefix, the error names the full key to quote if you intend to keep
+the override. For a lone empty table, including a single unbranched path to a
+nested empty table, delete it and any wrappers it leaves empty if you intended
+no override. Use the full quoted key if the empty path names the intended series.
+Resolve any paths at that key before choosing a Boolean. If the empty path has
+an incomplete key, the error still identifies the empty table for removal. To
+set an override in that case, supply a complete key for the intended series.
 For a branched table, give each intended override its own quoted assignment.
 Preserve the value of each nonconflicting Boolean override and choose an
 explicit Boolean for each non-Boolean override you intend to keep before

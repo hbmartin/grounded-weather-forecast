@@ -76,12 +76,14 @@ intended to set it. The error identifies the table occupying the quoted key.
 Move intended child overrides to their own quoted assignments before replacing
 the table path. The error identifies non-Boolean children of the named tables
 so you can choose Boolean values for the overrides you intend to keep. Tables
-with distinct overrides can share a prefix. For a single unbranched leaf, the
-first complete prefix can be a shorter override key. The error names the key
-when listing other table paths to resolve. For a lone empty table, including a
-single unbranched path to a nested empty table, delete it and any wrappers it
-leaves empty if you intended no override. To set an override, use a complete
-quoted key and a Boolean after resolving any other table paths at that key. See
+with distinct overrides can share a prefix. For a single unbranched path to a
+value or empty table, the first complete prefix can be a shorter override key.
+Before assigning a Boolean at that shorter key, resolve any listed empty aliases
+and other table paths there. The error names the key when listing those paths.
+For a lone empty table, including a single unbranched path to a nested empty
+table, delete it and any wrappers it leaves empty if you intended no override.
+To set an override, use the complete quoted key for the intended series and
+choose a Boolean after resolving any paths at that key. See
 [interval expectations](configuration.md#dashboardinterval_expectations) for the
 quoting and repair rules.
 
