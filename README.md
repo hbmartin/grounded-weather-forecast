@@ -115,6 +115,7 @@ empty if you intended no override. Use a complete key for an intended override.
 For an explicit table with a single nested empty path, the first complete prefix
 may be the intended key. Before assigning a Boolean at either key, resolve its
 empty aliases and table paths while preserving intended child and sibling
+overrides. When resolving a conflict, keep the Boolean values of nonconflicting
 overrides. A single unbranched Boolean path can yield a copyable repair.
 
 Backtests own promotions and live-gate method changes. Prediction reads approved

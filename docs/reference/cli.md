@@ -69,7 +69,8 @@ prints a copyable assignment when the malformed table has a single unbranched
 path to a valid key and a Boolean, every intermediate key prefix is incomplete,
 and the target key is clear of conflicting values and table paths. The error
 checks all complete paths, including deeper prefixes, and reports conflicts
-when a value shares a key with another value or table path. If multiple empty
+when a value shares a key with another value or table path. Preserve the values
+of nonconflicting Boolean overrides when repairing a conflict. If multiple empty
 tables form the same key, remove the listed paths and any enclosing tables that
 become empty. Keep sibling overrides. Add a Boolean at that key only if you
 intended to set it. The error identifies the table occupying the quoted key.
