@@ -533,10 +533,9 @@ class TestIntervalExpectations:
         with pytest.raises(ConfigError) as exc:
             load_config(write(tmp_path, section + entry + "\n"))
         message = str(exc.value)
-        assert (
-            f"Remove the empty path {source} (table) and any enclosing tables that become empty."
-            in message
-        )
+        assert f"Remove the empty path {source} (table)." in message
+        assert message.count("Remove any enclosing tables that become empty.") == 1
+        assert message.count("Preserve sibling overrides.") == 1
         assert (
             f'If you intended to set "{key}", add one quoted Boolean assignment.'
             in message
@@ -578,6 +577,8 @@ class TestIntervalExpectations:
             'Remove the empty path "hourly.temp_c"."idr"."variant" (table)' in message
         )
         assert 'Remove the empty paths "hourly"."temp_c.idr" (table)' in message
+        assert message.count("Remove any enclosing tables that become empty.") == 1
+        assert message.count("Preserve sibling overrides.") == 1
         assert (
             'Other table paths at "hourly.temp_c.idr" are "hourly"."temp_c"."idr" (table).'
             in message
@@ -605,32 +606,36 @@ class TestIntervalExpectations:
             ) == {key: False, child: True}
 
     @pytest.mark.parametrize(
-        ("occupied", "available", "advice"),
+        ("malformed", "occupied", "available", "advice"),
         [
             (
+                '"hourly.temp_c".idr.variant = {}',
                 "hourly.temp_c.idr.variant",
                 "hourly.temp_c.idr",
                 'If you wrote a table for "hourly.temp_c.idr", replace it with true or false.',
             ),
             (
+                '"hourly.temp_c".idr.variant = {}',
                 "hourly.temp_c.idr",
                 "hourly.temp_c.idr.variant",
                 'If you intended to set "hourly.temp_c.idr.variant", add one quoted Boolean assignment.',
             ),
+            (
+                '"hourly.temp_c".idr.extra.variant = {}',
+                "hourly.temp_c.idr.extra",
+                "hourly.temp_c.idr.extra.variant",
+                'If you intended to set "hourly.temp_c.idr.extra.variant", add one quoted Boolean assignment.',
+            ),
         ],
-        ids=["full-key-conflict", "prefix-conflict"],
+        ids=["full-key-conflict", "prefix-conflict", "intermediate-key-conflict"],
     )
     def test_nested_empty_table_still_names_the_available_key(
-        self, tmp_path, occupied, available, advice
+        self, tmp_path, malformed, occupied, available, advice
     ):
         section = MINIMAL + "\n[dashboard.interval_expectations]\n"
-        existing = f'"{occupied}" = true\n'
+        existing = f'"{occupied}" = true\n"daily.temp_max_c.idr" = false\n'
         with pytest.raises(ConfigError) as exc:
-            load_config(
-                write(
-                    tmp_path, section + '"hourly.temp_c".idr.variant = {}\n' + existing
-                )
-            )
+            load_config(write(tmp_path, f"{section}{malformed}\n{existing}"))
         message = str(exc.value)
         assert (
             message.count(f'A table path can form the same series key "{occupied}".')
@@ -639,11 +644,60 @@ class TestIntervalExpectations:
         assert f'If you intended to set "{occupied}"' not in message
         assert f'If you wrote a table for "{occupied}"' not in message
         assert advice in message
+        assert (
+            message.count("Preserve the values of nonconflicting Boolean overrides.")
+            == 1
+        )
         assert "\n" not in message
         result = load_config(
             write(tmp_path, section + existing + f'"{available}" = false\n')
         )
-        assert dict(result.interval_expectations) == {occupied: True, available: False}
+        assert dict(result.interval_expectations) == {
+            occupied: True,
+            available: False,
+            "daily.temp_max_c.idr": False,
+        }
+
+    def test_duplicate_empty_leaves_and_prefix_alias_share_cleanup_advice(
+        self, tmp_path
+    ):
+        section = MINIMAL + "\n[dashboard.interval_expectations]\n"
+        entries = (
+            '"hourly.temp_c".idr.variant = {}\n'
+            "hourly.temp_c.idr.variant = {}\n"
+            'hourly."temp_c.idr" = {}\n'
+            "hourly.temp_c.sibling = false\n"
+        )
+        with pytest.raises(ConfigError) as exc:
+            load_config(write(tmp_path, section + entries))
+        message = str(exc.value)
+        assert message.count("enclosing tables that become empty.") == 1
+        assert (
+            'Empty paths are "hourly.temp_c"."idr"."variant" (table), '
+            '"hourly"."temp_c"."idr"."variant" (table). Remove the listed empty paths.'
+        ) in message
+        assert 'Remove the empty paths "hourly"."temp_c.idr" (table).' in message
+        assert (
+            'Other table paths at "hourly.temp_c.idr" are "hourly"."temp_c"."idr" (table).'
+            in message
+        )
+        assert (
+            message.count("Preserve the values of nonconflicting Boolean overrides.")
+            == 1
+        )
+        assert "Preserve sibling overrides." not in message
+        for target in ("hourly.temp_c.idr", "hourly.temp_c.idr.variant"):
+            assert (
+                f'If you intended to set "{target}", add one quoted Boolean assignment'
+                in message
+            )
+
+        repair = '"hourly.temp_c.idr" = true\n"hourly.temp_c.sibling" = false\n'
+        repaired = load_config(write(tmp_path, section + repair))
+        assert dict(repaired.interval_expectations) == {
+            "hourly.temp_c.idr": True,
+            "hourly.temp_c.sibling": False,
+        }
 
     @pytest.mark.parametrize(
         ("entry", "key_error", "removal"),
@@ -651,7 +705,7 @@ class TestIntervalExpectations:
             (
                 "hourly.temp_c = {}",
                 "key 'hourly' must be product.variable.method",
-                'Remove the empty path "hourly"."temp_c" (table) and any enclosing tables that become empty.',
+                'Remove the empty path "hourly"."temp_c" (table).',
             ),
             (
                 '"hourly.temp_c" = {}',
@@ -661,7 +715,7 @@ class TestIntervalExpectations:
             (
                 "[dashboard.interval_expectations.hourly.temp_c]",
                 "key 'hourly' must be product.variable.method",
-                'Remove the empty path "hourly"."temp_c" (table) and any enclosing tables that become empty.',
+                'Remove the empty path "hourly"."temp_c" (table).',
             ),
         ],
         ids=["dotted", "quoted", "header"],
@@ -678,6 +732,9 @@ class TestIntervalExpectations:
         message = str(exc.value)
         assert key_error in message
         assert removal in message
+        assert (
+            "Remove any enclosing tables that become empty." in message
+        ) == removal.startswith("Remove the empty path")
         assert "use a complete quoted product.variable.method key" in message
         assert "Other table paths at" not in message
         assert "If you intended to set" not in message
@@ -1190,9 +1247,11 @@ class TestIntervalExpectations:
             'If you intended to set "hourly.temp_c.idr", add one quoted Boolean'
             in message
         )
+        assert "Remove the listed empty paths." in message
+        assert message.count("Remove any enclosing tables that become empty.") == 1
         assert (
-            "Remove the listed empty paths and any enclosing tables that become empty. "
-            "Preserve sibling overrides." in message
+            message.count("Preserve the values of nonconflicting Boolean overrides.")
+            == 1
         )
         if same_entry:
             assert "Multiple paths within one table form this series key." in message
@@ -1205,7 +1264,7 @@ class TestIntervalExpectations:
         expected = {}
         if shared_prefix:
             assert (
-                f'Other table paths at "hourly.temp_c.idr" are {shared_prefix}.'
+                f'Non-empty table paths at "hourly.temp_c.idr" are {shared_prefix}.'
                 in message
             )
             assert (
@@ -1216,6 +1275,7 @@ class TestIntervalExpectations:
             expected = {"hourly.temp_c.idr.x": True}
         else:
             assert "Other table paths at" not in message
+            assert "Non-empty table paths at" not in message
             assert "move any intended child overrides" not in message
         assert (
             dict(load_config(write(tmp_path, section + repair)).interval_expectations)
@@ -1250,9 +1310,11 @@ class TestIntervalExpectations:
         assert "The separate entry" not in message
         assert '"hourly"."temp_c"."idr" (table)' in message
         assert 'Before assigning a Boolean to "hourly.temp_c.idr"' in message
+        assert "Remove the listed empty paths." in message
+        assert message.count("Remove any enclosing tables that become empty.") == 1
         assert (
-            "Remove the listed empty paths and any enclosing tables that become empty. "
-            "Preserve sibling overrides." in message
+            message.count("Preserve the values of nonconflicting Boolean overrides.")
+            == 1
         )
         assert (
             'If you intended to set "hourly.temp_c.idr", add one quoted Boolean'
@@ -1322,9 +1384,10 @@ class TestIntervalExpectations:
             in message
         )
         assert (
-            'Other table paths at "hourly.temp_c.idr" are "hourly.temp_c"."idr" (table).'
+            'Non-empty table paths at "hourly.temp_c.idr" are "hourly.temp_c"."idr" (table).'
             in message
         )
+        assert "Other table paths at" not in message
         assert 'quote "hourly.temp_c.idr.a" and keep the value true.' in message
 
     def test_empty_conflict_reports_invalid_children_of_named_tables(self, tmp_path):
@@ -1337,7 +1400,7 @@ class TestIntervalExpectations:
             load_config(write(tmp_path, section + entries))
         message = str(exc.value)
         assert (
-            'Other table paths at "hourly.temp_c.idr" are "hourly.temp_c"."idr" (table).'
+            'Non-empty table paths at "hourly.temp_c.idr" are "hourly.temp_c"."idr" (table).'
             in message
         )
         assert message.count('"hourly.temp_c"."idr"."x" (non-Boolean value)') == 1
