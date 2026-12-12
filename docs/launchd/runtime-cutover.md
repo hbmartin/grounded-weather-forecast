@@ -8,8 +8,9 @@ existing directory beneath it. Configure the same absolute SQLite destination as
 runtime root is `/Volumes/Pro2T/weather/runtime`, and the database is
 `station/aw2sqlite.db` under that root.
 
-Install the launcher, `runtime_exec.py` and `launchd_paths.py` in one folder on
-the system disk, so launchd can reach the mount check. Populate the runtime root
+Install the launcher, the standalone wrappers, `runtime_exec.py` and
+`launchd_paths.py` in one folder on the system disk, so launchd can reach the
+mount check. Populate the runtime root
 with `scratch`, `cache/uv`, `logs`, `publish/staged`, `station`, and `backups`.
 Route the station, provider collector, ensemble ingest, maintenance, prediction,
 and verification jobs through the launcher with their respective modes. Set the
@@ -39,18 +40,34 @@ with direct uv arguments before routing them through the launcher:
   ingest-ensembles`
 
 Use `GWF_JOB_LOG_VIA_UV=off` for the installed standalone prediction and
-maintenance wrappers invoked through `uv run … python PATH_TO_WRAPPER`. They
-open their own runtime log before starting any work. For jobs that rely on
-shell redirection, leave the setting unset and verify the launcher can write
-to the runtime log directory.
+maintenance wrappers. The job command must be uv. Its arguments must name the
+mode's wrapper (`hourly-predict-publish.py` for `predict`,
+`daily-maintenance.py` for `maintain`) by absolute path, right after `python`,
+`python3` or `python3.N`. Python imports `runtime_exec.py` and
+`launchd_paths.py` from the wrapper's folder after resolving links, so the
+launcher checks for them there. The wrappers open their own runtime log before
+starting any work. For jobs that rely on shell redirection, leave the setting
+unset and verify the launcher can write to the runtime log directory.
 
 Remove `StandardOutPath` and `StandardErrorPath` from the runtime-backed
-agents. The launcher or wrapper must reach its mount and log checks before
-launchd tries to open any job log. Job log files live under the configured
-runtime root. An unavailable log or required logging helper stops the job
-with exit 75 and emits one macOS system diagnostic tagged
-`grounded-weather-forecast` with the mode and reason. On manual invocations
-the same reason is also available on stderr. Invalid arguments exit 64.
+agents, so that nothing is written outside the runtime root. Job log files live
+under the configured runtime root. Every refusal before the job log opens
+sends one macOS system diagnostic with the mode and reason. Invalid arguments
+exit 64. A missing volume, log or required logging helper exits 75. With `1`
+or `off`, the launcher first runs the job's own uv command with
+`python -c pass`. uv's refusals, such as a stale lock or a missing environment,
+are then reported the same way with exit 75. On manual invocations the same
+reason is also printed on stderr.
+
+### Finding a failed start
+
+List the diagnostics with `/usr/bin/log show --last 1d --style compact
+--predicate 'process == "logger" AND eventMessage BEGINSWITH "ERROR mode="'`.
+Give the full path, because zsh has its own `log` builtin. If the runtime log
+has no new START record and there is no diagnostic, the job failed after the
+uv check but before its log opened, for example on a Python error in a
+wrapper. `launchctl print gui/$(id -u)/LABEL` shows the agent's
+`last exit code`. Run its `ProgramArguments` by hand to see the message.
 
 ## Rehearse
 

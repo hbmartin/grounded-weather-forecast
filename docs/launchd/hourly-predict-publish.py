@@ -596,6 +596,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    if not redirect_runtime_log("predict"):
+    if redirect_runtime_log("predict") is not None:
         sys.exit(75)
     sys.exit(main())
