@@ -14,4 +14,14 @@ def application_support_dir() -> Path:
 
 
 def published_station_path() -> Path:
-    return application_support_dir() / "staged/current.json"
+    return runtime_state_dir() / "staged/current.json"
+
+
+def runtime_state_dir() -> Path:
+    configured = os.environ.get("GWF_RUNTIME_ROOT")
+    if configured is None:
+        return application_support_dir()
+    path = Path(configured)
+    if not path.is_absolute():
+        raise ValueError("GWF_RUNTIME_ROOT must be an absolute path")
+    return path / "publish"

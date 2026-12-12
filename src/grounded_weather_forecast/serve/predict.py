@@ -69,6 +69,7 @@ from grounded_weather_forecast.dataset.providers import read_forecast_archive
 from grounded_weather_forecast.dataset.station import read_observations
 from grounded_weather_forecast.dataset.truth import observed_rainfall
 from grounded_weather_forecast.evaluation import dataset_fingerprint
+from grounded_weather_forecast.health_policy import STATION_ANCHOR_MAX_AGE
 from grounded_weather_forecast.leads import (
     MINUTELY_BUCKETS,
     daily_bucket,
@@ -126,7 +127,7 @@ from grounded_weather_forecast.serve.surrogate import (
 MINUTELY_HORIZON_MINUTES = 60
 HOURLY_HORIZON_HOURS = 96
 DAILY_HORIZON_DAYS = 10
-OBS_STALENESS = timedelta(minutes=30)
+OBS_STALENESS = STATION_ANCHOR_MAX_AGE
 _MINUTELY_VARIABLES = (
     "temp_c",
     "humidity_pct",

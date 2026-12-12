@@ -72,6 +72,7 @@ class DashboardContext:
     compatibility_notes: tuple[str, ...] = ()
     history: pl.DataFrame | None = None
     latest_forecast: Forecast | None = None
+    station_collection: Mapping[str, object] | None = None
     latest_publish_attempt: Mapping[str, object] | None = None
     releases: tuple[Mapping[str, object], ...] = ()
     alignment: Mapping[str, object] | None = None
@@ -438,6 +439,9 @@ def collect_context(
         recalibration_failures=recalibration_failures,
         history=_history(config, unreadable),
         latest_forecast=_latest_forecast(config, unreadable),
+        station_collection=_try_json(
+            config.artifacts_dir / "station_collection.json", unreadable
+        ),
         latest_publish_attempt=_try_json(
             config.artifacts_dir / "latest_publish_attempt.json",
             unreadable,

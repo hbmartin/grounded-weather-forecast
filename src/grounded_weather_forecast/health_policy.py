@@ -24,6 +24,7 @@ FRESHNESS_THRESHOLDS: Mapping[str, float] = {
 
 
 TRUTH_QC_MAX_AGE = timedelta(minutes=FRESHNESS_THRESHOLDS["truth_qc_age_minutes"])
+STATION_ANCHOR_MAX_AGE = timedelta(minutes=30)
 
 
 def truth_qc_age_limit() -> str:
