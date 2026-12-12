@@ -497,15 +497,8 @@ def read_station(
         source = "live_station_sqlite"
     except (OSError, ValueError, sqlite3.Error) as live_error:
         failure = "live_station_unavailable"
-        observed = _station_receipt(snapshot, receipt, now)
-        if observed is not None:
-            return {
-                "status": "ok" if observed["status"] == "fresh" else "partial",
-                "source": "station_collection_receipt",
-                "freshness": observed,
-                "limitations": [],
-                "published_station_path": str(published),
-            }
+        if (receipt_times := _station_receipt(snapshot, receipt, now)) is not None:
+            return _receipt_component(*receipt_times, now, published)
         try:
             moment = timestamp(snapshot.document(published)["metadata"]["observed_at"])
         except (OSError, ValueError, TypeError, KeyError):
@@ -530,7 +523,8 @@ def read_station(
 
 def _station_receipt(
     snapshot: Snapshot, path: Path | None, now: datetime
-) -> dict[str, Any] | None:
+) -> tuple[datetime, datetime] | None:
+    """Return the receipt's (observed, checked) clocks when both are usable."""
     if path is None:
         return None
     try:
@@ -541,12 +535,22 @@ def _station_receipt(
         return None
     if observed > checked or checked > now:
         return None
-    return freshness(
-        observed,
-        checked,
-        STATION_ANCHOR_MAX_AGE.total_seconds() / 60,
-        stale_at_limit=True,
-    ) | {"checked_at": checked.isoformat()}
+    return observed, checked
+
+
+def _receipt_component(
+    observed: datetime, checked: datetime, now: datetime, published: Path
+) -> dict[str, Any]:
+    # Age at the report cutoff, so a receipt nothing refreshes turns stale.
+    age = freshness(observed, now, FRESHNESS_THRESHOLDS["truth_age_minutes"])
+    return {
+        "status": "ok" if age["status"] == "fresh" else "partial",
+        "source": "station_collection_receipt",
+        "freshness": age,
+        "receipt_checked_at": checked.isoformat(),
+        "limitations": [],
+        "published_station_path": str(published),
+    }
 
 
 def _recent_rows(

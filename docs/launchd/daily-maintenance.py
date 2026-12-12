@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 from launchd_paths import (
     RuntimePathError,
     RuntimePaths,
+    redirect_runtime_log,
     resolve_runtime,
     subprocess_exit_code,
     working_directory,
@@ -437,8 +438,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    if "GWF_RUNTIME_ROOT" in os.environ:
-        from runtime_exec import redirect_job_log
-
-        redirect_job_log("maintain")
+    if (warning := redirect_runtime_log("maintain")) is not None:
+        print(f"{timestamp()} WARN {warning}", file=sys.stderr, flush=True)
     sys.exit(main())

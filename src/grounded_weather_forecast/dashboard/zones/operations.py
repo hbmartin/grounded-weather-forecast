@@ -8,6 +8,7 @@ definition — that is the panel the two historical week-long silent
 failures would have turned red on day one.
 """
 
+from datetime import timedelta
 from typing import cast
 
 import polars as pl
@@ -40,6 +41,10 @@ from grounded_weather_forecast.retention_status import (
 _MAX_POINTS = 60
 _MAX_SERIES = 8
 _CHANGES_ROWS = 10
+# Hourly verify-served refreshes the receipt, so allow the observation threshold.
+_STATION_COLLECTION_MAX_AGE = timedelta(
+    minutes=FRESHNESS_THRESHOLDS["truth_age_minutes"]
+)
 _RUNTIME_COMMANDS = (
     "build-dataset",
     "backtest",
@@ -142,7 +147,7 @@ def _station_panel(ctx: DashboardContext) -> Panel:
         else None
     )
     anchored = issue - anchor if issue and anchor and anchor <= issue else None
-    fresh = collected is not None and collected < STATION_ANCHOR_MAX_AGE
+    fresh = collected is not None and collected <= _STATION_COLLECTION_MAX_AGE
     anchor_fresh = anchored is not None and anchored < STATION_ANCHOR_MAX_AGE
     return Panel(
         panel_id="station-collection",
@@ -151,7 +156,12 @@ def _station_panel(ctx: DashboardContext) -> Panel:
         copy=PanelCopy(
             what="Latest observation recorded by verification and the observation used at forecast issue.",
             why="A station can recover after the forecast has already been issued.",
-            thresholds="Anchoring requires an observation less than 30 minutes old.",
+            thresholds=(
+                "Collection must be at most "
+                f"{_minutes(_STATION_COLLECTION_MAX_AGE)} minutes old, allowing for "
+                "hourly verification. Anchoring requires an observation less than "
+                f"{_minutes(STATION_ANCHOR_MAX_AGE)} minutes old at issue."
+            ),
         ),
         stats=(
             Stat(
@@ -178,6 +188,10 @@ def _station_panel(ctx: DashboardContext) -> Panel:
             ),
         ),
     )
+
+
+def _minutes(limit: timedelta) -> str:
+    return f"{limit.total_seconds() / 60:g}"
 
 
 def _provider_panel(ctx: DashboardContext) -> Panel:

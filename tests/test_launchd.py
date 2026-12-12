@@ -1375,3 +1375,88 @@ def test_future_stamp_never_suppresses_required_maintenance(monkeypatch, tmp_pat
     code, commands, _directory = run_maintenance(monkeypatch, tmp_path)
     assert code == 0
     assert commands
+
+
+def _fake_runtime_exec(monkeypatch, redirect):
+    helper = types.ModuleType("runtime_exec")
+    helper.redirect_job_log = redirect
+    monkeypatch.setitem(sys.modules, "runtime_exec", helper)
+
+
+def test_runtime_log_redirect_is_skipped_without_runtime_root(monkeypatch):
+    paths = load_script(SCRIPT.with_name("launchd_paths.py"))
+    monkeypatch.delenv("GWF_RUNTIME_ROOT", raising=False)
+    monkeypatch.setitem(sys.modules, "runtime_exec", None)
+    assert paths.redirect_runtime_log("maintain") is None
+
+
+def test_runtime_log_redirect_uses_helper(monkeypatch, tmp_path):
+    paths = load_script(SCRIPT.with_name("launchd_paths.py"))
+    monkeypatch.setenv("GWF_RUNTIME_ROOT", str(tmp_path))
+    modes = []
+    _fake_runtime_exec(monkeypatch, modes.append)
+    assert paths.redirect_runtime_log("predict") is None
+    assert modes == ["predict"]
+
+
+@pytest.mark.parametrize("failure", ["missing", "unwritable"])
+def test_runtime_log_redirect_failure_is_a_warning(monkeypatch, tmp_path, failure):
+    paths = load_script(SCRIPT.with_name("launchd_paths.py"))
+    monkeypatch.setenv("GWF_RUNTIME_ROOT", str(tmp_path))
+    if failure == "missing":
+        monkeypatch.setitem(sys.modules, "runtime_exec", None)
+    else:
+
+        def unwritable(_mode):
+            raise PermissionError("logs folder is read-only")
+
+        _fake_runtime_exec(monkeypatch, unwritable)
+    warning = paths.redirect_runtime_log("maintain")
+    assert warning is not None
+    assert "runtime_exec.py" in warning
+    assert ("read-only" in warning) == (failure == "unwritable")
+
+
+def test_installed_wrapper_runs_without_runtime_log_helper(tmp_path, project_layout):
+    installed = tmp_path / "installed scripts"
+    installed.mkdir()
+    for name in ("launchd_paths.py", "hourly-predict-publish.py"):
+        shutil.copyfile(SCRIPT.with_name(name), installed / name)
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["GWF_RUNTIME_ROOT"] = str(tmp_path / "runtime")
+    result = subprocess.run(  # noqa: S603 -- fixture script and interpreter
+        [sys.executable, str(installed / "hourly-predict-publish.py")],
+        cwd=project_layout,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert "Traceback" not in result.stderr
+    assert "WARN runtime job log unavailable for predict" in result.stderr
+    assert f"PROJECT_CWD cwd={project_layout}" in result.stdout
+
+
+def test_install_command_copies_every_sibling_helper():
+    import ast  # noqa: PLC0415
+    import re  # noqa: PLC0415
+
+    folder = SCRIPT.parent
+    siblings = {path.stem for path in folder.glob("*.py")}
+    imported = set()
+    for name in (
+        "daily-maintenance.py",
+        "hourly-predict-publish.py",
+        "launchd_paths.py",
+    ):
+        for node in ast.walk(ast.parse((folder / name).read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom) and node.module in siblings:
+                imported.add(node.module)
+            elif isinstance(node, ast.Import):
+                imported.update(a.name for a in node.names if a.name in siblings)
+    scheduling = (folder.parents[0] / "scheduling.md").read_text(encoding="utf-8")
+    copied = re.search(r"cp docs/launchd/\{([^}]*)\}", scheduling)
+    assert copied is not None
+    assert imported >= {"launchd_paths", "runtime_exec", "shadow_supervisor"}
+    assert {f"{module}.py" for module in imported} <= set(copied[1].split(","))

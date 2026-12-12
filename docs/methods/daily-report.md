@@ -1,7 +1,8 @@
 # Daily reporting read contract
 
 *Implemented in: `daily_read.py`, `daily_read_contract.py`, `serve/provenance.py`, `support_paths.py`;
-`health_policy.py::truth_qc_freshness`; the recorder bypass and schema-1 error
+`health_policy.py::truth_qc_freshness`; the station receipt rule is
+`daily_read.py::_receipt_component`; the recorder bypass and schema-1 error
 boundary are in `cli.py::_read_daily`.*
 
 This is operational evidence-selection policy, not a forecasting or scoring
@@ -35,11 +36,15 @@ header and its file signature before allocating the full database body. It reads
 bytes, then queries a deserialized in-memory connection with query-only and
 memory-temporary mode. It does not set immutable mode, ignore WAL, create sidecars
 or write private disk snapshots. Unsupported deserialization also fails closed.
-Connections close after each component query. Station failures use the published JSON fallback; provider health is unknown
-when safe database reads are unavailable. Python audit tests and source-byte
+Connections close after each component query. When the station database cannot
+be read safely, the reader uses the collection receipt `station_collection.json`
+in `[artifacts].dir`, written by `verify-served`, and then the published JSON
+fallback. Provider health is unknown when safe database reads are unavailable. Python audit tests and source-byte
 checks cover both missing and existing sidecars.
 
-The fallback path resolves once at invocation from `$HOME`, or system home lookup
+The fallback path resolves once at invocation. With `GWF_RUNTIME_ROOT` set, it is
+`publish/staged/current.json` under that absolute root; a relative root is a
+configuration error. Otherwise it resolves from `$HOME`, or system home lookup
 when unset. An explicit `--published-station` bypasses lookup; an empty or invalid
 home is a configuration error. `published_station_path` identifies the attempted
 fallback. Reader imports do not resolve home, import writers or create locks.
@@ -50,7 +55,17 @@ fallback. Reader imports do not resolve home, import writers or create locks.
 180 minutes for forecast/collector completion, and 2,880 minutes each for general
 evidence and truth QC. Equal values remain separate policies. Source clocks,
 never filesystem mtimes, establish freshness. Missing/future timestamps are
-unknown. Overflowing timestamps invalidate their component; invalid CLI ranges
+unknown.
+
+The station collection receipt holds `checked_at` and `observed_at`. It is
+ignored when either is unreadable, when `observed_at` is after `checked_at`, or
+when `checked_at` is after as-of. Otherwise `observed_at` is aged against as-of
+with the 120-minute observation threshold, the same one used for live and
+published station reads, so a receipt that stops being refreshed turns stale.
+The station status is `ok` when that freshness is fresh, otherwise `partial`.
+The check time is reported separately as `receipt_checked_at`. Station age at
+forecast issue (`observation_freshness_at_issue`) instead uses the 30-minute
+`STATION_ANCHOR_MAX_AGE`, matching the predictor's anchoring limit. Overflowing timestamps invalidate their component; invalid CLI ranges
 or serialization return schema-1 errors with exit 2.
 
 Provider results join their parent run and use normalized completion times in

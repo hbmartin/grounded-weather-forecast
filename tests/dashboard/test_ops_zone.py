@@ -1,6 +1,8 @@
 """Zone I: operations panels reading the edge ledgers and the run log."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import polars as pl
 from conftest import write_config
@@ -79,6 +81,46 @@ def test_young_history_renders_placeholders(tmp_path):
     )
     assert zone.panels[1].stats[0].value == "—"
     assert zone.panels[-1].stats[0].value == "not recorded"
+
+
+def station_panel(tmp_path, *, collected_ago, anchored_age):
+    observed = NOW - collected_ago
+    ctx = replace(
+        context_with(tmp_path),
+        station_collection={
+            "checked_at": (observed + timedelta(minutes=1)).isoformat(),
+            "observed_at": observed.isoformat(),
+        },
+        latest_forecast=SimpleNamespace(
+            issued_at=NOW - timedelta(minutes=5),
+            observation_at=NOW - timedelta(minutes=5) - anchored_age,
+        ),
+    )
+    return next(p for p in build_zone(ctx).panels if p.panel_id == "station-collection")
+
+
+def test_station_panel_allows_for_hourly_receipt_refresh(tmp_path):
+    panel = station_panel(
+        tmp_path, collected_ago=timedelta(minutes=46), anchored_age=timedelta(minutes=2)
+    )
+    assert panel.status == "ok"
+    assert panel.stats[1].value == "46.0m"
+    assert "120 minutes" in panel.copy.thresholds
+    assert "30 minutes" in panel.copy.thresholds
+
+
+def test_station_panel_ambers_when_collection_stops(tmp_path):
+    panel = station_panel(
+        tmp_path, collected_ago=timedelta(hours=3), anchored_age=timedelta(minutes=2)
+    )
+    assert panel.status == "amber"
+
+
+def test_station_panel_ambers_on_a_stale_issue_anchor(tmp_path):
+    panel = station_panel(
+        tmp_path, collected_ago=timedelta(minutes=5), anchored_age=timedelta(minutes=30)
+    )
+    assert panel.status == "amber"
 
 
 def test_freshness_panel_is_red_with_active_alarms(tmp_path):
