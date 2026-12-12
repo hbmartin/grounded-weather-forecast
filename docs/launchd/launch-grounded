@@ -67,7 +67,8 @@ if [[ -n "${GWF_RUNTIME_ROOT+x}" ]]; then
   export UV_CACHE_DIR="$root/cache/uv"
   export PYTHONDONTWRITEBYTECODE=1
   if [[ "${GWF_JOB_LOG_VIA_UV:-0}" = 1 ]]; then
-    [[ -x "$1" && "${1:t}" = uv ]] || fail 64 "expected the configured uv executable"
+    [[ -x "$1" && "${1:t}" = uv ]] ||
+      fail 64 "GWF_JOB_LOG_VIA_UV=1 requires the uv executable as the job command, got: $1 (see runtime-cutover.md)"
     uv="$1"
     exec "$uv" --directory "$project" run --offline --no-sync --project "$project" \
       python "${0:A:h}/runtime_exec.py" "$mode" "$@"

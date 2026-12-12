@@ -126,10 +126,16 @@ disable Python bytecode writes; do not run `uv run` in a read-only automation.
 From the repository root, the exact caller is:
 
 ```bash
+GWF_RUNTIME_ROOT=/absolute/runtime/root \
 .venv/bin/python -B -m grounded_weather_forecast.cli --config config.toml read-daily-report \
   --start 2026-10-22T07:00:00-07:00 \
   --as-of 2026-10-22T07:20:00-07:00 --hours 12 --forecast forecast.json
 ```
+
+Set `GWF_RUNTIME_ROOT` to the root the scheduled jobs use, or omit it on a host
+that has not moved to a runtime root. After that move, a caller without it (and
+without `--published-station`) falls back to the Application Support copy,
+which the publisher no longer updates.
 
 | Flag | Contract |
 |---|---|
@@ -177,7 +183,8 @@ bytes and associated-file signatures, deserializes only into memory and enables
 query-only/memory-temporary mode. WAL, journal-dependent or unverifiable sources
 are refused. Station reads prefer the independently written collection receipt
 before the explicitly labelled published JSON fallback. The report exposes the
-receipt check time and `published_station_path`. Provider data becomes unknown.
+receipt check time as `receipt_checked_at` on the station component, along with
+`published_station_path`. Provider data becomes unknown.
 No source sidecars or
 temporary disk snapshots are created. The default fallback resolves lazily, and an
 explicit `--published-station` avoids home lookup.
@@ -957,8 +964,13 @@ atomic replacement. It does not change schedules or start automatically.
 
 Each successful station read can also refresh `station_collection.json` under
 `[artifacts].dir`. The operator daily report uses this receipt when it cannot
-read a WAL-mode station database directly. The report identifies the receipt's
-check time and distinguishes collection age from station age at forecast issue.
+read a WAL-mode station database directly. It ages the receipt's latest
+observation against `--as-of` with the 120-minute observation limit, so a
+receipt that stops being refreshed turns stale. The report names the check time
+(`receipt_checked_at`) and distinguishes collection age from station age at
+forecast issue. The dashboard's Station observations panel applies the same
+120-minute limit to collection age, which allows for this command's hourly
+schedule, and requires the observation used at issue to be under 30 minutes old.
 The backtest section lists each served product's evaluation IDs, age, carried
 selections, and latest scored forecast when recorded.
 

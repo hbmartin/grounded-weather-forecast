@@ -26,6 +26,26 @@ def run_supervised(
     return supervise(command, timeout=timeout, capture_output=capture_output)
 
 
+def redirect_runtime_log(mode: str) -> str | None:
+    """Send job output to the runtime-root log; return a warning instead of failing.
+
+    A missing helper or an unwritable log must not stop a scheduled job before
+    its own START/END logging, so output then stays on launchd's streams.
+    """
+    if "GWF_RUNTIME_ROOT" not in os.environ:
+        return None
+    try:
+        from runtime_exec import redirect_job_log  # noqa: PLC0415
+
+        redirect_job_log(mode)
+    except (ImportError, SyntaxError, OSError) as error:
+        return (
+            f"runtime job log unavailable for {mode}; install runtime_exec.py beside "
+            f"the wrappers and check the runtime logs folder: {error!r}"
+        )
+    return None
+
+
 def subprocess_exit_code(returncode: int) -> int:
     """Keep installed wrappers usable with the prior outcome runtime."""
     from grounded_weather_forecast.status import CommandOutcome  # noqa: PLC0415

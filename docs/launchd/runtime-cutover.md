@@ -8,21 +8,43 @@ existing directory beneath it. Configure the same absolute SQLite destination as
 runtime root is `/Volumes/Pro2T/weather/runtime`, and the database is
 `station/aw2sqlite.db` under that root.
 
-Install the launcher and helper code on the system disk so launchd can reach the
-mount check. Populate the runtime root with `scratch`, `cache/uv`, `logs`,
-`publish/staged`, `station`, and `backups`. Route the station, provider collector,
-ensemble ingest, maintenance, prediction, and verification jobs through the
-launcher with their respective modes. Set the two environment keys in each
-agent and preserve its arguments and schedule. Set `GWF_JOB_LOG_VIA_UV=1`,
-install `runtime_exec.py` beside the launcher, and remove the former
-`StandardOutPath` and `StandardErrorPath`. The helper opens the job log under
-the configured root after uv starts, for hosts where launchd and its shell
-lack access to external-volume writes. The selected project must already
-have a uv environment. Direct invocations use the launcher's logging after
-it validates the mount. It passes scratch and cache
-paths to children. Keep the configured dataset, artifacts, reports, forecast
-archive, and provider cache on the same volume. The mount check stops an agent
-with exit 75 if the volume is missing.
+Install the launcher, `runtime_exec.py` and the wrapper helpers in one folder on
+the system disk, so launchd can reach the mount check. Populate the runtime root
+with `scratch`, `cache/uv`, `logs`, `publish/staged`, `station`, and `backups`.
+Route the station, provider collector, ensemble ingest, maintenance, prediction,
+and verification jobs through the launcher with their respective modes. Set the
+two environment keys in each agent and preserve its schedule. The launcher passes
+scratch and cache paths to children. Keep the configured dataset, artifacts,
+reports, forecast archive, and provider cache on the same volume. The mount check
+stops an agent with exit 75 if the volume is missing.
+
+## Job logs
+
+On hosts where launchd and its shell cannot write to the external volume, set
+`GWF_JOB_LOG_VIA_UV=1`. The launcher then starts `runtime_exec.py` under uv,
+which opens the job log under the configured root and runs the job. The
+selected project must already have a uv environment.
+
+`GWF_JOB_LOG_VIA_UV=1` works only when the job's command is the uv executable
+itself; the launcher refuses anything else with exit 64. The `poll` and
+`ingest-ensembles` templates start `/bin/sh -lc ...`, so replace that command
+with direct uv arguments before routing them through the launcher:
+
+- `poll`: `__LAUNCHER__ collector __COLLECTOR_REPO__ __UV__ --directory
+  __COLLECTOR_REPO__ tool run --from "omni-weather-forecast-apis[cli]"
+  omni-weather --config ./config.toml --lat __LAT__ --lon __LON__ --sqlite
+  __FORECASTS_SQLITE__`
+- `ingest-ensembles`: `__LAUNCHER__ ensembles __REPO__ __UV__ run --project
+  __REPO__ grounded-weather-forecast --config __REPO__/config.toml
+  ingest-ensembles`
+
+The maintenance and prediction wrappers redirect their own output to the same
+log, so those agents may use `1` or `off`. Without the setting, the launcher
+appends to the log itself after it validates the mount.
+
+Remove `StandardOutPath`. Point `StandardErrorPath` at a log on the system disk:
+the launcher reports refusals there (exit 64 or 75) before any redirect, and
+they are lost if launchd discards stderr.
 
 ## Rehearse
 
@@ -48,7 +70,10 @@ at the configured station path. Keep the old database as a recovery copy.
 Install the helper code and new job definitions and boot the collector first.
 Check that three new observations are stored in the new database before
 restarting prediction, maintenance, and the remaining jobs. Install the
-independent `verify-served` template at minute 20. Confirm a published forecast
+independent `verify-served` template at minute 20. Give the `read-daily-report`
+caller the same `GWF_RUNTIME_ROOT`, or pass `--published-station`; otherwise its
+station fallback stays on the Application Support copy, which is no longer
+updated. Confirm a published forecast
 using a fresh observation, compatible hourly score evidence and intervals,
 standalone served verification, and a readable operator report. Render the
 public page with stale station input and confirm forecast freshness remains

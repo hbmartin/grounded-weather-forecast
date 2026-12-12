@@ -177,6 +177,10 @@
         "observation_freshness_at_issue": {
           "$ref": "#/$defs/freshness"
         },
+        "receipt_checked_at": {
+          "type": "string",
+          "format": "date-time"
+        },
         "hourly": {
           "type": "array",
           "minItems": 12,

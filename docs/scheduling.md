@@ -73,10 +73,14 @@ exit logging, or execute jobs. Their entry points default `POLARS_MAX_THREADS`
 to **2** and log the job's start/end and exit status.
 
 Install `launchd_paths.py` alongside both standalone wrappers, and include the
-standard-library supervisor helper when preparing shadow support:
+standard-library supervisor helper when preparing shadow support. Also install
+`runtime_exec.py`: with `GWF_RUNTIME_ROOT` set, the wrappers use it to write
+their output to the runtime root's `logs` folder. If it is missing or the log
+cannot be opened, they print a `WARN` line and run anyway, with output on
+launchd's streams.
 
 ```bash
-cp docs/launchd/{launchd_paths.py,shadow_supervisor.py,daily-maintenance.py,hourly-predict-publish.py} \
+cp docs/launchd/{launchd_paths.py,runtime_exec.py,shadow_supervisor.py,daily-maintenance.py,hourly-predict-publish.py} \
   "$HOME/Library/Application Support/grounded-weather-forecast/"
 ```
 

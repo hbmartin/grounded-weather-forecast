@@ -38,6 +38,7 @@ from launchd_paths import (
     PublishingPaths,
     RuntimePathError,
     RuntimePaths,
+    redirect_runtime_log,
     resolve_publishing,
     resolve_runtime,
     run_shadow_child,
@@ -595,8 +596,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    if "GWF_RUNTIME_ROOT" in os.environ:
-        from runtime_exec import redirect_job_log
-
-        redirect_job_log("predict")
+    if (warning := redirect_runtime_log("predict")) is not None:
+        print(f"{timestamp()} WARN {warning}", file=sys.stderr, flush=True)
     sys.exit(main())

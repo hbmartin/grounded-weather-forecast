@@ -6,6 +6,7 @@ import subprocess
 import sys
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import polars as pl
 import pytest
@@ -20,6 +21,7 @@ from grounded_weather_forecast.reports.evidence import (
     SERVED_QUALITY_SCHEMA,
 )
 
+SCHEMA_PATH = Path(__file__).parents[1] / "docs/reference/daily-report-v1.schema.json"
 START = datetime(2026, 10, 22, 14, tzinfo=UTC)
 NOW = START + timedelta(minutes=20)
 
@@ -442,21 +444,34 @@ def test_live_wal_is_refused_without_touching_source(tmp_path):
     assert before == file_state(tmp_path)
 
 
-def test_station_receipt_reports_observation_at_its_check_time(tmp_path):
+def _station_with_receipt(tmp_path, checked, observed):
     config, forecast, _ = setup(tmp_path)
     write_json(
         config.artifacts_dir / "station_collection.json",
-        {
-            "schema_version": 1,
-            "checked_at": START,
-            "observed_at": START - timedelta(minutes=30),
-        },
+        {"schema_version": 1, "checked_at": checked, "observed_at": observed},
     )
-    station = read(config, forecast)["operational_health"]["station"]
+    return read(config, forecast)["operational_health"]["station"]
+
+
+def test_station_receipt_ages_observation_at_the_report_cutoff(tmp_path):
+    station = _station_with_receipt(tmp_path, START, START - timedelta(minutes=30))
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))["$defs"]
     assert station["source"] == "station_collection_receipt"
-    assert station["freshness"]["checked_at"] == START.isoformat()
-    assert station["freshness"]["age_minutes"] == 30
+    assert station["status"] == "ok"
+    assert station["receipt_checked_at"] == START.isoformat()
+    assert station["freshness"]["age_minutes"] == 50
+    assert station["freshness"]["status"] == "fresh"
+    assert set(station["freshness"]) <= set(schema["freshness"]["properties"])
+    assert "receipt_checked_at" in schema["component"]["properties"]
+
+
+def test_station_receipt_nothing_refreshes_turns_stale(tmp_path):
+    checked = NOW - timedelta(days=3)
+    station = _station_with_receipt(tmp_path, checked, checked - timedelta(minutes=1))
+    assert station["source"] == "station_collection_receipt"
+    assert station["status"] == "partial"
     assert station["freshness"]["status"] == "stale"
+    assert station["receipt_checked_at"] == checked.isoformat()
 
 
 def test_historical_alarms_and_latest_completed_runs(tmp_path):
