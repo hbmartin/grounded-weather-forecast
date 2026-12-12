@@ -181,10 +181,12 @@ alerts with a limitation.
 The reader never opens a source database with SQLite. It validates rollback-mode
 bytes and associated-file signatures, deserializes only into memory and enables
 query-only/memory-temporary mode. WAL, journal-dependent or unverifiable sources
-are refused. Station reads prefer the independently written collection receipt
-before the explicitly labelled published JSON fallback. The report exposes the
-receipt check time as `receipt_checked_at` on the station component, along with
-`published_station_path`. Provider data becomes unknown.
+are refused. Station reads prefer a fresh collection receipt. With a stale
+receipt, a strictly newer published observation at or before `--as-of` can
+supply station freshness. The report exposes the receipt check time as
+`receipt_checked_at` on the station component even when the published
+observation is selected. It also reports `published_station_path`. Provider
+data becomes unknown.
 No source sidecars or
 temporary disk snapshots are created. The default fallback resolves lazily, and an
 explicit `--published-station` avoids home lookup.

@@ -438,6 +438,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    if (warning := redirect_runtime_log("maintain")) is not None:
-        print(f"{timestamp()} WARN {warning}", file=sys.stderr, flush=True)
+    if not redirect_runtime_log("maintain"):
+        sys.exit(75)
     sys.exit(main())

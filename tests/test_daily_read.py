@@ -444,12 +444,16 @@ def test_live_wal_is_refused_without_touching_source(tmp_path):
     assert before == file_state(tmp_path)
 
 
-def _station_with_receipt(tmp_path, checked, observed):
+def _station_with_receipt(tmp_path, checked, observed, published=None):
     config, forecast, _ = setup(tmp_path)
     write_json(
         config.artifacts_dir / "station_collection.json",
         {"schema_version": 1, "checked_at": checked, "observed_at": observed},
     )
+    if published is not None:
+        write_json(
+            tmp_path / "published.json", {"metadata": {"observed_at": published}}
+        )
     return read(config, forecast)["operational_health"]["station"]
 
 
@@ -471,6 +475,56 @@ def test_station_receipt_nothing_refreshes_turns_stale(tmp_path):
     assert station["source"] == "station_collection_receipt"
     assert station["status"] == "partial"
     assert station["freshness"]["status"] == "stale"
+    assert station["receipt_checked_at"] == checked.isoformat()
+
+
+def test_station_receipt_at_limit_still_precedes_newer_snapshot(tmp_path):
+    checked = NOW - timedelta(minutes=119)
+    observed = NOW - timedelta(minutes=120)
+    station = _station_with_receipt(tmp_path, checked, observed, NOW)
+    assert station["source"] == "station_collection_receipt"
+    assert station["status"] == "ok"
+    assert station["freshness"]["age_minutes"] == 120
+
+
+@pytest.mark.parametrize("published_age", [0, 1, 121])
+def test_stale_station_receipt_yields_to_newer_snapshot(tmp_path, published_age):
+    checked = NOW - timedelta(minutes=180)
+    station = _station_with_receipt(
+        tmp_path,
+        checked,
+        checked - timedelta(minutes=1),
+        NOW - timedelta(minutes=published_age),
+    )
+    assert station["source"] == "published_station_snapshot"
+    assert station["status"] == "partial"
+    assert station["freshness"]["age_minutes"] == published_age
+    assert station["freshness"]["status"] == (
+        "fresh" if published_age <= 120 else "stale"
+    )
+    assert station["receipt_checked_at"] == checked.isoformat()
+    assert station["limitations"] == ["live_station_unavailable"]
+
+
+@pytest.mark.parametrize(
+    "published",
+    [
+        NOW - timedelta(minutes=182),
+        NOW - timedelta(minutes=181),
+        NOW + timedelta(seconds=1),
+        "invalid",
+    ],
+)
+def test_stale_station_receipt_preserved_when_snapshot_cannot_supersede(
+    tmp_path, published
+):
+    checked = NOW - timedelta(minutes=180)
+    station = _station_with_receipt(
+        tmp_path, checked, checked - timedelta(minutes=1), published
+    )
+    assert station["source"] == "station_collection_receipt"
+    assert station["freshness"]["status"] == "stale"
+    assert station["freshness"]["age_minutes"] == 181
     assert station["receipt_checked_at"] == checked.isoformat()
 
 

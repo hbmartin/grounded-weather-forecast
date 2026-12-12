@@ -74,10 +74,11 @@ to **2** and log the job's start/end and exit status.
 
 Install `launchd_paths.py` alongside both standalone wrappers, and include the
 standard-library supervisor helper when preparing shadow support. Also install
-`runtime_exec.py`: with `GWF_RUNTIME_ROOT` set, the wrappers use it to write
-their output to the runtime root's `logs` folder. If it is missing or the log
-cannot be opened, they print a `WARN` line and run anyway, with output on
-launchd's streams.
+`runtime_exec.py`. With `GWF_RUNTIME_ROOT` set, the wrappers must open their
+log under the runtime root before starting work. A missing helper or
+unavailable log exits 75 with one macOS system diagnostic identifying the
+mode and reason. See the [cutover guide](launchd/runtime-cutover.md#job-logs)
+for the logging settings for native CLI agents and standalone wrappers.
 
 ```bash
 cp docs/launchd/{launchd_paths.py,runtime_exec.py,shadow_supervisor.py,daily-maintenance.py,hourly-predict-publish.py} \

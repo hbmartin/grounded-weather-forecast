@@ -8,7 +8,7 @@ existing directory beneath it. Configure the same absolute SQLite destination as
 runtime root is `/Volumes/Pro2T/weather/runtime`, and the database is
 `station/aw2sqlite.db` under that root.
 
-Install the launcher, `runtime_exec.py` and the wrapper helpers in one folder on
+Install the launcher, `runtime_exec.py` and `launchd_paths.py` in one folder on
 the system disk, so launchd can reach the mount check. Populate the runtime root
 with `scratch`, `cache/uv`, `logs`, `publish/staged`, `station`, and `backups`.
 Route the station, provider collector, ensemble ingest, maintenance, prediction,
@@ -20,10 +20,10 @@ stops an agent with exit 75 if the volume is missing.
 
 ## Job logs
 
-On hosts where launchd and its shell cannot write to the external volume, set
-`GWF_JOB_LOG_VIA_UV=1`. The launcher then starts `runtime_exec.py` under uv,
-which opens the job log under the configured root and runs the job. The
-selected project must already have a uv environment.
+Use `GWF_JOB_LOG_VIA_UV=1` for native uv jobs, including the stock prediction
+and maintenance agents. The launcher starts `runtime_exec.py` in the project's
+existing uv environment. The helper opens the required job log under the
+configured runtime root before invoking the job.
 
 `GWF_JOB_LOG_VIA_UV=1` works only when the job's command is the uv executable
 itself; the launcher refuses anything else with exit 64. The `poll` and
@@ -34,17 +34,23 @@ with direct uv arguments before routing them through the launcher:
   __COLLECTOR_REPO__ tool run --from "omni-weather-forecast-apis[cli]"
   omni-weather --config ./config.toml --lat __LAT__ --lon __LON__ --sqlite
   __FORECASTS_SQLITE__`
-- `ingest-ensembles`: `__LAUNCHER__ ensembles __REPO__ __UV__ run --project
-  __REPO__ grounded-weather-forecast --config __REPO__/config.toml
+- `ingest-ensembles`: `__LAUNCHER__ ensembles __REPO__ __UV__ --directory
+  __REPO__ run --project __REPO__ grounded-weather-forecast --config __REPO__/config.toml
   ingest-ensembles`
 
-The maintenance and prediction wrappers redirect their own output to the same
-log, so those agents may use `1` or `off`. Without the setting, the launcher
-appends to the log itself after it validates the mount.
+Use `GWF_JOB_LOG_VIA_UV=off` for the installed standalone prediction and
+maintenance wrappers invoked through `uv run … python PATH_TO_WRAPPER`. They
+open their own runtime log before starting any work. For jobs that rely on
+shell redirection, leave the setting unset and verify the launcher can write
+to the runtime log directory.
 
-Remove `StandardOutPath`. Point `StandardErrorPath` at a log on the system disk:
-the launcher reports refusals there (exit 64 or 75) before any redirect, and
-they are lost if launchd discards stderr.
+Remove `StandardOutPath` and `StandardErrorPath` from the runtime-backed
+agents. The launcher or wrapper must reach its mount and log checks before
+launchd tries to open any job log. Job log files live under the configured
+runtime root. An unavailable log or required logging helper stops the job
+with exit 75 and emits one macOS system diagnostic tagged
+`grounded-weather-forecast` with the mode and reason. On manual invocations
+the same reason is also available on stderr. Invalid arguments exit 64.
 
 ## Rehearse
 
@@ -57,10 +63,17 @@ they are lost if launchd discards stderr.
    copy. Preserve the receiver identity sidecar and metadata beside the new
    database. SQLite recreates its WAL and SHM files.
 3. Validate copied plists with `plutil -lint`. In an isolated on-volume workspace,
-   use the prospective source code and config to build a dataset, run alignment,
-   backtest all live products and predict. Check that the ready forecast has
+   pin the final deployment commit and use its source and config to build a
+   dataset, run alignment, backtest all live products and predict. Because
+   the evidence identity includes reporting and dashboard Python code,
+   qualify the exact deployed commit even for an operations-only change.
+   Check that the ready forecast has
    hourly temperature and humidity intervals. Exercise an hourly write error
-   and the missing-mount exit before installing the agents.
+   and the missing-mount and required-log refusals before installing the agents.
+4. Rehearse the rollback `ProgramArguments` and `GWF_JOB_LOG_VIA_UV` pairs with
+   the migrated runtime settings. For an original `/bin/sh` command, use shell
+   redirection if the launcher can write its runtime log. If only uv can write
+   there, rehearse an equivalent direct-uv command with `GWF_JOB_LOG_VIA_UV=1`.
 
 ## Switch and verify
 
@@ -80,9 +93,10 @@ public page with stale station input and confirm forecast freshness remains
 visible while the station warning is private.
 
 If the mount is unavailable, leave the writers stopped until it remounts.
-If a job fails qualification, restore the original job commands and approved
-release. Keep the mount and runtime environment settings applied to the restored
-jobs. Preserve the migrated station database, including readings after
+If a job fails qualification, restore each rehearsed command and logging
+setting together and restore the approved release. Keep the configured mount
+and runtime root applied to the restored jobs. Preserve the migrated station
+database, including readings after
 cutover, and keep both station readers on that destination. Use the saved
 configuration and publication state to recover the previous forecast without
 rewinding the public issue time.

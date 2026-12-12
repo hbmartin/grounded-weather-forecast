@@ -479,7 +479,6 @@ def read_station(
     now: datetime,
     receipt: Path | None = None,
 ) -> dict[str, Any]:
-    failure = None
     try:
         connection = _open_readonly(path, snapshot)
         try:
@@ -494,29 +493,65 @@ def read_station(
         moment = datetime.fromisoformat(value)
         # Station ts is documented as UTC-naive.
         moment = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
-        source = "live_station_sqlite"
     except (OSError, ValueError, sqlite3.Error) as live_error:
-        failure = "live_station_unavailable"
-        if (receipt_times := _station_receipt(snapshot, receipt, now)) is not None:
-            return _receipt_component(*receipt_times, now, published)
-        try:
-            moment = timestamp(snapshot.document(published)["metadata"]["observed_at"])
-        except (OSError, ValueError, TypeError, KeyError):
-            return {
-                "status": "unknown",
-                "limitations": ["live_station_and_published_snapshot_unavailable"],
-                "published_station_path": str(published),
-                "live_station_limitation": str(live_error)
-                if isinstance(live_error, SourceError)
-                else "live_station_unavailable",
-            }
-        source = "published_station_snapshot"
-    age = freshness(moment, now, FRESHNESS_THRESHOLDS["truth_age_minutes"])
+        return _station_fallback(snapshot, published, now, receipt, live_error)
+    return _station_component("live_station_sqlite", moment, now, published)
+
+
+def _station_fallback(
+    snapshot: Snapshot,
+    published: Path,
+    now: datetime,
+    receipt: Path | None,
+    live_error: OSError | ValueError | sqlite3.Error,
+) -> dict[str, Any]:
+    receipt_times = _station_receipt(snapshot, receipt, now)
+    received = (
+        _receipt_component(*receipt_times, now, published) if receipt_times else None
+    )
+    if received is not None and received["status"] == "ok":
+        return received
+    try:
+        moment = timestamp(snapshot.document(published)["metadata"]["observed_at"])
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        if received is not None:
+            return received
+        return {
+            "status": "unknown",
+            "limitations": ["live_station_and_published_snapshot_unavailable"],
+            "published_station_path": str(published),
+            "live_station_limitation": str(live_error)
+            if isinstance(live_error, SourceError)
+            else "live_station_unavailable",
+        }
+    if receipt_times is not None and not receipt_times[0] < moment <= now:
+        return _receipt_component(*receipt_times, now, published)
+    result = _station_component(
+        "published_station_snapshot",
+        moment,
+        now,
+        published,
+        limitations=["live_station_unavailable"],
+    )
+    if receipt_times is not None:
+        result["receipt_checked_at"] = receipt_times[1].isoformat()
+    return result
+
+
+def _station_component(
+    source: str,
+    observed: datetime,
+    now: datetime,
+    published: Path,
+    *,
+    limitations: list[str] | None = None,
+) -> dict[str, Any]:
+    age = freshness(observed, now, FRESHNESS_THRESHOLDS["truth_age_minutes"])
     return {
-        "status": "ok" if age["status"] == "fresh" and failure is None else "partial",
+        "status": "ok" if age["status"] == "fresh" and not limitations else "partial",
         "source": source,
         "freshness": age,
-        "limitations": [failure] if failure else [],
+        "limitations": limitations or [],
         "published_station_path": str(published),
     }
 
@@ -541,16 +576,9 @@ def _station_receipt(
 def _receipt_component(
     observed: datetime, checked: datetime, now: datetime, published: Path
 ) -> dict[str, Any]:
-    # Age at the report cutoff, so a receipt nothing refreshes turns stale.
-    age = freshness(observed, now, FRESHNESS_THRESHOLDS["truth_age_minutes"])
-    return {
-        "status": "ok" if age["status"] == "fresh" else "partial",
-        "source": "station_collection_receipt",
-        "freshness": age,
-        "receipt_checked_at": checked.isoformat(),
-        "limitations": [],
-        "published_station_path": str(published),
-    }
+    result = _station_component("station_collection_receipt", observed, now, published)
+    result["receipt_checked_at"] = checked.isoformat()
+    return result
 
 
 def _recent_rows(

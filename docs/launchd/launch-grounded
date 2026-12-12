@@ -4,6 +4,7 @@
 # volume, so launchd must be able to start the launcher before that volume is
 # available. The remaining arguments are an executable and its exact argv.
 set -u
+launcher_dir="${0:A:h}"
 
 timestamp() {
   /bin/date '+%Y-%m-%dT%H:%M:%S%z'
@@ -12,8 +13,36 @@ timestamp() {
 fail() {
   local code="$1"
   shift
-  print -u2 -- "$(timestamp) ERROR mode=${mode:-unknown}: $*"
+  local message="ERROR mode=${mode:-unknown}: $*"
+  print -u2 -- "$(timestamp) $message"
+  if [[ "$code" = 75 && -n "${GWF_RUNTIME_ROOT+x}" && "$OSTYPE" = darwin* ]]; then
+    /usr/bin/logger -t grounded-weather-forecast -p user.err "$message" >/dev/null 2>&1
+  fi
   exit "$code"
+}
+
+uses_standalone_wrapper() {
+  local wrapper
+  case "$mode" in
+    maintain) wrapper=daily-maintenance.py ;;
+    predict) wrapper=hourly-predict-publish.py ;;
+    *) return 1 ;;
+  esac
+  [[ "${1:t}" = uv ]] || return 1
+  local argument previous=""
+  for argument in "$@"; do
+    [[ "$previous" = python && "$argument" = "$launcher_dir/$wrapper" ]] && return 0
+    previous="$argument"
+  done
+  return 1
+}
+
+require_runtime_logging_helpers() {
+  local helper
+  for helper in runtime_exec.py launchd_paths.py; do
+    [[ -f "$launcher_dir/$helper" && -r "$launcher_dir/$helper" ]] ||
+      fail 75 "required runtime logging helper unavailable: $helper"
+  done
 }
 
 mode="${1:-}"
@@ -70,9 +99,14 @@ if [[ -n "${GWF_RUNTIME_ROOT+x}" ]]; then
     [[ -x "$1" && "${1:t}" = uv ]] ||
       fail 64 "GWF_JOB_LOG_VIA_UV=1 requires the uv executable as the job command, got: $1 (see runtime-cutover.md)"
     uv="$1"
+    require_runtime_logging_helpers
     exec "$uv" --directory "$project" run --offline --no-sync --project "$project" \
-      python "${0:A:h}/runtime_exec.py" "$mode" "$@"
-  elif [[ "${GWF_JOB_LOG_VIA_UV:-0}" != off ]]; then
+      python "$launcher_dir/runtime_exec.py" "$mode" "$@"
+  elif [[ "${GWF_JOB_LOG_VIA_UV:-0}" = off ]]; then
+    uses_standalone_wrapper "$@" ||
+      fail 64 "GWF_JOB_LOG_VIA_UV=off requires the installed standalone prediction or maintenance wrapper"
+    require_runtime_logging_helpers
+  else
     log="$root/logs/$mode.log"
     [[ ! -L "$log" ]] || fail 75 "refusing linked job log: $log"
     exec >>"$log" 2>&1 || fail 75 "cannot open job log: $log"
