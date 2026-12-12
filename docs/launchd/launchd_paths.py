@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tomllib
 from collections.abc import Sequence
 from contextlib import suppress
@@ -26,24 +27,44 @@ def run_supervised(
     return supervise(command, timeout=timeout, capture_output=capture_output)
 
 
-def redirect_runtime_log(mode: str) -> str | None:
-    """Send job output to the runtime-root log; return a warning instead of failing.
+def report_startup_failure(mode: str, reason: str) -> None:
+    """Report a refusal even when the runtime volume cannot accept a job log."""
+    message = f"ERROR mode={mode}: {reason}"
+    print(message, file=sys.stderr, flush=True)
+    if sys.platform == "darwin":
+        with suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(  # noqa: S603 -- fixed system executable
+                [
+                    "/usr/bin/logger",
+                    "-t",
+                    "grounded-weather-forecast",
+                    "-p",
+                    "user.err",
+                    message,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
 
-    A missing helper or an unwritable log must not stop a scheduled job before
-    its own START/END logging, so output then stays on launchd's streams.
-    """
+
+def redirect_runtime_log(mode: str) -> bool:
+    """Redirect output before work starts, reporting any refusal once."""
     if "GWF_RUNTIME_ROOT" not in os.environ:
-        return None
+        return True
     try:
         from runtime_exec import redirect_job_log  # noqa: PLC0415
 
         redirect_job_log(mode)
     except (ImportError, SyntaxError, OSError) as error:
-        return (
-            f"runtime job log unavailable for {mode}; install runtime_exec.py beside "
-            f"the wrappers and check the runtime logs folder: {error!r}"
+        report_startup_failure(
+            mode,
+            "required runtime job log unavailable; install runtime_exec.py beside "
+            f"the wrappers and check the runtime logs folder: {error!r}",
         )
-    return None
+        return False
+    return True
 
 
 def subprocess_exit_code(returncode: int) -> int:

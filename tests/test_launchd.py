@@ -9,6 +9,7 @@ import threading
 import types
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from shlex import quote
 from unittest.mock import patch
 
 import pytest
@@ -1387,7 +1388,7 @@ def test_runtime_log_redirect_is_skipped_without_runtime_root(monkeypatch):
     paths = load_script(SCRIPT.with_name("launchd_paths.py"))
     monkeypatch.delenv("GWF_RUNTIME_ROOT", raising=False)
     monkeypatch.setitem(sys.modules, "runtime_exec", None)
-    assert paths.redirect_runtime_log("maintain") is None
+    assert paths.redirect_runtime_log("maintain")
 
 
 def test_runtime_log_redirect_uses_helper(monkeypatch, tmp_path):
@@ -1395,14 +1396,18 @@ def test_runtime_log_redirect_uses_helper(monkeypatch, tmp_path):
     monkeypatch.setenv("GWF_RUNTIME_ROOT", str(tmp_path))
     modes = []
     _fake_runtime_exec(monkeypatch, modes.append)
-    assert paths.redirect_runtime_log("predict") is None
+    assert paths.redirect_runtime_log("predict")
     assert modes == ["predict"]
 
 
 @pytest.mark.parametrize("failure", ["missing", "unwritable"])
-def test_runtime_log_redirect_failure_is_a_warning(monkeypatch, tmp_path, failure):
+def test_runtime_log_redirect_failure_reports_once(monkeypatch, tmp_path, failure):
     paths = load_script(SCRIPT.with_name("launchd_paths.py"))
     monkeypatch.setenv("GWF_RUNTIME_ROOT", str(tmp_path))
+    reports = []
+    monkeypatch.setattr(
+        paths, "report_startup_failure", lambda *args: reports.append(args)
+    )
     if failure == "missing":
         monkeypatch.setitem(sys.modules, "runtime_exec", None)
     else:
@@ -1411,31 +1416,174 @@ def test_runtime_log_redirect_failure_is_a_warning(monkeypatch, tmp_path, failur
             raise PermissionError("logs folder is read-only")
 
         _fake_runtime_exec(monkeypatch, unwritable)
-    warning = paths.redirect_runtime_log("maintain")
-    assert warning is not None
-    assert "runtime_exec.py" in warning
-    assert ("read-only" in warning) == (failure == "unwritable")
+    assert not paths.redirect_runtime_log("maintain")
+    [(mode, reason)] = reports
+    assert mode == "maintain"
+    assert "runtime_exec.py" in reason
+    assert ("read-only" in reason) == (failure == "unwritable")
 
 
-def test_installed_wrapper_runs_without_runtime_log_helper(tmp_path, project_layout):
+def test_mac_startup_failure_emits_one_system_diagnostic(monkeypatch, capsys):
+    paths = load_script(SCRIPT.with_name("launchd_paths.py"))
+    calls = []
+    monkeypatch.setattr(paths.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        paths.subprocess, "run", lambda command, **_kwargs: calls.append(command)
+    )
+    paths.report_startup_failure("predict", "cannot open required runtime log")
+    message = "ERROR mode=predict: cannot open required runtime log"
+    assert calls == [
+        [
+            "/usr/bin/logger",
+            "-t",
+            "grounded-weather-forecast",
+            "-p",
+            "user.err",
+            message,
+        ]
+    ]
+    assert capsys.readouterr().err == f"{message}\n"
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "mode"),
+    [("hourly-predict-publish.py", "predict"), ("daily-maintenance.py", "maintain")],
+)
+def test_installed_wrapper_stops_without_runtime_log_helper(
+    tmp_path, project_layout, wrapper, mode
+):
     installed = tmp_path / "installed scripts"
     installed.mkdir()
-    for name in ("launchd_paths.py", "hourly-predict-publish.py"):
+    for name in ("launchd_paths.py", wrapper):
         shutil.copyfile(SCRIPT.with_name(name), installed / name)
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env["GWF_RUNTIME_ROOT"] = str(tmp_path / "runtime")
     result = subprocess.run(  # noqa: S603 -- fixture script and interpreter
-        [sys.executable, str(installed / "hourly-predict-publish.py")],
+        [
+            sys.executable,
+            "-c",
+            "import runpy, sys; sys.path.insert(0, sys.argv[1]); "
+            "import launchd_paths; "
+            "launchd_paths.subprocess.run = lambda *_a, **_kw: None; "
+            "runpy.run_path(sys.argv[2], run_name='__main__')",
+            str(installed),
+            str(installed / wrapper),
+        ],
         cwd=project_layout,
         env=env,
         check=False,
         capture_output=True,
         text=True,
     )
-    assert "Traceback" not in result.stderr
-    assert "WARN runtime job log unavailable for predict" in result.stderr
-    assert f"PROJECT_CWD cwd={project_layout}" in result.stdout
+    assert result.returncode == 75
+    assert len(result.stderr.splitlines()) == 1
+    assert f"ERROR mode={mode}: required runtime job log unavailable" in result.stderr
+    assert not result.stdout
+
+
+@pytest.mark.parametrize("log_type", ["directory", "file-symlink", "logs-symlink"])
+def test_uv_runtime_refuses_unusable_log_before_exec(monkeypatch, tmp_path, log_type):
+    runtime_exec = load_script(SCRIPT.with_name("runtime_exec.py"))
+    monkeypatch.setenv("GWF_RUNTIME_ROOT", str(tmp_path))
+    log_dir = tmp_path / "logs"
+    if log_type == "logs-symlink":
+        log_dir.symlink_to(tmp_path, target_is_directory=True)
+    else:
+        log_dir.mkdir()
+        target = log_dir / "publish.log"
+        if log_type == "directory":
+            target.mkdir()
+        else:
+            target.symlink_to(tmp_path / "outside.log")
+    reports = []
+    monkeypatch.setattr(
+        runtime_exec, "report_startup_failure", lambda *args: reports.append(args)
+    )
+    monkeypatch.setattr(
+        runtime_exec.os, "execv", lambda *_args: pytest.fail("must not start uv")
+    )
+    monkeypatch.setattr(sys, "argv", ["runtime_exec.py", "publish", "/not-invoked"])
+    assert runtime_exec.main() == 75
+    [(mode, reason)] = reports
+    assert mode == "publish"
+    assert reason.startswith("cannot open required runtime log:")
+    assert not (tmp_path / "outside.log").exists()
+
+
+@pytest.fixture
+def runtime_launcher(tmp_path):
+    zsh = shutil.which("zsh")
+    if zsh is None:
+        pytest.skip("macOS launcher requires zsh")
+    runtime = tmp_path / "runtime"
+    for name in ("scratch", "cache/uv", "logs", "publish"):
+        (runtime / name).mkdir(parents=True)
+    launcher = tmp_path / "launch-grounded"
+    source = SCRIPT.with_name(launcher.name).read_text(encoding="utf-8")
+    fake_mount = f"/bin/echo {quote(f'test on {tmp_path} (fixture)')}"
+    launcher.write_text(
+        source.replace("/sbin/mount", fake_mount).replace(
+            "/usr/bin/logger", "/bin/echo"
+        ),
+        encoding="utf-8",
+    )
+    for helper in ("runtime_exec.py", "launchd_paths.py"):
+        (tmp_path / helper).touch()
+    uv = tmp_path / "uv"
+    uv.write_text('#!/bin/sh\nprintf "child invoked\\n"\n', encoding="utf-8")
+    uv.chmod(0o755)
+    env = os.environ | {
+        "GWF_REQUIRED_MOUNT": str(tmp_path),
+        "GWF_RUNTIME_ROOT": str(runtime),
+    }
+
+    def run(mode, logging, *argv):
+        return subprocess.run(  # noqa: S603 -- temporary launcher and fixture commands
+            [zsh, str(launcher), mode, str(tmp_path), *argv],
+            env=env | {"GWF_JOB_LOG_VIA_UV": logging},
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+
+    return run, str(uv), runtime
+
+
+def test_launcher_off_is_reserved_for_standalone_wrapper(runtime_launcher, tmp_path):
+    run, uv, _runtime = runtime_launcher
+    standalone = str(tmp_path / "hourly-predict-publish.py")
+    wrapped = run("predict", "off", uv, "run", "python", standalone)
+    assert wrapped.returncode == 0, wrapped.stderr
+    assert "child invoked" in wrapped.stdout
+    native = run("publish", "off", uv, "run", "grounded-weather-forecast", "publish")
+    assert native.returncode == 64
+    assert "requires the installed standalone" in native.stderr
+    assert "child invoked" not in native.stdout
+
+
+def test_launcher_shell_rollback_requires_matching_logging_mode(runtime_launcher):
+    run, _uv, runtime = runtime_launcher
+    command = ("/bin/sh", "-c", "printf 'restored collector ran\\n'")
+    wrong_mode = run("collector", "1", *command)
+    assert wrong_mode.returncode == 64
+    assert not (runtime / "logs/collector.log").exists()
+    restored = run("collector", "0", *command)
+    assert restored.returncode == 0, restored.stderr
+    assert "restored collector ran" in (runtime / "logs/collector.log").read_text()
+
+
+@pytest.mark.parametrize("logging", ["1", "off"])
+def test_launcher_refuses_missing_logging_helper(runtime_launcher, tmp_path, logging):
+    run, uv, _runtime = runtime_launcher
+    (tmp_path / "launchd_paths.py").unlink()
+    standalone = str(tmp_path / "hourly-predict-publish.py")
+    result = run("predict", logging, uv, "run", "python", standalone)
+    assert result.returncode == 75
+    assert (
+        "required runtime logging helper unavailable: launchd_paths.py" in result.stderr
+    )
+    assert "child invoked" not in result.stdout
 
 
 def test_install_command_copies_every_sibling_helper():
@@ -1449,6 +1597,7 @@ def test_install_command_copies_every_sibling_helper():
         "daily-maintenance.py",
         "hourly-predict-publish.py",
         "launchd_paths.py",
+        "runtime_exec.py",
     ):
         for node in ast.walk(ast.parse((folder / name).read_text(encoding="utf-8"))):
             if isinstance(node, ast.ImportFrom) and node.module in siblings:

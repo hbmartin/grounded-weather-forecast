@@ -37,9 +37,11 @@ bytes, then queries a deserialized in-memory connection with query-only and
 memory-temporary mode. It does not set immutable mode, ignore WAL, create sidecars
 or write private disk snapshots. Unsupported deserialization also fails closed.
 Connections close after each component query. When the station database cannot
-be read safely, the reader uses the collection receipt `station_collection.json`
-in `[artifacts].dir`, written by `verify-served`, and then the published JSON
-fallback. Provider health is unknown when safe database reads are unavailable. Python audit tests and source-byte
+be read safely, the reader prefers a fresh collection receipt
+`station_collection.json` in `[artifacts].dir`, written by `verify-served`.
+The published JSON fallback can supersede a stale receipt when it contains a
+strictly newer observation at or before as-of. Provider health is unknown when
+safe database reads are unavailable. Python audit tests and source-byte
 checks cover both missing and existing sidecars.
 
 The fallback path resolves once at invocation. With `GWF_RUNTIME_ROOT` set, it is
@@ -62,8 +64,10 @@ ignored when either is unreadable, when `observed_at` is after `checked_at`, or
 when `checked_at` is after as-of. Otherwise `observed_at` is aged against as-of
 with the 120-minute observation threshold, the same one used for live and
 published station reads, so a receipt that stops being refreshed turns stale.
-The station status is `ok` when that freshness is fresh, otherwise `partial`.
-The check time is reported separately as `receipt_checked_at`. Station age at
+An observation exactly 120 minutes old is still fresh. A fresh receipt yields
+`ok`. A stale receipt or use of the published snapshot yields `partial`.
+`receipt_checked_at` keeps the verification clock available even when a newer
+published observation supplies station freshness. Station age at
 forecast issue (`observation_freshness_at_issue`) instead uses the 30-minute
 `STATION_ANCHOR_MAX_AGE`, matching the predictor's anchoring limit. Overflowing timestamps invalidate their component; invalid CLI ranges
 or serialization return schema-1 errors with exit 2.
