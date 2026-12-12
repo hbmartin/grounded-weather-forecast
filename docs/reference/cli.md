@@ -137,7 +137,7 @@ From the repository root, the exact caller is:
 | `--as-of` | Required execution cutoff with explicit offset, at or after `start`. Even execution after 19:00 preserves the scheduled window; stale/missing data remains explicit. Future-issued forecasts and future-recorded evidence are excluded. This reads current files and cannot reconstruct past overwritten artifacts. |
 | `--hours` | Default 12; any other value is rejected. Twelve elapsed UTC hours with an exclusive end. At 07:00 Pacific this is `[07:00, 19:00)` on both DST transition dates. Offsets change from `-07:00` to `-08:00` in winter. |
 | `--forecast` | Existing schema-6 forecast path, default `forecast.json`, relative to caller working directory. Unknown source versions are rejected. |
-| `--published-station` | Optional fallback JSON path; default `~/Library/Application Support/grounded-weather-forecast/staged/current.json`, resolved at invocation from `$HOME`, or the system home lookup when unset; an empty or invalid home requires an explicit override. Only `metadata.observed_at` is read into the result, labeled `published_station_snapshot`. It is not a live station observation query or a forecast source. |
+| `--published-station` | Optional fallback JSON path. With `GWF_RUNTIME_ROOT`, the default is `publish/staged/current.json` under that absolute root. Otherwise the reader uses the existing Application Support path. Only `metadata.observed_at` is read and labeled `published_station_snapshot`. |
 
 Exit `0` means a structured read completed, including partial/unknown data. Exit
 `2` means invalid configuration, time range or final JSON serialization and returns a schema-1 JSON error;
@@ -175,8 +175,10 @@ alerts with a limitation.
 The reader never opens a source database with SQLite. It validates rollback-mode
 bytes and associated-file signatures, deserializes only into memory and enables
 query-only/memory-temporary mode. WAL, journal-dependent or unverifiable sources
-are refused. Station reads use the explicitly labelled JSON fallback and expose
-`published_station_path`; provider data becomes unknown. No source sidecars or
+are refused. Station reads prefer the independently written collection receipt
+before the explicitly labelled published JSON fallback. The report exposes the
+receipt check time and `published_station_path`. Provider data becomes unknown.
+No source sidecars or
 temporary disk snapshots are created. The default fallback resolves lazily, and an
 explicit `--published-station` avoids home lookup.
 
@@ -952,6 +954,13 @@ command runs independently of the pipeline lock, backtest score files, and
 model approval updates, so a long or interrupted maintenance run need not
 delay realized-quality evaluation. It uses the quality ledger's own lock and
 atomic replacement. It does not change schedules or start automatically.
+
+Each successful station read can also refresh `station_collection.json` under
+`[artifacts].dir`. The operator daily report uses this receipt when it cannot
+read a WAL-mode station database directly. The report identifies the receipt's
+check time and distinguishes collection age from station age at forecast issue.
+The backtest section lists each served product's evaluation IDs, age, carried
+selections, and latest scored forecast when recorded.
 
 Each cohort retains its served release, dataset, method, variable, truth
 semantics, product and lead bucket. At least five matched forecasts are

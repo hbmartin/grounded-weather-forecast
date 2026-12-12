@@ -268,6 +268,7 @@ def run_maintenance(
     failures=None,
     sunday=False,
     failure_kind=None,
+    failed_products=(),
 ):
     directory = tmp_path / "Library/Application Support/grounded-weather-forecast"
     directory.mkdir(parents=True, exist_ok=True)
@@ -286,7 +287,13 @@ def run_maintenance(
             path := (_kwargs.get("env") or {}).get("_GWF_COMMAND_OUTCOME_PATH")
         ):
             Path(path).write_text(
-                json.dumps({"exit_code": code, "failure_kind": failure_kind})
+                json.dumps(
+                    {
+                        "exit_code": code,
+                        "failure_kind": failure_kind,
+                        "failed_products": failed_products,
+                    }
+                )
             )
         return subprocess.CompletedProcess(command, code)
 
@@ -560,6 +567,22 @@ def test_promotion_only_wrapper_failure_continues_diagnostics_without_stamp(
     assert any("truth-qc" in command for command in commands)
     assert any("report" in command for command in commands)
     assert any("prune-scores" in command for command in commands)
+
+
+def test_hourly_write_failure_refreshes_operator_reports_without_success_stamp(
+    monkeypatch, tmp_path
+):
+    code, commands, directory = run_maintenance(
+        monkeypatch,
+        tmp_path,
+        failure="backtest",
+        failure_code=1,
+        failure_kind="backtest_product_failed",
+        failed_products=["hourly"],
+    )
+    assert code == 1
+    assert not (directory / "last-maintenance").exists()
+    assert any("report" in command for command in commands)
 
 
 @pytest.mark.parametrize("source", ["live", "synthetic"])

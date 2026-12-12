@@ -69,7 +69,17 @@ def support_dir() -> Path:
 
 
 def staged_dir() -> Path:
-    return STAGED if STAGED is not None else support_dir() / "staged"
+    return STAGED if STAGED is not None else state_dir() / "staged"
+
+
+def state_dir() -> Path:
+    if HERE is not None and "GWF_RUNTIME_ROOT" not in os.environ:
+        return HERE
+    from grounded_weather_forecast.support_paths import (  # noqa: PLC0415
+        runtime_state_dir,
+    )
+
+    return runtime_state_dir()
 
 
 def timestamp() -> str:
@@ -146,10 +156,14 @@ def maybe_spawn_restore(paths: RuntimePaths) -> None:
     env = {
         k: v
         for k, v in os.environ.items()
-        if k != "VIRTUAL_ENV" and not k.startswith("UV_")
+        if k != "VIRTUAL_ENV"
+        and (
+            not k.startswith("UV_")
+            or (k == "UV_CACHE_DIR" and "GWF_RUNTIME_ROOT" in os.environ)
+        )
     }
     with (
-        RESTORE_LOG if RESTORE_LOG is not None else support_dir() / "auto-restore.log"
+        RESTORE_LOG if RESTORE_LOG is not None else state_dir() / "auto-restore.log"
     ).open("a", encoding="utf-8") as log:
         log.write(f"\n== auto-restore spawned {datetime.now(UTC).isoformat()} ==\n")
         log.flush()
@@ -175,7 +189,11 @@ def render_station(paths: PublishingPaths) -> int:
     env = {
         k: v
         for k, v in os.environ.items()
-        if k != "VIRTUAL_ENV" and not k.startswith("UV_")
+        if k != "VIRTUAL_ENV"
+        and (
+            not k.startswith("UV_")
+            or (k == "UV_CACHE_DIR" and "GWF_RUNTIME_ROOT" in os.environ)
+        )
     }
     try:
         result = subprocess.run(  # noqa: S603 - fixed uv binary and script
@@ -577,4 +595,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if "GWF_RUNTIME_ROOT" in os.environ:
+        from runtime_exec import redirect_job_log
+
+        redirect_job_log("predict")
     sys.exit(main())

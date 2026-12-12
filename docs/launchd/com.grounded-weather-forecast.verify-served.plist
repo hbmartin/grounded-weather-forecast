@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.grounded-weather-forecast.verify-served</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__LAUNCHER__</string>
+    <string>verify</string>
+    <string>__REPO__</string>
+    <string>__UV__</string>
+    <string>--directory</string>
+    <string>__REPO__</string>
+    <string>run</string>
+    <string>--locked</string>
+    <string>--project</string>
+    <string>__REPO__</string>
+    <string>grounded-weather-forecast</string>
+    <string>--config</string>
+    <string>__REPO__/config.toml</string>
+    <string>verify-served</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>GWF_REQUIRED_MOUNT</key>
+    <string>__DATA_MOUNT__</string>
+    <key>GWF_RUNTIME_ROOT</key>
+    <string>__RUNTIME_ROOT__</string>
+    <key>GWF_JOB_LOG_VIA_UV</key>
+    <string>1</string>
+    <key>POLARS_MAX_THREADS</key>
+    <string>2</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Minute</key>
+    <integer>20</integer>
+  </dict>
+</dict>
+</plist>

@@ -64,6 +64,7 @@ def test_young_history_renders_placeholders(tmp_path):
     assert zone.zone_id == "I"
     assert [panel.panel_id for panel in zone.panels] == [
         "i1",
+        "station-collection",
         "i2",
         "i3",
         "i4",
@@ -71,8 +72,13 @@ def test_young_history_renders_placeholders(tmp_path):
         "i6",
         "i7",
     ]
-    assert all(panel.empty_reason is not None for panel in zone.panels)
-    assert zone.panels[6].stats[0].value == "not recorded"
+    assert all(
+        panel.empty_reason is not None
+        for panel in zone.panels
+        if panel.panel_id != "station-collection"
+    )
+    assert zone.panels[1].stats[0].value == "—"
+    assert zone.panels[-1].stats[0].value == "not recorded"
 
 
 def test_freshness_panel_is_red_with_active_alarms(tmp_path):
@@ -117,7 +123,7 @@ def test_provider_panel_ambers_on_poor_success_rate(tmp_path):
         for provider, ok in (("alpha", 4), ("beta", 2))
     ]
     ctx = context_with(tmp_path, entries=[(PROVIDER_HEALTH_LEDGER, rows)])
-    panel = build_zone(ctx).panels[1]
+    panel = next(panel for panel in build_zone(ctx).panels if panel.panel_id == "i2")
     assert panel.status == "amber"
     assert panel.table is not None
     assert len(panel.table.rows) == 2
@@ -137,7 +143,8 @@ def run_row(day, command, minutes, exit_code=0):
 def test_runtime_panel_ambers_on_a_slow_report(tmp_path):
     rows = [run_row(day, "report", 10.0) for day in (3, 2, 1)]
     rows.append(run_row(0, "report", 30.0))
-    panel = build_zone(context_with(tmp_path, runs_rows=rows)).panels[2]
+    zone = build_zone(context_with(tmp_path, runs_rows=rows))
+    panel = next(panel for panel in zone.panels if panel.panel_id == "i3")
     # 30 > 1.5 x median(10, 10, 10)
     assert panel.status == "amber"
     assert panel.stats[0].value == "30.0m"
@@ -145,7 +152,8 @@ def test_runtime_panel_ambers_on_a_slow_report(tmp_path):
 
 def test_runtime_panel_stays_ok_on_flat_history(tmp_path):
     rows = [run_row(day, "report", 10.0) for day in (2, 1, 0)]
-    panel = build_zone(context_with(tmp_path, runs_rows=rows)).panels[2]
+    zone = build_zone(context_with(tmp_path, runs_rows=rows))
+    panel = next(panel for panel in zone.panels if panel.panel_id == "i3")
     assert panel.status == "ok"
 
 
@@ -189,7 +197,10 @@ def test_funnel_footprint_and_changes_render_tables(tmp_path):
         ],
     )
     zone = build_zone(ctx)
-    funnel_panel, footprint_panel, changes_panel = zone.panels[3:6]
+    panels = {panel.panel_id: panel for panel in zone.panels}
+    funnel_panel, footprint_panel, changes_panel = (
+        panels[name] for name in ("i4", "i5", "i6")
+    )
     assert funnel_panel.table is not None
     assert funnel_panel.table.rows[0][0] == "daily"
     assert footprint_panel.stats[0].value == "1"

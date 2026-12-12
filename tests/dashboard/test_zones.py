@@ -36,7 +36,7 @@ def test_all_zones_render_not_yet_states_on_cold_context(tmp_path):
         for panel in zone.panels:
             assert panel.copy.what
             if panel.chart is None and panel.table is None:
-                assert panel.raw_html is not None or panel.empty_reason
+                assert panel.raw_html is not None or panel.empty_reason or panel.stats
 
 
 def test_pipeline_panel_displays_pending_evaluation_count(tmp_path):

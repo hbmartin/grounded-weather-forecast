@@ -16,18 +16,21 @@ from grounded_weather_forecast.artifact_labels import (
     audit_label,
     issue_label,
 )
+from grounded_weather_forecast.clocks import aware_utc
 from grounded_weather_forecast.dashboard.charts import line_chart
 from grounded_weather_forecast.dashboard.context import DashboardContext
 from grounded_weather_forecast.dashboard.copy import PANEL_COPY, ZONE_INTROS
 from grounded_weather_forecast.dashboard.derive import Derived
 from grounded_weather_forecast.dashboard.model import (
     Panel,
+    PanelCopy,
     PanelStatus,
     Stat,
     TableSpec,
     Zone,
 )
 from grounded_weather_forecast.dashboard.zones.common import empty_panel, fmt
+from grounded_weather_forecast.health_policy import STATION_ANCHOR_MAX_AGE
 from grounded_weather_forecast.reports.operations import FRESHNESS_THRESHOLDS
 from grounded_weather_forecast.retention_status import (
     VERIFICATION_SAMPLE_LIMIT,
@@ -121,6 +124,59 @@ def _freshness_panel(ctx: DashboardContext) -> Panel:
         stats=tuple(stats),
         chart=line_chart(labels, series, y_label="age (minutes)"),
         intro=f"alarms: {alarms}" if alarms else None,
+    )
+
+
+def _station_panel(ctx: DashboardContext) -> Panel:
+    receipt = ctx.station_collection or {}
+    checked = aware_utc(receipt.get("checked_at"))
+    observed = aware_utc(receipt.get("observed_at"))
+    forecast = ctx.latest_forecast
+    issue = aware_utc(forecast.issued_at) if forecast else None
+    anchor = aware_utc(forecast.observation_at) if forecast else None
+    collected = (
+        (ctx.now - observed)
+        if observed is not None
+        and checked is not None
+        and observed <= checked <= ctx.now
+        else None
+    )
+    anchored = issue - anchor if issue and anchor and anchor <= issue else None
+    fresh = collected is not None and collected < STATION_ANCHOR_MAX_AGE
+    anchor_fresh = anchored is not None and anchored < STATION_ANCHOR_MAX_AGE
+    return Panel(
+        panel_id="station-collection",
+        title="Station observations",
+        status="ok" if fresh and anchor_fresh else "amber",
+        copy=PanelCopy(
+            what="Latest observation recorded by verification and the observation used at forecast issue.",
+            why="A station can recover after the forecast has already been issued.",
+            thresholds="Anchoring requires an observation less than 30 minutes old.",
+        ),
+        stats=(
+            Stat(
+                label="Last collected",
+                value=observed.isoformat()
+                if collected is not None and observed
+                else "—",
+            ),
+            Stat(
+                label="Collection age",
+                value=f"{collected.total_seconds() / 60:.1f}m"
+                if collected is not None
+                else "—",
+            ),
+            Stat(
+                label="Observation used at issue",
+                value=anchor.isoformat() if anchored is not None and anchor else "—",
+            ),
+            Stat(
+                label="Age at issue",
+                value=f"{anchored.total_seconds() / 60:.1f}m"
+                if anchored is not None
+                else "—",
+            ),
+        ),
     )
 
 
@@ -382,6 +438,7 @@ def build(ctx: DashboardContext, derived: Derived) -> Zone:  # noqa: ARG001
         intro=ZONE_INTROS["I"],
         panels=(
             _freshness_panel(ctx),
+            _station_panel(ctx),
             _provider_panel(ctx),
             _runtime_panel(ctx),
             _funnel_panel(ctx),

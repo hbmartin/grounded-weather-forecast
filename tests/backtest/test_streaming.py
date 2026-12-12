@@ -513,7 +513,10 @@ def test_cli_does_not_promote_failed_stream(tmp_path, monkeypatch):
     )
     result = cli._cmd_backtest(config, args)
     assert result.exit_code == 1
-    assert result.error_detail == "OSError: stream failed"
+    assert result.error_detail is not None
+    assert result.error_detail.startswith("OSError: stream failed")
+    assert f"score directory={config.dataset.dir / 'scores'}" in result.error_detail
+    assert "scratch directory=" in result.error_detail
     assert not promoted
 
 

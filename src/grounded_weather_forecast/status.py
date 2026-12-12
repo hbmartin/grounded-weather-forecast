@@ -410,15 +410,21 @@ def write_outcome_hint(outcome: CommandOutcome) -> None:
             normalized = CommandOutcome.normalize(outcome)
             if normalized is not outcome:
                 record_progress(normalized.diagnostics)
-            Path(path).write_text(
-                json.dumps(
-                    {
-                        "exit_code": normalized.exit_code,
-                        "failure_kind": normalized.failure_kind,
-                    }
-                ),
-                encoding="utf-8",
-            )
+            hint: dict[str, object] = {
+                "exit_code": normalized.exit_code,
+                "failure_kind": normalized.failure_kind,
+            }
+            if (
+                normalized.failure_kind == "backtest_product_failed"
+                and normalized.diagnostics
+                and all(
+                    item.stage == "hourly"
+                    and item.failure_kind == normalized.failure_kind
+                    for item in normalized.diagnostics
+                )
+            ):
+                hint["failed_products"] = ["hourly"]
+            Path(path).write_text(json.dumps(hint), encoding="utf-8")
     except (Exception,):  # noqa: B013 -- optional hints never change command results
         record_progress((diagnostic_damage(),))
         return
@@ -434,7 +440,14 @@ def read_outcome_hint(path: Path, exit_code: int) -> CommandOutcome:
             and raw["exit_code"] == exit_code
             and isinstance(kind := raw.get("failure_kind"), str)
         ):
-            return CommandOutcome(exit_code, kind)
+            diagnostics = (
+                (ComponentDiagnostic("hourly", exit_code, kind),)
+                if exit_code != 0
+                and kind == "backtest_product_failed"
+                and raw.get("failed_products") == ["hourly"]
+                else ()
+            )
+            return CommandOutcome(exit_code, kind, diagnostics=diagnostics)
     except (OSError, ValueError):
         pass
     return CommandOutcome(exit_code)

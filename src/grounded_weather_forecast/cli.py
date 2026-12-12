@@ -1,11 +1,13 @@
 """Command-line interface: thin wrappers over library functions."""
 
 import argparse
+import json
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from tempfile import gettempdir
 from typing import TYPE_CHECKING
 
 import polars as pl
@@ -1685,10 +1687,14 @@ def _evaluate_product(
             raise ScoreCoordinationProbeError(
                 config.dataset.dir / "scores", exc, probe
             ) from probe
-        print(f"{product}: evaluation failed: {exc!r}", file=sys.stderr)
-        return ProductBacktestOutcome(
-            product, "failed", error_detail=f"{type(exc).__name__}: {exc}"
-        )
+        detail = f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, OSError):
+            detail = (
+                f"{detail}; score directory={config.dataset.dir / 'scores'}; "
+                f"scratch directory={gettempdir()}"
+            )
+        print(f"{product}: evaluation failed: {detail}", file=sys.stderr)
+        return ProductBacktestOutcome(product, "failed", error_detail=detail)
 
 
 def _explain_no_folds(config: Config, matrix: pl.DataFrame, product: str) -> None:
@@ -1720,10 +1726,26 @@ def _cmd_verify_served(config: Config) -> int:
     from grounded_weather_forecast.reports.verification import (  # noqa: PLC0415
         verify_history,
     )
+    from grounded_weather_forecast.storage import atomic_write_text  # noqa: PLC0415
 
     history = config.predict.history_path
     try:
         minute, hourly, daily = build_truth(config)
+        if not minute.is_empty():
+            observed = minute["ts"].max()
+            if isinstance(observed, datetime) and observed <= (
+                checked := datetime.now(UTC)
+            ):
+                atomic_write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "checked_at": checked.isoformat(),
+                            "observed_at": observed.isoformat(),
+                        }
+                    ),
+                    config.artifacts_dir / "station_collection.json",
+                )
         served = verify_history(history, hourly, minute, daily)
         if served.is_empty():
             try:

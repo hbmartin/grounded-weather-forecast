@@ -5,6 +5,7 @@ import pytest
 from grounded_weather_forecast.status import (
     COMMAND_OUTCOME_PATH,
     CommandOutcome,
+    ComponentDiagnostic,
     read_outcome_hint,
     write_outcome_hint,
 )
@@ -41,6 +42,23 @@ def test_stage_hint_round_trip_preserves_kind_and_process_exit(tmp_path, monkeyp
 def test_unwritable_hint_does_not_change_cli_outcome(tmp_path, monkeypatch):
     monkeypatch.setenv(COMMAND_OUTCOME_PATH, str(tmp_path / "absent" / "outcome.json"))
     write_outcome_hint(CommandOutcome(1, "backtest_product_failed"))
+
+
+def test_hourly_failure_hint_preserves_only_verified_product_scope(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "outcome.json"
+    monkeypatch.setenv(COMMAND_OUTCOME_PATH, str(path))
+    kind = "backtest_product_failed"
+    hourly = ComponentDiagnostic("hourly", 1, kind)
+    write_outcome_hint(CommandOutcome(1, kind, diagnostics=(hourly,)))
+    assert read_outcome_hint(path, 1).diagnostics == (hourly,)
+    write_outcome_hint(
+        CommandOutcome(
+            1, kind, diagnostics=(hourly, ComponentDiagnostic("daily", 1, kind))
+        )
+    )
+    assert read_outcome_hint(path, 1).diagnostics == ()
 
 
 def test_cli_exports_backtest_outcome_without_changing_exit_contract(

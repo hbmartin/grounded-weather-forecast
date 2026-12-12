@@ -21,6 +21,7 @@ import argparse
 import fcntl
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -228,6 +229,19 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
 
     with TemporaryDirectory(prefix="gwf-stage-") as directory:
         path = Path(directory) / "outcome.json"
+        if "GWF_RUNTIME_ROOT" in os.environ:
+            from grounded_weather_forecast.config import dataset_config  # noqa: PLC0415
+
+            scores = paths.project / dataset_config(paths.raw_config).dir / "scores"
+            for target in (Path(directory), scores):
+                with suppress(OSError):
+                    location = target if target.is_dir() else target.parent
+                    print(
+                        f"{timestamp()} BACKTEST_STORAGE path={target.resolve()} "
+                        f"device={location.stat().st_dev} "
+                        f"free_bytes={shutil.disk_usage(location).free}",
+                        flush=True,
+                    )
         code = run_stage(
             step, paths, env={**os.environ, COMMAND_OUTCOME_PATH: str(path)}
         )
@@ -330,6 +344,20 @@ def maintain(
                 failures.append(label)
                 failed_stages.add(name)
                 if (
+                    step[:3] == ["backtest", "--source", "live"]
+                    and outcome.failure_kind == "backtest_product_failed"
+                    and outcome.diagnostics
+                    and all(
+                        item.stage == "hourly"
+                        and item.failure_kind == "backtest_product_failed"
+                        for item in outcome.diagnostics
+                    )
+                ):
+                    print(
+                        "hourly evaluation failed; continuing diagnostics", flush=True
+                    )
+                    continue
+                if (
                     name == "backtest"
                     and outcome.failure_kind not in PROMOTION_ONLY_FAILURE_KINDS
                 ):
@@ -365,10 +393,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         try:
             from grounded_weather_forecast.support_paths import (  # noqa: PLC0415
-                application_support_dir,
+                runtime_state_dir,
             )
 
-            stamp = application_support_dir() / "last-maintenance"
+            stamp = runtime_state_dir() / "last-maintenance"
         except (ImportError, ValueError, RuntimeError) as error:
             raise RuntimePathError(
                 f"maintenance support path unavailable: {error}"
@@ -409,4 +437,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if "GWF_RUNTIME_ROOT" in os.environ:
+        from runtime_exec import redirect_job_log
+
+        redirect_job_log("maintain")
     sys.exit(main())

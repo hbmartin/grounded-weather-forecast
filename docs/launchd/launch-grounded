@@ -24,7 +24,7 @@ fi
 shift 2
 
 case "$mode" in
-  maintain|predict|publish) ;;
+  maintain|predict|publish|verify|station|collector|ensembles) ;;
   *) fail 64 "unsupported mode: $mode" ;;
 esac
 
@@ -35,12 +35,47 @@ print -- "$(timestamp) START mode=$mode pid=$$ ppid=$PPID cwd=$PWD project=$proj
 
 # Read the mount table, rather than probing the project with this shell: macOS
 # may grant access to uv while denying it to a shell launched by launchd.
-if [[ "$project" = /Volumes/* ]]; then
+if [[ -n "${GWF_REQUIRED_MOUNT:-}" ]]; then
+  volume="$GWF_REQUIRED_MOUNT"
+elif [[ "$project" = /Volumes/* ]]; then
   volume_name="${project#/Volumes/}"
   volume="/Volumes/${volume_name%%/*}"
+else
+  volume=""
+fi
+
+if [[ -n "$volume" ]]; then
   /sbin/mount | /usr/bin/grep -Fq " on $volume (" ||
     fail 75 "required volume is not mounted: $volume"
   print -- "$(timestamp) MOUNT_OK mode=$mode volume=$volume"
+fi
+
+if [[ -n "${GWF_RUNTIME_ROOT+x}" ]]; then
+  [[ -n "$volume" && "$GWF_RUNTIME_ROOT" = "$volume/"* ]] ||
+    fail 64 "runtime root must be below the required mount"
+  [[ -d "$GWF_RUNTIME_ROOT" ]] || fail 75 "runtime root is unavailable"
+  root="${GWF_RUNTIME_ROOT:A}"
+  [[ "$root" = "${volume:A}/"* ]] ||
+    fail 64 "runtime root resolved outside the required mount"
+  for relative in scratch cache/uv logs publish; do
+    folder="$root/$relative"
+    [[ -d "$folder" && "${folder:A}" = "$root/"* ]] ||
+      fail 75 "runtime directory unavailable or outside the root: $folder"
+  done
+  export GWF_RUNTIME_ROOT="$root"
+  export TMPDIR="$root/scratch"
+  export UV_CACHE_DIR="$root/cache/uv"
+  export PYTHONDONTWRITEBYTECODE=1
+  if [[ "${GWF_JOB_LOG_VIA_UV:-0}" = 1 ]]; then
+    [[ -x "$1" && "${1:t}" = uv ]] || fail 64 "expected the configured uv executable"
+    uv="$1"
+    exec "$uv" --directory "$project" run --offline --no-sync --project "$project" \
+      python "${0:A:h}/runtime_exec.py" "$mode" "$@"
+  elif [[ "${GWF_JOB_LOG_VIA_UV:-0}" != off ]]; then
+    log="$root/logs/$mode.log"
+    [[ ! -L "$log" ]] || fail 75 "refusing linked job log: $log"
+    exec >>"$log" 2>&1 || fail 75 "cannot open job log: $log"
+  fi
 fi
 
 [[ -x "$1" ]] || fail 75 "command missing or not executable: $1"

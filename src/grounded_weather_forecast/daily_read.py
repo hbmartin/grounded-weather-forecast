@@ -21,6 +21,7 @@ from grounded_weather_forecast.daily_read_contract import (
 )
 from grounded_weather_forecast.health_policy import (
     FRESHNESS_THRESHOLDS,
+    STATION_ANCHOR_MAX_AGE,
     truth_qc_freshness,
     truth_qc_refresh_time,
 )
@@ -62,7 +63,9 @@ def timestamp(value: object) -> datetime:
     return result
 
 
-def freshness(value: object, now: datetime, limit: float) -> dict[str, Any]:
+def freshness(
+    value: object, now: datetime, limit: float, *, stale_at_limit: bool = False
+) -> dict[str, Any]:
     try:
         moment = timestamp(value)
     except (ValueError, TypeError, OverflowError):
@@ -76,7 +79,7 @@ def freshness(value: object, now: datetime, limit: float) -> dict[str, Any]:
     status = "fresh"
     if age < 0:
         status = "unknown"
-    elif age > limit:
+    elif age > limit or (stale_at_limit and age == limit):
         status = "stale"
     return {
         "status": status,
@@ -362,6 +365,12 @@ def read_forecast(
         "observation_freshness": freshness(
             raw.get("observation_at"), now, FRESHNESS_THRESHOLDS["truth_age_minutes"]
         ),
+        "observation_freshness_at_issue": freshness(
+            raw.get("observation_at"),
+            issued,
+            STATION_ANCHOR_MAX_AGE.total_seconds() / 60,
+            stale_at_limit=True,
+        ),
         "units": {s.name: s.unit or "1 (probability)" for s in HOURLY_VARIABLES},
         "coverage": {
             "expected_hours": WINDOW_HOURS,
@@ -464,7 +473,11 @@ def read_providers(
 
 
 def read_station(
-    snapshot: Snapshot, path: Path, published: Path, now: datetime
+    snapshot: Snapshot,
+    path: Path,
+    published: Path,
+    now: datetime,
+    receipt: Path | None = None,
 ) -> dict[str, Any]:
     failure = None
     try:
@@ -484,6 +497,15 @@ def read_station(
         source = "live_station_sqlite"
     except (OSError, ValueError, sqlite3.Error) as live_error:
         failure = "live_station_unavailable"
+        observed = _station_receipt(snapshot, receipt, now)
+        if observed is not None:
+            return {
+                "status": "ok" if observed["status"] == "fresh" else "partial",
+                "source": "station_collection_receipt",
+                "freshness": observed,
+                "limitations": [],
+                "published_station_path": str(published),
+            }
         try:
             moment = timestamp(snapshot.document(published)["metadata"]["observed_at"])
         except (OSError, ValueError, TypeError, KeyError):
@@ -504,6 +526,27 @@ def read_station(
         "limitations": [failure] if failure else [],
         "published_station_path": str(published),
     }
+
+
+def _station_receipt(
+    snapshot: Snapshot, path: Path | None, now: datetime
+) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    try:
+        raw = snapshot.document(path, 1)
+        checked = timestamp(raw["checked_at"])
+        observed = timestamp(raw["observed_at"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if observed > checked or checked > now:
+        return None
+    return freshness(
+        observed,
+        checked,
+        STATION_ANCHOR_MAX_AGE.total_seconds() / 60,
+        stale_at_limit=True,
+    ) | {"checked_at": checked.isoformat()}
 
 
 def _recent_rows(
@@ -1088,6 +1131,118 @@ def _unstable_component() -> dict[str, Any]:
     return {"status": "unknown", "limitations": ["concurrent_replacement_after_retry"]}
 
 
+def _product_evidence(
+    snapshot: Snapshot, config: Config, forecast: Mapping[str, Any], now: datetime
+) -> list[dict[str, Any]]:
+    releases = [
+        value
+        for value in forecast.get("release_ids", [])
+        if isinstance(value, str) and value.isalnum()
+    ]
+    evaluations: dict[str, set[str]] = {}
+    retained: set[str] = set()
+    for identifier in releases:
+        try:
+            release = snapshot.document(
+                config.artifacts_dir / "releases" / f"{identifier}.json"
+            )
+        except (OSError, ValueError):
+            continue
+        selections = release.get("selections")
+        if release.get("release_id") != identifier or not isinstance(selections, dict):
+            continue
+        for key, choice in selections.items():
+            product, _, _ = key.partition(".")
+            if product not in {"hourly", "daily", "minutely"} or not isinstance(
+                choice, dict
+            ):
+                continue
+            evaluation = choice.get("evaluation_id")
+            if isinstance(evaluation, str) and evaluation != "unknown":
+                evaluations.setdefault(product, set()).add(evaluation)
+            if choice.get("retained") is True:
+                retained.add(product)
+    if not evaluations:
+        return []
+    backtest = _product_clocks(
+        snapshot, config, now, "quality", "evaluation_id", "evaluation_created_at"
+    )
+    served = _product_clocks(
+        snapshot, config, now, "served_quality", "release_id", "latest_scored_issue_at"
+    )
+    return [
+        {
+            "product": product,
+            "evaluation_ids": sorted(ids),
+            "carried_forward": product in retained,
+            "evaluation_freshness": freshness(
+                max(
+                    (
+                        backtest[product, identifier]
+                        for identifier in ids
+                        if (product, identifier) in backtest
+                    ),
+                    default=None,
+                ),
+                now,
+                evidence_age_limit(),
+            ),
+            "latest_scored_issue_at": max(
+                (
+                    served[product, identifier]
+                    for identifier in releases
+                    if (product, identifier) in served
+                ),
+                default=None,
+            ),
+        }
+        for product, ids in sorted(evaluations.items())
+    ]
+
+
+def _product_clocks(
+    snapshot: Snapshot,
+    config: Config,
+    now: datetime,
+    ledger: str,
+    identifier: str,
+    field: str,
+) -> dict[tuple[str, str], datetime]:
+    try:
+        frame = snapshot.frame(
+            config.artifacts_dir / "history" / f"{ledger}.parquet",
+            {"product", "recorded_at", identifier, field},
+        )
+        clocks = (
+            frame.select(
+                "product",
+                identifier,
+                _utc_column(frame, field).alias(field),
+                _utc_column(frame, "recorded_at").alias("recorded_at"),
+            )
+            .filter(pl.col("recorded_at") <= now, pl.col(field) <= now)
+            .group_by("product", identifier)
+            .agg(pl.col(field).max())
+        )
+        return {
+            (product, identity): clock
+            for product, identity, clock in clocks.iter_rows()
+            if isinstance(product, str)
+            and isinstance(identity, str)
+            and isinstance(clock, datetime)
+        }
+    except (OSError, ValueError, TypeError, pl.exceptions.PolarsError):
+        return {}
+
+
+def _backtest_with_product_evidence(
+    snapshot: Snapshot, config: Config, forecast: Mapping[str, Any], now: datetime
+) -> dict[str, Any]:
+    return component(read_quality, snapshot, config, forecast, now, realized=False) | {
+        "products": _product_evidence(snapshot, config, forecast, now)
+    }
+
+
 def read_daily_report(
     config: Config,
     *,
@@ -1115,7 +1270,11 @@ def read_daily_report(
     readers: dict[str, Callable[[], dict[str, Any]]] = {
         "forecast": lambda: read_forecast(snapshot, forecast_path, start, now, zone),
         "station": lambda: read_station(
-            snapshot, config.station.db_path, published_station, now
+            snapshot,
+            config.station.db_path,
+            published_station,
+            now,
+            config.artifacts_dir / "station_collection.json",
         ),
         "providers": lambda: read_providers(
             config.forecasts.db_path,
@@ -1128,8 +1287,8 @@ def read_daily_report(
         "pipeline": lambda: read_pipeline(
             snapshot, config.artifacts_dir / "history/pipeline.parquet", now
         ),
-        "backtest": lambda: read_quality(
-            snapshot, config, result["forecast"], now, realized=False
+        "backtest": lambda: _backtest_with_product_evidence(
+            snapshot, config, result["forecast"], now
         ),
         "realized_live": lambda: read_quality(
             snapshot, config, result["forecast"], now, realized=True

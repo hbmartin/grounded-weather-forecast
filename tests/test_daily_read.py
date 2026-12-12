@@ -162,6 +162,7 @@ def test_daily_window_is_fixed_and_end_exclusive(tmp_path):
     assert result["forecast"]["units"]["pop"] == "1 (probability)"
     assert result["forecast"]["issued_at"] == "2026-10-22T13:50:00+00:00"
     assert result["forecast"]["observation_freshness"]["status"] == "fresh"
+    assert result["forecast"]["observation_freshness_at_issue"]["status"] == "unknown"
 
 
 @pytest.mark.parametrize(
@@ -439,6 +440,23 @@ def test_live_wal_is_refused_without_touching_source(tmp_path):
     with pytest.raises(reader.SourceError, match="sqlite_wal_source_unsafe"):
         reader._open_readonly(config.station.db_path)
     assert before == file_state(tmp_path)
+
+
+def test_station_receipt_reports_observation_at_its_check_time(tmp_path):
+    config, forecast, _ = setup(tmp_path)
+    write_json(
+        config.artifacts_dir / "station_collection.json",
+        {
+            "schema_version": 1,
+            "checked_at": START,
+            "observed_at": START - timedelta(minutes=30),
+        },
+    )
+    station = read(config, forecast)["operational_health"]["station"]
+    assert station["source"] == "station_collection_receipt"
+    assert station["freshness"]["checked_at"] == START.isoformat()
+    assert station["freshness"]["age_minutes"] == 30
+    assert station["freshness"]["status"] == "stale"
 
 
 def test_historical_alarms_and_latest_completed_runs(tmp_path):
