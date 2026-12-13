@@ -18,11 +18,14 @@ plist, and populate the root with `scratch`, `cache/uv`, `logs`, `publish/staged
 `station`, and `backups`. Keep datasets, artifacts, reports, forecast archives,
 and the provider cache on the configured volume.
 
-Stage the exact Git revision and matching plists while the current agents keep
-running. Use a private staging directory below the configured runtime root:
+Run the staging tool from a checkout of the requested Git revision. The tool
+checks that its own source and the supervisor match that revision. Use an
+internal-disk Python 3.13 or newer and a private staging directory below the
+configured runtime root. Run the tool using that selected interpreter or a
+virtual environment based on it. The current agents can keep running.
 
 ```bash
-uv run python docs/launchd/stage_launch_bundle.py \
+uv run --python "$INTERNAL_PYTHON" python docs/launchd/stage_launch_bundle.py \
   "$DEPLOY_REVISION" "$INTERNAL_BUNDLE_ROOT" "$RUNTIME_ROOT/backups/$DEPLOY_REVISION" \
   "$INTERNAL_PYTHON" /absolute/path/to/configured-agents/*.plist
 plutil -lint "$RUNTIME_ROOT/backups/$DEPLOY_REVISION/"*.plist
@@ -56,8 +59,9 @@ with direct uv arguments before routing them through the launcher:
   __REPO__ run --project __REPO__ grounded-weather-forecast --config __REPO__/config.toml
   ingest-ensembles`
 
-Use `GWF_JOB_LOG_VIA_UV=off` for the standalone prediction and maintenance
-wrappers. Supply a direct `uv run` command with the absolute wrapper path as
+Standalone prediction and maintenance wrappers require
+`GWF_JOB_LOG_VIA_UV=off`. A different mode is refused at staging and startup.
+Supply a direct `uv run` command with the absolute wrapper path as
 the script immediately after `python`, `python3` or `python3.N`. The launcher
 accepts the global `--directory` option before `run`. It accepts `--directory`,
 `--project`, and `--python` with values and `--locked`, `--frozen`, `--offline`,
@@ -66,7 +70,9 @@ An optional `--` ends the options. Symlinked standalone installs are resolved
 before checking their sibling helpers. For direct commands that can open their
 runtime logs without uv, omit the setting or use `0`.
 
-The system-disk supervisor starts the actual bootstrap once and waits up to
+The launcher gives the configured Python interpreter five seconds to report
+that it supports Python 3.13 or newer. An unusable interpreter exits 75 with
+one system diagnostic. The supervisor then starts the actual bootstrap once and waits up to
 60 seconds for confirmation that the required runtime log has opened. Invalid
 arguments exit 64. Missing volume, invalid bundle, refused log, uv startup
 failure, and startup timeout exit 75 with one macOS system diagnostic. The

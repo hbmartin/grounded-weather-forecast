@@ -7,15 +7,49 @@ import json
 import os
 import plistlib
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from runtime_supervisor import BUNDLE_FILES, standalone_script
+from runtime_supervisor import BUNDLE_FILES, validate_logging_command
 
 
 def git(*argv: str) -> bytes:
     repo = Path(__file__).resolve().parents[2]
     return subprocess.check_output(["git", "-C", str(repo), *argv])  # noqa: S603, S607
+
+
+def check_launch_python(python: Path) -> None:
+    if not python.is_absolute():
+        raise ValueError("specify the absolute path to the internal launch Python")
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise ValueError("the launch Python must be executable")
+    if sys.version_info < (3, 13):
+        raise ValueError("run staging with Python 3.13 or newer")
+    # A virtual environment may have its own entry point to the base Python.
+    # Verify the requested executable as a file identity without running it.
+    base_python = Path(getattr(sys, "_base_executable", sys.executable))
+    if not (python.samefile(sys.executable) or python.samefile(base_python)):
+        raise ValueError(
+            "run staging with the selected launch Python (Python 3.13 or newer), for example "
+            "uv run --python PYTHON python docs/launchd/stage_launch_bundle.py"
+        )
+
+
+def require_staging_revision(revision: str) -> None:
+    if git("rev-parse", "HEAD").decode().strip() != revision:
+        raise ValueError(
+            "run the staging tool from a checkout of the requested revision"
+        )
+    for path in (
+        Path(__file__).resolve(),
+        Path(__file__).with_name("runtime_supervisor.py").resolve(),
+    ):
+        expected = git("show", f"{revision}:docs/launchd/{path.name}")
+        if path.read_bytes() != expected:
+            raise ValueError(
+                f"staging source differs from the requested revision: {path.name}"
+            )
 
 
 def stage_bundle(revision: str, bundle: Path) -> None:
@@ -64,8 +98,10 @@ def stage_plist(plist: Path, bundle: Path, python: Path, output: Path) -> bytes:
         raise ValueError(
             f"{plist.name}: plist snapshots must be staged below the runtime root"
         )
-    if bundle.is_relative_to(mount) or python.resolve(strict=True).is_relative_to(
-        mount
+    if (
+        bundle.is_relative_to(mount)
+        or python.is_relative_to(mount)
+        or python.resolve(strict=True).is_relative_to(mount)
     ):
         raise ValueError(
             f"{plist.name}: the bundle and launch Python belong on the internal disk"
@@ -81,11 +117,14 @@ def stage_plist(plist: Path, bundle: Path, python: Path, output: Path) -> bytes:
         raise ValueError(
             f"{plist.name}: reconcile the working directory with the job project"
         )
-    if env.get("GWF_JOB_LOG_VIA_UV") == "off":
-        index = standalone_script(mode, command)
+    try:
+        index = validate_logging_command(
+            mode, env.get("GWF_JOB_LOG_VIA_UV") or "0", command
+        )
+    except (ValueError,) as error:  # noqa: B013
+        raise ValueError(f"{plist.name}: {error}") from error
+    if index is not None:
         command[index] = str(bundle / Path(command[index]).name)
-    elif env.get("GWF_JOB_LOG_VIA_UV") == "1" and Path(command[0]).name != "uv":
-        raise ValueError(f"{plist.name}: mode 1 requires a direct uv command")
     agent["ProgramArguments"] = [
         str(bundle / "launch-grounded"),
         mode,
@@ -120,11 +159,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
-        if not args.python.is_absolute():
-            raise ValueError("specify the absolute path to the internal launch Python")
         python = args.python
-        if not python.is_file() or not os.access(python, os.X_OK):
-            raise ValueError("the launch Python must be executable")
         revision = (
             git(
                 "rev-parse",
@@ -135,6 +170,8 @@ def main() -> int:
             .decode()
             .strip()
         )
+        require_staging_revision(revision)
+        check_launch_python(python)
         bundle = args.bundle_root.resolve() / revision
         output = args.output.resolve()
         if output.exists() or len({path.name for path in args.plists}) != len(

@@ -54,6 +54,10 @@ STAGED: Path | None = None
 STATION_TIMEOUT_S = 180
 
 
+def wrapper_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
 def support_dir() -> Path:
     if HERE is not None:
         return HERE
@@ -171,7 +175,7 @@ def maybe_spawn_restore(paths: RuntimePaths) -> None:
         process = subprocess.Popen(  # noqa: S603 - fixed uv binary and script
             [
                 *paths.command(
-                    "python", str(support_dir() / "daily-maintenance.py"), "--restore"
+                    "python", str(wrapper_dir() / "daily-maintenance.py"), "--restore"
                 ),
             ],
             stdout=log,
@@ -544,7 +548,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"{timestamp()} PROJECT_CWD cwd={paths.project} project={paths.project} forecast={paths.forecast}",
             flush=True,
         )
-        sys.path.insert(0, str(support_dir()))
+        # Keep bundled launch helpers ahead of the separate publisher assets.
+        sys.path[:0] = [str(wrapper_dir()), str(support_dir())]
         shadow_enabled, shadow_error = (
             shadow_preflight(paths, args.shadow_protocol)
             if args.shadow_root is not None

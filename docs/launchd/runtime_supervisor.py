@@ -1,6 +1,8 @@
 # ruff: noqa: INP001 -- standalone LaunchAgent supervisor
 """Watch one launch until its runtime log opens, on the internal disk."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -47,40 +49,95 @@ def interrupt(signum: int, _frame: object) -> None:
     raise InterruptedLaunch(signum)
 
 
-def standalone_script(mode: str, command: list[str]) -> int:
-    """Return the script index only when Python is the actual uv run command."""
+def uv_run_payload(command: list[str]) -> int | None:
+    """Locate the executable in the supported uv run command form."""
     offset = 1
     if command[offset : offset + 1] == ["--directory"]:
         offset += 2
     elif offset < len(command) and command[offset].startswith("--directory="):
         offset += 1
-    if command[offset : offset + 1] == ["run"]:
-        offset += 1
-        while offset < len(command):
-            option = command[offset]
-            if option == "--":
-                offset += 1
-                break
-            if option in UV_SWITCHES:
-                offset += 1
-            elif option in UV_VALUE_OPTIONS:
-                offset += 2
-            elif "=" in option and option.partition("=")[0] in UV_VALUE_OPTIONS:
-                offset += 1
-            else:
-                break
-        if offset + 1 < len(command):
-            interpreter, script = command[offset : offset + 2]
-            if (
-                re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?", Path(interpreter).name)
-                and Path(script).is_absolute()
-                and Path(script).name == WRAPPERS.get(mode)
-            ):
-                return offset + 1
+    if command[offset : offset + 1] != ["run"]:
+        return None
+    offset += 1
+    while offset < len(command):
+        option = command[offset]
+        if option == "--":
+            return offset + 1
+        if option in UV_SWITCHES:
+            offset += 1
+        elif option in UV_VALUE_OPTIONS:
+            offset += 2
+        elif "=" in option and option.partition("=")[0] in UV_VALUE_OPTIONS:
+            offset += 1
+        else:
+            break
+    return offset
+
+
+def is_python(command: str) -> bool:
+    return bool(re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?", Path(command).name))
+
+
+def standalone_script(mode: str, command: list[str]) -> int:
+    """Return the script index only when Python is the actual uv run command."""
+    offset = uv_run_payload(command)
+    if offset is not None and offset + 1 < len(command):
+        interpreter, script = command[offset : offset + 2]
+        if (
+            is_python(interpreter)
+            and Path(script).is_absolute()
+            and Path(script).name == WRAPPERS.get(mode)
+        ):
+            return offset + 1
     raise InvalidLaunchError(
         "GWF_JOB_LOG_VIA_UV=off requires uv run with the standalone prediction or "
         "maintenance wrapper by absolute path after the Python interpreter"
     )
+
+
+def invokes_standalone_wrapper(command: list[str]) -> bool:
+    using_uv = Path(command[0]).name == "uv"
+    offset = uv_run_payload(command) if using_uv else 0
+    if using_uv and (
+        offset is None or (offset < len(command) and command[offset].startswith("-"))
+    ):
+        # Native jobs can use additional uv options. If the payload cannot be
+        # identified, reserve wrapper paths so no wrapper can take the lock twice.
+        return any(Path(argument).name in WRAPPERS.values() for argument in command[1:])
+    if offset is None or offset >= len(command):
+        return False
+    executable = command[offset]
+    if Path(executable).name in WRAPPERS.values():
+        return True
+    if not is_python(executable):
+        return False
+
+    offset += 1
+    while offset < len(command):
+        option = command[offset]
+        if option == "--":
+            offset += 1
+            break
+        if option == "-" or option.startswith(("-c", "-m")):
+            return False
+        if not option.startswith("-"):
+            break
+        offset += 2 if option in {"-W", "-X", "--check-hash-based-pycs"} else 1
+    return offset < len(command) and Path(command[offset]).name in WRAPPERS.values()
+
+
+def validate_logging_command(mode: str, logging: str, command: list[str]) -> int | None:
+    if logging not in {"0", "1", "off"}:
+        raise InvalidLaunchError(f"unsupported GWF_JOB_LOG_VIA_UV: {logging}")
+    if logging != "0" and Path(command[0]).name != "uv":
+        raise InvalidLaunchError(
+            f"GWF_JOB_LOG_VIA_UV={logging} requires the uv executable"
+        )
+    if logging == "off":
+        return standalone_script(mode, command)
+    if invokes_standalone_wrapper(command):
+        raise InvalidLaunchError("standalone wrappers require GWF_JOB_LOG_VIA_UV=off")
+    return None
 
 
 def configure_runtime(volume: str) -> None:
@@ -140,14 +197,8 @@ def launch_command(
     folder = Path(__file__).parent
     bootstrap = str(folder / "runtime_exec.py")
     logging = os.environ.get("GWF_JOB_LOG_VIA_UV") or "0"
-    if logging not in {"0", "1", "off"}:
-        raise InvalidLaunchError(f"unsupported GWF_JOB_LOG_VIA_UV: {logging}")
-    if logging != "0" and Path(command[0]).name != "uv":
-        raise InvalidLaunchError(
-            f"GWF_JOB_LOG_VIA_UV={logging} requires the uv executable"
-        )
-    if logging == "off":
-        script_index = standalone_script(mode, command)
+    script_index = validate_logging_command(mode, logging, command)
+    if script_index is not None:
         script = Path(command[script_index]).resolve()
         check_bundle(folder, script)
         require_files(script.parent, "runtime_exec.py", "launchd_paths.py", script.name)

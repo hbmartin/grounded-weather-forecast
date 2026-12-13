@@ -1,6 +1,8 @@
 # ruff: noqa: INP001 -- standalone launchd helper
 """Bind job output and own the prediction lock before running the job."""
 
+from __future__ import annotations
+
 import fcntl
 import os
 import runpy
