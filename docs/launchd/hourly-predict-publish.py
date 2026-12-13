@@ -596,6 +596,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    if redirect_runtime_log("predict") is not None:
+    result = redirect_runtime_log("predict")
+    if result is not None and result is not True:
         sys.exit(75)
+
+    if "GWF_RUNTIME_ROOT" in os.environ:
+        try:
+            from runtime_exec import prediction_job_lock
+
+            with prediction_job_lock():
+                sys.exit(main())
+        except (ImportError, OSError) as error:
+            print(f"Cannot start predict: {error}", file=sys.stderr, flush=True)
+            sys.exit(75)
     sys.exit(main())

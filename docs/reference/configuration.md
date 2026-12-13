@@ -17,9 +17,8 @@ directory.
 
 ## Environment variables
 
-There is exactly **one** environment-variable mechanism in the entire codebase: a
-value of the form `"$VARNAME"` in `[truth_qc] synoptic_token` is read from the
-environment at use time.
+In `config.toml`, a value of the form `"$VARNAME"` in
+`[truth_qc] synoptic_token` is read from the environment at use time.
 
 ```toml
 [truth_qc]
@@ -485,6 +484,18 @@ apply whenever the dashboard is generated, including by `report`.
 They preserve the configuration fingerprint used for evaluation and approvals.
 
 ---
+
+## LaunchAgent environment
+
+| Variable | Use |
+|---|---|
+| `GWF_REQUIRED_MOUNT` | Absolute mount path required by a runtime-backed agent. |
+| `GWF_RUNTIME_ROOT` | Existing directory below the mount for runtime logs, cache, scratch, publication state, and recovery data. |
+| `GWF_LAUNCH_PYTHON` | Absolute system-disk Python executable for the startup supervisor. Local unmanaged installs can use `python3` on the agent's PATH. |
+| `GWF_LAUNCH_BUNDLE` | Git revision pinned by the plist staging tool. It must match the installed bundle directory and manifest. |
+| `GWF_JOB_LOG_VIA_UV` | Use `1` for native uv commands, `off` for standalone prediction and maintenance wrappers, or `0` for direct command logging. |
+
+See the [cutover runbook](../launchd/runtime-cutover.md) for staging and rollback.
 
 ## Keeping `config.toml` out of git
 

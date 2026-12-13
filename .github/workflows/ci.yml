@@ -118,6 +118,11 @@ jobs:
           for attempt in 1 2 3; do
             uv run --no-sync pytest tests/test_shadow_startup_recovery.py tests/test_shadow_authority.py tests/test_shadow_guardian_lifecycle.py tests/test_shadow_supervision.py tests/test_shadow_owned_lifecycle.py tests/test_shadow_native_guards.py tests/test_shadow_output_preparation.py tests/test_shadow_lifecycle.py
           done
+      - name: Test launch startup and recovery on macOS
+        if: runner.os == 'macOS'
+        run: |
+          zsh -n docs/launchd/launch-grounded
+          uv run --no-sync pytest tests/test_launchd.py
 
   windows-import-smoke:
     runs-on: windows-latest

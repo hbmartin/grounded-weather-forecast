@@ -24,6 +24,9 @@ backtesting or serving methods that consume ensemble features.
 
 ## Installing
 
+For jobs with an external runtime root, follow the [versioned bundle installation](launchd/runtime-cutover.md#stage-a-launch-bundle).
+The template installation below is for local jobs without a runtime root.
+
 1. Install the shared launcher on the internal disk, then copy the five plist
    templates into `~/Library/LaunchAgents/`. Fill their `__PLACEHOLDERS__`
    (including the absolute `__LAUNCHER__` and `__UV__` paths for `maintain`
@@ -72,21 +75,15 @@ Importing them does not change the environment or working directory, register
 exit logging, or execute jobs. Their entry points default `POLARS_MAX_THREADS`
 to **2** and log the job's start/end and exit status.
 
-Install `launchd_paths.py` alongside both standalone wrappers, and include the
-standard-library supervisor helper when preparing shadow support. Also install
-`runtime_exec.py`. With `GWF_RUNTIME_ROOT` set, the wrappers must open their
-log under the runtime root before starting work. A missing helper or
-unavailable log exits 75 with one macOS system diagnostic identifying the
-mode and reason. The launcher reports its own refusals the same way, including
-uv failures before a wrapper starts. Copy the wrappers and helpers together, as
-below. See the [cutover guide](launchd/runtime-cutover.md#job-logs) for the
-logging settings for native CLI agents and standalone wrappers, and for
-[finding a failed start](launchd/runtime-cutover.md#finding-a-failed-start).
-
-```bash
-cp docs/launchd/{launchd_paths.py,runtime_exec.py,shadow_supervisor.py,daily-maintenance.py,hourly-predict-publish.py} \
-  "$HOME/Library/Application Support/grounded-weather-forecast/"
-```
+For runtime-backed agents, install the wrappers and helpers with the
+[versioned bundle tool](launchd/runtime-cutover.md#stage-a-launch-bundle).
+The supervisor opens the required job log and, for prediction, holds a shared
+lock from before prediction begins through publication. An unavailable log
+stops the job and emits one macOS system diagnostic. See
+[finding a failed start](launchd/runtime-cutover.md#finding-a-failed-start) and
+[recovering a prediction](launchd/runtime-cutover.md#recover-an-interrupted-prediction).
+For a local standalone install, keep the wrapper with its sibling helpers
+from the same revision.
 
 The project directory comes from the job's working directory, selected by
 `uv --directory`. Both wrappers validate the project identity and parse its TOML

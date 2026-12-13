@@ -8,16 +8,33 @@ existing directory beneath it. Configure the same absolute SQLite destination as
 runtime root is `/Volumes/Pro2T/weather/runtime`, and the database is
 `station/aw2sqlite.db` under that root.
 
-Install the launcher, the standalone wrappers, `runtime_exec.py` and
-`launchd_paths.py` in one folder on the system disk, so launchd can reach the
-mount check. Populate the runtime root
-with `scratch`, `cache/uv`, `logs`, `publish/staged`, `station`, and `backups`.
-Route the station, provider collector, ensemble ingest, maintenance, prediction,
-and verification jobs through the launcher with their respective modes. Set the
-two environment keys in each agent and preserve its schedule. The launcher passes
-scratch and cache paths to children. Keep the configured dataset, artifacts,
-reports, forecast archive, and provider cache on the same volume. The mount check
-stops an agent with exit 75 if the volume is missing.
+## Stage a launch bundle
+
+Keep the launcher and its helpers in a revision-named bundle on the system disk.
+The launch agents select a complete bundle with absolute paths. The runtime
+lease and log checks still use the configured external volume. Set
+`GWF_REQUIRED_MOUNT` and `GWF_RUNTIME_ROOT` in each runtime-backed source
+plist, and populate the root with `scratch`, `cache/uv`, `logs`, `publish/staged`,
+`station`, and `backups`. Keep datasets, artifacts, reports, forecast archives,
+and the provider cache on the configured volume.
+
+Stage the exact Git revision and matching plists while the current agents keep
+running. Use a private staging directory below the configured runtime root:
+
+```bash
+uv run python docs/launchd/stage_launch_bundle.py \
+  "$DEPLOY_REVISION" "$INTERNAL_BUNDLE_ROOT" "$RUNTIME_ROOT/backups/$DEPLOY_REVISION" \
+  "$INTERNAL_PYTHON" /absolute/path/to/configured-agents/*.plist
+plutil -lint "$RUNTIME_ROOT/backups/$DEPLOY_REVISION/"*.plist
+```
+
+Pass only the runtime-backed agents using this launcher. The staging tool
+preserves labels and schedules, removes launchd stdout and stderr paths, and
+pins the launcher and standalone wrapper to the same bundle. It sets the
+launchd working directory to `/` so launchd can start the launcher when the
+data volume is unavailable. The supervisor enters each configured project
+after checking the runtime. Keep each old bundle and its exact plist set
+together for rollback. A bundle manifest mismatch stops the job before uv runs.
 
 ## Job logs
 
@@ -39,35 +56,32 @@ with direct uv arguments before routing them through the launcher:
   __REPO__ run --project __REPO__ grounded-weather-forecast --config __REPO__/config.toml
   ingest-ensembles`
 
-Use `GWF_JOB_LOG_VIA_UV=off` for the installed standalone prediction and
-maintenance wrappers. The job command must be uv. Its arguments must name the
-mode's wrapper (`hourly-predict-publish.py` for `predict`,
-`daily-maintenance.py` for `maintain`) by absolute path, right after `python`,
-`python3` or `python3.N`. Python imports `runtime_exec.py` and
-`launchd_paths.py` from the wrapper's folder after resolving links, so the
-launcher checks for them there. The wrappers open their own runtime log before
-starting any work. For jobs that rely on shell redirection, leave the setting
-unset and verify the launcher can write to the runtime log directory.
+Use `GWF_JOB_LOG_VIA_UV=off` for the standalone prediction and maintenance
+wrappers. Supply a direct `uv run` command with the absolute wrapper path as
+the script immediately after `python`, `python3` or `python3.N`. The launcher
+accepts the global `--directory` option before `run`. It accepts `--directory`,
+`--project`, and `--python` with values and `--locked`, `--frozen`, `--offline`,
+`--no-sync`, and `--quiet`/`-q` as switches in the run options.
+An optional `--` ends the options. Symlinked standalone installs are resolved
+before checking their sibling helpers. For direct commands that can open their
+runtime logs without uv, omit the setting or use `0`.
 
-Remove `StandardOutPath` and `StandardErrorPath` from the runtime-backed
-agents, so that nothing is written outside the runtime root. Job log files live
-under the configured runtime root. Every refusal before the job log opens
-sends one macOS system diagnostic with the mode and reason. Invalid arguments
-exit 64. A missing volume, log or required logging helper exits 75. With `1`
-or `off`, the launcher first runs the job's own uv command with
-`python -c pass`. uv's refusals, such as a stale lock or a missing environment,
-are then reported the same way with exit 75. On manual invocations the same
-reason is also printed on stderr.
+The system-disk supervisor starts the actual bootstrap once and waits up to
+60 seconds for confirmation that the required runtime log has opened. Invalid
+arguments exit 64. Missing volume, invalid bundle, refused log, uv startup
+failure, and startup timeout exit 75 with one macOS system diagnostic. The
+startup deadline ends at log open. At that point application startup errors
+and job output go to the runtime log, and the job can continue past 60 seconds.
 
 ### Finding a failed start
 
 List the diagnostics with `/usr/bin/log show --last 1d --style compact
 --predicate 'process == "logger" AND eventMessage BEGINSWITH "ERROR mode="'`.
-Give the full path, because zsh has its own `log` builtin. If the runtime log
-has no new START record and there is no diagnostic, the job failed after the
-uv check but before its log opened, for example on a Python error in a
-wrapper. `launchctl print gui/$(id -u)/LABEL` shows the agent's
-`last exit code`. Run its `ProgramArguments` by hand to see the message.
+Use the full command path in zsh. Check `launchctl print gui/$(id -u)/LABEL`
+for the agent's state, PID, and last exit code. A running agent can still be
+within its startup window. Check the runtime log for errors after it opens.
+Missing log and missing diagnostic on an exited agent can indicate launchd
+could not execute the launcher or its system-disk interpreter.
 
 ## Rehearse
 
@@ -117,6 +131,50 @@ database, including readings after
 cutover, and keep both station readers on that destination. Use the saved
 configuration and publication state to recover the previous forecast without
 rewinding the public issue time.
+
+## Replace an existing Pro2T bundle
+
+1. Exercise the new bundle and its rollback in an isolated runtime with a
+   separate publication target. Check the code, dataset, and configuration
+   identities against the approved release. Launcher-only changes leave the
+   forecast evidence identity intact. If any serving evidence identity changes,
+   qualify the new release using the [rehearsal steps](#rehearse).
+2. Wait for the current forecast to publish and check that the agents being
+   switched are idle. Allow enough time before the next scheduled issue to
+   restore the old agents. Back up their exact plists under the runtime root
+   with private permissions. Preserve the station collector schedule, station
+   database, approved release, and publication state during a launcher-only switch.
+3. Boot out each affected idle label, replace its plist with the tested staged
+   version, and bootstrap it again. Use the same label and launch domain. If a
+   bootstrap fails or the next publication or independent verification fails,
+   restore the previous plist set as a unit and rebootstrap those agents.
+4. Verify that the next scheduled forecast advances the public issue time and
+   has ordered lower and upper temperature and humidity intervals on every
+   hourly row. Confirm independent verification and the corresponding runtime
+   logs. Keep the previous bundle until the new agents have passed these checks.
+   Restore the previous launcher and plist set without rolling back the station
+   database, publication floor, or release when the switch is launcher-only.
+
+## Recover an interrupted prediction
+
+Scheduled and manual publication attempts launched with the same runtime share
+`publish/predict-job.lock`. An overlapping attempt exits 75 before it generates
+or publishes output. The OS releases the lock when its holder exits. Leave the
+lock file in place.
+
+1. Inspect the specific forecast agent with `launchctl print gui/$(id -u)/LABEL`
+   and inspect the process tree with `ps -axo pid,ppid,pgid,stat,command`. Record
+   the active supervisor PID and the process-group ID of its job child. Check
+   the prediction log to distinguish a stuck start from work in progress.
+2. For a confirmed stuck attempt, ask launchd to send TERM with
+   `launchctl kill SIGTERM gui/$(id -u)/LABEL`. The supervisor forwards shutdown
+   to its job group and reaps the child. Poll the label and process table until
+   the old invocation and its job group have exited. If either still exists or
+   ownership is unclear, leave recovery pending.
+3. Start the same label with `launchctl kickstart gui/$(id -u)/LABEL` once it is
+   idle. Check the new PID and the eventual publication. Use this same launcher
+   or the guarded wrapper for a manual retry, so it acquires the shared lock.
+   If the lock still reports contention, leave the active attempt in control.
 
 ## Temperature study
 

@@ -438,6 +438,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    if redirect_runtime_log("maintain") is not None:
+    result = redirect_runtime_log("maintain")
+    if result is not None and result is not True:
         sys.exit(75)
     sys.exit(main())
