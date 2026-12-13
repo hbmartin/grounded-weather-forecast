@@ -18,6 +18,7 @@ import pytest
 
 from grounded_weather_forecast.status import EXIT_NO_FOLDS
 
+REAL_UV = shutil.which("uv")
 SCRIPT = Path(__file__).parents[1] / "docs/launchd/daily-maintenance.py"
 
 
@@ -1489,6 +1490,8 @@ def test_installed_wrapper_stops_without_runtime_log_helper(
     ("returned", "expected_exit"),
     [
         pytest.param("None", 1, id="redirected"),
+        pytest.param("True", 1, id="boolean-success"),
+        pytest.param("False", 75, id="boolean-refusal"),
         pytest.param("'no log'", 75, id="refused"),
     ],
 )
@@ -1505,6 +1508,8 @@ def test_wrapper_honours_older_installed_helper(
         f"{helper}\n\ndef redirect_runtime_log(mode):\n    return {returned}\n",
         encoding="utf-8",
     )
+    shutil.copyfile(SCRIPT.with_name("runtime_exec.py"), installed / "runtime_exec.py")
+    (tmp_path / "runtime" / "publish").mkdir(parents=True)
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env["GWF_RUNTIME_ROOT"] = str(tmp_path / "runtime")
@@ -1562,15 +1567,19 @@ class LauncherFixture(NamedTuple):
 
 FAKE_UV = """#!/bin/sh
 printf '%s\\n' "$*" >>"$FAKE_UV_CALLS"
-case "$*" in
-  *" -c pass")
-    if [ -n "${FAKE_UV_PREFLIGHT_FAIL:-}" ]; then
-      printf 'error: lockfile needs updating\\nhint: run uv lock\\n' >&2
-      exit 2
-    fi
-    exit 0 ;;
-esac
-printf 'child invoked\\n'
+if [ -n "${FAKE_UV_FAIL:-}" ]; then
+  printf 'error: lockfile needs updating\\nhint: run uv lock\\n' >&2
+  exit 2
+fi
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    python|*/python|python3|*/python3|python3.13)
+      shift
+      exec "$GWF_LAUNCH_PYTHON" "$@" ;;
+  esac
+  shift
+done
+exit 64
 """
 
 STANDALONE_WRAPPERS = ("hourly-predict-publish.py", "daily-maintenance.py")
@@ -1579,8 +1588,10 @@ RUNTIME_HELPERS = ("runtime_exec.py", "launchd_paths.py")
 
 def install_standalone_files(folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
-    for name in (*RUNTIME_HELPERS, *STANDALONE_WRAPPERS):
-        (folder / name).touch()
+    for name in RUNTIME_HELPERS:
+        shutil.copyfile(SCRIPT.with_name(name), folder / name)
+    for name in STANDALONE_WRAPPERS:
+        (folder / name).write_text('print("child invoked")\n', encoding="utf-8")
 
 
 def system_log_lines(fixture: LauncherFixture) -> list[str]:
@@ -1619,6 +1630,13 @@ def runtime_launcher(tmp_path):
         encoding="utf-8",
     )
     install_standalone_files(tmp_path)
+    source = SCRIPT.with_name("runtime_supervisor.py").read_text(encoding="utf-8")
+    (tmp_path / "runtime_supervisor.py").write_text(
+        source.replace('"/usr/bin/logger"', repr(str(fake_logger))).replace(
+            "STOP_GRACE = 1.0", "STOP_GRACE = 0.05"
+        ),
+        encoding="utf-8",
+    )
     uv = tmp_path / "uv"
     uv.write_text(FAKE_UV, encoding="utf-8")
     uv.chmod(0o755)
@@ -1627,15 +1645,19 @@ def runtime_launcher(tmp_path):
         "GWF_REQUIRED_MOUNT": str(tmp_path),
         "GWF_RUNTIME_ROOT": str(runtime),
         "FAKE_UV_CALLS": str(uv_calls),
+        "GWF_LAUNCH_PYTHON": sys.executable,
     }
 
-    def run(mode, logging, *argv, launcher_path=launcher, extra_env=None):
+    def run(
+        mode, logging, *argv, launcher_path=launcher, project=tmp_path, extra_env=None
+    ):
         return subprocess.run(  # noqa: S603 -- temporary launcher and fixture commands
-            [zsh, str(launcher_path), mode, str(tmp_path), *argv],
+            [zsh, str(launcher_path), mode, str(project), *argv],
             env=env | {"GWF_JOB_LOG_VIA_UV": logging} | (extra_env or {}),
             capture_output=True,
             check=False,
             text=True,
+            timeout=12,
         )
 
     return LauncherFixture(run, str(uv), runtime, launcher, system_log, uv_calls)
@@ -1647,10 +1669,13 @@ def test_launcher_off_is_reserved_for_standalone_wrapper(runtime_launcher, tmp_p
         "predict", "off", runtime_launcher.uv, "run", "--locked", "python", standalone
     )
     assert wrapped.returncode == 0, wrapped.stderr
-    assert "child invoked" in wrapped.stdout
-    # The preflight repeats the job's own uv options with a no-op program.
-    preflight = runtime_launcher.uv_calls.read_text(encoding="utf-8").splitlines()[0]
-    assert preflight == "run --locked python -c pass"
+    assert (
+        "child invoked" in (runtime_launcher.runtime / "logs/predict.log").read_text()
+    )
+    calls = runtime_launcher.uv_calls.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 1
+    assert calls[0].startswith("run --locked python -B ")
+    assert "--supervised predict" in calls[0]
     native = runtime_launcher.run(
         "publish",
         "off",
@@ -1735,7 +1760,7 @@ def test_launcher_reports_every_argument_refusal_once(
 
 
 @pytest.mark.parametrize("logging", ["1", "off"])
-def test_launcher_reports_uv_preflight_failure(runtime_launcher, tmp_path, logging):
+def test_launcher_reports_real_uv_startup_failure(runtime_launcher, tmp_path, logging):
     standalone = str(tmp_path / "hourly-predict-publish.py")
     result = runtime_launcher.run(
         "predict",
@@ -1745,13 +1770,10 @@ def test_launcher_reports_uv_preflight_failure(runtime_launcher, tmp_path, loggi
         "--locked",
         "python",
         standalone,
-        extra_env={"FAKE_UV_PREFLIGHT_FAIL": "1"},
+        extra_env={"FAKE_UV_FAIL": "1"},
     )
     assert result.returncode == 75
-    reason = (
-        "uv could not start the job environment: "
-        "error: lockfile needs updating | hint: run uv lock"
-    )
+    reason = "error: lockfile needs updating | hint: run uv lock"
     assert reason in result.stderr
     assert "child invoked" not in result.stdout
     lines = system_log_lines(runtime_launcher)
@@ -1765,6 +1787,7 @@ def test_launcher_off_accepts_install_folder_reached_through_link(
     real = tmp_path / "real install"
     install_standalone_files(real)
     shutil.copy2(runtime_launcher.launcher, real / "launch-grounded")
+    shutil.copy2(tmp_path / "runtime_supervisor.py", real / "runtime_supervisor.py")
     link = tmp_path / "linked install"
     link.symlink_to(real, target_is_directory=True)
     result = runtime_launcher.run(
@@ -1777,7 +1800,9 @@ def test_launcher_off_accepts_install_folder_reached_through_link(
         launcher_path=link / "launch-grounded",
     )
     assert result.returncode == 0, result.stderr
-    assert "child invoked" in result.stdout
+    assert (
+        "child invoked" in (runtime_launcher.runtime / "logs/predict.log").read_text()
+    )
 
 
 @pytest.mark.parametrize("interpreter", ["python3", "python3.13", "/usr/bin/python3"])
@@ -1787,7 +1812,9 @@ def test_launcher_off_accepts_versioned_python(runtime_launcher, tmp_path, inter
         "maintain", "off", runtime_launcher.uv, "run", interpreter, standalone
     )
     assert result.returncode == 0, result.stderr
-    assert "child invoked" in result.stdout
+    assert (
+        "child invoked" in (runtime_launcher.runtime / "logs/maintain.log").read_text()
+    )
 
 
 def test_launcher_off_checks_helpers_beside_the_wrapper(runtime_launcher, tmp_path):
@@ -1833,7 +1860,6 @@ def test_launcher_off_refuses_relative_or_missing_wrapper(runtime_launcher, tmp_
 
 def test_install_command_copies_every_sibling_helper():
     import ast  # noqa: PLC0415
-    import re  # noqa: PLC0415
 
     folder = SCRIPT.parent
     siblings = {path.stem for path in folder.glob("*.py")}
@@ -1849,8 +1875,246 @@ def test_install_command_copies_every_sibling_helper():
                 imported.add(node.module)
             elif isinstance(node, ast.Import):
                 imported.update(a.name for a in node.names if a.name in siblings)
-    scheduling = (folder.parents[0] / "scheduling.md").read_text(encoding="utf-8")
-    copied = re.search(r"cp docs/launchd/\{([^}]*)\}", scheduling)
-    assert copied is not None
+    supervisor = load_script(folder / "runtime_supervisor.py")
     assert imported >= {"launchd_paths", "runtime_exec", "shadow_supervisor"}
-    assert {f"{module}.py" for module in imported} <= set(copied[1].split(","))
+    assert {f"{module}.py" for module in imported} <= set(supervisor.BUNDLE_FILES)
+
+
+def test_launcher_off_rejects_wrapper_tokens_after_another_executable(
+    runtime_launcher, tmp_path
+):
+    result = runtime_launcher.run(
+        "predict",
+        "off",
+        runtime_launcher.uv,
+        "run",
+        "/usr/bin/true",
+        "python",
+        str(tmp_path / "hourly-predict-publish.py"),
+    )
+    assert result.returncode == 64
+    assert not runtime_launcher.uv_calls.exists()
+    assert not (runtime_launcher.runtime / "logs/predict.log").exists()
+
+
+def test_launch_logs_missing_mount_once(runtime_launcher, tmp_path):
+    result = runtime_launcher.run(
+        "predict",
+        "off",
+        runtime_launcher.uv,
+        "run",
+        "python",
+        str(tmp_path / "hourly-predict-publish.py"),
+        extra_env={"GWF_REQUIRED_MOUNT": str(tmp_path / "missing")},
+    )
+    assert result.returncode == 75
+    assert "required volume is not mounted" in result.stderr
+    assert len(system_log_lines(runtime_launcher)) == expected_system_log_count()
+    assert not runtime_launcher.uv_calls.exists()
+
+
+def test_startup_timeout_stops_and_reaps_owned_group(runtime_launcher, tmp_path):
+    pidfile = tmp_path / "pid"
+    launcher_uv = Path(runtime_launcher.uv)
+    launcher_uv.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$$\" >{quote(str(pidfile))}\nexec /bin/sleep 8\n",
+        encoding="utf-8",
+    )
+    supervisor = tmp_path / "runtime_supervisor.py"
+    supervisor.write_text(
+        supervisor.read_text().replace(
+            "STARTUP_TIMEOUT = 60.0", "STARTUP_TIMEOUT = 0.5"
+        )
+    )
+    result = runtime_launcher.run(
+        "predict",
+        "off",
+        runtime_launcher.uv,
+        "run",
+        "python",
+        str(tmp_path / "hourly-predict-publish.py"),
+    )
+    assert result.returncode == 75
+    assert "startup timed out" in result.stderr
+    assert len(system_log_lines(runtime_launcher)) == expected_system_log_count()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)
+    assert not (runtime_launcher.runtime / "logs/predict.log").exists()
+
+
+def test_running_job_can_outlast_startup_deadline(runtime_launcher, tmp_path):
+    wrapper = tmp_path / "hourly-predict-publish.py"
+    wrapper.write_text("import time\ntime.sleep(1.2)\nprint('finished work')\n")
+    supervisor = tmp_path / "runtime_supervisor.py"
+    supervisor.write_text(
+        supervisor.read_text().replace(
+            "STARTUP_TIMEOUT = 60.0", "STARTUP_TIMEOUT = 0.8"
+        )
+    )
+    result = runtime_launcher.run(
+        "predict", "off", runtime_launcher.uv, "run", "python", str(wrapper)
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        "finished work" in (runtime_launcher.runtime / "logs/predict.log").read_text()
+    )
+    assert not system_log_lines(runtime_launcher)
+
+
+def test_invalid_log_prevents_any_job_work(runtime_launcher, tmp_path):
+    target = runtime_launcher.runtime / "logs/predict.log"
+    target.mkdir()
+    result = runtime_launcher.run(
+        "predict",
+        "off",
+        runtime_launcher.uv,
+        "run",
+        "python",
+        str(tmp_path / "hourly-predict-publish.py"),
+    )
+    assert result.returncode == 75
+    assert "cannot open required runtime log" in result.stderr
+    assert "child invoked" not in result.stdout
+    assert len(system_log_lines(runtime_launcher)) == expected_system_log_count()
+
+
+def test_launcher_handles_real_uv_standalone_and_native_jobs(
+    runtime_launcher, tmp_path
+):
+    uv = REAL_UV
+    if not uv:
+        pytest.skip("real uv integration test")
+    project = Path(__file__).resolve().parents[1]
+    args = ("--directory", str(project), "run", "--locked", "--project", str(project))
+    env = {"UV_OFFLINE": "1", "UV_NO_SYNC": "1"}
+    standalone = runtime_launcher.run(
+        "predict",
+        "off",
+        uv,
+        *args,
+        "python",
+        str(tmp_path / "hourly-predict-publish.py"),
+        project=project,
+        extra_env=env,
+    )
+    assert standalone.returncode == 0, standalone.stderr
+    assert (
+        "child invoked" in (runtime_launcher.runtime / "logs/predict.log").read_text()
+    )
+    native = runtime_launcher.run(
+        "verify",
+        "1",
+        uv,
+        *args,
+        "python",
+        "-c",
+        "print('native job ran')",
+        project=project,
+        extra_env=env,
+    )
+    assert native.returncode == 0, native.stderr
+    assert (
+        "native job ran" in (runtime_launcher.runtime / "logs/verify.log").read_text()
+    )
+
+
+def test_forecast_job_lock_excludes_a_concurrent_publish(runtime_launcher, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+    from time import monotonic, sleep  # noqa: PLC0415
+
+    started = tmp_path / "started"
+    release = tmp_path / "release"
+    wrapper = tmp_path / "hourly-predict-publish.py"
+    wrapper.write_text(
+        "from pathlib import Path\n"
+        "from time import monotonic, sleep\n"
+        f"Path({str(started)!r}).touch()\n"
+        "deadline = monotonic() + 6\n"
+        f"while not Path({str(release)!r}).exists() and monotonic() < deadline:\n"
+        "    sleep(0.025)\n"
+    )
+    with ThreadPoolExecutor() as pool:
+        active = pool.submit(
+            runtime_launcher.run,
+            "predict",
+            "off",
+            runtime_launcher.uv,
+            "run",
+            "python",
+            str(wrapper),
+        )
+        try:
+            deadline = monotonic() + 4
+            while not started.exists() and monotonic() < deadline:
+                sleep(0.025)
+            assert started.exists()
+            refused = runtime_launcher.run(
+                "publish", "0", "/bin/sh", "-c", "printf 'duplicate publication\\n'"
+            )
+            assert refused.returncode == 75
+            log = (runtime_launcher.runtime / "logs/publish.log").read_text()
+            assert "already holds the runtime job lock" in log
+            assert "duplicate publication" not in log
+        finally:
+            release.touch()
+        assert active.result(timeout=7).returncode == 0
+    later = runtime_launcher.run(
+        "publish", "0", "/bin/sh", "-c", "printf 'subsequent publication\\n'"
+    )
+    assert later.returncode == 0
+    assert (
+        "subsequent publication"
+        in (runtime_launcher.runtime / "logs/publish.log").read_text()
+    )
+
+
+def test_managed_launcher_rejects_mixed_bundle_before_uv(runtime_launcher, tmp_path):
+    import hashlib  # noqa: PLC0415
+
+    supervisor = load_script(SCRIPT.with_name("runtime_supervisor.py"))
+    (tmp_path / "shadow_supervisor.py").touch()
+    manifest = {
+        "revision": tmp_path.name,
+        "files": {
+            name: hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
+            for name in supervisor.BUNDLE_FILES
+        },
+    }
+    (tmp_path / "bundle.json").write_text(json.dumps(manifest))
+    (tmp_path / "launchd_paths.py").write_text(
+        "def redirect_runtime_log(mode): return True\n"
+    )
+    result = runtime_launcher.run(
+        "predict",
+        "off",
+        runtime_launcher.uv,
+        "run",
+        "python",
+        str(tmp_path / "hourly-predict-publish.py"),
+        extra_env={"GWF_LAUNCH_BUNDLE": tmp_path.name},
+    )
+    assert result.returncode == 75
+    assert "mixed launch bundle" in result.stderr
+    assert "launchd_paths.py differs" in result.stderr
+    assert not runtime_launcher.uv_calls.exists()
+    assert len(system_log_lines(runtime_launcher)) == expected_system_log_count()
+
+
+def test_stage_bundle_installs_complete_revision_read_only(tmp_path, monkeypatch):
+    import stat  # noqa: PLC0415
+
+    staging = load_script(SCRIPT.with_name("stage_launch_bundle.py"))
+    revision = "a" * 40
+    bundle = tmp_path / "bundles" / revision
+    monkeypatch.setattr(
+        staging, "git", lambda _verb, ref: ref.partition(":")[2].encode()
+    )
+    staging.stage_bundle(revision, bundle)
+    staging.stage_bundle(revision, bundle)
+    manifest = json.loads((bundle / "bundle.json").read_text())
+    assert manifest["revision"] == revision
+    assert set(manifest["files"]) == set(staging.BUNDLE_FILES)
+    assert stat.S_IMODE(bundle.stat().st_mode) == 0o500
+    assert stat.S_IMODE((bundle / "launch-grounded").stat().st_mode) == 0o500
+    assert stat.S_IMODE((bundle / "runtime_exec.py").stat().st_mode) == 0o400
+    bundle.chmod(0o700)  # Let pytest clear the disposable fixture on the next run.

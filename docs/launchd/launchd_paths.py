@@ -54,8 +54,8 @@ def redirect_runtime_log(mode: str) -> str | None:
 
     ``None`` means the job log is open, or no runtime root is configured. A
     refusal is reported once here and its reason returned, so the caller only
-    has to exit 75. Keep this contract: installed wrappers and helpers are
-    copied separately, and an older helper returns ``None`` after redirecting.
+    has to exit 75. This is the return convention for older standalone
+    wrappers and helpers that use ``None`` and a refusal reason.
     """
     if "GWF_RUNTIME_ROOT" not in os.environ:
         return None

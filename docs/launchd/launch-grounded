@@ -23,48 +23,6 @@ fail() {
   exit "$code"
 }
 
-# Succeeds when the job is uv running this mode's standalone wrapper by
-# absolute path after a python interpreter. Sets wrapper_index to the
-# interpreter's argv position and wrapper_path to the resolved wrapper.
-find_standalone_wrapper() {
-  local wrapper index
-  case "$mode" in
-    maintain) wrapper=daily-maintenance.py ;;
-    predict) wrapper=hourly-predict-publish.py ;;
-    *) return 1 ;;
-  esac
-  [[ -x "$1" && "${1:t}" = uv ]] || return 1
-  for (( index = 3; index <= $#; index++ )); do
-    [[ "${@[index]:t}" = "$wrapper" &&
-      "${@[index - 1]:t}" = (python|python3|python3.<->) ]] || continue
-    [[ "${@[index]}" = /* ]] || return 1
-    wrapper_index=$(( index - 1 ))
-    wrapper_path="${@[index]:A}"
-    return 0
-  done
-  return 1
-}
-
-# Python imports the helpers from the folder of the script it runs, after
-# resolving links, so check them there. Extra arguments are further files.
-require_runtime_logging_helpers() {
-  local folder="$1" file
-  shift
-  for file in runtime_exec.py launchd_paths.py "$@"; do
-    [[ -f "$folder/$file" && -r "$folder/$file" ]] ||
-      fail 75 "required runtime logging helper unavailable: $file in $folder"
-  done
-}
-
-# Run the job's uv command with a no-op program first, so that uv's own
-# refusals (a stale lock, a missing environment) reach the system log.
-preflight_uv() {
-  local output
-  output="$("$@" -c pass 2>&1 </dev/null)" && return 0
-  output="${output//$'\n'/ | }"
-  fail 75 "uv could not start the job environment: ${output[1,1000]}"
-}
-
 mode="${1:-}"
 project="${2:-}"
 if (( $# < 3 )); then
@@ -102,36 +60,17 @@ fi
 if [[ -n "${GWF_RUNTIME_ROOT+x}" ]]; then
   [[ -n "$volume" && "$GWF_RUNTIME_ROOT" = "$volume/"* ]] ||
     fail 64 "runtime root must be below the required mount"
-  [[ -d "$GWF_RUNTIME_ROOT" ]] || fail 75 "runtime root is unavailable"
-  root="${GWF_RUNTIME_ROOT:A}"
-  [[ "$root" = "${volume:A}/"* ]] ||
-    fail 64 "runtime root resolved outside the required mount"
-  for relative in scratch cache/uv logs publish; do
-    folder="$root/$relative"
-    [[ -d "$folder" && "${folder:A}" = "$root/"* ]] ||
-      fail 75 "runtime directory unavailable or outside the root: $folder"
-  done
-  export GWF_RUNTIME_ROOT="$root"
-  export TMPDIR="$root/scratch"
-  export UV_CACHE_DIR="$root/cache/uv"
-  export PYTHONDONTWRITEBYTECODE=1
-  if [[ "${GWF_JOB_LOG_VIA_UV:-0}" = 1 ]]; then
-    [[ -x "$1" && "${1:t}" = uv ]] ||
-      fail 64 "GWF_JOB_LOG_VIA_UV=1 requires the uv executable as the job command, got: $1 (see runtime-cutover.md)"
-    uv="$1"
-    require_runtime_logging_helpers "$launcher_dir"
-    uv_python=("$uv" --directory "$project" run --offline --no-sync --project "$project" python)
-    preflight_uv "${uv_python[@]}"
-    exec "${uv_python[@]}" "$launcher_dir/runtime_exec.py" "$mode" "$@"
-  elif [[ "${GWF_JOB_LOG_VIA_UV:-0}" = off ]]; then
-    find_standalone_wrapper "$@" ||
-      fail 64 "GWF_JOB_LOG_VIA_UV=off requires uv running this mode's standalone prediction or maintenance wrapper by absolute path after python (see runtime-cutover.md)"
-    require_runtime_logging_helpers "${wrapper_path:h}" "${wrapper_path:t}"
-    preflight_uv "${@[1,wrapper_index]}"
+
+  supervisor="$launcher_dir/runtime_supervisor.py"
+  [[ -f "$supervisor" && -r "$supervisor" ]] ||
+    fail 75 "required launch supervisor unavailable: $supervisor"
+  python="${GWF_LAUNCH_PYTHON:-$(command -v python3)}"
+  [[ "$python" = /* && "$python" != "$volume/"* && -x "$python" && "${python:A}" != "$volume/"* ]] ||
+    fail 75 "GWF_LAUNCH_PYTHON must name an executable Python on the internal disk"
+  if exec "$python" -I -B "$supervisor" "$mode" "$project" "$volume" "$@"; then
+    exit 0
   else
-    log="$root/logs/$mode.log"
-    [[ ! -L "$log" ]] || fail 75 "refusing linked job log: $log"
-    exec >>"$log" 2>&1 || fail 75 "cannot open job log: $log"
+    fail 75 "cannot execute launch supervisor"
   fi
 fi
 
