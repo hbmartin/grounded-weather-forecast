@@ -15,34 +15,54 @@ fail() {
   shift
   local message="ERROR mode=${mode:-unknown}: $*"
   print -u2 -- "$(timestamp) $message"
-  if [[ "$code" = 75 && -n "${GWF_RUNTIME_ROOT+x}" && "$OSTYPE" = darwin* ]]; then
+  # Runtime-backed agents have no launchd stderr file, so that nothing is
+  # written outside the runtime root. Every refusal goes to the system log.
+  if [[ -n "${GWF_RUNTIME_ROOT+x}" && "$OSTYPE" = darwin* ]]; then
     /usr/bin/logger -t grounded-weather-forecast -p user.err "$message" >/dev/null 2>&1
   fi
   exit "$code"
 }
 
-uses_standalone_wrapper() {
-  local wrapper
+# Succeeds when the job is uv running this mode's standalone wrapper by
+# absolute path after a python interpreter. Sets wrapper_index to the
+# interpreter's argv position and wrapper_path to the resolved wrapper.
+find_standalone_wrapper() {
+  local wrapper index
   case "$mode" in
     maintain) wrapper=daily-maintenance.py ;;
     predict) wrapper=hourly-predict-publish.py ;;
     *) return 1 ;;
   esac
-  [[ "${1:t}" = uv ]] || return 1
-  local argument previous=""
-  for argument in "$@"; do
-    [[ "$previous" = python && "$argument" = "$launcher_dir/$wrapper" ]] && return 0
-    previous="$argument"
+  [[ -x "$1" && "${1:t}" = uv ]] || return 1
+  for (( index = 3; index <= $#; index++ )); do
+    [[ "${@[index]:t}" = "$wrapper" &&
+      "${@[index - 1]:t}" = (python|python3|python3.<->) ]] || continue
+    [[ "${@[index]}" = /* ]] || return 1
+    wrapper_index=$(( index - 1 ))
+    wrapper_path="${@[index]:A}"
+    return 0
   done
   return 1
 }
 
+# Python imports the helpers from the folder of the script it runs, after
+# resolving links, so check them there. Extra arguments are further files.
 require_runtime_logging_helpers() {
-  local helper
-  for helper in runtime_exec.py launchd_paths.py; do
-    [[ -f "$launcher_dir/$helper" && -r "$launcher_dir/$helper" ]] ||
-      fail 75 "required runtime logging helper unavailable: $helper"
+  local folder="$1" file
+  shift
+  for file in runtime_exec.py launchd_paths.py "$@"; do
+    [[ -f "$folder/$file" && -r "$folder/$file" ]] ||
+      fail 75 "required runtime logging helper unavailable: $file in $folder"
   done
+}
+
+# Run the job's uv command with a no-op program first, so that uv's own
+# refusals (a stale lock, a missing environment) reach the system log.
+preflight_uv() {
+  local output
+  output="$("$@" -c pass 2>&1 </dev/null)" && return 0
+  output="${output//$'\n'/ | }"
+  fail 75 "uv could not start the job environment: ${output[1,1000]}"
 }
 
 mode="${1:-}"
@@ -99,13 +119,15 @@ if [[ -n "${GWF_RUNTIME_ROOT+x}" ]]; then
     [[ -x "$1" && "${1:t}" = uv ]] ||
       fail 64 "GWF_JOB_LOG_VIA_UV=1 requires the uv executable as the job command, got: $1 (see runtime-cutover.md)"
     uv="$1"
-    require_runtime_logging_helpers
-    exec "$uv" --directory "$project" run --offline --no-sync --project "$project" \
-      python "$launcher_dir/runtime_exec.py" "$mode" "$@"
+    require_runtime_logging_helpers "$launcher_dir"
+    uv_python=("$uv" --directory "$project" run --offline --no-sync --project "$project" python)
+    preflight_uv "${uv_python[@]}"
+    exec "${uv_python[@]}" "$launcher_dir/runtime_exec.py" "$mode" "$@"
   elif [[ "${GWF_JOB_LOG_VIA_UV:-0}" = off ]]; then
-    uses_standalone_wrapper "$@" ||
-      fail 64 "GWF_JOB_LOG_VIA_UV=off requires the installed standalone prediction or maintenance wrapper"
-    require_runtime_logging_helpers
+    find_standalone_wrapper "$@" ||
+      fail 64 "GWF_JOB_LOG_VIA_UV=off requires uv running this mode's standalone prediction or maintenance wrapper by absolute path after python (see runtime-cutover.md)"
+    require_runtime_logging_helpers "${wrapper_path:h}" "${wrapper_path:t}"
+    preflight_uv "${@[1,wrapper_index]}"
   else
     log="$root/logs/$mode.log"
     [[ ! -L "$log" ]] || fail 75 "refusing linked job log: $log"

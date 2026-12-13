@@ -77,8 +77,11 @@ standard-library supervisor helper when preparing shadow support. Also install
 `runtime_exec.py`. With `GWF_RUNTIME_ROOT` set, the wrappers must open their
 log under the runtime root before starting work. A missing helper or
 unavailable log exits 75 with one macOS system diagnostic identifying the
-mode and reason. See the [cutover guide](launchd/runtime-cutover.md#job-logs)
-for the logging settings for native CLI agents and standalone wrappers.
+mode and reason. The launcher reports its own refusals the same way, including
+uv failures before a wrapper starts. Copy the wrappers and helpers together, as
+below. See the [cutover guide](launchd/runtime-cutover.md#job-logs) for the
+logging settings for native CLI agents and standalone wrappers, and for
+[finding a failed start](launchd/runtime-cutover.md#finding-a-failed-start).
 
 ```bash
 cp docs/launchd/{launchd_paths.py,runtime_exec.py,shadow_supervisor.py,daily-maintenance.py,hourly-predict-publish.py} \

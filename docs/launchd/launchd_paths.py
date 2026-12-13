@@ -49,22 +49,28 @@ def report_startup_failure(mode: str, reason: str) -> None:
             )
 
 
-def redirect_runtime_log(mode: str) -> bool:
-    """Redirect output before work starts, reporting any refusal once."""
+def redirect_runtime_log(mode: str) -> str | None:
+    """Redirect output before work starts; return the reason when that is refused.
+
+    ``None`` means the job log is open, or no runtime root is configured. A
+    refusal is reported once here and its reason returned, so the caller only
+    has to exit 75. Keep this contract: installed wrappers and helpers are
+    copied separately, and an older helper returns ``None`` after redirecting.
+    """
     if "GWF_RUNTIME_ROOT" not in os.environ:
-        return True
+        return None
     try:
         from runtime_exec import redirect_job_log  # noqa: PLC0415
 
         redirect_job_log(mode)
     except (ImportError, SyntaxError, OSError) as error:
-        report_startup_failure(
-            mode,
+        reason = (
             "required runtime job log unavailable; install runtime_exec.py beside "
-            f"the wrappers and check the runtime logs folder: {error!r}",
+            f"the wrappers and check the runtime logs folder: {error!r}"
         )
-        return False
-    return True
+        report_startup_failure(mode, reason)
+        return reason
+    return None
 
 
 def subprocess_exit_code(returncode: int) -> int:
