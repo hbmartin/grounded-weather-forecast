@@ -491,7 +491,7 @@ They preserve the configuration fingerprint used for evaluation and approvals.
 |---|---|
 | `GWF_REQUIRED_MOUNT` | Absolute mount path required by a runtime-backed agent. |
 | `GWF_RUNTIME_ROOT` | Existing directory below the mount for runtime logs, cache, scratch, publication state, and recovery data. |
-| `GWF_LAUNCH_PYTHON` | Absolute system-disk Python executable for the startup supervisor. Local unmanaged installs can use `python3` on the agent's PATH. |
+| `GWF_LAUNCH_PYTHON` | Absolute system-disk Python 3.13+ executable for the startup supervisor. Local unmanaged installs can use a compatible `python3` on the agent's PATH. |
 | `GWF_LAUNCH_BUNDLE` | Git revision pinned by the plist staging tool. It must match the installed bundle directory and manifest. |
 | `GWF_JOB_LOG_VIA_UV` | Use `1` for native uv commands, `off` for standalone prediction and maintenance wrappers, or `0` for direct command logging. |
 

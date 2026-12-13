@@ -67,11 +67,18 @@ if [[ -n "${GWF_RUNTIME_ROOT+x}" ]]; then
   python="${GWF_LAUNCH_PYTHON:-$(command -v python3)}"
   [[ "$python" = /* && "$python" != "$volume/"* && -x "$python" && "${python:A}" != "$volume/"* ]] ||
     fail 75 "GWF_LAUNCH_PYTHON must name an executable Python on the internal disk"
-  if exec "$python" -I -B "$supervisor" "$mode" "$project" "$volume" "$@"; then
-    exit 0
-  else
-    fail 75 "cannot execute launch supervisor"
+
+  # Test the actual interpreter before replacing this shell. zsh exits on a
+  # failed exec, so the system diagnostic must happen while the shell is alive.
+  coproc "$python" -I -B -c 'import sys; print("ready" if sys.version_info >= (3, 13) else "unsupported")' </dev/null 2>/dev/null
+  probe_pid=$!
+  if ! read -r -t 5 python_status <&p; then
+    kill -KILL "$probe_pid" 2>/dev/null || true
+    fail 75 "cannot start launch Python within 5 seconds: $python"
   fi
+  [[ "$python_status" = ready ]] ||
+    fail 75 "GWF_LAUNCH_PYTHON must run Python 3.13 or newer: $python"
+  exec "$python" -I -B "$supervisor" "$mode" "$project" "$volume" "$@"
 fi
 
 [[ -x "$1" ]] || fail 75 "command missing or not executable: $1"

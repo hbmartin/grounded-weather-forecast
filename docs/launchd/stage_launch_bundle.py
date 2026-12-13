@@ -10,12 +10,54 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from runtime_supervisor import BUNDLE_FILES, standalone_script
+from runtime_supervisor import BUNDLE_FILES, validate_logging_command
 
 
 def git(*argv: str) -> bytes:
     repo = Path(__file__).resolve().parents[2]
     return subprocess.check_output(["git", "-C", str(repo), *argv])  # noqa: S603, S607
+
+
+def check_launch_python(python: Path) -> None:
+    if not python.is_absolute():
+        raise ValueError("specify the absolute path to the internal launch Python")
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise ValueError("the launch Python must be executable")
+    try:
+        probe = subprocess.run(  # noqa: S603 -- configured interpreter with a fixed probe
+            [
+                str(python),
+                "-I",
+                "-B",
+                "-c",
+                'import sys; print("ready" if sys.version_info >= (3, 13) else "unsupported")',
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"cannot start launch Python: {python}") from error
+    if probe.returncode != 0 or probe.stdout.strip() != "ready":
+        raise ValueError(f"launch Python must run Python 3.13 or newer: {python}")
+
+
+def require_staging_revision(revision: str) -> None:
+    if git("rev-parse", "HEAD").decode().strip() != revision:
+        raise ValueError(
+            "run the staging tool from a checkout of the requested revision"
+        )
+    for path in (
+        Path(__file__).resolve(),
+        Path(__file__).with_name("runtime_supervisor.py").resolve(),
+    ):
+        expected = git("show", f"{revision}:docs/launchd/{path.name}")
+        if path.read_bytes() != expected:
+            raise ValueError(
+                f"staging source differs from the requested revision: {path.name}"
+            )
 
 
 def stage_bundle(revision: str, bundle: Path) -> None:
@@ -81,11 +123,14 @@ def stage_plist(plist: Path, bundle: Path, python: Path, output: Path) -> bytes:
         raise ValueError(
             f"{plist.name}: reconcile the working directory with the job project"
         )
-    if env.get("GWF_JOB_LOG_VIA_UV") == "off":
-        index = standalone_script(mode, command)
+    try:
+        index = validate_logging_command(
+            mode, env.get("GWF_JOB_LOG_VIA_UV") or "0", command
+        )
+    except (ValueError,) as error:  # noqa: B013
+        raise ValueError(f"{plist.name}: {error}") from error
+    if index is not None:
         command[index] = str(bundle / Path(command[index]).name)
-    elif env.get("GWF_JOB_LOG_VIA_UV") == "1" and Path(command[0]).name != "uv":
-        raise ValueError(f"{plist.name}: mode 1 requires a direct uv command")
     agent["ProgramArguments"] = [
         str(bundle / "launch-grounded"),
         mode,
@@ -120,11 +165,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
-        if not args.python.is_absolute():
-            raise ValueError("specify the absolute path to the internal launch Python")
         python = args.python
-        if not python.is_file() or not os.access(python, os.X_OK):
-            raise ValueError("the launch Python must be executable")
         revision = (
             git(
                 "rev-parse",
@@ -135,6 +176,8 @@ def main() -> int:
             .decode()
             .strip()
         )
+        require_staging_revision(revision)
+        check_launch_python(python)
         bundle = args.bundle_root.resolve() / revision
         output = args.output.resolve()
         if output.exists() or len({path.name for path in args.plists}) != len(

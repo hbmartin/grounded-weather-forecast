@@ -473,7 +473,7 @@ def test_actual_restore_spawns_detached_child_without_lock_probe(monkeypatch, tm
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         hourly.maybe_spawn_restore(paths)
     assert len(calls) == 1
-    assert calls[0][0][-1] == "--restore"
+    assert calls[0][0][-2:] == [str(SCRIPT), "--restore"]
     assert calls[0][1]["start_new_session"] is True
     assert "VIRTUAL_ENV" not in calls[0][1]["env"]
     assert not any(key.startswith("UV_") for key in calls[0][1]["env"])
@@ -1761,15 +1761,16 @@ def test_launcher_reports_every_argument_refusal_once(
 
 @pytest.mark.parametrize("logging", ["1", "off"])
 def test_launcher_reports_real_uv_startup_failure(runtime_launcher, tmp_path, logging):
-    standalone = str(tmp_path / "hourly-predict-publish.py")
+    command = ("grounded-weather-forecast", "publish")
+    if logging == "off":
+        command = ("python", str(tmp_path / "hourly-predict-publish.py"))
     result = runtime_launcher.run(
         "predict",
         logging,
         runtime_launcher.uv,
         "run",
         "--locked",
-        "python",
-        standalone,
+        *command,
         extra_env={"FAKE_UV_FAIL": "1"},
     )
     assert result.returncode == 75
@@ -2118,3 +2119,193 @@ def test_stage_bundle_installs_complete_revision_read_only(tmp_path, monkeypatch
     assert stat.S_IMODE((bundle / "launch-grounded").stat().st_mode) == 0o500
     assert stat.S_IMODE((bundle / "runtime_exec.py").stat().st_mode) == 0o400
     bundle.chmod(0o700)  # Let pytest clear the disposable fixture on the next run.
+
+
+def test_bundled_shadow_helper_has_priority_over_application_support(
+    monkeypatch, tmp_path
+):
+    hourly = load_script(SCRIPT.with_name("hourly-predict-publish.py"))
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    support = tmp_path / "application-support"
+    support.mkdir()
+    for directory in (support, bundle):
+        (directory / "shadow_supervisor.py").touch()
+    monkeypatch.setattr(hourly, "wrapper_dir", lambda: bundle)
+    monkeypatch.setattr(hourly, "HERE", support)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(hourly, "run_predict", lambda _paths: 1)
+
+    assert hourly.main([]) == 1
+    spec = importlib.machinery.PathFinder.find_spec("shadow_supervisor")
+    assert spec is not None
+    assert spec.origin == str(bundle / "shadow_supervisor.py")
+
+
+@pytest.mark.parametrize("logging", ["", "0", "1"])
+def test_launcher_refuses_wrong_logging_mode_before_running_standalone(
+    runtime_launcher, tmp_path, logging
+):
+    result = runtime_launcher.run(
+        "predict",
+        logging,
+        runtime_launcher.uv,
+        "run",
+        "--locked",
+        "python",
+        str(tmp_path / "hourly-predict-publish.py"),
+    )
+    assert result.returncode == 64
+    assert "standalone wrappers require GWF_JOB_LOG_VIA_UV=off" in result.stderr
+    assert len(system_log_lines(runtime_launcher)) == expected_system_log_count()
+    assert not runtime_launcher.uv_calls.exists()
+    assert not (runtime_launcher.runtime / "logs/predict.log").exists()
+
+
+@pytest.mark.parametrize(
+    "uv_options",
+    [
+        ("--offline", "run"),
+        ("run", "--group", "dev"),
+    ],
+)
+def test_launcher_refuses_misconfigured_wrapper_with_additional_uv_options(
+    runtime_launcher, tmp_path, uv_options
+):
+    result = runtime_launcher.run(
+        "predict",
+        "1",
+        runtime_launcher.uv,
+        *uv_options,
+        "python",
+        str(tmp_path / "hourly-predict-publish.py"),
+    )
+    assert result.returncode == 64
+    assert "standalone wrappers require GWF_JOB_LOG_VIA_UV=off" in result.stderr
+    assert not runtime_launcher.uv_calls.exists()
+
+
+def test_launcher_refuses_direct_python_wrapper_with_interpreter_options(
+    runtime_launcher, tmp_path
+):
+    result = runtime_launcher.run(
+        "predict",
+        "0",
+        sys.executable,
+        "-u",
+        str(tmp_path / "hourly-predict-publish.py"),
+    )
+    assert result.returncode == 64
+    assert "standalone wrappers require GWF_JOB_LOG_VIA_UV=off" in result.stderr
+    assert not (runtime_launcher.runtime / "logs/predict.log").exists()
+
+
+@pytest.mark.parametrize("failure", ["non-python", "broken-interpreter", "old-version"])
+def test_launcher_diagnoses_unusable_python_before_bootstrap(
+    runtime_launcher, tmp_path, failure
+):
+    python = tmp_path.with_name(f"{tmp_path.name}-test-python")
+    if failure == "old-version":
+        python.write_text("#!/bin/sh\nprintf 'unsupported\\n'\n")
+    elif failure == "broken-interpreter":
+        python.write_text(f"#!{tmp_path / 'missing-interpreter'}\n")
+    else:
+        python.write_text("#!/bin/sh\nexit 0\n")
+    python.chmod(0o700)
+
+    result = runtime_launcher.run(
+        "predict",
+        "off",
+        runtime_launcher.uv,
+        "run",
+        "python",
+        str(tmp_path / "hourly-predict-publish.py"),
+        extra_env={"GWF_LAUNCH_PYTHON": str(python)},
+    )
+    assert result.returncode == 75
+    expected = (
+        "Python 3.13 or newer"
+        if failure == "old-version"
+        else "cannot start launch Python"
+    )
+    assert expected in result.stderr
+    assert len(system_log_lines(runtime_launcher)) == expected_system_log_count()
+    assert not runtime_launcher.uv_calls.exists()
+
+
+def test_stage_plist_rejects_standalone_logging_mismatch(tmp_path):
+    import plistlib  # noqa: PLC0415
+
+    staging = load_script(SCRIPT.with_name("stage_launch_bundle.py"))
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    plist = tmp_path / "predict.plist"
+    plist.write_bytes(
+        plistlib.dumps(
+            {
+                "ProgramArguments": [
+                    "/path/launch-grounded",
+                    "predict",
+                    "/path/project",
+                    "/path/uv",
+                    "run",
+                    "python",
+                    "/path/hourly-predict-publish.py",
+                ],
+                "EnvironmentVariables": {
+                    "GWF_REQUIRED_MOUNT": str(tmp_path),
+                    "GWF_RUNTIME_ROOT": str(runtime),
+                },
+            }
+        )
+    )
+    with pytest.raises(
+        ValueError, match="standalone wrappers require GWF_JOB_LOG_VIA_UV=off"
+    ):
+        staging.stage_plist(
+            plist,
+            Path("/example/bundles/revision"),
+            Path(sys.executable),
+            runtime / "staged",
+        )
+
+
+def test_staging_requires_the_requested_revision_and_pristine_helper_sources(
+    monkeypatch,
+):
+    staging = load_script(SCRIPT.with_name("stage_launch_bundle.py"))
+    revision = "a" * 40
+    seen = []
+
+    def git(verb, argument):
+        seen.append((verb, argument))
+        if verb == "rev-parse":
+            return revision.encode()
+        return SCRIPT.with_name(argument.rsplit("/", 1)[-1]).read_bytes()
+
+    monkeypatch.setattr(staging, "git", git)
+    with pytest.raises(ValueError, match="checkout of the requested revision"):
+        staging.require_staging_revision("b" * 40)
+    assert seen == [("rev-parse", "HEAD")]
+
+    staging.require_staging_revision(revision)
+    assert seen[-1] == ("show", f"{revision}:docs/launchd/runtime_supervisor.py")
+
+    monkeypatch.setattr(
+        staging,
+        "git",
+        lambda verb, _arg: revision.encode() if verb == "rev-parse" else b"different",
+    )
+    with pytest.raises(
+        ValueError, match="staging source differs from the requested revision"
+    ):
+        staging.require_staging_revision(revision)
+
+
+def test_staging_rejects_an_executable_that_is_not_python(tmp_path):
+    staging = load_script(SCRIPT.with_name("stage_launch_bundle.py"))
+    python = tmp_path / "test-python"
+    python.write_text("#!/bin/sh\nexit 0\n")
+    python.chmod(0o700)
+    with pytest.raises(ValueError, match="Python 3.13 or newer"):
+        staging.check_launch_python(python)

@@ -48,10 +48,11 @@ removed after the stage and does not replace the durable run journal.
 uv run python docs/launchd/stage_launch_bundle.py REVISION BUNDLE_ROOT OUTPUT PYTHON PLIST...
 ```
 
-`REVISION` names the Git commit to stage. `BUNDLE_ROOT` is a directory on
-the internal disk. `OUTPUT` is a new directory below the input agents'
+`REVISION` names the Git commit to stage. Run the tool from a checkout at that
+commit with its staging and supervisor source intact. `BUNDLE_ROOT` is a
+directory on the internal disk. `OUTPUT` is a new directory below the input agents'
 configured runtime root, with an existing parent. `PYTHON` is an absolute
-path to the launch interpreter on the internal disk. Pass one or more existing
+path to Python 3.13 or newer on the internal disk. Pass one or more existing
 runtime-backed launcher plists as separate `PLIST` arguments. The tool writes
 a revision-pinned bundle and private plist copies. It leaves the live
 LaunchAgents and their schedules in place. See the
