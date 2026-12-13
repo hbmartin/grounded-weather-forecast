@@ -2307,5 +2307,7 @@ def test_staging_rejects_an_executable_that_is_not_python(tmp_path):
     python = tmp_path / "test-python"
     python.write_text("#!/bin/sh\nexit 0\n")
     python.chmod(0o700)
-    with pytest.raises(ValueError, match="Python 3.13 or newer"):
+    with pytest.raises(ValueError, match="run staging with the selected launch Python"):
         staging.check_launch_python(python)
+    staging.check_launch_python(Path(sys.executable))
+    staging.check_launch_python(Path(sys._base_executable))

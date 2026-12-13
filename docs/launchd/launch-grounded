@@ -70,6 +70,7 @@ if [[ -n "${GWF_RUNTIME_ROOT+x}" ]]; then
 
   # Test the actual interpreter before replacing this shell. zsh exits on a
   # failed exec, so the system diagnostic must happen while the shell is alive.
+  unsetopt bgnice
   coproc "$python" -I -B -c 'import sys; print("ready" if sys.version_info >= (3, 13) else "unsupported")' </dev/null 2>/dev/null
   probe_pid=$!
   if ! read -r -t 5 python_status <&p; then

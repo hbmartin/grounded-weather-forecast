@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -23,25 +24,16 @@ def check_launch_python(python: Path) -> None:
         raise ValueError("specify the absolute path to the internal launch Python")
     if not python.is_file() or not os.access(python, os.X_OK):
         raise ValueError("the launch Python must be executable")
-    try:
-        probe = subprocess.run(  # noqa: S603 -- configured interpreter with a fixed probe
-            [
-                str(python),
-                "-I",
-                "-B",
-                "-c",
-                'import sys; print("ready" if sys.version_info >= (3, 13) else "unsupported")',
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
+    if sys.version_info < (3, 13):
+        raise ValueError("run staging with Python 3.13 or newer")
+    # A virtual environment may have its own entry point to the base Python.
+    # Verify the requested executable as a file identity without running it.
+    base_python = Path(getattr(sys, "_base_executable", sys.executable))
+    if not (python.samefile(sys.executable) or python.samefile(base_python)):
+        raise ValueError(
+            "run staging with the selected launch Python (Python 3.13 or newer), for example "
+            "uv run --python PYTHON python docs/launchd/stage_launch_bundle.py"
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise ValueError(f"cannot start launch Python: {python}") from error
-    if probe.returncode != 0 or probe.stdout.strip() != "ready":
-        raise ValueError(f"launch Python must run Python 3.13 or newer: {python}")
 
 
 def require_staging_revision(revision: str) -> None:
@@ -106,8 +98,10 @@ def stage_plist(plist: Path, bundle: Path, python: Path, output: Path) -> bytes:
         raise ValueError(
             f"{plist.name}: plist snapshots must be staged below the runtime root"
         )
-    if bundle.is_relative_to(mount) or python.resolve(strict=True).is_relative_to(
-        mount
+    if (
+        bundle.is_relative_to(mount)
+        or python.is_relative_to(mount)
+        or python.resolve(strict=True).is_relative_to(mount)
     ):
         raise ValueError(
             f"{plist.name}: the bundle and launch Python belong on the internal disk"

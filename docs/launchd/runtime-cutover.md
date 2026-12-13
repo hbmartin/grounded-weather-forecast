@@ -21,10 +21,11 @@ and the provider cache on the configured volume.
 Run the staging tool from a checkout of the requested Git revision. The tool
 checks that its own source and the supervisor match that revision. Use an
 internal-disk Python 3.13 or newer and a private staging directory below the
-configured runtime root. The current agents can keep running during staging.
+configured runtime root. Run the tool using that selected interpreter or a
+virtual environment based on it. The current agents can keep running.
 
 ```bash
-uv run python docs/launchd/stage_launch_bundle.py \
+uv run --python "$INTERNAL_PYTHON" python docs/launchd/stage_launch_bundle.py \
   "$DEPLOY_REVISION" "$INTERNAL_BUNDLE_ROOT" "$RUNTIME_ROOT/backups/$DEPLOY_REVISION" \
   "$INTERNAL_PYTHON" /absolute/path/to/configured-agents/*.plist
 plutil -lint "$RUNTIME_ROOT/backups/$DEPLOY_REVISION/"*.plist
