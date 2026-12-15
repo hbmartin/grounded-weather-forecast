@@ -1,5 +1,6 @@
 """Join archived, confirmed public hourly bands to station truth."""
 
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -14,7 +15,11 @@ from grounded_weather_forecast.reports.served_intervals import (
     served_interval_summary,
 )
 from grounded_weather_forecast.reports.verification import SCORED_SCHEMA
-from grounded_weather_forecast.serve.publications import Publication
+from grounded_weather_forecast.serve.publications import (
+    Publication,
+    PublicationEntry,
+    PublicationScan,
+)
 from grounded_weather_forecast.shadow_artifacts import (
     EvidenceError,
     finite_number,
@@ -31,12 +36,9 @@ def _strings(record: dict[str, Any], name: str) -> dict[str, Any]:
     return object_value(record.get(name, {}), name)
 
 
-def _release_issues(publications: list[Publication]) -> pl.DataFrame:
+def _release_issues(entries: Iterable[PublicationEntry]) -> pl.DataFrame:
     pairs = [
-        (release, publication.issued_at)
-        for publication in publications
-        for release in publication.document.get("release_ids", ())
-        if isinstance(release, str)
+        (release, entry.issued_at) for entry in entries for release in entry.release_ids
     ]
     return pl.DataFrame(pairs, schema=_ISSUE_SCHEMA, orient="row")
 
@@ -118,24 +120,24 @@ def _match_truth(
 
 
 def public_interval_summary(
-    publications: list[Publication],
+    scan: PublicationScan,
     hourly: pl.DataFrame,
     *,
     timezone: str,
     now: datetime,
 ) -> tuple[ServedIntervalSummary, list[str]]:
+    """Score window bands one payload at a time; first issues use all metadata."""
     rows: list[dict[str, Any]] = []
-    rejected = []
-    for publication in publications:
-        if now - WINDOW <= publication.issued_at <= now:
-            try:
-                rows.extend(_band_rows(publication))
-            except (EvidenceError,) as error:  # noqa: B013 -- isolate an invalid public issue
-                rejected.append(f"{publication.commit}: {error}")
+    rejected: list[str] = []
+    for publication in scan.publications(now - WINDOW, now, rejected=rejected):
+        try:
+            rows.extend(_band_rows(publication))
+        except (EvidenceError,) as error:  # noqa: B013 -- isolate an invalid public issue
+            rejected.append(f"{publication.commit}: {error}")
     scored = (
         _match_truth(rows, hourly, timezone)
         if rows
         else pl.DataFrame(schema=SCORED_SCHEMA)
     )
-    starts = release_first_issues(_release_issues(publications), now)
+    starts = release_first_issues(_release_issues(scan.entries), now)
     return served_interval_summary(scored, now=now, first_issues=starts), rejected

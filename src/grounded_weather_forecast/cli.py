@@ -1913,7 +1913,8 @@ def _cmd_verify_served(config: Config, *, now: datetime | None = None) -> int:
     )
     from grounded_weather_forecast.serve.history import load_history  # noqa: PLC0415
     from grounded_weather_forecast.serve.publications import (  # noqa: PLC0415
-        load_publications,
+        PublicationScan,
+        scan_publications,
     )
 
     history = config.predict.history_path
@@ -1936,19 +1937,22 @@ def _cmd_verify_served(config: Config, *, now: datetime | None = None) -> int:
             scored, now=now, first_issues=release_first_issues(source, now)
         )
         public = None
-        if config.publication_archive is not None:
+        if (archive := config.publication_archive) is not None:
             try:
-                publications, rejected = load_publications(
-                    config.publication_archive, now=now
-                )
+                scan = scan_publications(archive, now=now)
             except (OSError, ValueError) as error:
-                publications, rejected = [], [str(error)]
+                scan = PublicationScan(archive, rejected=(str(error),))
             public, invalid_rows = public_interval_summary(
-                publications, hourly, timezone=config.station.timezone, now=now
+                scan, hourly, timezone=config.station.timezone, now=now
             )
-            for observation in rejected + invalid_rows:
+            for observation in (*scan.rejected, *invalid_rows):
                 print(
                     f"public forecast evidence skipped: {observation}", file=sys.stderr
+                )
+            if scan.index_error is not None:
+                print(
+                    f"public forecast index not updated: {scan.index_error}",
+                    file=sys.stderr,
                 )
         report = write_served_interval_report(config.reports_dir, intervals, public)
     except (Timeout,) as exc:  # noqa: B013 -- distinguish lock contention from I/O

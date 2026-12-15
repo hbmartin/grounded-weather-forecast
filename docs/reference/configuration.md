@@ -412,8 +412,12 @@ Enable confirmed public interval verification with the optional
 | `remote` | string | Exact publisher receipt and local Git origin URL. |
 | `branch` | string | Published data branch, for example `data`. |
 
-The publisher and verifier use the same configured archive. The reporting
-settings do not alter the evaluation configuration fingerprint.
+The publisher and verifier use the same configured archive. `verify-served`
+also keeps a derived `metadata-index.json` in `archive_dir`, so each run fully
+decodes only the scoring window and records added since its last run. It
+rebuilds a missing, unreadable, or stale index from the records; the index is
+never evidence by itself. The reporting settings do not alter the evaluation
+configuration fingerprint.
 
 See [Outputs](outputs.md) for what lands in each.
 
