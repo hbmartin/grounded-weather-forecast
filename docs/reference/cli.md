@@ -1070,6 +1070,26 @@ the remaining fields. Undecodable bytes in unrelated lines or after the branch
 field are ignored. A carriage return ends a log line, as a newline does, so a
 push line written after progress output is still read.
 
+## Morning temperature evaluator
+
+```bash
+uv run python scripts/evaluate_morning_temperature.py --config config.toml \
+  --publish-log /path/to/open-sun-publisher.log --end 2026-12-15 --days 30 --out study.json
+```
+
+Supply `--publish-log` once per current or archived **Open Sun publisher** log.
+The evaluator selects valid issue times from successful `published … (ready) as …`
+or `published … (degraded) as …` entries and joins them to the local served
+archive. If none of the supplied logs contains a recognized successful push with
+a valid timestamp, it exits 2 and writes no report.
+
+`--config` defaults to `config.toml`. `--end` is an exclusive date in the
+station timezone and defaults to the current local date. `--days` is a positive
+count of mornings and defaults to 30. An earlier, equally long window selects
+the provider baseline. `--out` writes the report to a file. Omit it for JSON on
+stdout. See [morning temperature evaluation](../methods/verification.md#morning-temperature-evaluation)
+for the study rules.
+
 ## `report`
 
 > render leaderboards and correlation reports from scores

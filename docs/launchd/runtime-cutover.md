@@ -208,8 +208,10 @@ lock file in place.
 
 Run from the forecast project with `uv run python
 scripts/evaluate_morning_temperature.py --publish-log PATH --out PATH`.
-Repeat `--publish-log` for archived and current publication logs. Write the
-output under the configured volume. Choose an exclusive local `--end` date.
+Repeat `--publish-log` for archived and current Open Sun publisher logs.
+Use the successful push entries, which start with `published` and contain a
+`ready` or `degraded` status and a Git commit. Write the output under the
+configured volume. Choose an exclusive local `--end` date.
 The default study window is 30 days, with an earlier window of the same length
 used to select the provider baseline. Results show match counts, day-weighted
 errors, and paired morning bootstrap intervals. Assess hourly and minute
