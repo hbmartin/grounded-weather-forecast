@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `verify-served` scores the published 90% bands. Each served cohort records
+  how often observations fell inside, below and above the band, its median
+  width, and the distinct valid times and local days behind the forecast
+  count. The command writes `reports/served_intervals.md`, pooling 30 days of
+  issues across releases with a calendar-day block-bootstrap interval on
+  coverage, and a breakdown by release and lead bucket.
+
 ### Changed
 
 - Fitting and score-reader benchmarks checkpoint completed samples in retained,

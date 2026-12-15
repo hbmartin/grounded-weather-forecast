@@ -231,6 +231,16 @@ SERVED_QUALITY_SCHEMA = pl.Schema(
         "backtest_mae": pl.Float64(),
         "mae_gap": pl.Float64(),
         **BACKTEST_PROVENANCE,
+        # Served-band calibration and the distinct evidence behind ``n``;
+        # null on rows recorded before these were measured.
+        "n_valid_times": pl.Int64(),
+        "n_valid_days": pl.Int64(),
+        "n_interval": pl.Int64(),
+        "coverage90": pl.Float64(),
+        "coverage90_time_weighted": pl.Float64(),
+        "below90": pl.Float64(),
+        "above90": pl.Float64(),
+        "width90_median": pl.Float64(),
         "code_version": pl.String(),
         "config_fingerprint": pl.String(),
     }
@@ -1127,15 +1137,14 @@ def served_quality_rows(
     """Daily sample of realized served quality vs its backtest promise."""
     if served.is_empty():
         return pl.DataFrame(schema=SERVED_QUALITY_SCHEMA)
-    frame = served
-    for column, dtype in (
-        ("backtest_mae", pl.Float64()),
-        ("mae_gap", pl.Float64()),
-        ("latest_scored_issue_at", pl.Datetime("us", "UTC")),
-        *BACKTEST_PROVENANCE.items(),
-    ):
-        if column not in frame.columns:
-            frame = frame.with_columns(pl.lit(None, dtype=dtype).alias(column))
+    stamped = ("recorded_at", "as_of_date", "config_fingerprint", "code_version")
+    # Comparison, provenance and interval columns a caller did not supply
+    # (an older verifier, a pending comparison) are recorded as null.
+    frame = served.with_columns(
+        pl.lit(None, dtype=dtype).alias(column)
+        for column, dtype in SERVED_QUALITY_SCHEMA.items()
+        if column not in served.columns and column not in stamped
+    )
     return (
         frame.with_columns(
             pl.lit(now).alias("recorded_at"),

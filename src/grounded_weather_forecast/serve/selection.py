@@ -1112,6 +1112,7 @@ def _live_verification(config: Config, now: datetime) -> pl.DataFrame:
         hourly,
         minute,
         daily,
+        timezone=config.station.timezone,
         issued_after=now - _LIVE_EVIDENCE_WINDOW,
         issued_before=now,
         station_anchored_only=True,

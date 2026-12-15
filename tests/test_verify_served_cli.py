@@ -120,6 +120,28 @@ def test_entry_point_refreshes_attributed_quality_while_pipeline_is_locked(tmp_p
     assert not (config.artifacts_dir / "releases").exists()
 
 
+def test_verify_served_scores_published_bands_and_writes_the_report(tmp_path, capsys):
+    config, _ = inputs(tmp_path)
+    history = config.predict.history_path
+    pl.read_parquet(history).with_columns(
+        pl.lit(json.dumps({"0.05": 19.0, "0.95": 21.0})).alias("quantiles_json")
+    ).write_parquet(history)
+    assert main(["--config", str(tmp_path / "config.toml"), "verify-served"]) == 0
+    out = capsys.readouterr().out
+    assert "served 90% band hourly temp_c (mean): 100.0% inside" in out
+    assert "1 days, 1 valid times, 6 pairs (thin)" in out
+    report = config.reports_dir / "served_intervals.md"
+    assert f"wrote {report}" in out
+    assert "# Served 90% interval calibration" in report.read_text()
+    saved = pl.read_parquet(
+        evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
+    )
+    assert saved["n_interval"].to_list() == [6]
+    assert saved["coverage90"].to_list() == [1.0]
+    assert saved["n_valid_times"].to_list() == [1]
+    assert saved["n_valid_days"].to_list() == [1]
+
+
 def test_insufficient_matched_truth_remains_pending(tmp_path, capsys):
     config, _ = inputs(tmp_path, matched=4)
     assert main(["--config", str(tmp_path / "config.toml"), "verify-served"]) == 0

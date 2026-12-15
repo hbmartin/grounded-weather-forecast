@@ -4,14 +4,23 @@ Joins the emitted-forecast history to the truth that arrived afterwards, so the
 leaderboard's backtest estimate can be compared with realized live skill. A gap
 between the two is the signal that the serving path has drifted from the
 backtested one — the one failure a backtest can never catch by itself.
+
+The served 90% band is scored here too, because it is what readers see: how
+often the observation fell inside it, which side it missed on, and how wide it
+was. Distinct valid times and local days are counted beside forecast pairs,
+since consecutive issues predicting the same hour share that hour's weather.
 """
 
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 
 from grounded_weather_forecast.contracts import (
+    DAILY_VARIABLES,
+    HOURLY_VARIABLES,
+    TargetKind,
     TruthSemantics,
     hourly_variable,
     truth_col,
@@ -23,15 +32,63 @@ from grounded_weather_forecast.leads import (
     minutely_bucket_expr,
 )
 from grounded_weather_forecast.metrics.deterministic import bias, mae, rmse
+from grounded_weather_forecast.metrics.probabilistic import empirical_coverage
 from grounded_weather_forecast.serve.history import load_history, station_history
 
 _MIN_SCORED = 5
-_IDENTITY_COLUMNS = (
+# The published band: the 5th and 95th percentiles of each served row.
+INTERVAL_LOWER_LEVEL = "0.05"
+INTERVAL_UPPER_LEVEL = "0.95"
+# A band around a probability is not a predictive interval for the 0/1
+# outcome it is scored against, so probability variables are never banded.
+_PROBABILITY_VARIABLES = tuple(
+    sorted(
+        {
+            spec.name
+            for spec in (*HOURLY_VARIABLES, *DAILY_VARIABLES)
+            if spec.kind is TargetKind.PROBABILITY
+        }
+    )
+)
+_COHORT_COLUMNS = (
+    "product",
+    "variable",
+    "truth_semantics",
     "method_id",
     "lead_bucket",
     "dataset_fingerprint",
     "release_id",
 )
+SCORED_SCHEMA: pl.Schema = pl.Schema(
+    {
+        "product": pl.String,
+        "variable": pl.String,
+        "truth_semantics": pl.String,
+        "lead_bucket": pl.String,
+        "method_id": pl.String,
+        "dataset_fingerprint": pl.String,
+        "release_id": pl.String,
+        "issued_at": pl.Datetime("us", "UTC"),
+        "valid_time": pl.Datetime("us", "UTC"),
+        "valid_day": pl.Date,
+        "lead_hours": pl.Float64,
+        "y_pred": pl.Float64,
+        "y_true": pl.Float64,
+        "q05": pl.Float64,
+        "q95": pl.Float64,
+    }
+)
+INTERVAL_SCHEMA: pl.Schema = pl.Schema(
+    {
+        "n_interval": pl.Int64,
+        "coverage90": pl.Float64,
+        "coverage90_time_weighted": pl.Float64,
+        "below90": pl.Float64,
+        "above90": pl.Float64,
+        "width90_median": pl.Float64,
+    }
+)
+_INTERVAL_RATES = tuple(name for name in INTERVAL_SCHEMA if name != "n_interval")
 _VERIFICATION_SCHEMA: pl.Schema = pl.Schema(
     {
         "product": pl.String,
@@ -46,6 +103,9 @@ _VERIFICATION_SCHEMA: pl.Schema = pl.Schema(
         "live_mae": pl.Float64,
         "live_rmse": pl.Float64,
         "live_bias": pl.Float64,
+        "n_valid_times": pl.Int64,
+        "n_valid_days": pl.Int64,
+        **INTERVAL_SCHEMA,
     }
 )
 
@@ -64,21 +124,13 @@ def _truth_column(variable: str, semantics: str) -> str | None:
     return truth_col(variable)
 
 
-def verify_history(
+def _scoped_history(
     history_path: Path,
-    truth_hourly: pl.DataFrame,
-    truth_minute: pl.DataFrame | None = None,
-    truth_daily: pl.DataFrame | None = None,
+    issued_after: datetime | None,
+    issued_before: datetime | None,
     *,
-    issued_after: datetime | None = None,
-    issued_before: datetime | None = None,
-    station_anchored_only: bool = False,
+    station_anchored_only: bool,
 ) -> pl.DataFrame:
-    """Realized skill scoped to the exact served slice and release cohort.
-
-    ``station_anchored_only`` drops documents whose observation came from a
-    neighbour stand-in: they are reported, but never gate evidence (ADR 0006).
-    """
     history = load_history(history_path)
     if issued_after is not None:
         history = history.filter(pl.col("issued_at") >= issued_after)
@@ -86,7 +138,7 @@ def verify_history(
         history = history.filter(pl.col("issued_at") <= issued_before)
     if station_anchored_only:
         history = station_history(history, history_path)
-    history = history.with_columns(
+    return history.with_columns(
         pl.col("truth_semantics")
         .fill_null(TruthSemantics.INSTANTANEOUS.value)
         .alias("truth_semantics"),
@@ -97,68 +149,240 @@ def verify_history(
         .otherwise(hourly_bucket_expr(pl.col("lead_hours")))
         .alias("lead_bucket"),
     )
+
+
+def _truth_for(
+    product: str,
+    variable: str,
+    truth_semantics: str,
+    truths: tuple[pl.DataFrame, pl.DataFrame | None, pl.DataFrame | None],
+) -> tuple[pl.DataFrame, str, str] | None:
+    """The truth frame, value column and join key for one served partition."""
+    hourly, truth_minute, truth_daily = truths
+    match product:
+        case "minutely":
+            column: str | None = variable
+            truth = (
+                truth_minute_grid(truth_minute, [variable])
+                if truth_minute is not None and variable in truth_minute.columns
+                else pl.DataFrame()
+            )
+            join_key = "valid_time"
+        case "daily":
+            truth = (
+                truth_daily.rename({"date_local": "valid_date"})
+                if truth_daily is not None
+                else pl.DataFrame()
+            )
+            column = truth_col(variable)
+            join_key = "valid_date"
+        case _:
+            truth = hourly
+            column = _truth_column(variable, truth_semantics)
+            join_key = "valid_time"
+    if column is None or truth.is_empty() or column not in truth.columns:
+        return None
+    return truth, column, join_key
+
+
+def _band_bound(level: str) -> pl.Expr:
+    return (
+        pl.col("quantiles_json")
+        .str.json_path_match(f"$['{level}']")
+        .cast(pl.Float64, strict=False)
+    )
+
+
+def _with_band_and_day(frame: pl.DataFrame, timezone: str | None) -> pl.DataFrame:
+    """Attach the published 90% band and the local valid day.
+
+    A band counts only when both bounds parse as finite numbers in order and
+    the variable is not a probability; anything else (no grid, a grid without
+    both levels, malformed JSON) is simply an unbanded row, scored for its
+    point but not its interval.
+    """
+    lower, upper = _band_bound(INTERVAL_LOWER_LEVEL), _band_bound(INTERVAL_UPPER_LEVEL)
+    usable = (
+        lower.is_finite()
+        & upper.is_finite()
+        & (lower <= upper)
+        & ~pl.col("variable").is_in(_PROBABILITY_VARIABLES)
+    )
+    valid = pl.col("valid_time")
+    local_day = (
+        valid.dt.convert_time_zone(timezone).dt.date()
+        if timezone is not None
+        else valid.dt.date()
+    )
+    return frame.with_columns(
+        pl.when(usable).then(lower).alias("q05"),
+        pl.when(usable).then(upper).alias("q95"),
+        pl.when(pl.col("product") == "daily")
+        .then(pl.coalesce(pl.col("valid_date"), local_day))
+        .otherwise(local_day)
+        .alias("valid_day"),
+    )
+
+
+def scored_history(
+    history_path: Path,
+    truth_hourly: pl.DataFrame,
+    truth_minute: pl.DataFrame | None = None,
+    truth_daily: pl.DataFrame | None = None,
+    *,
+    timezone: str | None = None,
+    issued_after: datetime | None = None,
+    issued_before: datetime | None = None,
+    station_anchored_only: bool = False,
+) -> pl.DataFrame:
+    """Every served row matched to its truth, with its band and local day.
+
+    ``timezone`` sets the local calendar for ``valid_day``; daily rows keep
+    their own local date. Without it, days are UTC dates.
+    """
+    history = _scoped_history(
+        history_path,
+        issued_after,
+        issued_before,
+        station_anchored_only=station_anchored_only,
+    )
     if history.is_empty():
-        return pl.DataFrame(schema=_VERIFICATION_SCHEMA)
-    rows: list[dict[str, object]] = []
+        return pl.DataFrame(schema=SCORED_SCHEMA)
     hourly = (
         truth_hourly.rename({"valid_hour": "valid_time"})
         if "valid_hour" in truth_hourly.columns
         else pl.DataFrame()
     )
+    matched: list[pl.DataFrame] = []
     for key, group in history.partition_by(
         ["product", "variable", "truth_semantics"], as_dict=True
     ).items():
         product, variable, truth_semantics = (str(part) for part in key)
-        match product:
-            case "minutely":
-                column = variable
-                truth = (
-                    truth_minute_grid(truth_minute, [column])
-                    if truth_minute is not None and column in truth_minute.columns
-                    else pl.DataFrame()
-                )
-                join_key = "valid_time"
-            case "daily":
-                truth = (
-                    truth_daily.rename({"date_local": "valid_date"})
-                    if truth_daily is not None
-                    else pl.DataFrame()
-                )
-                column = truth_col(variable)
-                join_key = "valid_date"
-            case _:
-                truth = hourly
-                column = _truth_column(variable, truth_semantics)
-                join_key = "valid_time"
-        if column is None or truth.is_empty() or column not in truth.columns:
+        source = _truth_for(
+            product, variable, truth_semantics, (hourly, truth_minute, truth_daily)
+        )
+        if source is None:
             continue
-        joined = group.join(
-            truth.select(join_key, column), on=join_key, how="inner"
-        ).drop_nulls([column, "y_pred"])
-        for identity, scored in joined.partition_by(
-            list(_IDENTITY_COLUMNS), as_dict=True
-        ).items():
-            if scored.height < _MIN_SCORED:
-                continue
-            method_id, lead_bucket, dataset, release_id = identity
-            pred = scored["y_pred"].to_numpy()
-            y = scored[column].to_numpy()
-            rows.append(
-                {
-                    "product": product,
-                    "variable": variable,
-                    "truth_semantics": truth_semantics,
-                    "lead_bucket": str(lead_bucket),
-                    "method_id": str(method_id),
-                    "dataset_fingerprint": dataset,
-                    "release_id": release_id,
-                    "latest_scored_issue_at": scored["issued_at"].max(),
-                    "n": scored.height,
-                    "live_mae": mae(pred, y),
-                    "live_rmse": rmse(pred, y),
-                    "live_bias": bias(pred, y),
-                }
+        truth, column, join_key = source
+        joined = (
+            group.join(
+                truth.select(join_key, pl.col(column).alias("y_true")),
+                on=join_key,
+                how="inner",
             )
+            .drop_nulls(["y_true", "y_pred"])
+            .with_columns(pl.col("y_true").cast(pl.Float64))
+        )
+        if not joined.is_empty():
+            matched.append(joined)
+    if not matched:
+        return pl.DataFrame(schema=SCORED_SCHEMA)
+    return (
+        _with_band_and_day(pl.concat(matched, how="diagonal_relaxed"), timezone)
+        .select(SCORED_SCHEMA.names())
+        .cast(SCORED_SCHEMA, strict=False)
+    )
+
+
+def interval_metrics(scored: pl.DataFrame) -> dict[str, float | int | None]:
+    """Coverage, one-sided misses and width of the served 90% band.
+
+    ``coverage90`` weighs every forecast pair once. ``coverage90_time_weighted``
+    first averages within each valid time, so an hour predicted by many
+    issues counts once. ``below90`` and ``above90`` are the shares of pairs
+    whose observation fell under the 5th or over the 95th percentile.
+    """
+    banded = scored.filter(
+        pl.col("q05").is_not_null()
+        & pl.col("q95").is_not_null()
+        & pl.col("y_true").is_finite()
+    )
+    if banded.is_empty():
+        return {"n_interval": 0} | dict.fromkeys(_INTERVAL_RATES)
+    y = banded["y_true"].to_numpy().astype(np.float64)
+    lower = banded["q05"].to_numpy().astype(np.float64)
+    upper = banded["q95"].to_numpy().astype(np.float64)
+    per_time = (
+        banded.with_columns(
+            ((pl.col("y_true") >= pl.col("q05")) & (pl.col("y_true") <= pl.col("q95")))
+            .cast(pl.Float64)
+            .alias("_inside")
+        )
+        .group_by("valid_time")
+        .agg(pl.col("_inside").mean())
+    )
+    return {
+        "n_interval": banded.height,
+        "coverage90": empirical_coverage(y, lower, upper),
+        "coverage90_time_weighted": float(np.mean(per_time["_inside"].to_numpy())),
+        "below90": float(np.mean(y < lower)),
+        "above90": float(np.mean(y > upper)),
+        "width90_median": float(np.median(upper - lower)),
+    }
+
+
+def _cohort_row(
+    identity: tuple[object, ...], scored: pl.DataFrame
+) -> dict[str, object]:
+    product, variable, semantics, method_id, lead_bucket, dataset, release_id = identity
+    pred = scored["y_pred"].to_numpy()
+    y = scored["y_true"].to_numpy()
+    return {
+        "product": product,
+        "variable": variable,
+        "truth_semantics": semantics,
+        "lead_bucket": str(lead_bucket),
+        "method_id": str(method_id),
+        "dataset_fingerprint": dataset,
+        "release_id": release_id,
+        "latest_scored_issue_at": scored["issued_at"].max(),
+        "n": scored.height,
+        "live_mae": mae(pred, y),
+        "live_rmse": rmse(pred, y),
+        "live_bias": bias(pred, y),
+        "n_valid_times": scored["valid_time"].n_unique(),
+        "n_valid_days": scored["valid_day"].n_unique(),
+    } | interval_metrics(scored)
+
+
+def verify_history(
+    history_path: Path,
+    truth_hourly: pl.DataFrame,
+    truth_minute: pl.DataFrame | None = None,
+    truth_daily: pl.DataFrame | None = None,
+    *,
+    timezone: str | None = None,
+    issued_after: datetime | None = None,
+    issued_before: datetime | None = None,
+    station_anchored_only: bool = False,
+) -> pl.DataFrame:
+    """Realized skill scoped to the exact served slice and release cohort.
+
+    ``station_anchored_only`` drops documents whose observation came from a
+    neighbour stand-in: they are reported, but never gate evidence (ADR 0006).
+    """
+    scored = scored_history(
+        history_path,
+        truth_hourly,
+        truth_minute,
+        truth_daily,
+        timezone=timezone,
+        issued_after=issued_after,
+        issued_before=issued_before,
+        station_anchored_only=station_anchored_only,
+    )
+    return cohort_quality(scored)
+
+
+def cohort_quality(scored: pl.DataFrame) -> pl.DataFrame:
+    """Aggregate ``scored_history`` rows into release cohorts of five or more."""
+    rows = [
+        _cohort_row(identity, cohort)
+        for identity, cohort in scored.partition_by(
+            list(_COHORT_COLUMNS), as_dict=True
+        ).items()
+        if cohort.height >= _MIN_SCORED
+    ]
     return pl.DataFrame(rows, schema=_VERIFICATION_SCHEMA).sort(
         "product", "variable", "truth_semantics", "lead_bucket", "live_mae"
     )
