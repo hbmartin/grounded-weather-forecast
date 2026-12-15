@@ -1163,6 +1163,27 @@ def _unstable_component() -> dict[str, Any]:
     return {"status": "unknown", "limitations": ["concurrent_replacement_after_retry"]}
 
 
+def _scored_release_choices(
+    snapshot: Snapshot, directory: Path, release_ids: list[str]
+) -> Iterator[tuple[str, str, object]]:
+    for identifier in release_ids:
+        try:
+            release = snapshot.document(directory / f"{identifier}.json")
+        except (OSError, ValueError):
+            continue
+        selections = release.get("selections")
+        if release.get("release_id") != identifier or not isinstance(selections, dict):
+            continue
+        for key, choice in selections.items():
+            product, _, _ = key.partition(".")
+            match choice:
+                case {"evaluation_id": str(evaluation)} if (
+                    product in {"hourly", "daily", "minutely"}
+                    and evaluation != "unknown"
+                ):
+                    yield product, evaluation, choice.get("carried_forward")
+
+
 def _product_evidence(
     snapshot: Snapshot, config: Config, forecast: Mapping[str, Any], now: datetime
 ) -> list[dict[str, Any]]:
@@ -1172,28 +1193,16 @@ def _product_evidence(
         if isinstance(value, str) and value.isalnum()
     ]
     evaluations: dict[str, set[str]] = {}
-    retained: set[str] = set()
-    for identifier in releases:
-        try:
-            release = snapshot.document(
-                config.artifacts_dir / "releases" / f"{identifier}.json"
-            )
-        except (OSError, ValueError):
-            continue
-        selections = release.get("selections")
-        if release.get("release_id") != identifier or not isinstance(selections, dict):
-            continue
-        for key, choice in selections.items():
-            product, _, _ = key.partition(".")
-            if product not in {"hourly", "daily", "minutely"} or not isinstance(
-                choice, dict
-            ):
-                continue
-            evaluation = choice.get("evaluation_id")
-            if isinstance(evaluation, str) and evaluation != "unknown":
-                evaluations.setdefault(product, set()).add(evaluation)
-            if choice.get("retained") is True:
-                retained.add(product)
+    carried: set[str] = set()
+    unknown: set[str] = set()
+    for product, evaluation, carry in _scored_release_choices(
+        snapshot, config.artifacts_dir / "releases", releases
+    ):
+        evaluations.setdefault(product, set()).add(evaluation)
+        if carry is True:
+            carried.add(product)
+        elif carry is not False:
+            unknown.add(product)
     if not evaluations:
         return []
     backtest = _product_clocks(
@@ -1206,7 +1215,8 @@ def _product_evidence(
         {
             "product": product,
             "evaluation_ids": sorted(ids),
-            "carried_forward": product in retained,
+            "carried_forward": product in carried,
+            "carried_forward_known": product in carried or product not in unknown,
             "evaluation_freshness": freshness(
                 max(
                     (
