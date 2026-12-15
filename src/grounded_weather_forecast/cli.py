@@ -1912,10 +1912,6 @@ def _cmd_verify_served(config: Config, *, now: datetime | None = None) -> int:
         scored_history,
     )
     from grounded_weather_forecast.serve.history import load_history  # noqa: PLC0415
-    from grounded_weather_forecast.serve.publications import (  # noqa: PLC0415
-        PublicationScan,
-        scan_publications,
-    )
 
     history = config.predict.history_path
     now = now or datetime.now(UTC)
@@ -1938,20 +1934,16 @@ def _cmd_verify_served(config: Config, *, now: datetime | None = None) -> int:
         )
         public = None
         if (archive := config.publication_archive) is not None:
-            try:
-                scan = scan_publications(archive, now=now)
-            except (OSError, ValueError) as error:
-                scan = PublicationScan(archive, rejected=(str(error),))
-            public, invalid_rows = public_interval_summary(
-                scan, hourly, timezone=config.station.timezone, now=now
+            public, rejected, index_error = public_interval_summary(
+                archive, hourly, timezone=config.station.timezone, now=now
             )
-            for observation in (*scan.rejected, *invalid_rows):
+            for observation in rejected:
                 print(
                     f"public forecast evidence skipped: {observation}", file=sys.stderr
                 )
-            if scan.index_error is not None:
+            if index_error is not None:
                 print(
-                    f"public forecast index not updated: {scan.index_error}",
+                    f"public forecast index not updated: {index_error}",
                     file=sys.stderr,
                 )
         report = write_served_interval_report(config.reports_dir, intervals, public)

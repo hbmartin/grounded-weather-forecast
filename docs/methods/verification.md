@@ -902,7 +902,8 @@ or band validity filter. Release tables also mark thin cells.
 Confirmed Open Sun coverage uses exact payloads from successful publisher
 receipts or bounded imports of verified Git commits from the push log. It
 scores explicit hourly temperature and humidity bands in the public payload
-units, using the earliest verified publication for each issue. A release's
+units. Within each issue, it checks candidate records in publication-time and
+commit order and uses the first one that verifies. A release's
 first issue is its earliest verified publication anywhere in the archive, not
 only in the 30-day window, so a release that returns after a long absence is
 not broken out as new. Local point

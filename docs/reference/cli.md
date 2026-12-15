@@ -1007,10 +1007,12 @@ pools the last 30 days of issues and breaks coverage out by lead and release.
 Fewer than seven observed local days gets a `thin` marker and no confidence
 interval. The public track scores explicit ordered p05/p95 bounds for hourly
 temperature in Fahrenheit and humidity in percent. An empty public track
-reports pending evidence. Each run fully decodes only public payloads issued in
-the window and archive records added since its last run; everything else comes
-from the archive's metadata index. If the index cannot be saved, the command
-prints `public forecast index not updated` and still completes. See [served interval calibration](../methods/verification.md#served-interval-calibration).
+reports pending evidence. A warm run scans file metadata across the archive and
+fully decodes new or changed files and the selected publications in the scoring
+window. A cold rebuild also decodes historical records. If a window record is
+unreadable or invalid, verification tries the next publication for that issue.
+If the index cannot be saved, the command prints
+`public forecast index not updated` and still completes. See [served interval calibration](../methods/verification.md#served-interval-calibration).
 Standalone verification
 initially leaves `backtest_mae` and `mae_gap` null. A later `report` can complete
 the comparison when its start time falls on the same UTC day and its recorder
@@ -1058,9 +1060,12 @@ verifies logged commits, branch, issue, and status against the exact
 `forecast.json` Git blob and reports accepted, duplicate, missing, and rejected
 entries. `--dry-run` writes no archive entries. Repeating an import leaves
 existing commit records intact. Missing or rejected entries produce exit 1.
-The push log is read as bytes: a push line whose issue, status, commit, or
-branch is not valid UTF-8 counts as rejected, and undecodable bytes anywhere
-else are ignored.
+Recognizable push lines with unreadable or invalid issue times count as rejected
+because their window cannot be determined. For pushes in the requested window,
+undecodable status, commit, or branch fields also count as rejected. The
+importer skips pushes with known issue times outside the window before checking
+the remaining fields. Undecodable bytes in unrelated lines or after the branch
+field are ignored.
 
 ## `report`
 

@@ -1,26 +1,30 @@
 import base64
 import hashlib
 import json
+import os
 import shutil
+import stat
 import subprocess
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
 import pytest
+from polars.testing import assert_frame_equal
 
-from grounded_weather_forecast import storage
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.config import (
     PublicationArchiveConfig,
     config_fingerprint,
 )
+from grounded_weather_forecast.reports import public_ranges
 from grounded_weather_forecast.reports.public_ranges import public_interval_summary
 from grounded_weather_forecast.reports.served_intervals import ALL_LEADS
 from grounded_weather_forecast.serve import publications
 from grounded_weather_forecast.serve.publications import (
     INDEX_NAME,
+    PublicationIndexMismatchError,
     archive_publisher_receipt,
     import_publications,
     scan_publications,
@@ -97,9 +101,7 @@ def test_public_payload_scores_at_published_boundary_and_deduplicates_held_issue
         archive_publisher_receipt(config, initial | {"forecast_sha256": "0" * 64})
     now = ISSUE + timedelta(days=5)
     scan = scan_publications(config, now=now)
-    assert not scan.rejected and [entry.commit for entry in scan.entries] == ["a" * 40]
-    decoded = list(scan.publications(ISSUE, now, rejected=[]))
-    assert len(decoded[0].document["hourly"]) == 96
+    assert not scan.rejected and len(scan.records) == 2
     truth = pl.DataFrame(
         {
             "valid_hour": [HOUR],
@@ -107,10 +109,10 @@ def test_public_payload_scores_at_published_boundary_and_deduplicates_held_issue
             "t__humidity_pct__mean": [50.0],
         }
     )
-    summary, rejected = public_interval_summary(
-        scan, truth, timezone="America/Los_Angeles", now=now
+    summary, rejected, index_error = public_interval_summary(
+        config, truth, timezone="America/Los_Angeles", now=now
     )
-    assert not rejected
+    assert not rejected and index_error is None
     rows = summary.pooled.filter(pl.col("lead_bucket") == ALL_LEADS)
     assert rows["coverage90"].to_list() == [1.0, 1.0]
     assert rows["pairs"].to_list() == [1, 1]
@@ -151,7 +153,7 @@ def test_scan_decodes_only_unindexed_and_window_records(tmp_path, monkeypatch):
     _archive(config, now - timedelta(days=3), "rolled-back", "b" * 40)
     _archive(config, now - timedelta(days=2), "new", "c" * 40)
     first = scan_publications(config, now=now)
-    assert [entry.commit for entry in first.entries] == ["a" * 40, "b" * 40, "c" * 40]
+    assert len(first.records) == 3
     index = config.archive_dir / INDEX_NAME
     written = index.stat().st_mtime_ns
     decoded = _counting_reads(monkeypatch)
@@ -162,17 +164,17 @@ def test_scan_decodes_only_unindexed_and_window_records(tmp_path, monkeypatch):
     truth = pl.DataFrame(
         {
             "valid_hour": [
-                (entry.issued_at + timedelta(hours=1)).replace(minute=0)
-                for entry in scan.entries
+                (now - timedelta(days=offset) + timedelta(hours=1)).replace(minute=0)
+                for offset in (40, 3, 2)
             ],
             "t__temp_c__mean": [20.0] * 3,
             "t__humidity_pct__mean": [50.0] * 3,
         }
     )
-    summary, rejected = public_interval_summary(
-        scan, truth, timezone="America/Los_Angeles", now=now
+    summary, rejected, index_error = public_interval_summary(
+        config, truth, timezone="America/Los_Angeles", now=now
     )
-    assert not rejected
+    assert not rejected and index_error is None
     assert decoded == ["b" * 40 + ".json", "c" * 40 + ".json"]
     assert set(summary.by_release["release_id"].to_list()) == {"new"}
     pooled = summary.pooled.filter(pl.col("lead_bucket") == ALL_LEADS)
@@ -181,7 +183,9 @@ def test_scan_decodes_only_unindexed_and_window_records(tmp_path, monkeypatch):
     assert pooled["pairs"].to_list() == [3, 3]
 
 
-@pytest.mark.parametrize("damage", ["garbage", "remote", "size", "entry"])
+@pytest.mark.parametrize(
+    "damage", ["garbage", "destination", "size", "commit", "issue", "release"]
+)
 def test_unusable_index_is_rebuilt_from_records(tmp_path, monkeypatch, damage):
     config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
     _archive(config, ISSUE, "release", "a" * 40)
@@ -194,19 +198,70 @@ def test_unusable_index_is_rebuilt_from_records(tmp_path, monkeypatch, damage):
     match damage:
         case "garbage":
             index.write_text("{")
-        case "remote":
-            index.write_text(json.dumps(document | {"remote": "other"}))
+        case "destination":
+            index.write_text(json.dumps(document | {"destination_sha256": "0" * 64}))
         case "size":
-            entry["size"] += 1
+            entry["file"][2] += 1
             index.write_text(json.dumps(document))
-        case "entry":
+        case "commit":
             entry["commit"] = "b" * 40
+            index.write_text(json.dumps(document))
+        case "issue":
+            entry["issued_at"] = (ISSUE - timedelta(days=40)).isoformat()
+            index.write_text(json.dumps(document))
+        case "release":
+            entry["release_ids"] = ["other"]
             index.write_text(json.dumps(document))
     decoded = _counting_reads(monkeypatch)
     scan = scan_publications(config, now=now)
     assert scan == first and not scan.rejected
     assert decoded == ["a" * 40 + ".json"]
     assert index.read_text() == original
+
+
+@pytest.mark.parametrize("legacy_index", [False, True])
+def test_index_is_private_and_replaces_v1(tmp_path, monkeypatch, legacy_index):
+    config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
+    config.archive_dir.mkdir(mode=0o755)
+    _archive(config, ISSUE, "release", "a" * 40)
+    index = config.archive_dir / INDEX_NAME
+    if legacy_index:
+        index.write_text(json.dumps({"schema_version": 1, "remote": REMOTE}))
+        index.chmod(0o644)
+
+    decoded = _counting_reads(monkeypatch)
+    scan = scan_publications(config, now=ISSUE + timedelta(days=1))
+    assert not scan.rejected and scan.index_error is None
+    assert decoded == ["a" * 40 + ".json"]
+    assert json.loads(index.read_bytes())["schema_version"] == 2
+    assert REMOTE.encode() not in index.read_bytes()
+    if os.name == "posix":
+        assert stat.S_IMODE(index.stat().st_mode) == 0o600
+
+
+def test_replacement_with_same_size_and_mtime_is_reindexed(tmp_path, monkeypatch):
+    config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
+    replacement = PublicationArchiveConfig(tmp_path / "replacement", REMOTE, "data")
+    commit = "a" * 40
+    now = ISSUE + timedelta(days=1)
+    _archive(config, ISSUE - timedelta(days=40), "release", commit)
+    assert not scan_publications(config, now=now).rejected
+    _archive(replacement, ISSUE, "release", commit)
+    original = config.archive_dir / f"{commit}.json"
+    incoming = replacement.archive_dir / original.name
+    before = original.stat()
+    os.utime(incoming, ns=(before.st_atime_ns, before.st_mtime_ns))
+    incoming.replace(original)
+    assert (original.stat().st_size, original.stat().st_mtime_ns) == (
+        before.st_size,
+        before.st_mtime_ns,
+    )
+
+    decoded = _counting_reads(monkeypatch)
+    scan = scan_publications(config, now=now)
+    assert not scan.rejected
+    assert decoded == [original.name]
+    assert scan.records[0].entry.issued_at == ISSUE
 
 
 def test_unsaved_index_is_reported_and_scoring_continues(tmp_path, monkeypatch):
@@ -216,26 +271,118 @@ def test_unsaved_index_is_reported_and_scoring_continues(tmp_path, monkeypatch):
     def unwritable(*_args, **_kwargs):
         raise OSError("read-only archive")
 
-    monkeypatch.setattr(storage, "atomic_write_text", unwritable)
-    scan = scan_publications(config, now=ISSUE + timedelta(days=1))
-    assert scan.index_error == "read-only archive"
-    assert [entry.commit for entry in scan.entries] == ["a" * 40]
+    monkeypatch.setattr(publications, "_write_index", unwritable)
+    summary, rejected, index_error = public_interval_summary(
+        config, _hourly_truth(HOUR), timezone="UTC", now=ISSUE + timedelta(days=1)
+    )
+    assert index_error == "read-only archive" and not rejected
+    assert summary.pooled.filter(pl.col("lead_bucket") == ALL_LEADS)[
+        "pairs"
+    ].to_list() == [1, 1]
     assert not (config.archive_dir / INDEX_NAME).exists()
 
 
-def test_record_that_disagrees_with_its_index_entry_is_rejected(tmp_path):
-    config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
-    _archive(config, ISSUE, "release", "a" * 40)
-    scan = scan_publications(config, now=ISSUE + timedelta(days=1))
-    stale = replace(scan.entries[0], release_ids=("other",))
-    rejected: list[str] = []
-    window = replace(scan, entries=(stale,)).publications(
-        ISSUE, ISSUE, rejected=rejected
+def _hourly_truth(*hours):
+    return pl.DataFrame(
+        {
+            "valid_hour": list(hours),
+            "t__temp_c__mean": [20.0] * len(hours),
+            "t__humidity_pct__mean": [50.0] * len(hours),
+        }
     )
-    assert list(window) == []
-    assert rejected == [
-        "a" * 40 + ".json: archived publication changed after it was indexed"
-    ]
+
+
+def test_warm_scan_uses_same_fallback_and_release_dates_as_cold_scan(
+    tmp_path, monkeypatch
+):
+    config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
+    now = ISSUE + timedelta(days=2)
+    earlier = now - timedelta(days=18)
+    _archive(config, earlier, "returning", "a" * 40)
+    assert archive_publisher_receipt(
+        config,
+        receipt(
+            payload(
+                issued=earlier,
+                published=earlier + timedelta(minutes=3),
+                release="earlier",
+            ),
+            "b" * 40,
+        ),
+    )
+    _archive(config, ISSUE, "returning", "c" * 40)
+    scan_publications(config, now=now)
+    truth = _hourly_truth(HOUR - timedelta(days=16), HOUR)
+    original = publications._read_record
+
+    def read(path, settings):
+        if path.stem == "a" * 40:
+            raise OSError("publication unavailable")
+        return original(path, settings)
+
+    monkeypatch.setattr(publications, "_read_record", read)
+    warm, rejected, error = public_interval_summary(
+        config, truth, timezone="UTC", now=now
+    )
+    (config.archive_dir / INDEX_NAME).unlink()
+    cold, cold_rejected, cold_error = public_interval_summary(
+        config, truth, timezone="UTC", now=now
+    )
+    assert error is cold_error is None
+    assert rejected == cold_rejected == ["a" * 40 + ".json: publication unavailable"]
+    assert_frame_equal(warm.pooled, cold.pooled)
+    assert_frame_equal(warm.by_release, cold.by_release)
+    assert set(warm.by_release["release_id"]) == {"returning"}
+    assert warm.pooled.filter(pl.col("lead_bucket") == ALL_LEADS)[
+        "pairs"
+    ].to_list() == [2, 2]
+
+
+@pytest.mark.parametrize("repeat_mismatch", [False, True])
+def test_index_mismatch_restarts_scoring_once(tmp_path, monkeypatch, repeat_mismatch):
+    config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
+    now = ISSUE + timedelta(days=5)
+    later = ISSUE + timedelta(days=2)
+    _archive(config, ISSUE, "early", "a" * 40)
+    _archive(config, later, "later", "b" * 40)
+    assert archive_publisher_receipt(
+        config,
+        receipt(
+            payload(
+                issued=later, published=later + timedelta(minutes=3), release="fallback"
+            ),
+            "c" * 40,
+        ),
+    )
+    original_scan = public_ranges.scan_publications
+    original_verify = publications._verified_entry
+    scans: list[bool] = []
+
+    def scan(settings, *, now, rebuild):
+        scans.append(rebuild)
+        return original_scan(settings, now=now, rebuild=rebuild)
+
+    def verify(settings, record):
+        if record.entry.commit == "b" * 40 and (len(scans) == 1 or repeat_mismatch):
+            raise PublicationIndexMismatchError("snapshot changed")
+        return original_verify(settings, record)
+
+    monkeypatch.setattr(public_ranges, "scan_publications", scan)
+    monkeypatch.setattr(publications, "_verified_entry", verify)
+    summary, rejected, error = public_interval_summary(
+        config, _hourly_truth(HOUR, HOUR + timedelta(days=2)), timezone="UTC", now=now
+    )
+    assert scans == [False, True] and error is None
+    assert rejected == (
+        ["b" * 40 + ".json: snapshot changed"] if repeat_mismatch else []
+    )
+    assert set(summary.by_release["release_id"]) == {
+        "early",
+        "fallback" if repeat_mismatch else "later",
+    }
+    assert summary.pooled.filter(pl.col("lead_bucket") == ALL_LEADS)[
+        "pairs"
+    ].to_list() == [3, 3]
 
 
 def _public_repo(tmp_path):
@@ -279,7 +426,10 @@ def test_import_git_log_window_dry_run_and_replay(tmp_path):
         import_publications(config, repo, log, *bounds, dry_run=False)["duplicate"] == 2
     )
     scan = scan_publications(config, now=bounds[1])
-    assert [entry.payload for entry in scan.publications(*bounds, rejected=[])] == [
+    decoded = scan.publications(
+        *bounds, selected=[], rejected=[], rebuild_on_mismatch=True
+    )
+    assert [entry.payload for entry in decoded] == [
         (repo / "forecast.json").read_bytes()
     ]
     with pytest.raises(EvidenceError, match="30 days"):
@@ -288,23 +438,63 @@ def test_import_git_log_window_dry_run_and_replay(tmp_path):
         )
 
 
-def test_import_isolates_undecodable_push_log_bytes(tmp_path):
+@pytest.mark.parametrize("field", ["issue", "status", "commit", "branch", None])
+def test_import_cli_isolates_undecodable_push_log_bytes(tmp_path, capsys, field):
+    from conftest import write_config  # noqa: PLC0415
+
     repo, commit = _public_repo(tmp_path)
-    good = f"published {ISSUE.isoformat()} (ready) as {commit[:12]} to data: ".encode()
+    since, until = ISSUE, ISSUE + timedelta(days=1)
+    issue = ISSUE.isoformat().encode()
+    good = f"published {ISSUE.isoformat()} (ready) as {commit[:12]} to data: 99 bytes ".encode()
+    bad = {
+        "issue": good.replace(issue, b"\xff"),
+        "status": good.replace(b"(ready)", b"(re\xffdy)"),
+        "commit": good.replace(commit[:12].encode(), b"a\xffcdef123456"),
+        "branch": good.replace(b" to data:", b" to d\xffta:"),
+    }
     log = tmp_path / "predict.log"
     log.write_bytes(
         b"child output \xff\xfe\n"
         + good
-        + b"99 bytes \xff\n"
-        + good.replace(b" to data:", b" to d\xffta:")
-        + b"99 bytes\n"
+        + b"\xff\n"
+        + bad["branch"].replace(
+            issue, (since - timedelta(seconds=1)).isoformat().encode()
+        )
+        + b"\n"
+        + bad["status"].replace(issue, until.isoformat().encode())
+        + b"\n"
+        + (bad[field] + b"\n" if field else b"")
     )
-    config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
-    bounds = (ISSUE - timedelta(hours=2), ISSUE + timedelta(days=1))
-    counts = import_publications(config, repo, log, *bounds, dry_run=False)
-    assert counts == {"accepted": 1, "rejected": 1}
-    scan = scan_publications(config, now=bounds[1])
-    assert [entry.commit for entry in scan.entries] == [commit]
+    archive = tmp_path / "archive"
+    write_config(
+        tmp_path,
+        extra_toml=f'\n[reports.publication]\narchive_dir = "{archive}"\nremote = "{REMOTE}"\nbranch = "data"\n',
+    )
+    rejected = int(field is not None)
+    assert (
+        main(
+            [
+                "--config",
+                str(tmp_path / "config.toml"),
+                "import-public-forecasts",
+                "--public-repo",
+                str(repo),
+                "--push-log",
+                str(log),
+                "--since",
+                since.isoformat(),
+                "--until",
+                until.isoformat(),
+                "--dry-run",
+            ]
+        )
+        == rejected
+    )
+    assert (
+        f"1 accepted, 0 duplicate, 0 missing, {rejected} rejected"
+        in capsys.readouterr().out
+    )
+    assert not archive.exists()
 
 
 def test_archive_configuration_is_optional_and_dry_run_writes_no_runs(tmp_path, capsys):

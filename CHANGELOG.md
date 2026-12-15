@@ -17,9 +17,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 - With `[reports.publication]`, `verify-served` also scores the 90% bands
   readers received from Open Sun. Exact payloads come from publisher receipts
   and from `import-public-forecasts`, which verifies logged pushes against Git.
-  A derived metadata index keeps each run to decoding the 30-day window and
-  new records, one payload at a time. A push line with undecodable bytes in a
-  captured field counts as rejected without stopping the import.
+  A private metadata index keeps warm verification runs to decoding selected
+  30-day window payloads and new or changed records. Verification tries the
+  next publication when the first record for an issue cannot be verified.
+  The importer isolates malformed push entries and skips pushes with known
+  issue times outside the requested window.
 
 ### Changed
 

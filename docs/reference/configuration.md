@@ -413,11 +413,12 @@ Enable confirmed public interval verification with the optional
 | `branch` | string | Published data branch, for example `data`. |
 
 The publisher and verifier use the same configured archive. `verify-served`
-also keeps a derived `metadata-index.json` in `archive_dir`, so each run fully
-decodes only the scoring window and records added since its last run. It
-rebuilds a missing, unreadable, or stale index from the records; the index is
-never evidence by itself. The reporting settings do not alter the evaluation
-configuration fingerprint.
+keeps a private, checksummed `metadata-index.json` in `archive_dir`. Warm scans
+check file identity across the archive and decode only new or changed records
+and selected window payloads. A missing, unreadable, or incompatible index
+is rebuilt from the archive, including historical records. Reported bands
+always come from verified payloads. The reporting settings do not alter the
+evaluation configuration fingerprint.
 
 See [Outputs](outputs.md) for what lands in each.
 
