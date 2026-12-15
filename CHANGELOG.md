@@ -14,6 +14,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   count. The command writes `reports/served_intervals.md`, pooling 30 days of
   issues across releases with a calendar-day block-bootstrap interval on
   coverage, and a breakdown by release and lead bucket.
+- With `[reports.publication]`, `verify-served` also scores the 90% bands
+  readers received from Open Sun. Exact payloads come from publisher receipts
+  and from `import-public-forecasts`, which verifies logged pushes against Git.
+  A private metadata index keeps warm verification runs to decoding selected
+  30-day window payloads and new or changed records. Verification tries the
+  next publication when the first record for an issue cannot be verified.
+  The importer isolates malformed push entries and skips pushes with known
+  issue times outside the requested window.
 
 ### Changed
 

@@ -1,10 +1,13 @@
 """Join archived, confirmed public hourly bands to station truth."""
 
+from collections.abc import Iterable
 from datetime import datetime, timedelta
+from itertools import chain
 from typing import Any
 
 import polars as pl
 
+from grounded_weather_forecast.config import PublicationArchiveConfig
 from grounded_weather_forecast.contracts import TruthSemantics, truth_col
 from grounded_weather_forecast.leads import hourly_bucket_expr
 from grounded_weather_forecast.reports.served_intervals import (
@@ -14,7 +17,13 @@ from grounded_weather_forecast.reports.served_intervals import (
     served_interval_summary,
 )
 from grounded_weather_forecast.reports.verification import SCORED_SCHEMA
-from grounded_weather_forecast.serve.publications import Publication
+from grounded_weather_forecast.serve.publications import (
+    Publication,
+    PublicationEntry,
+    PublicationIndexMismatchError,
+    PublicationScan,
+    scan_publications,
+)
 from grounded_weather_forecast.shadow_artifacts import (
     EvidenceError,
     finite_number,
@@ -31,12 +40,9 @@ def _strings(record: dict[str, Any], name: str) -> dict[str, Any]:
     return object_value(record.get(name, {}), name)
 
 
-def _release_issues(publications: list[Publication]) -> pl.DataFrame:
+def _release_issues(entries: Iterable[PublicationEntry]) -> pl.DataFrame:
     pairs = [
-        (release, publication.issued_at)
-        for publication in publications
-        for release in publication.document.get("release_ids", ())
-        if isinstance(release, str)
+        (release, entry.issued_at) for entry in entries for release in entry.release_ids
     ]
     return pl.DataFrame(pairs, schema=_ISSUE_SCHEMA, orient="row")
 
@@ -118,24 +124,56 @@ def _match_truth(
 
 
 def public_interval_summary(
-    publications: list[Publication],
+    config: PublicationArchiveConfig,
     hourly: pl.DataFrame,
     *,
     timezone: str,
     now: datetime,
-) -> tuple[ServedIntervalSummary, list[str]]:
-    rows: list[dict[str, Any]] = []
-    rejected = []
-    for publication in publications:
-        if now - WINDOW <= publication.issued_at <= now:
-            try:
-                rows.extend(_band_rows(publication))
-            except (EvidenceError,) as error:  # noqa: B013 -- isolate an invalid public issue
-                rejected.append(f"{publication.commit}: {error}")
+) -> tuple[ServedIntervalSummary, list[str], str | None]:
+    """Score window bands and retry once if the index disagrees with the archive."""
+    scan = _scan_archive(config, now, rebuild=False)
+    try:
+        rows, starts, rejected = _window_bands(scan, now, rebuild_on_mismatch=True)
+    except (PublicationIndexMismatchError,):  # noqa: B013 -- discard all partial results
+        scan = _scan_archive(config, now, rebuild=True)
+        rows, starts, rejected = _window_bands(scan, now, rebuild_on_mismatch=False)
     scored = (
         _match_truth(rows, hourly, timezone)
         if rows
         else pl.DataFrame(schema=SCORED_SCHEMA)
     )
-    starts = release_first_issues(_release_issues(publications), now)
-    return served_interval_summary(scored, now=now, first_issues=starts), rejected
+    summary = served_interval_summary(scored, now=now, first_issues=starts)
+    return summary, rejected, scan.index_error
+
+
+def _scan_archive(
+    config: PublicationArchiveConfig, now: datetime, *, rebuild: bool
+) -> PublicationScan:
+    try:
+        return scan_publications(config, now=now, rebuild=rebuild)
+    except (OSError, ValueError) as error:
+        return PublicationScan(config, rejected=(str(error),))
+
+
+def _window_bands(
+    scan: PublicationScan, now: datetime, *, rebuild_on_mismatch: bool
+) -> tuple[list[dict[str, Any]], pl.DataFrame, list[str]]:
+    since = now - WINDOW
+    rows: list[dict[str, Any]] = []
+    selected: list[PublicationEntry] = []
+    rejected = list(scan.rejected)
+    for publication in scan.publications(
+        since,
+        now,
+        selected=selected,
+        rejected=rejected,
+        rebuild_on_mismatch=rebuild_on_mismatch,
+    ):
+        try:
+            rows.extend(_band_rows(publication))
+        except (EvidenceError,) as error:  # noqa: B013 -- isolate an invalid public issue
+            rejected.append(f"{publication.commit}: {error}")
+    starts = release_first_issues(
+        _release_issues(chain(scan.historical_entries(since), selected)), now
+    )
+    return rows, starts, rejected

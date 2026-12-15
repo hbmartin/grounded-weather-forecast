@@ -863,7 +863,9 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 
 *Implemented in: `reports/verification.py::scored_history`,
 `reports/verification.py::interval_metrics`,
-`reports/served_intervals.py::served_interval_summary`, and
+`reports/served_intervals.py::served_interval_summary`,
+`reports/public_ranges.py::public_interval_summary`,
+`serve/publications.py::scan_publications`, and
 `metrics/resampling.py::calendar_block_interval`*
 
 The local band is the emitted row's 5th to 95th percentile, read from
@@ -900,7 +902,11 @@ or band validity filter. Release tables also mark thin cells.
 Confirmed Open Sun coverage uses exact payloads from successful publisher
 receipts or bounded imports of verified Git commits from the push log. It
 scores explicit hourly temperature and humidity bands in the public payload
-units, using the earliest verified publication for each issue. Local point
+units. Within each issue, it checks candidate records in publication-time and
+commit order and uses the first one that verifies. A release's
+first issue is its earliest verified publication anywhere in the archive, not
+only in the 30-day window, so a release that returns after a long absence is
+not broken out as new. Local point
 and interval counts remain in the served-quality ledger. The interval-specific
 time and day counts describe the scored-band sample.
 [Gneiting, Balabdaoui & Raftery (2007)](bibliography.md#verification-testing-and-selection)

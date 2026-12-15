@@ -22,6 +22,7 @@ from grounded_weather_forecast.backtest import scores as score_io
 from grounded_weather_forecast.backtest.engine import BacktestRequest, run_backtest
 from grounded_weather_forecast.backtest.scores import scores_path, write_scores
 from grounded_weather_forecast.cli import main
+from grounded_weather_forecast.config import PublicationArchiveConfig
 from grounded_weather_forecast.contracts import hourly_variable
 from grounded_weather_forecast.dashboard.context import DashboardContext
 from grounded_weather_forecast.dashboard.zones.quality_history import (
@@ -30,6 +31,7 @@ from grounded_weather_forecast.dashboard.zones.quality_history import (
 from grounded_weather_forecast.evaluation import ModelRelease, config_fingerprint
 from grounded_weather_forecast.reports import (
     evidence,
+    public_ranges,
     recalibration,
     score_quantiles,
     verification,
@@ -41,6 +43,7 @@ from grounded_weather_forecast.reports.served_comparison import (
 )
 from grounded_weather_forecast.serve.evidence import evaluation_contexts
 from grounded_weather_forecast.serve.history import HISTORY_SCHEMA
+from grounded_weather_forecast.serve.publications import PublicationScan
 from grounded_weather_forecast.storage import locked_path, pipeline_lock
 
 
@@ -150,6 +153,39 @@ def test_verify_served_scores_published_bands_and_writes_the_report(
     assert saved["coverage90"].to_list() == [1.0]
     assert saved["n_valid_times"].to_list() == [1]
     assert saved["n_valid_days"].to_list() == [1]
+
+
+@pytest.mark.parametrize("failure", ["index", "archive"])
+def test_public_archive_problems_are_reported_and_local_verification_completes(
+    tmp_path, capsys, monkeypatch, failure
+):
+    config, start = inputs(tmp_path)
+    archive = PublicationArchiveConfig(tmp_path / "archive", "origin", "data")
+
+    def scan(settings, *, now, rebuild):
+        assert settings == archive and now == start + timedelta(days=2) and not rebuild
+        if failure == "archive":
+            raise OSError("archive unreadable")
+        return PublicationScan(
+            settings, rejected=("stray.json: invalid",), index_error="read-only"
+        )
+
+    monkeypatch.setattr(public_ranges, "scan_publications", scan)
+    configured = replace(config, publication_archive=archive)
+    assert cli._cmd_verify_served(configured, now=start + timedelta(days=2)) == 0
+    captured = capsys.readouterr()
+    assert "confirmed Open Sun interval coverage pending" in captured.out
+    match failure:
+        case "index":
+            assert "public forecast evidence skipped: stray.json: invalid" in (
+                captured.err
+            )
+            assert "public forecast index not updated: read-only" in captured.err
+        case "archive":
+            assert "public forecast evidence skipped: archive unreadable" in (
+                captured.err
+            )
+            assert "index not updated" not in captured.err
 
 
 def test_insufficient_matched_truth_remains_pending(tmp_path, capsys):

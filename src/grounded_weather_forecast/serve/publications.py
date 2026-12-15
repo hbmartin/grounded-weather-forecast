@@ -4,12 +4,16 @@ import base64
 import json
 import os
 import re
+import stat
 import subprocess
+import tempfile
 from collections import Counter
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import groupby
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple, Self
 
 from grounded_weather_forecast.config import PublicationArchiveConfig
 from grounded_weather_forecast.shadow_artifacts import (
@@ -28,10 +32,12 @@ from grounded_weather_forecast.shadow_artifacts import (
 )
 
 _LOG_PUSH = re.compile(
-    r"^published (?P<issue>\S+) \((?P<status>ready|degraded)\) as "
-    r"(?P<commit>[0-9a-f]{12,40}) to (?P<branch>[^:]+): "
+    rb"^published (?P<issue>\S*) \((?P<status>[^)\r\n]*)\) as "
+    rb"(?P<commit>\S*) to (?P<branch>[^:\r\n]*): "
 )
 _MAX_IMPORT = timedelta(days=30)
+INDEX_NAME = "metadata-index.json"
+_INDEX_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -41,6 +47,106 @@ class Publication:
     published_at: datetime
     payload: bytes
     document: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class PublicationEntry:
+    """Verified metadata of one archived record; its payload stays on disk."""
+
+    name: str
+    commit: str
+    issued_at: datetime
+    published_at: datetime
+    release_ids: tuple[str, ...]
+
+
+class _FileIdentity(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+@dataclass(frozen=True)
+class _Indexed:
+    file: _FileIdentity
+    entry: PublicationEntry
+
+
+class PublicationIndexMismatchError(EvidenceError):
+    """A readable archive record disagrees with the scan's snapshot."""
+
+
+@dataclass(frozen=True)
+class PublicationScan:
+    """Archive candidates ordered by issue, publication time, and commit."""
+
+    config: PublicationArchiveConfig
+    records: tuple[_Indexed, ...] = ()
+    rejected: tuple[str, ...] = ()
+    index_error: str | None = None
+
+    def historical_entries(self, before: datetime) -> Iterator[PublicationEntry]:
+        """Use the first validated metadata entry per issue outside the window."""
+        for issue, records in groupby(
+            self.records, key=lambda item: item.entry.issued_at
+        ):
+            if issue >= before:
+                break
+            yield next(records).entry
+
+    def publications(
+        self,
+        issued_from: datetime,
+        issued_to: datetime,
+        *,
+        selected: list[PublicationEntry],
+        rejected: list[str],
+        rebuild_on_mismatch: bool,
+    ) -> Iterator[Publication]:
+        """Yield the first readable, verified publication per in-window issue."""
+        for issue, records in groupby(
+            self.records, key=lambda item: item.entry.issued_at
+        ):
+            if issued_from <= issue <= issued_to:
+                for record in records:
+                    if publication := self._candidate(
+                        record, rejected, rebuild_on_mismatch=rebuild_on_mismatch
+                    ):
+                        selected.append(record.entry)
+                        yield publication
+                        break
+
+    def _candidate(
+        self, record: _Indexed, rejected: list[str], *, rebuild_on_mismatch: bool
+    ) -> Publication | None:
+        try:
+            return _verified_entry(self.config, record)
+        except (EvidenceError, OSError) as error:
+            if rebuild_on_mismatch and isinstance(error, PublicationIndexMismatchError):
+                raise
+            rejected.append(f"{record.entry.name}: {error}")
+            return None
+
+
+@dataclass(frozen=True)
+class _LoggedPush:
+    issue: datetime
+    status: str
+    commit: str
+    branch: str
+
+    @classmethod
+    def parse(cls, match: re.Match[bytes], issue: datetime) -> Self:
+        status, commit, branch = (
+            match[name].decode("utf-8") for name in ("status", "commit", "branch")
+        )
+        if status not in ("ready", "degraded") or not re.fullmatch(
+            r"[0-9a-f]{12,40}", commit
+        ):
+            raise EvidenceError("invalid logged publication status or commit")
+        return cls(issue, status, commit, branch)
 
 
 def archive_root(config: PublicationArchiveConfig) -> Path:
@@ -170,32 +276,189 @@ def _read_record(path: Path, config: PublicationArchiveConfig) -> Publication:
     return publication
 
 
-def load_publications(
+def _entry(name: str, publication: Publication) -> PublicationEntry:
+    return PublicationEntry(
+        name,
+        publication.commit,
+        publication.issued_at,
+        publication.published_at,
+        tuple(publication.document["release_ids"]),
+    )
+
+
+def _file_identity(path: Path) -> _FileIdentity:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise EvidenceError("publication archive entry must be a regular file")
+    return _FileIdentity(
+        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    )
+
+
+def _verified_entry(config: PublicationArchiveConfig, record: _Indexed) -> Publication:
+    entry = record.entry
+    path = config.archive_dir / entry.name
+    publication = _read_record(path, config)
+    if _file_identity(path) != record.file or _entry(entry.name, publication) != entry:
+        raise PublicationIndexMismatchError(
+            "archived publication changed after it was indexed"
+        )
+    return publication
+
+
+def _indexed(name: str, value: object) -> _Indexed:
+    item = object_value(value, "publication index entry")
+    file, releases = item.get("file"), item.get("release_ids")
+    if (
+        not isinstance(file, list)
+        or len(file) != len(_FileIdentity._fields)
+        or any(type(field) is not int for field in file)
+        or not isinstance(releases, list)
+        or any(not isinstance(release, str) for release in releases)
+    ):
+        raise EvidenceError("invalid publication index entry")
+    commit = hex_identity(item.get("commit"), "indexed commit", 40)
+    if name != f"{commit}.json":
+        raise EvidenceError("publication index entry names another commit")
+    entry = PublicationEntry(
+        name,
+        commit,
+        timestamp(required_string(item.get("issued_at"), "indexed issue")),
+        timestamp(required_string(item.get("published_at"), "indexed publication")),
+        tuple(releases),
+    )
+    if entry.issued_at > entry.published_at:
+        raise EvidenceError("invalid indexed issue and publication times")
+    return _Indexed(_FileIdentity(*file), entry)
+
+
+def _canonical_json(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
+
+
+def _destination_digest(config: PublicationArchiveConfig) -> str:
+    return sha256(_canonical_json((config.remote, config.branch)))
+
+
+def _read_index(config: PublicationArchiveConfig) -> dict[str, _Indexed] | None:
+    """Validate the complete metadata snapshot before it can filter evidence."""
+    path = config.archive_dir / INDEX_NAME
+    try:
+        if os.name == "posix" and path.lstat().st_mode & 0o077:
+            return None
+        index = json_object(required_artifact(path), "publication index")
+        checksum = index.pop("index_sha256", None)
+        if (
+            type(index.get("schema_version")) is not int
+            or index["schema_version"] != _INDEX_VERSION
+            or index.get("destination_sha256") != _destination_digest(config)
+            or checksum != sha256(_canonical_json(index))
+        ):
+            return None
+        records = object_value(index.get("records"), "publication index records")
+        return {name: _indexed(name, value) for name, value in records.items()}
+    except (OSError, ValueError):
+        return None
+
+
+def _write_index(
+    config: PublicationArchiveConfig, records: dict[str, _Indexed]
+) -> None:
+    document: dict[str, object] = {
+        "schema_version": _INDEX_VERSION,
+        "destination_sha256": _destination_digest(config),
+        "records": {
+            name: {
+                "file": list(item.file),
+                "commit": item.entry.commit,
+                "issued_at": item.entry.issued_at.isoformat(),
+                "published_at": item.entry.published_at.isoformat(),
+                "release_ids": list(item.entry.release_ids),
+            }
+            for name, item in records.items()
+        },
+    }
+    document["index_sha256"] = sha256(_canonical_json(document))
+    payload = _canonical_json(document)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=config.archive_dir, delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+        temporary.replace(config.archive_dir / INDEX_NAME)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _record(
+    path: Path, config: PublicationArchiveConfig, prior: _Indexed | None
+) -> _Indexed:
+    file = _file_identity(path)
+    if prior is not None and prior.file == file:
+        return prior
+    entry = _entry(path.name, _read_record(path, config))
+    if _file_identity(path) != file:
+        raise EvidenceError("archived publication changed while building the index")
+    return _Indexed(file, entry)
+
+
+def _records(
+    config: PublicationArchiveConfig, cached: dict[str, _Indexed]
+) -> tuple[dict[str, _Indexed], list[str]]:
+    current: dict[str, _Indexed] = {}
+    rejected = []
+    for path in sorted(config.archive_dir.glob("*.json")):
+        if path.name == INDEX_NAME:
+            continue
+        try:
+            current[path.name] = _record(path, config, cached.get(path.name))
+        except (EvidenceError, OSError) as error:
+            rejected.append(f"{path.name}: {error}")
+    return current, rejected
+
+
+def _ordered_candidates(
+    records: Iterable[_Indexed], now: datetime
+) -> tuple[_Indexed, ...]:
+    return tuple(
+        sorted(
+            (item for item in records if item.entry.published_at <= now),
+            key=lambda item: (
+                item.entry.issued_at,
+                item.entry.published_at,
+                item.entry.commit,
+            ),
+        )
+    )
+
+
+def scan_publications(
     config: PublicationArchiveConfig,
     *,
     now: datetime,
-) -> tuple[list[Publication], list[str]]:
+    rebuild: bool = False,
+) -> PublicationScan:
+    """Index archived records, decoding only new or changed files on a warm scan."""
     root = archive_root(config)
     if not root.exists() and not root.is_symlink():
-        return [], []
+        return PublicationScan(config)
     existing_directory(root)
-    earliest: dict[datetime, Publication] = {}
-    rejected = []
-    for path in sorted(root.glob("*.json")):
+    cached = None if rebuild else _read_index(config)
+    current, rejected = _records(config, cached or {})
+    index_error = None
+    if current != cached:
         try:
-            publication = _read_record(path, config)
-        except (EvidenceError, OSError) as error:
-            rejected.append(f"{path.name}: {error}")
-            continue
-        if publication.published_at > now:
-            continue
-        prior = earliest.get(publication.issued_at)
-        if prior is None or (publication.published_at, publication.commit) < (
-            prior.published_at,
-            prior.commit,
-        ):
-            earliest[publication.issued_at] = publication
-    return list(earliest.values()), rejected
+            _write_index(config, current)
+        except (OSError, ValueError) as error:
+            index_error = str(error)
+    return PublicationScan(
+        config, _ordered_candidates(current.values(), now), tuple(rejected), index_error
+    )
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -211,12 +474,8 @@ def _git(repo: Path, *args: str) -> bytes:
     return result.stdout
 
 
-def _from_commit(
-    repo: Path, push: re.Match[str], issue: datetime
-) -> Publication | None:
-    matches = (
-        _git(repo, "rev-parse", f"--disambiguate={push['commit']}").decode().split()
-    )
+def _from_commit(repo: Path, push: _LoggedPush) -> Publication | None:
+    matches = _git(repo, "rev-parse", f"--disambiguate={push.commit}").decode().split()
     if not matches:
         return None
     if len(matches) != 1:
@@ -231,8 +490,8 @@ def _from_commit(
         commit, _git(repo, "cat-file", "blob", f"{commit}:forecast.json")
     )
     if (
-        publication.issued_at != issue
-        or publication.document["status"] != push["status"]
+        publication.issued_at != push.issue
+        or publication.document["status"] != push.status
     ):
         raise EvidenceError("commit issue or status disagrees with the push log")
     return publication
@@ -257,20 +516,20 @@ def import_publications(
         raise EvidenceError("public repository origin differs from configured remote")
     counts: Counter[str] = Counter()
     seen: set[str] = set()
-    with log.open(encoding="utf-8") as stream:
+    with log.open("rb") as stream:
         for line in stream:
-            push = _LOG_PUSH.match(line)
-            if push is None:
+            if (match := _LOG_PUSH.match(line)) is None:
                 continue
             try:
-                issue = timestamp(push["issue"])
+                issue = timestamp(match["issue"].decode("utf-8"))
                 if not since <= issue < until:
                     continue
-                if push["branch"] != config.branch:
+                push = _LoggedPush.parse(match, issue)
+                if push.branch != config.branch:
                     raise EvidenceError(
                         "logged push branch differs from configured branch"
                     )
-                publication = _from_commit(repo, push, issue)
+                publication = _from_commit(repo, push)
                 if publication is None:
                     counts["missing"] += 1
                     continue
