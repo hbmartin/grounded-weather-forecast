@@ -403,6 +403,18 @@ cold-air pool, this default will systematically misjudge neighbour agreement.
 | `[reports] dir` | path | `reports` |
 | `[artifacts] dir` | path | `artifacts` |
 
+Enable confirmed public interval verification with the optional
+`[reports.publication]` table. All three fields are required when enabled.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `archive_dir` | absolute path | Private archive for exact public payloads. Under `GWF_RUNTIME_ROOT` on managed hosts. |
+| `remote` | string | Exact publisher receipt and local Git origin URL. |
+| `branch` | string | Published data branch, for example `data`. |
+
+The publisher and verifier use the same configured archive. The reporting
+settings do not alter the evaluation configuration fingerprint.
+
 See [Outputs](outputs.md) for what lands in each.
 
 ---

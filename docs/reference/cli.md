@@ -996,19 +996,19 @@ selections, and latest scored forecast when recorded.
 
 Each cohort retains its served release, dataset, method, variable, truth
 semantics, product and lead bucket. At least five matched forecasts are
-required. Each cohort also records the distinct valid times and local valid
-days behind its forecast count, and how the published 90% band performed:
-`n_interval`, `coverage90`, `coverage90_time_weighted`, `below90`, `above90`
-and `width90_median`. Rows without a usable band, and probability variables,
-leave these null.
+required for a ledger row. It records distinct valid times and days for all
+point matches and separately for usable interval pairs. New cohorts without
+usable bands have zero interval counts and null coverage, miss rates, and
+median width. Legacy interval fields are null.
 
-After recording cohorts, the command writes `served_intervals.md` under
-`[reports].dir`. It pools the last 30 days of issues across releases, with a
-calendar-day bootstrap interval on coverage, and breaks results out by
-release. It prints one line per hourly variable, for example
-`served 90% band hourly temp_c (mean): 78.4% inside [CI 70.3%–84.1%], 21.4% below, 0.3% above, median width 5.20 °C; 9 days, 150 valid times, 9,774 pairs`.
-`(thin)` marks fewer than seven local days. See
-[served interval calibration](../methods/verification.md#served-interval-calibration). Missing or insufficient truth remains unscored. Standalone verification
+The command writes `served_intervals.md` under `[reports].dir`. Local forecast
+history and confirmed Open Sun coverage appear in separate tracks. Each track
+pools the last 30 days of issues and breaks coverage out by lead and release.
+Fewer than seven observed local days gets a `thin` marker and no confidence
+interval. The public track scores explicit ordered p05/p95 bounds for hourly
+temperature in Fahrenheit and humidity in percent. An empty public track
+reports pending evidence. See [served interval calibration](../methods/verification.md#served-interval-calibration).
+Standalone verification
 initially leaves `backtest_mae` and `mae_gap` null. A later `report` can complete
 the comparison when its start time falls on the same UTC day and its recorder
 code and config fingerprints match the first sample. The first write
@@ -1035,6 +1035,26 @@ leave the original path absent so that the next successful `verify-served`
 creates a fresh ledger. Resume the writers after checking the ledger is readable.
 Keep the damaged copy for investigation. Old daily snapshots and comparison
 attribution cannot be recreated from a fresh verification run.
+
+## `import-public-forecasts`
+
+```bash
+uv run grounded-weather-forecast --config config.toml import-public-forecasts \
+  --public-repo ./open-sun-archive --push-log /path/to/predict.log \
+  --since 2026-12-12T00:00:00Z --until 2026-12-15T00:00:00Z --dry-run
+```
+
+Import from a local Open Sun Git repository whose `origin` URL matches
+`[reports.publication].remote`. The repository must already have the commit
+objects from the historical push log. Open Sun can replace the data branch
+with an unparented commit, so its current tip alone may omit those objects.
+
+`--since` is inclusive and `--until` is exclusive, by forecast issue time.
+Use timezone-aware timestamps and a window of at most 30 days. The command
+verifies logged commits, branch, issue, and status against the exact
+`forecast.json` Git blob and reports accepted, duplicate, missing, and rejected
+entries. `--dry-run` writes no archive entries. Repeating an import leaves
+existing commit records intact. Missing or rejected entries produce exit 1.
 
 ## `report`
 

@@ -227,6 +227,82 @@ def test_wrapper_spools_exact_receipt_durably(monkeypatch, tmp_path, child_code)
     assert json.loads(files[0].read_text()) == receipt
 
 
+@pytest.mark.parametrize(
+    ("outcome", "exit_code", "archive_fails", "shadow_enabled"),
+    [
+        ("pushed", 0, False, True),
+        ("pushed", 0, True, False),
+        ("unchanged", 0, False, False),
+        ("failed", 3, False, False),
+    ],
+)
+def test_public_archive_tracks_only_successful_pushes(
+    monkeypatch, tmp_path, capsys, outcome, exit_code, archive_fails, shadow_enabled
+):
+    from grounded_weather_forecast.serve import publications
+
+    module = load_script(SCRIPT.with_name("hourly-predict-publish.py"))
+    monkeypatch.setattr(module, "resolve_publishing", lambda *_a, **_k: None)
+    monkeypatch.setattr(module, "render_station", lambda *_a: 0)
+    monkeypatch.setattr(module, "staged_dir", lambda: tmp_path)
+    receipt = {"commit": "a" * 40}
+    calls = []
+
+    def publish_once(**kwargs):
+        calls.append(("publish", kwargs["source"]))
+        return types.SimpleNamespace(
+            outcome=outcome,
+            exit_code=exit_code,
+            receipt=types.SimpleNamespace(to_dict=lambda: receipt)
+            if outcome == "pushed"
+            else None,
+        )
+
+    def archive(settings, evidence):
+        assert settings.archive_dir == tmp_path / "receipt archive"
+        assert evidence is receipt
+        calls.append(("archive", evidence))
+        if archive_fails:
+            raise PermissionError("fixture archive denied")
+
+    monkeypatch.setattr(publications, "archive_publisher_receipt", archive)
+    monkeypatch.setitem(
+        sys.modules,
+        "publish_forecast",
+        types.SimpleNamespace(
+            choose_source=lambda _path: tmp_path / "held.json",
+            run_with_receipt=publish_once,
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        "finalize_shadow",
+        lambda *_a, **kw: calls.append(("shadow", kw["publication_receipt"])) or 0,
+    )
+    paths = module.RuntimePaths(
+        tmp_path,
+        "uv",
+        raw_config={
+            "reports": {
+                "publication": {
+                    "archive_dir": str(tmp_path / "receipt archive"),
+                    "remote": "fixture",
+                    "branch": "data",
+                }
+            }
+        },
+    )
+    shadow = (tmp_path / "shadow", tmp_path / "protocol") if shadow_enabled else None
+    assert module.publish(paths, shadow=shadow) == exit_code
+    expected = [("publish", tmp_path / "held.json")]
+    if outcome == "pushed":
+        expected.append(("archive", receipt))
+    if shadow_enabled:
+        expected.append(("shadow", receipt))
+    assert calls == expected
+    assert ("fixture archive denied" in capsys.readouterr().out) == archive_fails
+
+
 @pytest.fixture(autouse=True)
 def project_layout(monkeypatch, tmp_path):
     monkeypatch.delenv("UV", raising=False)

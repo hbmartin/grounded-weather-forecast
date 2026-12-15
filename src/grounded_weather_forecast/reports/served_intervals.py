@@ -33,7 +33,7 @@ ALL_LEADS = "all"
 REPORT_NAME = "served_intervals.md"
 # The series the public feed draws as ranges; the per-release lead-bucket
 # table is limited to them so the report stays readable.
-DETAIL_SERIES = (("hourly", "temp_c"), ("hourly", "humidity_pct"))
+DETAIL_SERIES = (("hourly", "temp_c"), ("hourly", "temp_f"), ("hourly", "humidity_pct"))
 _SLICE = ("product", "variable", "truth_semantics", "lead_bucket")
 _COUNT_SCHEMA = {
     "pairs": pl.Int64(),
@@ -64,6 +64,7 @@ RELEASE_SCHEMA = pl.Schema(
         **dict.fromkeys(_SLICE, pl.String()),
         **_COUNT_SCHEMA,
         **_RATE_SCHEMA,
+        "status": pl.String(),
     }
 )
 
@@ -98,10 +99,12 @@ def _with_all_leads(banded: pl.DataFrame) -> pl.DataFrame:
 
 def _cell(rows: pl.DataFrame) -> dict[str, object]:
     metrics = interval_metrics(rows)
+    days = rows["valid_day"].n_unique()
     return {
         "pairs": rows.height,
         "valid_times": rows["valid_time"].n_unique(),
-        "valid_days": rows["valid_day"].n_unique(),
+        "valid_days": days,
+        "status": "ok" if days >= MIN_DAYS else "thin",
     } | {name: metrics[name] for name in _RATE_SCHEMA}
 
 
@@ -133,19 +136,27 @@ def _pooled(banded: pl.DataFrame) -> pl.DataFrame:
             zip(_SLICE, (str(part) for part in key), strict=True)
         )
         summary |= _cell(cell)
-        bounds = _coverage_interval(cell)
+        bounds = _coverage_interval(cell) if summary["status"] == "ok" else None
         summary["coverage90_low"], summary["coverage90_high"] = bounds or (None, None)
-        summary["status"] = "ok" if cell["valid_day"].n_unique() >= MIN_DAYS else "thin"
         rows.append(summary)
     return pl.DataFrame(rows, schema=POOLED_SCHEMA).sort(
         "product", "variable", "truth_semantics", lead_order_expr()
     )
 
 
-def _by_release(banded: pl.DataFrame, since: datetime) -> pl.DataFrame:
-    first_issue = banded.group_by("release_id").agg(
-        pl.col("issued_at").min().alias("first_issued_at")
+def release_first_issues(history: pl.DataFrame, now: datetime) -> pl.DataFrame:
+    """Find the first recorded issue, including rows without matching truth or bands."""
+    return (
+        history.filter(pl.col("issued_at") <= now)
+        .drop_nulls("release_id")
+        .group_by("release_id")
+        .agg(pl.col("issued_at").min().alias("first_issued_at"))
     )
+
+
+def _by_release(
+    banded: pl.DataFrame, first_issue: pl.DataFrame, since: datetime
+) -> pl.DataFrame:
     recent = (
         banded.drop_nulls("release_id")
         .join(first_issue, on="release_id", how="left")
@@ -169,7 +180,7 @@ def _by_release(banded: pl.DataFrame, since: datetime) -> pl.DataFrame:
 
 
 def served_interval_summary(
-    scored: pl.DataFrame, *, now: datetime
+    scored: pl.DataFrame, *, now: datetime, first_issues: pl.DataFrame | None = None
 ) -> ServedIntervalSummary:
     """Pool the last ``WINDOW`` of issues; break out releases from ``RELEASE_WINDOW``.
 
@@ -189,13 +200,21 @@ def served_interval_summary(
             window_start,
             now,
         )
+    starts = release_first_issues(scored, now) if first_issues is None else first_issues
     return ServedIntervalSummary(
-        _pooled(banded), _by_release(banded, now - RELEASE_WINDOW), window_start, now
+        _pooled(banded),
+        _by_release(banded, starts, now - RELEASE_WINDOW),
+        window_start,
+        now,
     )
 
 
 def variable_unit(product: str, variable: str) -> str:
     """The stored metric unit of a served variable, or an empty string."""
+    if variable == "temp_f":
+        return "°F"
+    if variable == "humidity_pct":
+        return "percentage points"
     for lookup in (
         (daily_variable, hourly_variable)
         if product == "daily"
@@ -228,7 +247,7 @@ def _display(frame: pl.DataFrame, *, interval: bool) -> pl.DataFrame:
     for row in frame.iter_rows(named=True):
         unit = variable_unit(str(row["product"]), str(row["variable"]))
         shown: dict[str, object] = {
-            key: row[key] for key in ("release_id",) if key in row
+            key: row[key] for key in ("release_id", "first_issued_at") if key in row
         } | {key: row[key] for key in _SLICE}
         shown |= {
             "pairs": f"{row['pairs']:,}",
@@ -246,13 +265,12 @@ def _display(frame: pl.DataFrame, *, interval: bool) -> pl.DataFrame:
             "above": _percent(row["above90"]),
             "median width": _width(row["width90_median"], unit),
         }
-        if interval:
-            shown["status"] = row["status"]
+        shown["status"] = row["status"]
         rows.append(shown)
     return pl.DataFrame(rows) if rows else pl.DataFrame()
 
 
-def render_served_intervals(summary: ServedIntervalSummary) -> str:
+def _render_track(summary: ServedIntervalSummary) -> str:
     pooled = summary.pooled
     all_leads = pooled.filter(pl.col("lead_bucket") == ALL_LEADS)
     by_lead = pooled.filter(pl.col("lead_bucket") != ALL_LEADS)
@@ -264,7 +282,6 @@ def render_served_intervals(summary: ServedIntervalSummary) -> str:
     )
     releases = summary.by_release.filter(pl.col("lead_bucket") == ALL_LEADS)
     parts = [
-        "# Served 90% interval calibration\n",
         (
             f"Forecasts issued {summary.window_start:%Y-%m-%d %H:%M} to "
             f"{summary.now:%Y-%m-%d %H:%M} UTC, scored against station truth. "
@@ -277,34 +294,63 @@ def render_served_intervals(summary: ServedIntervalSummary) -> str:
             f"5% each). The CI resamples {BLOCK_DAYS}-day calendar blocks. "
             f"Cells with fewer than {MIN_DAYS} days are marked thin.\n"
         ),
-        "\n## All lead times by variable\n",
+        "\n### All lead times by variable\n",
         frame_to_markdown(_display(all_leads, interval=True)),
-        "\n## By lead bucket\n",
+        "\n### By lead bucket\n",
         frame_to_markdown(_display(by_lead, interval=True)),
-        "\n## By release, all lead times\n",
+        "\n### By release, all lead times\n",
         frame_to_markdown(_display(releases, interval=False)),
-        "\n## By release and lead bucket: published temperature and humidity\n",
+        "\n### By release and lead bucket for temperature and humidity\n",
         frame_to_markdown(
             _display(detail.filter(pl.col("lead_bucket") != ALL_LEADS), interval=False)
-        ),
-        (
-            "\nThe served-quality ledger keeps the same counts and rates per "
-            "release cohort, method and lead bucket for every variable.\n"
         ),
     ]
     return "\n".join(parts)
 
 
+def render_served_intervals(
+    local: ServedIntervalSummary, public: ServedIntervalSummary | None = None
+) -> str:
+    parts = [
+        "# Served 90% interval calibration\n",
+        "## Local forecast history\n",
+        "Local forecast emissions scored against station truth. The local ledger keeps point and interval counts per cohort.\n",
+        _render_track(local),
+        "\n## Confirmed Open Sun coverage\n",
+    ]
+    if public is None:
+        parts.append(
+            "Pending public evidence. Publication archive is not configured.\n"
+        )
+    elif public.is_empty:
+        parts.append(
+            "Pending public evidence. No archived public bands have matching station truth in this window.\n"
+        )
+    else:
+        parts.append(
+            "Hourly bounds from verified public payloads scored against station truth. Each issue uses its earliest verified publication.\n"
+        )
+        parts.append(_render_track(public))
+    return "\n".join(parts)
+
+
 def write_served_interval_report(
-    reports_dir: Path, summary: ServedIntervalSummary
+    reports_dir: Path,
+    summary: ServedIntervalSummary,
+    public: ServedIntervalSummary | None = None,
 ) -> Path:
     reports_dir.mkdir(parents=True, exist_ok=True)
     path = reports_dir / REPORT_NAME
-    atomic_write_text(render_served_intervals(summary), path)
+    atomic_write_text(render_served_intervals(summary, public), path)
     return path
 
 
-def summary_lines(summary: ServedIntervalSummary, product: str = "hourly") -> list[str]:
+def summary_lines(
+    summary: ServedIntervalSummary,
+    product: str = "hourly",
+    *,
+    label: str = "local forecast history",
+) -> list[str]:
     """One log line per variable of ``product``, pooled over all lead times."""
     lines: list[str] = []
     rows = summary.pooled.filter(
@@ -320,6 +366,6 @@ def summary_lines(summary: ServedIntervalSummary, product: str = "hourly") -> li
             f"{_percent(row['below90'])} below, {_percent(row['above90'])} above, "
             f"median width {_width(row['width90_median'], unit)}; "
             f"{row['valid_days']} days, {row['valid_times']:,} valid times, "
-            f"{row['pairs']:,} pairs{thin}"
+            f"{row['pairs']:,} pairs{thin} [{label}]"
         )
     return lines

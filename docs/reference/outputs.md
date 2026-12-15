@@ -251,7 +251,8 @@ comparison with its evaluation ID, timestamp, and dataset, config, and code
 fingerprints. The original live metrics and count stay fixed. Its rows also
 carry served-band calibration (`n_interval`, `coverage90`,
 `coverage90_time_weighted`, `below90`, `above90`, `width90_median`) and the
-distinct `n_valid_times` and `n_valid_days`; rows recorded before these
+distinct `n_valid_times` and `n_valid_days` for point matches, plus
+`n_interval_valid_times` and `n_interval_valid_days` for scored bands. Rows recorded before these
 existed read them as null. Older comparisons
 with unknown backtest provenance remain on disk and are excluded from H3.
 
@@ -292,7 +293,7 @@ studies.
 | `truth_qc.md` | neighbour cross-check and shield fit, written by `truth-qc` |
 | `pipeline_health.md` | end-to-end freshness and funnel |
 | `selection_churn.md` | how often the served method changes |
-| `served_intervals.md` | served 90% band coverage, misses and width, written by `verify-served` |
+| `served_intervals.md` | separate local-history and confirmed public interval coverage, misses and width, written by `verify-served` |
 
 Seven files have stable names and are overwritten. Leaderboards are
 **hash-suffixed per evaluation run**, so they accumulate — dozens of files is

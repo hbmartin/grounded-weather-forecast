@@ -202,6 +202,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="refresh realized forecast quality from history and station truth"
         " without waiting for backtests",
     )
+    import_public = subparsers.add_parser(
+        "import-public-forecasts",
+        help="archive public forecast payloads from an offline Git repository and push log",
+    )
+    import_public.add_argument("--public-repo", type=Path, required=True)
+    import_public.add_argument("--push-log", type=Path, required=True)
+    import_public.add_argument(
+        "--since", required=True, help="inclusive UTC issue time"
+    )
+    import_public.add_argument(
+        "--until", required=True, help="exclusive UTC issue time"
+    )
+    import_public.add_argument(
+        "--dry-run", action="store_true", help="validate without writing"
+    )
     subparsers.add_parser(
         "alignment",
         help="study truth semantics per provider; write alignment artifact",
@@ -1835,7 +1850,44 @@ def _served_verification_pending(history: Path) -> int:
     return 0
 
 
-def _cmd_verify_served(config: Config) -> int:
+def _cmd_import_public_forecasts(config: Config, args: argparse.Namespace) -> int:
+    from grounded_weather_forecast.serve.publications import (  # noqa: PLC0415
+        import_publications,
+    )
+    from grounded_weather_forecast.shadow_artifacts import (  # noqa: PLC0415
+        timestamp,
+    )
+
+    archive = config.publication_archive
+    if archive is None:
+        print("public forecast import requires [reports.publication]", file=sys.stderr)
+        return 2
+    try:
+        counts = import_publications(
+            archive,
+            args.public_repo,
+            args.push_log,
+            timestamp(args.since),
+            timestamp(args.until),
+            dry_run=args.dry_run,
+        )
+    except (OSError, ValueError) as error:
+        print(f"public forecast import failed: {error}", file=sys.stderr)
+        return 1
+    action = (
+        "public forecast import dry run" if args.dry_run else "public forecast import"
+    )
+    print(
+        f"{action}: "
+        + ", ".join(
+            f"{counts[key]} {key}"
+            for key in ("accepted", "duplicate", "missing", "rejected")
+        )
+    )
+    return int(bool(counts["missing"] or counts["rejected"]))
+
+
+def _cmd_verify_served(config: Config, *, now: datetime | None = None) -> int:
     import sqlite3  # noqa: PLC0415
 
     from filelock import Timeout  # noqa: PLC0415
@@ -1846,7 +1898,11 @@ def _cmd_verify_served(config: Config) -> int:
         ledger_path,
         record_served_quality,
     )
+    from grounded_weather_forecast.reports.public_ranges import (  # noqa: PLC0415
+        public_interval_summary,
+    )
     from grounded_weather_forecast.reports.served_intervals import (  # noqa: PLC0415
+        release_first_issues,
         served_interval_summary,
         summary_lines,
         write_served_interval_report,
@@ -1855,33 +1911,67 @@ def _cmd_verify_served(config: Config) -> int:
         cohort_quality,
         scored_history,
     )
+    from grounded_weather_forecast.serve.history import load_history  # noqa: PLC0415
+    from grounded_weather_forecast.serve.publications import (  # noqa: PLC0415
+        load_publications,
+    )
 
     history = config.predict.history_path
+    now = now or datetime.now(UTC)
     try:
         minute, hourly, daily = build_truth(config)
         _refresh_station_receipt(config, minute)
+        source = load_history(history)
         scored = scored_history(
-            history, hourly, minute, daily, timezone=config.station.timezone
+            history,
+            hourly,
+            minute,
+            daily,
+            timezone=config.station.timezone,
+            history=source,
         )
         served = cohort_quality(scored)
-        if served.is_empty():
-            return _served_verification_pending(history)
-        added = record_served_quality(config, served)
-        intervals = served_interval_summary(scored, now=datetime.now(UTC))
-        report = write_served_interval_report(config.reports_dir, intervals)
+        added = record_served_quality(config, served, now=now)
+        intervals = served_interval_summary(
+            scored, now=now, first_issues=release_first_issues(source, now)
+        )
+        public = None
+        if config.publication_archive is not None:
+            try:
+                publications, rejected = load_publications(
+                    config.publication_archive, now=now
+                )
+            except (OSError, ValueError) as error:
+                publications, rejected = [], [str(error)]
+            public, invalid_rows = public_interval_summary(
+                publications, hourly, timezone=config.station.timezone, now=now
+            )
+            for observation in rejected + invalid_rows:
+                print(
+                    f"public forecast evidence skipped: {observation}", file=sys.stderr
+                )
+        report = write_served_interval_report(config.reports_dir, intervals, public)
     except (Timeout,) as exc:  # noqa: B013 -- distinguish lock contention from I/O
         print(f"served verification busy: {exc}", file=sys.stderr)
         return EXIT_CONTENTION
     except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as exc:
         print(f"served verification failed: {exc}", file=sys.stderr)
         return 1
-    print(
-        f"verified {served.height} served cohorts "
-        f"({served['n'].sum()} matched forecasts), added {added} new cohorts to "
-        f"{ledger_path(config, SERVED_QUALITY_LEDGER)}"
-    )
+    if served.is_empty():
+        _served_verification_pending(history)
+    else:
+        print(
+            f"verified {served.height} served cohorts "
+            f"({served['n'].sum()} matched forecasts), added {added} new cohorts to "
+            f"{ledger_path(config, SERVED_QUALITY_LEDGER)}"
+        )
     for line in summary_lines(intervals):
         print(line)
+    if public is not None and not public.is_empty:
+        for line in summary_lines(public, label="confirmed Open Sun"):
+            print(line)
+    else:
+        print("confirmed Open Sun interval coverage pending")
     print(f"wrote {report}")
     return 0
 
@@ -2896,6 +2986,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"config error: {exc}")
         return 2
+    if args.command == "import-public-forecasts":
+        return _cmd_import_public_forecasts(config, args)
     with diagnostic_progress() as progress:
         outcome: CommandOutcome | None = None
         error: BaseException | None = None
