@@ -26,6 +26,10 @@ _CLOCK = pl.Datetime("us", "UTC")
 _KEYS = ["issued_at", "valid_time"]
 
 
+class NoPublicPushesError(ValueError):
+    """The input logs contain no successful Open Sun publication records."""
+
+
 def _issues(history: Path, logs: Sequence[Path]) -> pl.DataFrame:
     published = set()
     for log in logs:
@@ -35,6 +39,11 @@ def _issues(history: Path, logs: Sequence[Path]) -> pl.DataFrame:
                     stamp := aware_utc(match[1])
                 ):
                     published.add(stamp)
+    if not published:
+        raise NoPublicPushesError(
+            "no successful Open Sun pushes found: supply the Open Sun publisher "
+            "logs with --publish-log"
+        )
     archive = history.parent / "served_forecasts"
     rows = []
     for stamp in sorted(published):
@@ -44,7 +53,10 @@ def _issues(history: Path, logs: Sequence[Path]) -> pl.DataFrame:
             document = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if aware_utc(document.get("issued_at")) != stamp:
+        if (
+            not isinstance(document, dict)
+            or aware_utc(document.get("issued_at")) != stamp
+        ):
             continue
         observation = aware_utc(document.get("observation_at"))
         anchor = (
@@ -62,6 +74,7 @@ def _matches(
     config: Config, logs: Sequence[Path], end: date, days: int
 ) -> pl.DataFrame:
     zone = config.station.timezone
+    issues = _issues(config.predict.history_path, logs)
     minute, hourly, _ = build_truth(config)
     history = (
         load_history(config.predict.history_path)
@@ -71,15 +84,18 @@ def _matches(
             pl.col("y_pred").is_finite(),
             pl.col("issued_at") < pl.col("valid_time"),
         )
-        .join(_issues(config.predict.history_path, logs), on="issued_at")
+        .join(issues, on="issued_at")
     )
     local = pl.col("valid_time").dt.convert_time_zone(zone)
+    lead_hours = (
+        pl.col("valid_time") - pl.col("issued_at")
+    ).dt.total_microseconds() / 3_600_000_000
     history = history.with_columns(
         local.dt.date().alias("day"),
         local.dt.hour().alias("hour"),
         pl.when(pl.col("product") == "minutely")
-        .then(minutely_bucket_expr(pl.col("lead_hours")))
-        .otherwise(hourly_bucket_expr(pl.col("lead_hours")))
+        .then(minutely_bucket_expr(lead_hours))
+        .otherwise(hourly_bucket_expr(lead_hours))
         .alias("lead"),
     ).filter(
         pl.col("day").is_between(end - timedelta(days=2 * days), end, closed="left"),
@@ -217,18 +233,24 @@ def _provider_predictions(matches: pl.DataFrame, inputs: pl.DataFrame) -> pl.Dat
 def _metrics(
     rows: pl.DataFrame, comparisons: Sequence[str], total: int
 ) -> dict[str, object]:
-    days = rows.group_by("day").agg(
-        *[
-            expression
-            for model in comparisons
-            for expression in (
-                (pl.col(model) - pl.col("observed")).mean().alias(f"{model}_bias_c"),
-                (pl.col(model) - pl.col("observed"))
-                .abs()
-                .mean()
-                .alias(f"{model}_mae_c"),
-            )
-        ]
+    days = (
+        rows.group_by("day")
+        .agg(
+            *[
+                expression
+                for model in comparisons
+                for expression in (
+                    (pl.col(model) - pl.col("observed"))
+                    .mean()
+                    .alias(f"{model}_bias_c"),
+                    (pl.col(model) - pl.col("observed"))
+                    .abs()
+                    .mean()
+                    .alias(f"{model}_mae_c"),
+                )
+            ]
+        )
+        .sort("day")
     )
     summary: dict[str, object] = {
         "mornings": days.height,
@@ -330,9 +352,11 @@ def main() -> None:
         args.end
         or datetime.now(UTC).astimezone(ZoneInfo(config.station.timezone)).date()
     )
-    report = json.dumps(
-        evaluate(config, args.publish_log, end, args.days), indent=2, allow_nan=False
-    )
+    try:
+        result = evaluate(config, args.publish_log, end, args.days)
+    except (NoPublicPushesError,) as error:  # noqa: B013 -- actionable input error
+        parser.error(str(error))
+    report = json.dumps(result, indent=2, allow_nan=False)
     if args.out:
         atomic_write_text(report + "\n", args.out)
     else:

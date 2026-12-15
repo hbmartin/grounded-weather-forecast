@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from grounded_weather_forecast.contracts import OROGRAPHIC_SCALE_BOUNDS, Product
@@ -947,10 +947,26 @@ class _IntervalExpectationRepairs:
     invalid: list[_IntervalExpectationPath]
 
 
+_IntervalPathStep = tuple[tuple[str, ...], Any, bool, str | None]
+
+
+def _interval_expectation_children(
+    parts: tuple[str, ...],
+    children: dict[str, Any],
+    *,
+    branched: bool,
+    series_prefix: str | None,
+) -> Iterator[_IntervalPathStep]:
+    branched = branched or len(children) > 1
+    for child, value in reversed(children.items()):
+        if not _valid_interval_expectation_key(child):
+            yield (*parts, child), value, branched, series_prefix
+
+
 def _interval_expectation_paths(
     section: Mapping[str, Any],
 ) -> Iterator[_IntervalExpectationPath]:
-    pending: list[tuple[tuple[str, ...], Any, bool, str | None]] = [
+    pending: list[_IntervalPathStep] = [
         ((key,), value, False, None) for key, value in reversed(tuple(section.items()))
     ]
     while pending:
@@ -970,18 +986,17 @@ def _interval_expectation_paths(
                 branched=branched,
                 series_prefix=series_prefix,
             )
-        match value:
-            case dict() as children:
-                branched = branched or len(children) > 1
-                if series_prefix is None and is_complete:
-                    series_prefix = key
-                for child, child_value in reversed(
-                    cast("dict[str, Any]", children).items()
-                ):
-                    if not _valid_interval_expectation_key(child):
-                        pending.append(
-                            ((*parts, child), child_value, branched, series_prefix)
-                        )
+        if isinstance(value, dict):
+            pending.extend(
+                _interval_expectation_children(
+                    parts,
+                    value,
+                    branched=branched,
+                    series_prefix=key
+                    if series_prefix is None and is_complete
+                    else series_prefix,
+                )
+            )
 
 
 def _quote_interval_expectation_key(key: str) -> str:
@@ -1320,6 +1335,19 @@ def _interval_expectation_empty_table_advice(
     return f"{remove} If you intended to set {quoted}, replace the table with true or false."
 
 
+def _interval_expectation_empty_correction(
+    repairs: _IntervalExpectationRepairs,
+) -> str | None:
+    path = repairs.empty_path
+    if path is None or path.key in repairs.conflicts:
+        return None
+    diagnostics = _interval_expectation_conflict_advice(repairs)
+    correction = _interval_expectation_empty_table_advice(
+        path, repairs.replacement_blockers.get(path.key, [])
+    )
+    return f" {diagnostics}{correction}" if diagnostics else correction
+
+
 def _interval_expectation_table_error(
     key: str,
     table: Mapping[str, Any],
@@ -1351,13 +1379,7 @@ def _interval_expectation_table_error(
     prefix_advice = ""
     if leaf is not None and (prefix := leaf.series_prefix) is not None:
         prefix_advice = _interval_expectation_prefix_advice(prefix, repairs)
-    if empty_path is not None and empty_path.key not in repairs.conflicts:
-        diagnostics = _interval_expectation_conflict_advice(repairs)
-        correction = _interval_expectation_empty_table_advice(
-            empty_path, repairs.replacement_blockers.get(empty_path.key, [])
-        )
-        if diagnostics:
-            correction = f" {diagnostics}{correction}"
+    if (correction := _interval_expectation_empty_correction(repairs)) is not None:
         return ConfigError(
             f"{msg}{correction}{prefix_advice}{closing_advice} {placement}"
         )
@@ -1427,6 +1449,22 @@ def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
     return MappingProxyType(expectations)
 
 
+def _valid_git_branch(branch: str) -> bool:
+    """Check a literal branch name without expanding Git checkout history."""
+    return (
+        branch != "HEAD"
+        and not branch.startswith("-")
+        and not branch.endswith(".")
+        and ".." not in branch
+        and "@{" not in branch
+        and not re.search(r"[\x00-\x20\x7f~^:?*\[\\]", branch)
+        and all(
+            part and not part.startswith(".") and not part.endswith(".lock")
+            for part in branch.split("/")
+        )
+    )
+
+
 def publication_archive_config(
     raw: Mapping[str, Any],
 ) -> PublicationArchiveConfig | None:
@@ -1441,9 +1479,7 @@ def publication_archive_config(
         raise ConfigError("[reports.publication] archive_dir must be an absolute path")
     if not isinstance(remote, str) or not remote.strip() or remote != remote.strip():
         raise ConfigError("[reports.publication] remote must be a nonempty Git URL")
-    if not isinstance(branch, str) or not re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch
-    ):
+    if not isinstance(branch, str) or not _valid_git_branch(branch):
         raise ConfigError("[reports.publication] branch must be a Git branch name")
     return PublicationArchiveConfig(Path(archive_dir), remote, branch)
 

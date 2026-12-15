@@ -28,6 +28,35 @@ def older_release(config, identifier="olderrelease"):
     return path, raw
 
 
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ((None, None), (False, False)),
+        ((False, None), (False, False)),
+        ((False, False), (False, True)),
+        ((True, None), (True, True)),
+    ],
+)
+def test_product_evidence_reports_promotion_disposition(tmp_path, flags, expected):
+    config, forecast, _ = setup(tmp_path)
+    release, raw = modern_release(config)
+    for selection in raw["selections"].values():
+        selection.update(retained=True, carried_forward=False)
+    choices = list(raw["selections"].values())[:2]
+    for selection, carry in zip(choices, flags, strict=True):
+        if carry is None:
+            selection.pop("carried_forward")
+        else:
+            selection["carried_forward"] = carry
+    write_json(release, raw)
+    write_quality(config, [quality(config)])
+    backtest = read(config, forecast)["prediction_quality"]["backtest"]
+    hourly = next(row for row in backtest["products"] if row["product"] == "hourly")
+    assert (hourly["carried_forward"], hourly["carried_forward_known"]) == expected
+    assert hourly["evaluation_ids"] == ["eval1"]
+    assert hourly["evaluation_freshness"]["status"] == "fresh"
+
+
 def test_tied_realized_cohorts_prefer_forecast_dataset_across_processes(tmp_path):
     config, forecast, _ = setup(tmp_path)
     modern_release(config)

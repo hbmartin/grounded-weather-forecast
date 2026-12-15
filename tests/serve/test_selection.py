@@ -285,6 +285,7 @@ class TestEvaluationContexts:
                 "mae": 1.0,
                 "truth_semantics": "inst",
                 "retained": False,
+                "carried_forward": False,
                 "training_cutoff": utc(2026, 7, 2, 5).isoformat(),
             }
         }
@@ -1384,8 +1385,9 @@ def near_tie_scores(created, evaluation_id, best_method, *, rival_offset=1.05):
     return pl.DataFrame(rows).cast(SCORES_SCHEMA)
 
 
+@pytest.mark.parametrize("completed", ["hourly", "daily"])
 def test_partial_promotion_carries_excluded_incumbent_and_context(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, completed
 ):
     config = write_config(tmp_path)
     scores_dir = tmp_path / "scores"
@@ -1414,25 +1416,33 @@ def test_partial_promotion_carries_excluded_incumbent_and_context(
     assert daily_key in original
     write("hourly", "hour-new", 2, "cluster_equal_weight")
     write("daily", "day-excluded", 2, "cluster_equal_weight")
-    promoted = select_methods(config, scores_dir, products=frozenset({"hourly"}))
-    assert promoted[daily_key].evaluation_id == "day-old"
-    assert promoted[daily_key].method_id == original[daily_key].method_id
-    assert promoted[daily_key].mae == original[daily_key].mae
-    assert promoted[("hourly", "temp_c", "24-48h")].evaluation_id == "hour-new"
+    promoted = select_methods(config, scores_dir, products=frozenset({completed}))
+    hourly_key = ("hourly", "temp_c", "24-48h")
+    updated, carried = (
+        (hourly_key, daily_key) if completed == "hourly" else (daily_key, hourly_key)
+    )
+    expected = (
+        {"hourly": "hour-new", "daily": "day-old"}
+        if completed == "hourly"
+        else {"hourly": "hour-old", "daily": "day-excluded"}
+    )
+    assert promoted[carried].method_id == original[carried].method_id
+    assert promoted[carried].mae == original[carried].mae
     release = (
         config.artifacts_dir / "releases" / f"{promoted[daily_key].release_id}.json"
     )
     raw = json.loads(release.read_text())
-    assert set(raw["evaluation_ids"]) == {"hour-new", "day-old"}
-    assert {context["evaluation_id"] for context in raw["evaluation_contexts"]} == {
-        "hour-new",
-        "day-old",
-    }
+    assert set(raw["evaluation_ids"]) == set(expected.values())
+    assert {context["evaluation_id"] for context in raw["evaluation_contexts"]} == set(
+        expected.values()
+    )
+    assert raw["selections"][".".join(carried)]["carried_forward"] is True
+    assert raw["selections"][".".join(updated)]["carried_forward"] is False
     historical = select_methods(
         config, scores_dir, as_of=datetime.now(UTC) + timedelta(seconds=1)
     )
-    assert historical[daily_key].evaluation_id == "day-old"
-    assert historical[("hourly", "temp_c", "24-48h")].evaluation_id == "hour-new"
+    assert historical[daily_key].evaluation_id == expected["daily"]
+    assert historical[hourly_key].evaluation_id == expected["hourly"]
     # An empty promotion scope returns existing selections without a new release.
     before = set(release.parent.glob("*.json"))
     assert select_methods(config, scores_dir, products=frozenset()) == historical
@@ -1993,6 +2003,10 @@ class TestIncumbentRetention:
         assert "retained incumbent" in chosen.reason
         assert chosen.evaluation_id == "evaltwo"  # current evidence, not stale
         assert chosen.mae is not None
+        release = config.artifacts_dir / "releases" / f"{chosen.release_id}.json"
+        stored = json.loads(release.read_text())["selections"][".".join(self.KEY)]
+        assert stored["retained"] is True
+        assert stored["carried_forward"] is False
 
     def test_clear_winner_evicts_the_incumbent(self, tmp_path, monkeypatch):
         config = write_config(tmp_path)
@@ -2944,6 +2958,10 @@ def test_carried_completed_choice_is_live_gated_without_new_winner(
     if replacement:
         assert result.selections[key].method_id != selected.method_id
         assert result.selections[key].reason.startswith("demoted")
+        release = config.artifacts_dir / "releases" / f"{result.release_id}.json"
+        stored = json.loads(release.read_text())["selections"]
+        assert stored[".".join(key)]["carried_forward"] is False
+        assert stored["daily.temp_max_c.D1"]["carried_forward"] is True
     else:
         assert result.selections[key].method_id == selected.method_id
         assert result.selections[key].reason == selected.reason

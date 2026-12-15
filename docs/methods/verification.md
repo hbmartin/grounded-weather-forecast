@@ -1085,3 +1085,27 @@ pipeline continuation exemptions. Daily freshness covers a successful start
 since the latest host-local slot, default 02:15 (`--scheduled-at` for custom
 schedules). Fold times use the first occurrence; gaps use the first valid minute.
 Failed/pending/restore runs retain the old stamp, including its mode and symlink.
+
+## Morning temperature evaluation
+
+*Implemented in: `scripts/evaluate_morning_temperature.py::evaluate`, `_matches`,
+and `_metrics`.*
+
+The study joins Open Sun successful-push issue times to local served archives
+and station truth from 06:00 through 11:59 in the station timezone. Hourly and
+minutely forecasts are reported independently, and lead buckets use the
+elapsed time from issue to valid timestamp. Station persistence uses the
+latest observation available at issue, with an age strictly below 30 minutes.
+Provider values are available only after both fetching and run completion.
+An intermediate valid minute uses linear interpolation between available
+bounding hourly provider values.
+
+Use two adjacent, equal windows of `--days` local mornings each. For each
+product, select the provider with the lowest mean of daily mean absolute errors
+over the earlier window, requiring at least five distinct mornings and breaking
+ties by provider name. Apply that selection to the later window. Report
+day-weighted bias and MAE. Comparisons pair the served and baseline values on
+matched observations and compute daily MAE differences in sorted date order.
+With at least two paired mornings, draw 2,000 bootstrap samples of mornings with
+replacement using NumPy seed 42 and report the 2.5th and 97.5th percentiles of
+their mean differences. See [Efron and Tibshirani](bibliography.md).

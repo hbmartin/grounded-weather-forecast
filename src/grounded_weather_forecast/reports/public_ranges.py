@@ -22,7 +22,7 @@ from grounded_weather_forecast.serve.publications import (
     PublicationEntry,
     PublicationIndexMismatchError,
     PublicationScan,
-    scan_publications,
+    publication_index,
 )
 from grounded_weather_forecast.shadow_artifacts import (
     EvidenceError,
@@ -131,43 +131,51 @@ def public_interval_summary(
     now: datetime,
 ) -> tuple[ServedIntervalSummary, list[str], str | None]:
     """Score window bands and retry once if the index disagrees with the archive."""
-    scan = _scan_archive(config, now, rebuild=False)
-    try:
-        rows, starts, rejected = _window_bands(scan, now, rebuild_on_mismatch=True)
-    except (PublicationIndexMismatchError,):  # noqa: B013 -- discard all partial results
-        scan = _scan_archive(config, now, rebuild=True)
-        rows, starts, rejected = _window_bands(scan, now, rebuild_on_mismatch=False)
+    rows, starts, rejected, index_error = _archive_bands(config, now)
     scored = (
         _match_truth(rows, hourly, timezone)
         if rows
         else pl.DataFrame(schema=SCORED_SCHEMA)
     )
     summary = served_interval_summary(scored, now=now, first_issues=starts)
-    return summary, rejected, scan.index_error
+    return summary, rejected, index_error
 
 
-def _scan_archive(
-    config: PublicationArchiveConfig, now: datetime, *, rebuild: bool
-) -> PublicationScan:
+def _archive_bands(
+    config: PublicationArchiveConfig, now: datetime
+) -> tuple[list[dict[str, Any]], pl.DataFrame, list[str], str | None]:
     try:
-        return scan_publications(config, now=now, rebuild=rebuild)
+        with publication_index(config) as index:
+            scan = index.scan(now, rebuild=False)
+            try:
+                rows, starts, rejected, unreadable = _window_bands(
+                    scan, now, rebuild_on_mismatch=True
+                )
+            except (PublicationIndexMismatchError,):  # noqa: B013 -- start over
+                scan = index.scan(now, rebuild=True)
+                rows, starts, rejected, unreadable = _window_bands(
+                    scan, now, rebuild_on_mismatch=False
+                )
+            return rows, starts, rejected, index.save(scan, unreadable)
     except (OSError, ValueError) as error:
-        return PublicationScan(config, rejected=(str(error),))
+        return [], release_first_issues(_release_issues(()), now), [str(error)], None
 
 
 def _window_bands(
     scan: PublicationScan, now: datetime, *, rebuild_on_mismatch: bool
-) -> tuple[list[dict[str, Any]], pl.DataFrame, list[str]]:
+) -> tuple[list[dict[str, Any]], pl.DataFrame, list[str], set[str]]:
     since = now - WINDOW
     rows: list[dict[str, Any]] = []
     selected: list[PublicationEntry] = []
     rejected = list(scan.rejected)
+    unreadable: set[str] = set()
     for publication in scan.publications(
         since,
         now,
         selected=selected,
         rejected=rejected,
         rebuild_on_mismatch=rebuild_on_mismatch,
+        unreadable=unreadable,
     ):
         try:
             rows.extend(_band_rows(publication))
@@ -176,4 +184,4 @@ def _window_bands(
     starts = release_first_issues(
         _release_issues(chain(scan.historical_entries(since), selected)), now
     )
-    return rows, starts, rejected
+    return rows, starts, rejected, unreadable

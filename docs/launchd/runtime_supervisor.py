@@ -45,8 +45,24 @@ class InterruptedLaunch(BaseException):
     """The supervisor was asked to terminate."""
 
 
-def interrupt(signum: int, _frame: object) -> None:
-    raise InterruptedLaunch(signum)
+class _LaunchCancellation:
+    """Defer the first cancellation until the child can be cleaned up."""
+
+    def __init__(self) -> None:
+        self.signum: int | None = None
+        self.owns_child = False
+
+    def receive(self, signum: int, _frame: object) -> None:
+        if self.signum is not None:
+            return
+        self.signum = signum
+        if self.owns_child:
+            raise InterruptedLaunch(signum)
+
+    def claim_child(self) -> None:
+        self.owns_child = True
+        if self.signum is not None:
+            raise InterruptedLaunch(self.signum)
 
 
 def uv_run_payload(command: list[str]) -> int | None:
@@ -95,6 +111,36 @@ def standalone_script(mode: str, command: list[str]) -> int:
     )
 
 
+def _python_option_operands(option: str) -> int | None:
+    """Count separate option values, or return None for a native entry mode."""
+    if option.startswith("--"):
+        return int(option == "--check-hash-based-pycs")
+    for index, flag in enumerate(option[1:], start=1):
+        if flag in "cm":
+            return None
+        if flag in "WX":
+            return int(index == len(option) - 1)
+    return 0
+
+
+def python_script_index(command: list[str], offset: int) -> int | None:
+    """Locate a Python script operand, allowing clustered interpreter flags."""
+    while offset < len(command):
+        option = command[offset]
+        if option == "--":
+            offset += 1
+            break
+        if option == "-":
+            return None
+        if not option.startswith("-"):
+            break
+        operands = _python_option_operands(option)
+        if operands is None:
+            return None
+        offset += 1 + operands
+    return offset if offset < len(command) else None
+
+
 def invokes_standalone_wrapper(command: list[str]) -> bool:
     using_uv = Path(command[0]).name == "uv"
     offset = uv_run_payload(command) if using_uv else 0
@@ -112,18 +158,8 @@ def invokes_standalone_wrapper(command: list[str]) -> bool:
     if not is_python(executable):
         return False
 
-    offset += 1
-    while offset < len(command):
-        option = command[offset]
-        if option == "--":
-            offset += 1
-            break
-        if option == "-" or option.startswith(("-c", "-m")):
-            return False
-        if not option.startswith("-"):
-            break
-        offset += 2 if option in {"-W", "-X", "--check-hash-based-pycs"} else 1
-    return offset < len(command) and Path(command[offset]).name in WRAPPERS.values()
+    script = python_script_index(command, offset + 1)
+    return script is not None and Path(command[script]).name in WRAPPERS.values()
 
 
 def validate_logging_command(mode: str, logging: str, command: list[str]) -> int | None:
@@ -350,8 +386,9 @@ def supervise(mode: str, project: str, volume: str, command: list[str]) -> int:
         token,
         *command,
     ]
+    cancellation = _LaunchCancellation()
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, interrupt)
+        signal.signal(signum, cancellation.receive)
     try:
         process = subprocess.Popen(  # noqa: S603 -- configured job argv
             child,
@@ -360,10 +397,13 @@ def supervise(mode: str, project: str, volume: str, command: list[str]) -> int:
             stderr=subprocess.STDOUT,
         )
     except (OSError,) as error:  # noqa: B013
+        if cancellation.signum is not None:
+            return 128 + cancellation.signum
         report_failure(mode, f"cannot start launch supervisor child: {error}")
         return 75
 
     try:
+        cancellation.claim_child()
         startup_result(process, token)
         process.communicate()
         code = process.returncode

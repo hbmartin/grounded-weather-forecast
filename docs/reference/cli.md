@@ -180,6 +180,7 @@ An accepted invocation always returns:
 | `forecast.hourly[]` | UTC/local valid time, lead bucket, canonical values, methods, per-variable release IDs, truth semantics, selection reasons, and separate missing/null/invalid-variable arrays. Missing/duplicate hours have null values; duplicates are never arbitrarily selected. Numeric nulls remain null; no rain/temperature aggregate is invented. |
 | `operational_health` | Independent `station`, `providers`, `runs`, `pipeline` components. Provider rows expose attempts, successes/failures, rate, latest outcome/completion and freshness over `(as_of - 24h)` through `as_of`. No raw provider payloads or error messages. Provider rates use the configured coordinate tolerance. Runs expose the latest completed relevant outcome at/before the cutoff with per-command freshness, including expected pending evaluation; old outcomes remain visible as stale. |
 | `prediction_quality` | Independent `backtest`, `realized_live`, `truth_qc`, `drift` components. Scores match the forecast slice and its recorded selection provenance. Backtest rows use the selection's evaluation dataset, code and configuration. Realized rows prefer the exact release, then explicitly attributed compatible older evidence. Includes MAE in that variable's declared unit, `n`, evaluation/record dates and freshness. Backtest on live-origin inputs is still a backtest, never a realized live score. |
+| `prediction_quality.backtest.products[]` | Product evaluation IDs, freshness, latest scored issue, and promotion provenance. `carried_forward` is true when any scored selection reused its prior approved evidence. `carried_forward_known` is false when legacy selections leave that conclusion unknown. |
 | `limitations` | Machine-readable limitation codes. No claim of a global transaction across independently maintained sources. |
 
 Component `status` describes availability (`ok`, `partial`, `unknown`,
@@ -1010,8 +1011,9 @@ temperature in Fahrenheit and humidity in percent. An empty public track
 reports pending evidence. A warm run scans file metadata across the archive and
 fully decodes new or changed files and the selected publications in the scoring
 window. A cold rebuild also decodes historical records. If a window record is
-unreadable or invalid, verification tries the next publication for that issue.
-If the index cannot be saved, the command prints
+unreadable or invalid, verification tries the next publication for that issue
+and removes the failed record from the cache until it can verify it again.
+If the index cannot be updated, the command prints
 `public forecast index not updated` and still completes. See [served interval calibration](../methods/verification.md#served-interval-calibration).
 Standalone verification
 initially leaves `backtest_mae` and `mae_gap` null. A later `report` can complete
@@ -1067,6 +1069,26 @@ importer skips pushes with known issue times outside the window before checking
 the remaining fields. Undecodable bytes in unrelated lines or after the branch
 field are ignored. A carriage return ends a log line, as a newline does, so a
 push line written after progress output is still read.
+
+## Morning temperature evaluator
+
+```bash
+uv run python scripts/evaluate_morning_temperature.py --config config.toml \
+  --publish-log /path/to/open-sun-publisher.log --end 2026-12-15 --days 30 --out study.json
+```
+
+Supply `--publish-log` once per current or archived **Open Sun publisher** log.
+The evaluator selects valid issue times from successful `published … (ready) as …`
+or `published … (degraded) as …` entries and joins them to the local served
+archive. If none of the supplied logs contains a recognized successful push with
+a valid timestamp, it exits 2 and writes no report.
+
+`--config` defaults to `config.toml`. `--end` is an exclusive date in the
+station timezone and defaults to the current local date. `--days` is a positive
+count of mornings and defaults to 30. An earlier, equally long window selects
+the provider baseline. `--out` writes the report to a file. Omit it for JSON on
+stdout. See [morning temperature evaluation](../methods/verification.md#morning-temperature-evaluation)
+for the study rules.
 
 ## `report`
 

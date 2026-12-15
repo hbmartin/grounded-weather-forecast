@@ -23,6 +23,28 @@ fail() {
   exit "$code"
 }
 
+probe_launch_python() {
+  zmodload zsh/system && zmodload zsh/datetime || return 1
+  local chunk response="" probe_fd probe_pid
+  local -F deadline=$(( EPOCHREALTIME + 5.0 )) remaining
+  coproc "$1" -I -B -c 'import sys; print("ready" if sys.version_info >= (3, 13) else "unsupported")' </dev/null 2>/dev/null
+  probe_pid=$!
+  if { exec {probe_fd}<&p } 2>/dev/null; then
+    # A short read cannot extend the deadline for the complete status line.
+    while (( (remaining = deadline - EPOCHREALTIME) > 0 )); do
+      sysread -i "$probe_fd" -s 32 -t "$remaining" chunk || break
+      response+="$chunk"
+      [[ "$response" = *$'\n'* ]] && break
+      (( ${#response} > 32 )) && break
+    done
+    exec {probe_fd}<&-
+  fi
+  kill -KILL "$probe_pid" 2>/dev/null || true
+  wait "$probe_pid" 2>/dev/null || true
+  [[ "$response" = *$'\n'* ]] || return 1
+  REPLY="${response%%$'\n'*}"
+}
+
 mode="${1:-}"
 project="${2:-}"
 if (( $# < 3 )); then
@@ -71,13 +93,10 @@ if [[ -n "${GWF_RUNTIME_ROOT+x}" ]]; then
   # Test the actual interpreter before replacing this shell. zsh exits on a
   # failed exec, so the system diagnostic must happen while the shell is alive.
   unsetopt bgnice
-  coproc "$python" -I -B -c 'import sys; print("ready" if sys.version_info >= (3, 13) else "unsupported")' </dev/null 2>/dev/null
-  probe_pid=$!
-  if ! read -r -t 5 python_status <&p; then
-    kill -KILL "$probe_pid" 2>/dev/null || true
+  if ! probe_launch_python "$python"; then
     fail 75 "cannot start launch Python within 5 seconds: $python"
   fi
-  [[ "$python_status" = ready ]] ||
+  [[ "$REPLY" = ready ]] ||
     fail 75 "GWF_LAUNCH_PYTHON must run Python 3.13 or newer: $python"
   exec "$python" -I -B "$supervisor" "$mode" "$project" "$volume" "$@"
 fi

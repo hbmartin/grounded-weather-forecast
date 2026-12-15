@@ -9,11 +9,14 @@ import subprocess
 import tempfile
 from collections import Counter
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from itertools import groupby
 from pathlib import Path
 from typing import Any, NamedTuple, Self
+
+from filelock import Timeout
 
 from grounded_weather_forecast.config import PublicationArchiveConfig
 from grounded_weather_forecast.shadow_artifacts import (
@@ -30,6 +33,7 @@ from grounded_weather_forecast.shadow_artifacts import (
     timestamp,
     write_bytes_new,
 )
+from grounded_weather_forecast.storage import locked_path
 
 _LOG_PUSH = re.compile(
     rb"^published (?P<issue>\S*) \((?P<status>[^)\r\n]*)\) as "
@@ -38,6 +42,27 @@ _LOG_PUSH = re.compile(
 _MAX_IMPORT = timedelta(days=30)
 INDEX_NAME = "metadata-index.json"
 _INDEX_VERSION = 2
+_INDEX_LOCK_TIMEOUT = 2.0
+# The local variables reported by git rev-parse --local-env-vars.
+_GIT_LOCAL_ENV = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -86,6 +111,9 @@ class PublicationScan:
     records: tuple[_Indexed, ...] = ()
     rejected: tuple[str, ...] = ()
     index_error: str | None = None
+    indexed: dict[str, _Indexed] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def historical_entries(self, before: datetime) -> Iterator[PublicationEntry]:
         """Use the first validated metadata entry per issue outside the window."""
@@ -104,6 +132,7 @@ class PublicationScan:
         selected: list[PublicationEntry],
         rejected: list[str],
         rebuild_on_mismatch: bool,
+        unreadable: set[str] | None = None,
     ) -> Iterator[Publication]:
         """Yield the first readable, verified publication per in-window issue."""
         for issue, records in groupby(
@@ -117,6 +146,8 @@ class PublicationScan:
                         selected.append(record.entry)
                         yield publication
                         break
+                    if unreadable is not None:
+                        unreadable.add(record.entry.name)
 
     def _candidate(
         self, record: _Indexed, rejected: list[str], *, rebuild_on_mismatch: bool
@@ -437,6 +468,61 @@ def _ordered_candidates(
     )
 
 
+@dataclass(frozen=True)
+class PublicationIndex:
+    """One locked read, verification, and update of the derived cache."""
+
+    config: PublicationArchiveConfig
+    cached: dict[str, _Indexed] | None = None
+    writable: bool = False
+    error: str | None = None
+
+    def scan(self, now: datetime, *, rebuild: bool) -> PublicationScan:
+        current, rejected = _records(self.config, {} if rebuild else self.cached or {})
+        return PublicationScan(
+            self.config,
+            _ordered_candidates(current.values(), now),
+            tuple(rejected),
+            indexed=current,
+        )
+
+    def save(self, scan: PublicationScan, unreadable: Iterable[str] = ()) -> str | None:
+        if not self.writable:
+            return self.error
+        current = scan.indexed.copy()
+        for name in unreadable:
+            current.pop(name, None)
+        if current != self.cached:
+            try:
+                _write_index(self.config, current)
+            except (OSError, ValueError) as error:
+                # Do not leave a known-stale snapshot in use if replacement
+                # failed but the old index can still be removed.
+                if self.cached and self.cached.keys() - current.keys():
+                    with suppress(OSError):
+                        (self.config.archive_dir / INDEX_NAME).unlink(missing_ok=True)
+                return str(error)
+        return None
+
+
+@contextmanager
+def publication_index(config: PublicationArchiveConfig) -> Iterator[PublicationIndex]:
+    root = archive_root(config)
+    if not root.exists() and not root.is_symlink():
+        yield PublicationIndex(config)
+        return
+    existing_directory(root)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(
+                locked_path(root / INDEX_NAME, timeout=_INDEX_LOCK_TIMEOUT)
+            )
+        except (OSError, Timeout) as error:
+            yield PublicationIndex(config, error=str(error))
+        else:
+            yield PublicationIndex(config, _read_index(config), writable=True)
+
+
 def scan_publications(
     config: PublicationArchiveConfig,
     *,
@@ -444,27 +530,21 @@ def scan_publications(
     rebuild: bool = False,
 ) -> PublicationScan:
     """Index archived records, decoding only new or changed files on a warm scan."""
-    root = archive_root(config)
-    if not root.exists() and not root.is_symlink():
-        return PublicationScan(config)
-    existing_directory(root)
-    cached = None if rebuild else _read_index(config)
-    current, rejected = _records(config, cached or {})
-    index_error = None
-    if current != cached:
-        try:
-            _write_index(config, current)
-        except (OSError, ValueError) as error:
-            index_error = str(error)
-    return PublicationScan(
-        config, _ordered_candidates(current.values(), now), tuple(rejected), index_error
-    )
+    with publication_index(config) as index:
+        scan = index.scan(now, rebuild=rebuild)
+        return replace(scan, index_error=index.save(scan))
 
 
 def _git(repo: Path, *args: str) -> bytes:
     result = subprocess.run(  # noqa: S603 -- fixed git command and validated object names
         ["git", "--no-replace-objects", "-C", str(repo.resolve()), *args],  # noqa: S607
-        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        env={
+            key: value
+            for key, value in os.environ.items()
+            if key not in _GIT_LOCAL_ENV
+            and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+        }
+        | {"GIT_NO_LAZY_FETCH": "1"},
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,

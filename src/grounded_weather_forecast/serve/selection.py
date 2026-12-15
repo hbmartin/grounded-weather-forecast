@@ -408,14 +408,19 @@ def _make_release(
     dataset_id: str | None = None,
     *,
     promoted_at: datetime | None = None,
+    carried_forward: frozenset[SliceKey] = frozenset(),
 ) -> ModelRelease:
+    payload = _selection_payload(selections)
+    for key, choice in selections.items():
+        if choice.evaluation_id is not None:
+            payload[".".join(key)]["carried_forward"] = key in carried_forward
     return ModelRelease.create(
         dataset=dataset_id or dataset_fingerprint(config),
         configuration=config_fingerprint(config),
         evaluation_ids=evidence.evaluation_ids,
         evaluation_contexts=evidence.contexts,
         training_cutoff=evidence.training_cutoff,
-        selections=_selection_payload(selections),
+        selections=payload,
         promoted_at=promoted_at,
     )
 
@@ -1063,7 +1068,16 @@ def _promote_methods(
             gate_verdicts=tuple(diagnostics),
             provenance=provenance,
         )
-    release = _make_release(config, selections, evidence, dataset)
+    carried_forward = frozenset(
+        key
+        for key, prior in carried.items()
+        if key not in elected
+        and selections[key].method_id == prior.method_id
+        and selections[key].evaluation_id == prior.evaluation_id
+    )
+    release = _make_release(
+        config, selections, evidence, dataset, carried_forward=carried_forward
+    )
     commit = publish_approval(
         release, config.artifacts_dir / "releases", current, snapshot=snapshot
     )

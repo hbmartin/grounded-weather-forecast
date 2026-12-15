@@ -95,7 +95,7 @@ Three sections, kept deliberately separate:
 | Benjamini, Y. & Hochberg, Y. (1995). Controlling the false discovery rate. *JRSS-B* 57(1), 289–300. | `reports/leaderboard.py::_benjamini_hochberg` |
 | Wang, R. & Ramdas, A. (2022). False discovery rate control with e-values. *JRSS-B* ([arXiv:2009.02824](https://arxiv.org/abs/2009.02824)). | `reports/leaderboard.py::ebh_adjusted` |
 | Andrews, I., Kitagawa, T. & McCloskey, A. (2024). Inference on winners. *QJE* 139(1). | `reports/winner_curse.py` — the hybrid estimator |
-| Efron, B. & Tibshirani, R. (1993). *An Introduction to the Bootstrap.* | `reports/winner_curse.py::_slice_correction` |
+| Efron, B. & Tibshirani, R. (1993). *An Introduction to the Bootstrap.* | `reports/winner_curse.py::_slice_correction` and `scripts/evaluate_morning_temperature.py::_metrics` (paired morning MAE differences) |
 | Fang, Z. & Santos, A. — first-order validity of the bootstrap at directional-differentiability failures. | `reports/winner_curse.py` — cited as the near-tie caveat |
 | Sequential model confidence sets ([arXiv:2404.18678](https://arxiv.org/abs/2404.18678)). | `reports/eprocess.py` framing |
 | Anytime-valid inference read at fixed calendar times ([arXiv:2502.08539](https://arxiv.org/abs/2502.08539)). | `reports/leaderboard.py::ebh_adjusted` |

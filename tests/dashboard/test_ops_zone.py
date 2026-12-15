@@ -123,6 +123,37 @@ def test_station_panel_ambers_on_a_stale_issue_anchor(tmp_path):
     assert panel.status == "amber"
 
 
+def test_station_panel_collection_threshold_is_inclusive(tmp_path):
+    panel = station_panel(
+        tmp_path,
+        collected_ago=timedelta(minutes=120),
+        anchored_age=timedelta(minutes=29),
+    )
+    assert panel.status == "ok"
+    assert [stat.value for stat in panel.stats] == [
+        (NOW - timedelta(minutes=120)).isoformat(),
+        "120.0m",
+        (NOW - timedelta(minutes=34)).isoformat(),
+        "29.0m",
+    ]
+
+
+def test_station_panel_marks_missing_or_impossible_clocks(tmp_path):
+    ctx = replace(
+        context_with(tmp_path),
+        station_collection={
+            "checked_at": (NOW + timedelta(minutes=1)).isoformat(),
+            "observed_at": NOW.isoformat(),
+        },
+        latest_forecast=None,
+    )
+    panel = next(
+        p for p in build_zone(ctx).panels if p.panel_id == "station-collection"
+    )
+    assert panel.status == "amber"
+    assert [stat.value for stat in panel.stats] == ["—"] * 4
+
+
 def test_freshness_panel_is_red_with_active_alarms(tmp_path):
     ctx = context_with(
         tmp_path,

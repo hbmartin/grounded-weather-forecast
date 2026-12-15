@@ -51,6 +51,16 @@ when unset. An explicit `--published-station` bypasses lookup; an empty or inval
 home is a configuration error. `published_station_path` identifies the attempted
 fallback. Reader imports do not resolve home, import writers or create locks.
 
+## Product promotion evidence
+
+Each scored selection in a new release records whether it kept the prior
+approval's evaluation evidence. The report sets `carried_forward` when at least one
+selection for that product carries its evidence forward. A fresh evaluation
+can keep the incumbent method while using new evidence. If none of the
+selections is explicitly carried and a legacy record leaves the disposition
+unknown, both `carried_forward` and `carried_forward_known` are false. Evaluation IDs and
+freshness clocks remain available when present.
+
 ## Health and freshness
 
 `FRESHNESS_THRESHOLDS` owns separate values: 120 minutes for observations,

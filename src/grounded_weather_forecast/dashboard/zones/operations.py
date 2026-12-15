@@ -8,7 +8,7 @@ definition — that is the panel the two historical week-long silent
 failures would have turned red on day one.
 """
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import cast
 
 import polars as pl
@@ -132,6 +132,32 @@ def _freshness_panel(ctx: DashboardContext) -> Panel:
     )
 
 
+def _station_age(
+    observation: datetime | None, check: datetime | None, reference: datetime
+) -> timedelta | None:
+    if (
+        observation is not None
+        and check is not None
+        and observation <= check <= reference
+    ):
+        return reference - observation
+    return None
+
+
+def _station_observation_stats(
+    timestamp_label: str,
+    age_label: str,
+    observation: datetime | None,
+    age: timedelta | None,
+) -> tuple[Stat, Stat]:
+    if observation is None or age is None:
+        return Stat(label=timestamp_label, value="—"), Stat(label=age_label, value="—")
+    return (
+        Stat(label=timestamp_label, value=observation.isoformat()),
+        Stat(label=age_label, value=f"{age.total_seconds() / 60:.1f}m"),
+    )
+
+
 def _station_panel(ctx: DashboardContext) -> Panel:
     receipt = ctx.station_collection or {}
     checked = aware_utc(receipt.get("checked_at"))
@@ -139,14 +165,8 @@ def _station_panel(ctx: DashboardContext) -> Panel:
     forecast = ctx.latest_forecast
     issue = aware_utc(forecast.issued_at) if forecast else None
     anchor = aware_utc(forecast.observation_at) if forecast else None
-    collected = (
-        (ctx.now - observed)
-        if observed is not None
-        and checked is not None
-        and observed <= checked <= ctx.now
-        else None
-    )
-    anchored = issue - anchor if issue and anchor and anchor <= issue else None
+    collected = _station_age(observed, checked, ctx.now)
+    anchored = _station_age(anchor, issue, issue) if issue is not None else None
     fresh = collected is not None and collected <= _STATION_COLLECTION_MAX_AGE
     anchor_fresh = anchored is not None and anchored < STATION_ANCHOR_MAX_AGE
     return Panel(
@@ -164,27 +184,11 @@ def _station_panel(ctx: DashboardContext) -> Panel:
             ),
         ),
         stats=(
-            Stat(
-                label="Last collected",
-                value=observed.isoformat()
-                if collected is not None and observed
-                else "—",
+            *_station_observation_stats(
+                "Last collected", "Collection age", observed, collected
             ),
-            Stat(
-                label="Collection age",
-                value=f"{collected.total_seconds() / 60:.1f}m"
-                if collected is not None
-                else "—",
-            ),
-            Stat(
-                label="Observation used at issue",
-                value=anchor.isoformat() if anchored is not None and anchor else "—",
-            ),
-            Stat(
-                label="Age at issue",
-                value=f"{anchored.total_seconds() / 60:.1f}m"
-                if anchored is not None
-                else "—",
+            *_station_observation_stats(
+                "Observation used at issue", "Age at issue", anchor, anchored
             ),
         ),
     )
