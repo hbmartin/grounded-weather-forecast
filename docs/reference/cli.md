@@ -993,7 +993,19 @@ selections, and latest scored forecast when recorded.
 
 Each cohort retains its served release, dataset, method, variable, truth
 semantics, product and lead bucket. At least five matched forecasts are
-required. Missing or insufficient truth remains unscored. Standalone verification
+required. Each cohort also records the distinct valid times and local valid
+days behind its forecast count, and how the published 90% band performed:
+`n_interval`, `coverage90`, `coverage90_time_weighted`, `below90`, `above90`
+and `width90_median`. Rows without a usable band, and probability variables,
+leave these null.
+
+After recording cohorts, the command writes `served_intervals.md` under
+`[reports].dir`. It pools the last 30 days of issues across releases, with a
+calendar-day bootstrap interval on coverage, and breaks results out by
+release. It prints one line per hourly variable, for example
+`served 90% band hourly temp_c (mean): 78.4% inside [CI 70.3%–84.1%], 21.4% below, 0.3% above, median width 5.20 °C; 9 days, 150 valid times, 9,774 pairs`.
+`(thin)` marks fewer than seven local days. See
+[served interval calibration](../methods/verification.md#served-interval-calibration). Missing or insufficient truth remains unscored. Standalone verification
 initially leaves `backtest_mae` and `mae_gap` null. A later `report` can complete
 the comparison when its start time falls on the same UTC day and its recorder
 code and config fingerprints match the first sample. The first write

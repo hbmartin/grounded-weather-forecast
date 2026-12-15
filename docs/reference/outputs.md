@@ -231,7 +231,11 @@ F and H: `quality`, `churn`, `verdicts`, `served_quality`, `eprocess_wealth`,
 The ledgers preserve point-in-time samples within their retention limits.
 `served_quality` allows a later same-day report to complete a pending
 comparison with its evaluation ID, timestamp, and dataset, config, and code
-fingerprints. The original live metrics and count stay fixed. Older comparisons
+fingerprints. The original live metrics and count stay fixed. Its rows also
+carry served-band calibration (`n_interval`, `coverage90`,
+`coverage90_time_weighted`, `below90`, `above90`, `width90_median`) and the
+distinct `n_valid_times` and `n_valid_days`; rows recorded before these
+existed read them as null. Older comparisons
 with unknown backtest provenance remain on disk and are excluded from H3.
 
 !!! danger "Preserve irreplaceable evidence in `artifacts/`"
@@ -271,8 +275,9 @@ studies.
 | `truth_qc.md` | neighbour cross-check and shield fit, written by `truth-qc` |
 | `pipeline_health.md` | end-to-end freshness and funnel |
 | `selection_churn.md` | how often the served method changes |
+| `served_intervals.md` | served 90% band coverage, misses and width, written by `verify-served` |
 
-Six files have stable names and are overwritten. Leaderboards are
+Seven files have stable names and are overwritten. Leaderboards are
 **hash-suffixed per evaluation run**, so they accumulate — dozens of files is
 normal. `prune-scores` does **not** touch them (it deletes only scores
 parquet files); delete old leaderboard markdown by hand if the directory

@@ -94,6 +94,7 @@ def derive(ctx: DashboardContext) -> Derived:
                 ctx.truth_hourly,
                 truth_minute=ctx.truth_minute,
                 truth_daily=ctx.truth_daily,
+                timezone=ctx.config.station.timezone,
             )
             if not live.is_empty():
                 verification = compare_to_backtest(live, boards[live_stem])

@@ -859,6 +859,47 @@ $$\text{mae\_gap} = \text{live\_mae} - \text{backtest\_mae}$$
 no backtest can find, because the backtest is not the thing that is broken.
 The gap also drives the [live demotion gate](model-selection.md#6-the-live-demotion-gate).
 
+### Served interval calibration
+
+*Implemented in: `reports/verification.py::scored_history`,
+`reports/verification.py::interval_metrics`,
+`reports/served_intervals.py::served_interval_summary`, and
+`metrics/resampling.py::calendar_block_interval`*
+
+The published band is the served row's 5th to 95th percentile, read from
+`quantiles_json` at the levels `"0.05"` and `"0.95"`. A band counts only when
+both bounds are finite and $q_{0.05} \le q_{0.95}$, and never for probability
+variables (`pop`): a band around a probability is not an interval for the 0/1
+outcome. Rows without a usable band are still scored for their point. For the
+$n_I$ banded pairs with finite truth $y_i$:
+
+$$\text{coverage}_{90} = \frac{1}{n_I}\sum_i \mathbf 1[q_{0.05,i} \le y_i \le q_{0.95,i}],\qquad
+\text{below}_{90} = \frac{1}{n_I}\sum_i \mathbf 1[y_i < q_{0.05,i}],\qquad
+\text{above}_{90} = \frac{1}{n_I}\sum_i \mathbf 1[y_i > q_{0.95,i}]$$
+
+Nominal values are 0.90, 0.05 and 0.05. `width90_median` is the median of
+$q_{0.95} - q_{0.05}$ in the variable's stored unit (sharpness). Many issues
+predict the same hour, so `coverage90_time_weighted` first averages the
+indicator within each valid time and then across valid times. Each cohort also
+records `n_valid_times` and `n_valid_days`, the distinct valid times and local
+valid dates in `[station].timezone` (daily rows keep their own local date).
+
+`verify-served` writes `reports/served_intervals.md` from forecasts issued in the
+last **30 days**. It pools releases per product, variable, truth semantics, and
+lead bucket, plus an `all` lead row. Cells with fewer than **7** local days are
+marked `thin`. The pooled coverage carries an equal-tailed **90%** interval from
+a random-start circular calendar-block bootstrap: **3-day** blocks over the
+calendar span with missing dates retained, **2000** replicates, seed
+**20261214**. Each replicate's statistic is the pooled ratio
+$\sum_d \text{hits}_d / \sum_d \text{pairs}_d$ over its resampled days.
+Fewer than two observed days gives no interval. The report also breaks
+coverage out by release (releases first issued in the last **14 days**), and by
+release and lead bucket for hourly `temp_c` and `humidity_pct`, the series the
+public feed draws as ranges. The served-quality ledger keeps the same counts
+and rates per release cohort, method, and lead bucket for every variable.
+[Gneiting, Balabdaoui & Raftery (2007)](bibliography.md#verification-testing-and-selection)
+frame the goal: maximize sharpness subject to calibration.
+
 ### Backtest quality history
 
 *Implemented in: `reports/evidence.py::record_quality`,

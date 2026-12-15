@@ -1712,6 +1712,39 @@ def _explain_no_folds(config: Config, matrix: pl.DataFrame, product: str) -> Non
     )
 
 
+def _refresh_station_receipt(config: Config, minute: pl.DataFrame) -> None:
+    """Record the newest station observation for the operator daily report."""
+    from grounded_weather_forecast.storage import atomic_write_text  # noqa: PLC0415
+
+    if minute.is_empty():
+        return
+    observed = minute["ts"].max()
+    if isinstance(observed, datetime) and observed <= (checked := datetime.now(UTC)):
+        atomic_write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "checked_at": checked.isoformat(),
+                    "observed_at": observed.isoformat(),
+                }
+            ),
+            config.artifacts_dir / "station_collection.json",
+        )
+
+
+def _served_verification_pending(history: Path) -> int:
+    try:
+        history.stat()
+    except (FileNotFoundError,):  # noqa: B013 -- cold start before first predict
+        print(f"served verification pending: waiting for served history at {history}")
+    else:
+        print(
+            "served verification pending: no cohort has five matched "
+            "forecasts; quality ledger unchanged"
+        )
+    return 0
+
+
 def _cmd_verify_served(config: Config) -> int:
     import sqlite3  # noqa: PLC0415
 
@@ -1723,44 +1756,29 @@ def _cmd_verify_served(config: Config) -> int:
         ledger_path,
         record_served_quality,
     )
-    from grounded_weather_forecast.reports.verification import (  # noqa: PLC0415
-        verify_history,
+    from grounded_weather_forecast.reports.served_intervals import (  # noqa: PLC0415
+        served_interval_summary,
+        summary_lines,
+        write_served_interval_report,
     )
-    from grounded_weather_forecast.storage import atomic_write_text  # noqa: PLC0415
+    from grounded_weather_forecast.reports.verification import (  # noqa: PLC0415
+        cohort_quality,
+        scored_history,
+    )
 
     history = config.predict.history_path
     try:
         minute, hourly, daily = build_truth(config)
-        if not minute.is_empty():
-            observed = minute["ts"].max()
-            if isinstance(observed, datetime) and observed <= (
-                checked := datetime.now(UTC)
-            ):
-                atomic_write_text(
-                    json.dumps(
-                        {
-                            "schema_version": 1,
-                            "checked_at": checked.isoformat(),
-                            "observed_at": observed.isoformat(),
-                        }
-                    ),
-                    config.artifacts_dir / "station_collection.json",
-                )
-        served = verify_history(history, hourly, minute, daily)
+        _refresh_station_receipt(config, minute)
+        scored = scored_history(
+            history, hourly, minute, daily, timezone=config.station.timezone
+        )
+        served = cohort_quality(scored)
         if served.is_empty():
-            try:
-                history.stat()
-            except (FileNotFoundError,):  # noqa: B013 -- cold start before first predict
-                print(
-                    f"served verification pending: waiting for served history at {history}"
-                )
-            else:
-                print(
-                    "served verification pending: no cohort has five matched "
-                    "forecasts; quality ledger unchanged"
-                )
-            return 0
+            return _served_verification_pending(history)
         added = record_served_quality(config, served)
+        intervals = served_interval_summary(scored, now=datetime.now(UTC))
+        report = write_served_interval_report(config.reports_dir, intervals)
     except (Timeout,) as exc:  # noqa: B013 -- distinguish lock contention from I/O
         print(f"served verification busy: {exc}", file=sys.stderr)
         return EXIT_CONTENTION
@@ -1772,6 +1790,9 @@ def _cmd_verify_served(config: Config) -> int:
         f"({served['n'].sum()} matched forecasts), added {added} new cohorts to "
         f"{ledger_path(config, SERVED_QUALITY_LEDGER)}"
     )
+    for line in summary_lines(intervals):
+        print(line)
+    print(f"wrote {report}")
     return 0
 
 
@@ -1785,7 +1806,13 @@ def _report_verified_history(config: Config) -> pl.DataFrame | None:
 
     try:
         minute, hourly, daily = build_truth(config)
-        return verify_history(config.predict.history_path, hourly, minute, daily)
+        return verify_history(
+            config.predict.history_path,
+            hourly,
+            minute,
+            daily,
+            timezone=config.station.timezone,
+        )
     except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as exc:
         print(f"self-verification skipped: {exc}")
         return None
