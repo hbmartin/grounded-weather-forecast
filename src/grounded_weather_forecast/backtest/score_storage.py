@@ -12,6 +12,11 @@ from typing import Self
 
 from filelock import FileLock, Timeout
 
+from grounded_weather_forecast.backtest.access import (
+    BacktestStorageError,
+    probe_directory,
+    storage_operation,
+)
 from grounded_weather_forecast.storage import (
     locked_path,
     publish_parquet,
@@ -315,15 +320,28 @@ def score_parquet_destination(
     lease: FileLock | None = None
     committed = False
     try:
-        with score_write_lock(path.parent):
+        with (
+            score_write_lock(path.parent),
+            storage_operation("allocate score stage", path),
+        ):
             temporary = temporary_sibling(path, namespace=SCORE_STAGE_NAMESPACE)
             lease = FileLock(_lease_path(temporary))
             lease.acquire(timeout=0)
         yield temporary
+        if os.environ.get("GWF_RUNTIME_ROOT"):
+            try:
+                with storage_operation(
+                    "recheck score publication directory", path.parent
+                ):
+                    probe_directory(path.parent)
+            except (OSError,) as error:  # noqa: B013 -- shared storage failure
+                raise BacktestStorageError(error) from error
         with score_write_lock(path.parent):
-            publish_parquet(temporary, path)
+            with storage_operation("publish staged scores", path):
+                publish_parquet(temporary, path)
             if after_publish is not None:
-                after_publish(path)
+                with storage_operation("publish score receipt beside scores", path):
+                    after_publish(path)
             committed = True
     except (BaseException,) as error:  # noqa: B013
         if temporary is not None and lease is not None:

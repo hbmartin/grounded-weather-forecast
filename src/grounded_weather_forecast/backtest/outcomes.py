@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import polars as pl
 
@@ -11,6 +11,9 @@ from grounded_weather_forecast.status import (
     CommandOutcome,
     ComponentDiagnostic,
 )
+
+if TYPE_CHECKING:
+    from grounded_weather_forecast.backtest.progress import BacktestProgress
 
 
 @dataclass(slots=True)
@@ -21,6 +24,7 @@ class BacktestDiagnostics:
     snapshot_at: datetime | None = None
     awaiting_tests: int = 0
     overdue_tests: int = 0
+    progress: "BacktestProgress | None" = None
 
     def observe_tests(self, known_at: pl.Series, *, usable_training: bool) -> None:
         """Only future test truth, with usable training, can be expected pending."""

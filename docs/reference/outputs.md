@@ -71,6 +71,23 @@ requires deleting a guard rather than forgetting one. Attempting to pool raises
 `MixedProvenanceError`. See
 [Methods: verification §7](../methods/verification.md#7-the-provenance-wall).
 
+### Scheduled backtest progress
+
+The maintenance wrapper logs `BACKTEST_PROGRESS` at product and fold
+boundaries and periodically at method starts. When a runtime root is configured,
+it also replaces `$GWF_RUNTIME_ROOT/backtest-progress/current.json` atomically.
+The snapshot includes the run ID, child PID, UTC update time, elapsed seconds,
+state, and the current product, fold, variable and method. Folds are numbered
+from 1 within each product. The completed count advances only after a fold's
+score batches are produced. Fold and method costs vary, so these counts are
+progress measurements.
+
+Use the update time and the PID together when deciding whether a run is still
+active. A hard kill or a failed status write can leave the last snapshot in
+place. The maintenance log records a status write failure once per run and
+scoring continues. Manual commands and synthetic backtests leave this
+scheduled live snapshot alone.
+
 ### `data/scores/`
 
 `backtest.scores.load_scores(path)` preserves the stored types, including

@@ -132,7 +132,12 @@ def iter_backtest_scores(
     else:
         fold = holdout_fold(matrix["issue_time"], truth_known, request.holdout_start)
         folds = [fold] if fold is not None else []
-    for fold in folds:
+    progress = diagnostics.progress if diagnostics is not None else None
+    if progress is not None:
+        progress.planned(len(folds))
+    for fold_index, fold in enumerate(folds, 1):
+        if progress is not None:
+            progress.start_fold(fold_index)
         train_frame = matrix[fold.train_rows]
         test_frame = matrix[fold.test_rows]
         for variable in request.variables:
@@ -166,6 +171,8 @@ def iter_backtest_scores(
             for method_id in request.methods:
                 if not supports_product(method_id, product_kind, variable):
                     continue
+                if progress is not None:
+                    progress.start_method(variable.name, method_id)
                 if factories is not None:
                     blender = factories[method_id]()
                 elif method_id == OROGRAPHIC_METHOD_ID:
@@ -192,6 +199,8 @@ def iter_backtest_scores(
                     quantile_levels=prediction.quantile_levels,
                     quantiles=prediction.quantiles,
                 )
+        if progress is not None:
+            progress.finish_fold()
 
 
 def run_backtest(

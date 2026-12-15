@@ -12,6 +12,7 @@ from pathlib import Path
 
 import polars as pl
 
+from grounded_weather_forecast.backtest.access import storage_operation
 from grounded_weather_forecast.contracts import TruthSemantics, VariableSpec
 from grounded_weather_forecast.dataset.matrix import truth_column_for
 from grounded_weather_forecast.storage import (
@@ -98,15 +99,26 @@ def evaluation_truth_prefixes(
     return prefixes
 
 
-def read_published_truth(directory: Path, product: str) -> pl.DataFrame:
+def read_published_truth(
+    directory: Path, product: str, *, strict_access: bool = False
+) -> pl.DataFrame:
     """Unverified truth cannot certify a score file's dataset compatibility."""
     name = f"truth_{product}"
+    manifest_path = directory / "manifest.json"
+    truth_path = directory / f"{name}.parquet"
     try:
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        with storage_operation(
+            "read dataset manifest for score receipt", manifest_path
+        ):
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         expected = manifest["files"][name]["sha256_16"]
-        data = (directory / f"{name}.parquet").read_bytes()
+        with storage_operation("read truth for score receipt", truth_path):
+            data = truth_path.read_bytes()
         if hashlib.sha256(data).hexdigest()[:16] == expected:
             return pl.read_parquet(io.BytesIO(data))
+    except (PermissionError,) as error:  # noqa: B013 -- managed jobs report access loss
+        if strict_access:
+            raise error
     except (OSError, KeyError, TypeError, ValueError, pl.exceptions.PolarsError):
         pass
     return pl.DataFrame()
