@@ -68,6 +68,37 @@ MINUTELY_BUCKETS: tuple[LeadBucket, ...] = (
 HOURLY_BUCKET_LABELS: tuple[str, ...] = tuple(b.label for b in HOURLY_BUCKETS)
 DAILY_BUCKET_LABELS: tuple[str, ...] = tuple(b.label for b in DAILY_BUCKETS)
 MINUTELY_BUCKET_LABELS: tuple[str, ...] = tuple(b.label for b in MINUTELY_BUCKETS)
+_LABELS_BY_PRODUCT: dict[str, tuple[str, ...]] = {
+    Product.HOURLY.value: HOURLY_BUCKET_LABELS,
+    Product.DAILY.value: DAILY_BUCKET_LABELS,
+    Product.MINUTELY.value: MINUTELY_BUCKET_LABELS,
+}
+
+
+def lead_order_expr(
+    product: str | pl.Expr = "product", bucket: str | pl.Expr = "lead_bucket"
+) -> pl.Expr:
+    """Sort key placing each product's bucket labels in lead order.
+
+    Labels sort lexically out of lead order (``12-24h`` before ``3-6h``);
+    unknown labels, such as an ``all`` pooling row, sort after every bucket.
+    """
+    product_expr = pl.col(product) if isinstance(product, str) else product
+    bucket_expr = pl.col(bucket) if isinstance(bucket, str) else bucket
+    unknown = max(len(labels) for labels in _LABELS_BY_PRODUCT.values())
+    order: pl.Expr = pl.lit(unknown, dtype=pl.Int64)
+    for name, labels in _LABELS_BY_PRODUCT.items():
+        ranks = {label: rank for rank, label in enumerate(labels)}
+        order = (
+            pl.when(product_expr == name)
+            .then(
+                bucket_expr.replace_strict(
+                    ranks, default=unknown, return_dtype=pl.Int64
+                )
+            )
+            .otherwise(order)
+        )
+    return order
 
 
 def _bucket_label(buckets: tuple[LeadBucket, ...], lead: float) -> str | None:

@@ -16,6 +16,7 @@ from pathlib import Path
 import polars as pl
 
 from grounded_weather_forecast.contracts import daily_variable, hourly_variable
+from grounded_weather_forecast.leads import lead_order_expr
 from grounded_weather_forecast.metrics.resampling import (
     BLOCK_DAYS,
     INTERVAL_LEVEL,
@@ -136,7 +137,9 @@ def _pooled(banded: pl.DataFrame) -> pl.DataFrame:
         summary["coverage90_low"], summary["coverage90_high"] = bounds or (None, None)
         summary["status"] = "ok" if cell["valid_day"].n_unique() >= MIN_DAYS else "thin"
         rows.append(summary)
-    return pl.DataFrame(rows, schema=POOLED_SCHEMA).sort(list(_SLICE))
+    return pl.DataFrame(rows, schema=POOLED_SCHEMA).sort(
+        "product", "variable", "truth_semantics", lead_order_expr()
+    )
 
 
 def _by_release(banded: pl.DataFrame, since: datetime) -> pl.DataFrame:
@@ -154,7 +157,14 @@ def _by_release(banded: pl.DataFrame, since: datetime) -> pl.DataFrame:
         identity = dict(zip(keys, key, strict=True))
         rows.append(identity | _cell(cell))
     return pl.DataFrame(rows, schema=RELEASE_SCHEMA).sort(
-        ["first_issued_at", *_SLICE], descending=[True, False, False, False, False]
+        [
+            "first_issued_at",
+            "product",
+            "variable",
+            "truth_semantics",
+            lead_order_expr(),
+        ],
+        descending=[True, False, False, False, False],
     )
 
 

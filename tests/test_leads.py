@@ -13,6 +13,7 @@ from grounded_weather_forecast.leads import (
     daily_bucket_expr,
     hourly_bucket,
     hourly_bucket_expr,
+    lead_order_expr,
 )
 
 
@@ -133,3 +134,21 @@ class TestMinutelyBuckets:
 
         assert buckets_for_product(Product.MINUTELY) is MINUTELY_BUCKETS
         assert buckets_for_product(Product.HOURLY) is HOURLY_BUCKETS
+
+
+def test_lead_order_expr_sorts_buckets_by_lead_not_text():
+    frame = pl.DataFrame(
+        {
+            "product": ["hourly", "hourly", "hourly", "minutely", "minutely", "hourly"],
+            "lead_bucket": ["12-24h", "3-6h", "all", "15-30m", "5-15m", "0-1h"],
+        }
+    )
+    ordered = frame.sort("product", lead_order_expr())
+    assert ordered["lead_bucket"].to_list() == [
+        "0-1h",
+        "3-6h",
+        "12-24h",
+        "all",
+        "5-15m",
+        "15-30m",
+    ]
