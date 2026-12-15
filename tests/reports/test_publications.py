@@ -438,6 +438,19 @@ def test_import_git_log_window_dry_run_and_replay(tmp_path):
         )
 
 
+def test_import_reads_push_lines_after_carriage_returns(tmp_path):
+    repo, commit = _public_repo(tmp_path)
+    good = f"published {ISSUE.isoformat()} (ready) as {commit[:12]} to data: 99 bytes".encode()
+    log = tmp_path / "predict.log"
+    log.write_bytes(b"Writing objects: 100%\r" + good + b"\n" + good + b"\r\n")
+    config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
+    bounds = (ISSUE - timedelta(hours=2), ISSUE + timedelta(days=1))
+    assert import_publications(config, repo, log, *bounds, dry_run=True) == {
+        "accepted": 1,
+        "duplicate": 1,
+    }
+
+
 @pytest.mark.parametrize("field", ["issue", "status", "commit", "branch", None])
 def test_import_cli_isolates_undecodable_push_log_bytes(tmp_path, capsys, field):
     from conftest import write_config  # noqa: PLC0415

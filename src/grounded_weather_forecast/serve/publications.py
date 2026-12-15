@@ -497,6 +497,12 @@ def _from_commit(repo: Path, push: _LoggedPush) -> Publication | None:
     return publication
 
 
+def _log_lines(stream: Iterable[bytes]) -> Iterator[bytes]:
+    """Yield push-log lines ended by \\n, \\r\\n or a bare \\r, as text mode did."""
+    for chunk in stream:
+        yield from chunk.splitlines()
+
+
 def import_publications(
     config: PublicationArchiveConfig,
     repo: Path,
@@ -517,7 +523,7 @@ def import_publications(
     counts: Counter[str] = Counter()
     seen: set[str] = set()
     with log.open("rb") as stream:
-        for line in stream:
+        for line in _log_lines(stream):
             if (match := _LOG_PUSH.match(line)) is None:
                 continue
             try:

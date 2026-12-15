@@ -1065,7 +1065,8 @@ because their window cannot be determined. For pushes in the requested window,
 undecodable status, commit, or branch fields also count as rejected. The
 importer skips pushes with known issue times outside the window before checking
 the remaining fields. Undecodable bytes in unrelated lines or after the branch
-field are ignored.
+field are ignored. A carriage return ends a log line, as a newline does, so a
+push line written after progress output is still read.
 
 ## `report`
 
