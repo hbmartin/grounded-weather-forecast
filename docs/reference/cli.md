@@ -1010,8 +1010,9 @@ temperature in Fahrenheit and humidity in percent. An empty public track
 reports pending evidence. A warm run scans file metadata across the archive and
 fully decodes new or changed files and the selected publications in the scoring
 window. A cold rebuild also decodes historical records. If a window record is
-unreadable or invalid, verification tries the next publication for that issue.
-If the index cannot be saved, the command prints
+unreadable or invalid, verification tries the next publication for that issue
+and removes the failed record from the cache until it can verify it again.
+If the index cannot be updated, the command prints
 `public forecast index not updated` and still completes. See [served interval calibration](../methods/verification.md#served-interval-calibration).
 Standalone verification
 initially leaves `backtest_mae` and `mae_gap` null. A later `report` can complete

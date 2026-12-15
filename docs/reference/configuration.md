@@ -409,14 +409,14 @@ Enable confirmed public interval verification with the optional
 | Key | Type | Meaning |
 |---|---|---|
 | `archive_dir` | absolute path | Private archive for exact public payloads. Under `GWF_RUNTIME_ROOT` on managed hosts. |
-| `remote` | string | Exact publisher receipt and local Git origin URL. |
-| `branch` | string | Published data branch, for example `data`. |
+| `remote` | string | Nonempty Git URL without surrounding whitespace. Must match the publisher receipt and local Git origin exactly. |
+| `branch` | string | Literal Git branch name, for example `data` or `weather+data`. Git revision expressions and prior-checkout shorthand are rejected. |
 
 The publisher and verifier use the same configured archive. `verify-served`
 keeps a private, checksummed `metadata-index.json` in `archive_dir`. Warm scans
 check file identity across the archive and decode only new or changed records
 and selected window payloads. A missing, unreadable, or incompatible index
-is rebuilt from the archive, including historical records. Reported bands
+is rebuilt from the archive, including historical records. If a previously indexed publication fails verification, it is removed from the index and retried on a later scan. Reported bands
 always come from verified payloads. The reporting settings do not alter the
 evaluation configuration fingerprint.
 

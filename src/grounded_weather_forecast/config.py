@@ -1427,6 +1427,22 @@ def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
     return MappingProxyType(expectations)
 
 
+def _valid_git_branch(branch: str) -> bool:
+    """Check a literal branch name without expanding Git checkout history."""
+    return (
+        branch != "HEAD"
+        and not branch.startswith("-")
+        and not branch.endswith(".")
+        and ".." not in branch
+        and "@{" not in branch
+        and not re.search(r"[\x00-\x20\x7f~^:?*\[\\]", branch)
+        and all(
+            part and not part.startswith(".") and not part.endswith(".lock")
+            for part in branch.split("/")
+        )
+    )
+
+
 def publication_archive_config(
     raw: Mapping[str, Any],
 ) -> PublicationArchiveConfig | None:
@@ -1441,9 +1457,7 @@ def publication_archive_config(
         raise ConfigError("[reports.publication] archive_dir must be an absolute path")
     if not isinstance(remote, str) or not remote.strip() or remote != remote.strip():
         raise ConfigError("[reports.publication] remote must be a nonempty Git URL")
-    if not isinstance(branch, str) or not re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch
-    ):
+    if not isinstance(branch, str) or not _valid_git_branch(branch):
         raise ConfigError("[reports.publication] branch must be a Git branch name")
     return PublicationArchiveConfig(Path(archive_dir), remote, branch)
 

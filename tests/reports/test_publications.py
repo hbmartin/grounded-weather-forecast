@@ -5,9 +5,11 @@ import os
 import shutil
 import stat
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 
 import polars as pl
 import pytest
@@ -15,10 +17,10 @@ from polars.testing import assert_frame_equal
 
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.config import (
+    ConfigError,
     PublicationArchiveConfig,
     config_fingerprint,
 )
-from grounded_weather_forecast.reports import public_ranges
 from grounded_weather_forecast.reports.public_ranges import public_interval_summary
 from grounded_weather_forecast.reports.served_intervals import ALL_LEADS
 from grounded_weather_forecast.serve import publications
@@ -184,7 +186,8 @@ def test_scan_decodes_only_unindexed_and_window_records(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "damage", ["garbage", "destination", "size", "commit", "issue", "release"]
+    "damage",
+    ["garbage", "destination", "checksum", "size", "commit", "issue", "release"],
 )
 def test_unusable_index_is_rebuilt_from_records(tmp_path, monkeypatch, damage):
     config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
@@ -199,7 +202,16 @@ def test_unusable_index_is_rebuilt_from_records(tmp_path, monkeypatch, damage):
         case "garbage":
             index.write_text("{")
         case "destination":
-            index.write_text(json.dumps(document | {"destination_sha256": "0" * 64}))
+            document["destination_sha256"] = "0" * 64
+            document.pop("index_sha256")
+            digest = hashlib.sha256(
+                json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+            )
+            index.write_text(
+                json.dumps(document | {"index_sha256": digest.hexdigest()})
+            )
+        case "checksum":
+            index.write_text(json.dumps(document | {"index_sha256": "0" * 64}))
         case "size":
             entry["file"][2] += 1
             index.write_text(json.dumps(document))
@@ -354,20 +366,20 @@ def test_index_mismatch_restarts_scoring_once(tmp_path, monkeypatch, repeat_mism
             "c" * 40,
         ),
     )
-    original_scan = public_ranges.scan_publications
+    original_scan = publications.PublicationIndex.scan
     original_verify = publications._verified_entry
     scans: list[bool] = []
 
-    def scan(settings, *, now, rebuild):
+    def scan(settings, now, *, rebuild):
         scans.append(rebuild)
-        return original_scan(settings, now=now, rebuild=rebuild)
+        return original_scan(settings, now, rebuild=rebuild)
 
     def verify(settings, record):
         if record.entry.commit == "b" * 40 and (len(scans) == 1 or repeat_mismatch):
             raise PublicationIndexMismatchError("snapshot changed")
         return original_verify(settings, record)
 
-    monkeypatch.setattr(public_ranges, "scan_publications", scan)
+    monkeypatch.setattr(publications.PublicationIndex, "scan", scan)
     monkeypatch.setattr(publications, "_verified_entry", verify)
     summary, rejected, error = public_interval_summary(
         config, _hourly_truth(HOUR, HOUR + timedelta(days=2)), timezone="UTC", now=now
@@ -383,6 +395,88 @@ def test_index_mismatch_restarts_scoring_once(tmp_path, monkeypatch, repeat_mism
     assert summary.pooled.filter(pl.col("lead_bucket") == ALL_LEADS)[
         "pairs"
     ].to_list() == [3, 3]
+
+
+def test_failed_record_is_removed_before_another_verifier_uses_history(
+    tmp_path, monkeypatch
+):
+    config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
+    early = "a" * 40 + ".json"
+    late_issue = ISSUE + timedelta(days=27)
+    _archive(config, ISSUE, "release", "a" * 40)
+    _archive(config, late_issue, "release", "b" * 40)
+    _archive(config, ISSUE + timedelta(days=40), "future", "c" * 40)
+    before = ISSUE + timedelta(days=29)
+    after = ISSUE + timedelta(days=31)
+    truth = _hourly_truth(HOUR, HOUR + timedelta(days=27))
+    scan_publications(config, now=before)
+    cache = config.archive_dir / INDEX_NAME
+    original_read = publications._read_record
+    original_lock = publications.locked_path
+    first_attempt = Event()
+    second_attempt = Event()
+    recovered = Event()
+
+    def read(path, settings):
+        if path.name == early and not recovered.is_set():
+            first_attempt.set()
+            assert second_attempt.wait(timeout=5)
+            raise OSError("verified read failed")
+        return original_read(path, settings)
+
+    def lock(path, *, timeout):
+        if first_attempt.is_set():
+            second_attempt.set()
+        return original_lock(path, timeout=timeout)
+
+    def score(now):
+        return public_interval_summary(config, truth, timezone="UTC", now=now)
+
+    monkeypatch.setattr(publications, "_read_record", read)
+    monkeypatch.setattr(publications, "locked_path", lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(score, before)
+        assert first_attempt.wait(timeout=5)
+        second = pool.submit(score, after)
+        _, first_rejected, first_error = first.result(timeout=10)
+        warm, warm_rejected, warm_error = second.result(timeout=10)
+
+    assert first_rejected == warm_rejected == [f"{early}: verified read failed"]
+    assert first_error is warm_error is None
+    indexed = json.loads(cache.read_text())["records"]
+    assert set(indexed) == {"b" * 40 + ".json", "c" * 40 + ".json"}
+    cache.unlink()
+    cold, _, _ = score(after)
+    assert_frame_equal(warm.by_release, cold.by_release)
+    assert set(warm.by_release["release_id"]) == {"release"}
+
+    recovered.set()
+    fixed, rejected, error = score(after)
+    assert not rejected and error is None
+    assert fixed.by_release.is_empty()
+    assert early in json.loads(cache.read_text())["records"]
+
+
+def test_index_lock_failure_reads_archive_without_updating_cache(tmp_path, monkeypatch):
+    config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
+    _archive(config, ISSUE, "release", "a" * 40)
+    now = ISSUE + timedelta(days=1)
+    scan_publications(config, now=now)
+    cache = config.archive_dir / INDEX_NAME
+    original = cache.read_bytes()
+
+    def lock(*_args, **_kwargs):
+        raise PermissionError("archive index lock unavailable")
+
+    monkeypatch.setattr(publications, "locked_path", lock)
+    decoded = _counting_reads(monkeypatch)
+    summary, rejected, error = public_interval_summary(
+        config, _hourly_truth(HOUR), timezone="UTC", now=now
+    )
+    assert error == "archive index lock unavailable"
+    assert not rejected and not summary.pooled.is_empty()
+    assert decoded == ["a" * 40 + ".json"] * 2
+    assert cache.read_bytes() == original
 
 
 def _public_repo(tmp_path):
@@ -436,6 +530,56 @@ def test_import_git_log_window_dry_run_and_replay(tmp_path):
         import_publications(
             config, repo, log, ISSUE, ISSUE + timedelta(days=31), dry_run=True
         )
+
+
+def test_import_ignores_inherited_repository_locations(tmp_path, monkeypatch):
+    repo, commit = _public_repo(tmp_path)
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    _git(unrelated, "init", "-q")
+    monkeypatch.setenv("GIT_DIR", str(unrelated / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(unrelated))
+    monkeypatch.setenv("GIT_OBJECT_DIRECTORY", str(unrelated / ".git" / "objects"))
+    log = tmp_path / "push.log"
+    log.write_text(
+        f"published {ISSUE.isoformat()} (ready) as {commit[:12]} to data: 99 bytes\n"
+    )
+    config = PublicationArchiveConfig(tmp_path / "archive", REMOTE, "data")
+    assert import_publications(
+        config, repo, log, ISSUE, ISSUE + timedelta(days=1), dry_run=False
+    ) == {"accepted": 1}
+    assert (config.archive_dir / f"{commit}.json").is_file()
+
+
+@pytest.mark.parametrize(
+    ("branch", "valid"),
+    [
+        ("data", True),
+        ("weather+data", True),
+        ("a/b", True),
+        ("data..old", False),
+        ("data.lock", False),
+        ("a//b", False),
+        ("a/.hidden", False),
+        ("HEAD", False),
+        ("-data", False),
+        ("@{-1}", False),
+    ],
+)
+def test_publication_config_validates_literal_git_branches(tmp_path, branch, valid):
+    from conftest import write_config  # noqa: PLC0415
+
+    settings = (
+        f'\n[reports.publication]\narchive_dir = "{tmp_path / "archive"}"'
+        f'\nremote = "{REMOTE}"\nbranch = {json.dumps(branch)}\n'
+    )
+    if valid:
+        config = write_config(tmp_path, extra_toml=settings)
+        assert config.publication_archive is not None
+        assert config.publication_archive.branch == branch
+    else:
+        with pytest.raises(ConfigError, match="branch must be a Git branch name"):
+            write_config(tmp_path, extra_toml=settings)
 
 
 def test_import_reads_push_lines_after_carriage_returns(tmp_path):

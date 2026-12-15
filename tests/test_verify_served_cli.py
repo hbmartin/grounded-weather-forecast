@@ -31,7 +31,6 @@ from grounded_weather_forecast.dashboard.zones.quality_history import (
 from grounded_weather_forecast.evaluation import ModelRelease, config_fingerprint
 from grounded_weather_forecast.reports import (
     evidence,
-    public_ranges,
     recalibration,
     score_quantiles,
     verification,
@@ -43,7 +42,10 @@ from grounded_weather_forecast.reports.served_comparison import (
 )
 from grounded_weather_forecast.serve.evidence import evaluation_contexts
 from grounded_weather_forecast.serve.history import HISTORY_SCHEMA
-from grounded_weather_forecast.serve.publications import PublicationScan
+from grounded_weather_forecast.serve.publications import (
+    PublicationIndex,
+    PublicationScan,
+)
 from grounded_weather_forecast.storage import locked_path, pipeline_lock
 
 
@@ -162,15 +164,16 @@ def test_public_archive_problems_are_reported_and_local_verification_completes(
     config, start = inputs(tmp_path)
     archive = PublicationArchiveConfig(tmp_path / "archive", "origin", "data")
 
-    def scan(settings, *, now, rebuild):
-        assert settings == archive and now == start + timedelta(days=2) and not rebuild
+    def scan(index, now, *, rebuild):
+        assert (
+            index.config == archive and now == start + timedelta(days=2) and not rebuild
+        )
         if failure == "archive":
             raise OSError("archive unreadable")
-        return PublicationScan(
-            settings, rejected=("stray.json: invalid",), index_error="read-only"
-        )
+        return PublicationScan(archive, rejected=("stray.json: invalid",))
 
-    monkeypatch.setattr(public_ranges, "scan_publications", scan)
+    monkeypatch.setattr(PublicationIndex, "scan", scan)
+    monkeypatch.setattr(PublicationIndex, "save", lambda *_: "read-only")
     configured = replace(config, publication_archive=archive)
     assert cli._cmd_verify_served(configured, now=start + timedelta(days=2)) == 0
     captured = capsys.readouterr()
