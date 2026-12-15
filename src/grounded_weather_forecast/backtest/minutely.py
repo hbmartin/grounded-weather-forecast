@@ -423,10 +423,17 @@ def iter_minutely_scores(
         diagnostics=diagnostics,
     )
     hourly_known = hourly_truth_known_at(matrix)
-    for fold in folds:
+    progress = diagnostics.progress if diagnostics is not None else None
+    if progress is not None:
+        progress.planned(len(folds))
+    for fold_index, fold in enumerate(folds, 1):
+        if progress is not None:
+            progress.start_fold(fold_index)
         test_issues = snapshots["issue_time"][fold.test_rows]
         train_issues = snapshots["issue_time"][fold.train_rows]
         if test_issues.is_empty():
+            if progress is not None:
+                progress.finish_fold()
             continue
         # The grounding proxy trains under the stricter HOURLY truth clock;
         # the minute clock would leak hourly truth into the fit.
@@ -501,6 +508,8 @@ def iter_minutely_scores(
                 )
             )
             for method in minutely_methods():
+                if progress is not None:
+                    progress.start_method(variable_name, method.method_id)
                 fitted = method.fit(train_frame)
                 prediction = fitted.predict(test_frame)
                 yield from stamped_score_batches(
@@ -516,6 +525,8 @@ def iter_minutely_scores(
                     y_pred=prediction,
                     y_true=test_frame.y_true,
                 )
+        if progress is not None:
+            progress.finish_fold()
 
 
 def run_minutely_backtest(

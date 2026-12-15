@@ -81,6 +81,8 @@ SCORED_SCHEMA: pl.Schema = pl.Schema(
 INTERVAL_SCHEMA: pl.Schema = pl.Schema(
     {
         "n_interval": pl.Int64,
+        "n_interval_valid_times": pl.Int64,
+        "n_interval_valid_days": pl.Int64,
         "coverage90": pl.Float64,
         "coverage90_time_weighted": pl.Float64,
         "below90": pl.Float64,
@@ -88,7 +90,12 @@ INTERVAL_SCHEMA: pl.Schema = pl.Schema(
         "width90_median": pl.Float64,
     }
 )
-_INTERVAL_RATES = tuple(name for name in INTERVAL_SCHEMA if name != "n_interval")
+_INTERVAL_COUNTS = tuple(
+    name for name in INTERVAL_SCHEMA if name.startswith("n_interval")
+)
+_INTERVAL_RATES = tuple(
+    name for name in INTERVAL_SCHEMA if name not in _INTERVAL_COUNTS
+)
 _VERIFICATION_SCHEMA: pl.Schema = pl.Schema(
     {
         "product": pl.String,
@@ -130,8 +137,10 @@ def _scoped_history(
     issued_before: datetime | None,
     *,
     station_anchored_only: bool,
+    history: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    history = load_history(history_path)
+    if history is None:
+        history = load_history(history_path)
     if issued_after is not None:
         history = history.filter(pl.col("issued_at") >= issued_after)
     if issued_before is not None:
@@ -234,6 +243,7 @@ def scored_history(
     issued_after: datetime | None = None,
     issued_before: datetime | None = None,
     station_anchored_only: bool = False,
+    history: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Every served row matched to its truth, with its band and local day.
 
@@ -245,6 +255,7 @@ def scored_history(
         issued_after,
         issued_before,
         station_anchored_only=station_anchored_only,
+        history=history,
     )
     if history.is_empty():
         return pl.DataFrame(schema=SCORED_SCHEMA)
@@ -298,7 +309,7 @@ def interval_metrics(scored: pl.DataFrame) -> dict[str, float | int | None]:
         & pl.col("y_true").is_finite()
     )
     if banded.is_empty():
-        return {"n_interval": 0} | dict.fromkeys(_INTERVAL_RATES)
+        return dict.fromkeys(_INTERVAL_COUNTS, 0) | dict.fromkeys(_INTERVAL_RATES)
     y = banded["y_true"].to_numpy().astype(np.float64)
     lower = banded["q05"].to_numpy().astype(np.float64)
     upper = banded["q95"].to_numpy().astype(np.float64)
@@ -313,6 +324,8 @@ def interval_metrics(scored: pl.DataFrame) -> dict[str, float | int | None]:
     )
     return {
         "n_interval": banded.height,
+        "n_interval_valid_times": banded["valid_time"].n_unique(),
+        "n_interval_valid_days": banded["valid_day"].n_unique(),
         "coverage90": empirical_coverage(y, lower, upper),
         "coverage90_time_weighted": float(np.mean(per_time["_inside"].to_numpy())),
         "below90": float(np.mean(y < lower)),

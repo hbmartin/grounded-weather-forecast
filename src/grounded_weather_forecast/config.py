@@ -7,6 +7,7 @@ station column/unit mappings) so the codebase itself stays station-agnostic.
 import hashlib
 import json
 import math
+import re
 import tomllib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -302,6 +303,13 @@ class PredictConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class PublicationArchiveConfig:
+    archive_dir: Path
+    remote: str
+    branch: str
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     station: StationConfig
     forecasts: ForecastsConfig
@@ -321,6 +329,10 @@ class Config:
     # Report presentation settings do not change the evidence fingerprint.
     interval_expectations: Mapping[str, bool] = field(
         default_factory=lambda: MappingProxyType({}), repr=False
+    )
+
+    publication_archive: PublicationArchiveConfig | None = field(
+        default=None, repr=False
     )
 
     def orographic_prior_at(self, instant: datetime | None) -> OrographicPrior | None:
@@ -1415,6 +1427,27 @@ def _interval_expectations(raw: Mapping[str, Any]) -> Mapping[str, bool]:
     return MappingProxyType(expectations)
 
 
+def publication_archive_config(
+    raw: Mapping[str, Any],
+) -> PublicationArchiveConfig | None:
+    reports = _section(raw, "reports")
+    if "publication" not in reports:
+        return None
+    section = _section(reports, "publication", context="reports.publication")
+    archive_dir, remote, branch = (
+        section.get(key) for key in ("archive_dir", "remote", "branch")
+    )
+    if not isinstance(archive_dir, str) or not Path(archive_dir).is_absolute():
+        raise ConfigError("[reports.publication] archive_dir must be an absolute path")
+    if not isinstance(remote, str) or not remote.strip() or remote != remote.strip():
+        raise ConfigError("[reports.publication] remote must be a nonempty Git URL")
+    if not isinstance(branch, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch
+    ):
+        raise ConfigError("[reports.publication] branch must be a Git branch name")
+    return PublicationArchiveConfig(Path(archive_dir), remote, branch)
+
+
 def load_config(path: Path) -> Config:
     """Load and validate a config file; raises :class:`ConfigError` on problems."""
     try:
@@ -1441,4 +1474,5 @@ def load_config(path: Path) -> Config:
         neighbors=_neighbors(raw),
         orographic_prior=_orographic_prior(raw),
         interval_expectations=_interval_expectations(raw),
+        publication_archive=publication_archive_config(raw),
     )

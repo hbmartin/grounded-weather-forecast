@@ -120,8 +120,16 @@ def test_entry_point_refreshes_attributed_quality_while_pipeline_is_locked(tmp_p
     assert not (config.artifacts_dir / "releases").exists()
 
 
-def test_verify_served_scores_published_bands_and_writes_the_report(tmp_path, capsys):
-    config, _ = inputs(tmp_path)
+def test_verify_served_scores_published_bands_and_writes_the_report(
+    tmp_path, capsys, monkeypatch
+):
+    config, start = inputs(tmp_path)
+    verify = cli._cmd_verify_served
+    monkeypatch.setattr(
+        cli,
+        "_cmd_verify_served",
+        lambda config: verify(config, now=start + timedelta(days=2)),
+    )
     history = config.predict.history_path
     pl.read_parquet(history).with_columns(
         pl.lit(json.dumps({"0.05": 19.0, "0.95": 21.0})).alias("quantiles_json")
@@ -137,6 +145,8 @@ def test_verify_served_scores_published_bands_and_writes_the_report(tmp_path, ca
         evidence.ledger_path(config, evidence.SERVED_QUALITY_LEDGER)
     )
     assert saved["n_interval"].to_list() == [6]
+    assert saved["n_interval_valid_times"].to_list() == [1]
+    assert saved["n_interval_valid_days"].to_list() == [1]
     assert saved["coverage90"].to_list() == [1.0]
     assert saved["n_valid_times"].to_list() == [1]
     assert saved["n_valid_days"].to_list() == [1]

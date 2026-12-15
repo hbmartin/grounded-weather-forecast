@@ -138,7 +138,24 @@ cutover, and keep both station readers on that destination. Use the saved
 configuration and publication state to recover the previous forecast without
 rewinding the public issue time.
 
-## Replace an existing Pro2T bundle
+## Diagnose backtest storage failures
+
+Managed backtests probe the configured scratch and score directories by
+writing, syncing, renaming and removing a disposable file in each directory.
+Each product reads its matrix and any required truth before fitting. The
+score writer repeats the directory probe before replacing a score file.
+
+The maintenance log prints the failed operation and absolute path. An
+isolated input failure leaves that product's previous verified approval in
+place while the other requested products can still be evaluated. A failed
+shared storage probe stops promotion. Use the maintenance log and the
+[runtime backtest snapshot](../reference/outputs.md#scheduled-backtest-progress)
+to correlate failures with the product and fold. For a macOS access error,
+use a disposable LaunchAgent with the same launcher and interpreter to probe
+both directories and read the affected inputs. Compare its result with the
+job log and system diagnostics at the time of the failure.
+
+## Replace an existing runtime bundle
 
 1. Exercise the new bundle and its rollback in an isolated runtime with a
    separate publication target. Check the code, dataset, and configuration
@@ -154,6 +171,11 @@ rewinding the public issue time.
    version, and bootstrap it again. Use the same label and launch domain. If a
    bootstrap fails or the next publication or independent verification fails,
    restore the previous plist set as a unit and rebootstrap those agents.
+   For a forecast release change, reserve at least 30 minutes before the
+   next issue. Save the current checkout, dataset manifest and referenced
+   files, release approvals and active pointer with the plists. Rehearse
+   installing and restoring that set before the switch. Keep the station
+   collector running throughout a replacement on the existing runtime.
 4. Verify that the next scheduled forecast advances the public issue time and
    has ordered lower and upper temperature and humidity intervals on every
    hourly row. Confirm independent verification and the corresponding runtime

@@ -264,6 +264,14 @@ def publish(
 
     import publish_forecast  # noqa: PLC0415 -- installed publisher is on the runtime path
 
+    from grounded_weather_forecast.config import (  # noqa: PLC0415
+        publication_archive_config,
+    )
+    from grounded_weather_forecast.serve.publications import (  # noqa: PLC0415
+        archive_publisher_receipt,
+    )
+
+    archive = publication_archive_config(paths.raw_config)
     publish_started = time.monotonic()
     print(f"{timestamp()} == publish ==", flush=True)
     # Degraded documents (every code-identity change causes one until the restore
@@ -271,15 +279,24 @@ def publish(
     # the public forecast's character for the integration window.
     source = publish_forecast.choose_source(paths.forecast)
     receipt = None
-    missing_receipt_api = shadow is not None and not hasattr(
+    wants_receipt = archive is not None or shadow is not None
+    missing_receipt_api = wants_receipt and not hasattr(
         publish_forecast, "run_with_receipt"
     )
-    if shadow is not None and not missing_receipt_api:
+    if wants_receipt and not missing_receipt_api:
         result = publish_forecast.run_with_receipt(
             source=source, include_dir=staged_dir()
         )
         exit_code = result.exit_code
         receipt = result.receipt.to_dict() if result.receipt is not None else None
+        if archive is not None and exit_code == 0 and result.outcome == "pushed":
+            try:
+                archive_publisher_receipt(archive, receipt)
+            except (OSError, ValueError) as error:
+                print(
+                    f"forecast published; could not archive public evidence: {error}",
+                    flush=True,
+                )
     else:
         exit_code = publish_forecast.run(source=source, include_dir=staged_dir())
     print(
@@ -287,6 +304,11 @@ def publish(
         f"duration_s={time.monotonic() - publish_started:.1f} ==",
         flush=True,
     )
+    if exit_code == 0 and archive is not None and missing_receipt_api:
+        print(
+            "forecast published; public evidence requires publisher run_with_receipt API",
+            flush=True,
+        )
     if exit_code == 0 and shadow is not None:
         if missing_receipt_api:
             print(

@@ -225,16 +225,25 @@ def run_stage(
 def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
     from grounded_weather_forecast.status import (  # noqa: PLC0415
         COMMAND_OUTCOME_PATH,
+        CommandOutcome,
         read_outcome_hint,
     )
 
-    with TemporaryDirectory(prefix="gwf-stage-") as directory:
-        path = Path(directory) / "outcome.json"
+    runtime = os.environ.get("GWF_RUNTIME_ROOT")
+    scratch = Path(runtime) / "scratch" if runtime else None
+    try:
+        directory = TemporaryDirectory(prefix="gwf-stage-", dir=scratch)
+    except (OSError,) as error:  # noqa: B013 -- classify scratch setup before the child starts
+        detail = f"create backtest scratch stage in {scratch or 'the configured temp directory'}: {error}"
+        print(detail, file=sys.stderr, flush=True)
+        return CommandOutcome(1, "backtest_storage", detail)
+    try:
+        path = Path(directory.name) / "outcome.json"
         if "GWF_RUNTIME_ROOT" in os.environ:
             from grounded_weather_forecast.config import dataset_config  # noqa: PLC0415
 
             scores = paths.project / dataset_config(paths.raw_config).dir / "scores"
-            for target in (Path(directory), scores):
+            for target in (path.parent, scores):
                 with suppress(OSError):
                     location = target if target.is_dir() else target.parent
                     print(
@@ -247,6 +256,15 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
             step, paths, env={**os.environ, COMMAND_OUTCOME_PATH: str(path)}
         )
         return read_outcome_hint(path, code)
+    finally:
+        try:
+            directory.cleanup()
+        except (OSError,) as error:  # noqa: B013 -- do not mask a published child outcome
+            print(
+                f"backtest scratch cleanup failed at {directory.name}: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 @contextmanager

@@ -33,8 +33,8 @@ def test_mean_of_daily_values_without_denominator():
 
 
 def test_repeated_days_are_summed_into_one_calendar_day():
-    days = [date(2026, 12, 1), date(2026, 12, 1), date(2026, 12, 3)]
-    # Two entries on Dec 1 pool to 2/2; Dec 3 is 0/1; Dec 2 stays an empty gap.
+    days = [date(2026, 12, 1), date(2026, 12, 1), date(2026, 12, 4)]
+    # Two entries on Dec 1 pool to 2/2; Dec 4 is 0/1; Dec 2 and 3 stay empty.
     bounds = calendar_block_interval(days, [1.0, 1.0, 0.0], [1.0, 1.0, 1.0])
     assert bounds is not None
     assert bounds[0] >= 0.0
@@ -59,3 +59,11 @@ def test_fewer_than_two_observed_days_gives_no_interval():
 def test_invalid_arguments_raise(kwargs, args):
     with pytest.raises(ValueError, match="must"):
         calendar_block_interval(*args, **kwargs)
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_full_calendar_block_does_not_report_false_precision(count):
+    assert (
+        calendar_block_interval(_days(count), [0.0, 10.0, 7.0][:count], [10.0] * count)
+        is None
+    )

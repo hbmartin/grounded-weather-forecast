@@ -40,7 +40,7 @@ def calendar_block_interval(
     over its resampled days, which is a pooled rate when the denominator counts
     cases (coverage) and a mean of daily values when it is omitted (each
     observed day then weighs one). Returns ``None`` with fewer than two
-    observed days, where a resampling interval carries no information.
+    observed days or when a block spans the full calendar sample.
     """
     if len(days) != len(numerator) or (
         denominator is not None and len(denominator) != len(days)
@@ -56,13 +56,15 @@ def calendar_block_interval(
         return None
     first = min(days)
     span = (max(days) - first).days + 1
+    if span <= block_days:
+        return None
     totals = np.zeros(span, dtype=np.float64)
     counts = np.zeros(span, dtype=np.float64)
     for day, value, weight in zip(days, numerator, weights, strict=True):
         index = (day - first).days
         totals[index] += value
         counts[index] += weight
-    block = min(block_days, span)
+    block = block_days
     rng = np.random.default_rng(seed)
     starts = rng.integers(0, span, size=(samples, math.ceil(span / block)))
     indices = ((starts[:, :, None] + np.arange(block)) % span).reshape(samples, -1)[

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -32,9 +33,7 @@ from grounded_weather_forecast.contracts import (
 from grounded_weather_forecast.diagnostic_values import actual_string
 from grounded_weather_forecast.serve.schema import Forecast
 from grounded_weather_forecast.status import (
-    EXIT_CONTENTION as EXIT_CONTENTION,  # noqa: PLC0414 -- compatibility export
-)
-from grounded_weather_forecast.status import (
+    COMMAND_OUTCOME_PATH,
     EXIT_NO_FOLDS,
     PROMOTION_ONLY_FAILURE_KINDS,
     CommandOutcome,
@@ -46,6 +45,9 @@ from grounded_weather_forecast.status import (
     merge_diagnostics,
     record_progress,
     write_outcome_hint,
+)
+from grounded_weather_forecast.status import (
+    EXIT_CONTENTION as EXIT_CONTENTION,  # noqa: PLC0414 -- compatibility export
 )
 
 if TYPE_CHECKING:
@@ -199,6 +201,21 @@ def build_parser() -> argparse.ArgumentParser:
         "verify-served",
         help="refresh realized forecast quality from history and station truth"
         " without waiting for backtests",
+    )
+    import_public = subparsers.add_parser(
+        "import-public-forecasts",
+        help="archive public forecast payloads from an offline Git repository and push log",
+    )
+    import_public.add_argument("--public-repo", type=Path, required=True)
+    import_public.add_argument("--push-log", type=Path, required=True)
+    import_public.add_argument(
+        "--since", required=True, help="inclusive UTC issue time"
+    )
+    import_public.add_argument(
+        "--until", required=True, help="exclusive UTC issue time"
+    )
+    import_public.add_argument(
+        "--dry-run", action="store_true", help="validate without writing"
     )
     subparsers.add_parser(
         "alignment",
@@ -1090,17 +1107,13 @@ def _run_minutely_backtest(
         return ProductBacktestOutcome("minutely", "not_applicable")
     matrix_file = matrix_path(config.dataset.dir, "hourly", "live")
     truth_file = config.dataset.dir / "truth_minute.parquet"
-    for required, hint in (
-        (matrix_file, "build-dataset"),
-        (truth_file, "build-dataset"),
-    ):
-        if not required.exists():
-            print(f"missing {required}; run {hint} first")
-            return ProductBacktestOutcome("minutely", "failed")
-    matrix = pl.read_parquet(matrix_file, glob=False)
-    grid = truth_minute_grid(
-        pl.read_parquet(truth_file, glob=False), MINUTELY_SCORE_VARIABLES
-    )
+    matrix = _read_backtest_input(matrix_file, "build-dataset")
+    if matrix is None:
+        return ProductBacktestOutcome("minutely", "failed")
+    truth = _read_backtest_input(truth_file, "build-dataset")
+    if truth is None:
+        return ProductBacktestOutcome("minutely", "failed")
+    grid = truth_minute_grid(truth, MINUTELY_SCORE_VARIABLES)
     if (
         not _valid_product_matrix(matrix, daily=False)
         or matrix["source_kind"].unique().to_list() != ["live"]
@@ -1111,6 +1124,7 @@ def _run_minutely_backtest(
         return ProductBacktestOutcome("minutely", "failed")
     request = MinutelyRequest(window=args.window)
     diagnostics = _backtest_diagnostics(config, "hourly", "live", truth_minute=True)
+    diagnostics.progress = getattr(args, "_progress", None)
     result = write_score_batches(
         iter_minutely_scores(matrix, grid, request, config, diagnostics=diagnostics),
         config.dataset.dir / "scores",
@@ -1242,11 +1256,10 @@ def _run_matrix_backtest(
         print(f"{product}: no selected method applies, skipping")
         return ProductBacktestOutcome(product, "not_applicable")
     matrix_file = matrix_path(config.dataset.dir, product, args.source)
-    if not matrix_file.exists():
-        source_hint = "backfill" if args.source == "synthetic" else "build-dataset"
-        print(f"missing {matrix_file}; run {source_hint} first")
+    source_hint = "backfill" if args.source == "synthetic" else "build-dataset"
+    matrix = _read_backtest_input(matrix_file, source_hint)
+    if matrix is None:
         return ProductBacktestOutcome(product, "failed")
-    matrix = pl.read_parquet(matrix_file, glob=False)
     if not _valid_product_matrix(matrix, daily=daily):
         print(f"{product}: matrix is empty or has invalid forecast schema")
         return ProductBacktestOutcome(product, "failed")
@@ -1279,10 +1292,15 @@ def _run_matrix_backtest(
         semantics=semantics,
     )
     diagnostics = _backtest_diagnostics(config, product, args.source)
+    diagnostics.progress = getattr(args, "_progress", None)
     prefixes = (
         evaluation_truth_prefixes(
             matrix,
-            read_published_truth(config.dataset.dir, product),
+            read_published_truth(
+                config.dataset.dir,
+                product,
+                strict_access=bool(os.environ.get("GWF_RUNTIME_ROOT")),
+            ),
             variables,
             semantics,
             daily=daily,
@@ -1304,11 +1322,60 @@ def _run_matrix_backtest(
     return _product_outcome(product, result.row_count, diagnostics, result.path)
 
 
+def _read_backtest_input(path: Path, source_hint: str) -> pl.DataFrame | None:
+    from grounded_weather_forecast.backtest.access import (  # noqa: PLC0415
+        storage_operation,
+    )
+
+    try:
+        with storage_operation("read backtest input", path):
+            return pl.read_parquet(path, glob=False)
+    except (FileNotFoundError,):  # noqa: B013 -- retain the existing missing-input hint
+        print(f"missing {path}; run {source_hint} first")
+        return None
+
+
 def _backtest_error_detail(error: BaseException) -> str:
     return " | ".join((str(error), *getattr(error, "__notes__", ())))
 
 
 def _cmd_backtest(config: Config, args: argparse.Namespace) -> CommandOutcome:
+    from grounded_weather_forecast.backtest.progress import (  # noqa: PLC0415
+        BacktestProgress,
+    )
+
+    result = BacktestResult()
+    root = os.environ.get("GWF_RUNTIME_ROOT")
+    if not root or not os.environ.get(COMMAND_OUTCOME_PATH) or args.source != "live":
+        return _run_backtest_command(config, args, result)
+
+    runtime = Path(root)
+    progress = BacktestProgress(runtime / "backtest-progress/current.json", runtime)
+    args = argparse.Namespace(**(vars(args) | {"_progress": progress}))
+    progress.update("running", "backtest started")
+    try:
+        outcome = _run_backtest_command(config, args, result)
+    except BaseException as error:
+        progress.update("failed", type(error).__name__)
+        raise
+    if outcome.exit_code == EXIT_NO_FOLDS:
+        state = "pending"
+    elif outcome.exit_code:
+        state = "failed"
+    elif all(product.status == "skipped" for product in result.products):
+        state = "skipped"
+    else:
+        state = "completed"
+    progress.update(state, f"exit={outcome.exit_code} score_rows={result.row_count}")
+    return outcome
+
+
+def _run_backtest_command(
+    config: Config, args: argparse.Namespace, result: BacktestResult
+) -> CommandOutcome:
+    from grounded_weather_forecast.backtest.access import (  # noqa: PLC0415
+        BacktestStorageError,
+    )
     from grounded_weather_forecast.backtest.score_storage import (  # noqa: PLC0415
         ScoreCoordinationProbeError,
         ScoreCoordinationReleaseError,
@@ -1321,7 +1388,6 @@ def _cmd_backtest(config: Config, args: argparse.Namespace) -> CommandOutcome:
         PromotionEvidenceError,
     )
 
-    result = BacktestResult()
     try:
         return _backtest_products(config, args, result=result)
     except (PromotionEvidenceError, ApprovalPublicationError) as error:
@@ -1333,6 +1399,10 @@ def _cmd_backtest(config: Config, args: argparse.Namespace) -> CommandOutcome:
             (ComponentDiagnostic("promotion", 1, error.failure_kind, str(error)),),
         )
         return result.command()
+    except (BacktestStorageError,) as error:  # noqa: B013 -- shared storage loss
+        detail = _backtest_error_detail(error)
+        print(f"backtest storage check failed: {detail}", file=sys.stderr)
+        return _fatal_backtest(result, CommandOutcome(1, "backtest_storage", detail))
     except (ScoreCoordinationProbeError,) as error:  # noqa: B013
         detail = _backtest_error_detail(error)
         print(detail, file=sys.stderr)
@@ -1402,6 +1472,25 @@ def _backtest_targets(
     return methods, products
 
 
+def _check_backtest_storage(scores: Path, *, prepare: bool = False) -> None:
+    from grounded_weather_forecast.backtest.access import (  # noqa: PLC0415
+        BacktestStorageError,
+        probe_directory,
+        storage_operation,
+    )
+
+    if not (runtime := os.environ.get("GWF_RUNTIME_ROOT")):
+        return
+    try:
+        if prepare:
+            with storage_operation("prepare score directory", scores):
+                scores.mkdir(parents=True, exist_ok=True)
+        probe_directory(Path(runtime) / "scratch")
+        probe_directory(scores)
+    except (OSError,) as error:  # noqa: B013 -- shared storage failure blocks promotion
+        raise BacktestStorageError(error) from error
+
+
 def _backtest_products(
     config: Config, args: argparse.Namespace, *, result: BacktestResult | None = None
 ) -> CommandOutcome:
@@ -1414,6 +1503,7 @@ def _backtest_products(
     )
 
     scores = config.dataset.dir / "scores"
+    _check_backtest_storage(scores, prepare=True)
     temporary = cleanup_score_temporaries(scores)
     _print_score_temporaries(scores, temporary.deleted, temporary.freed_mb)
     for note in temporary.skipped:
@@ -1469,11 +1559,19 @@ def _backtest_products(
         if skipped:
             outcomes.extend(ProductBacktestOutcome(p, "skipped") for p in products)
             return result.command()
+    progress = getattr(args, "_progress", None)
     for product in products:
+        if progress is not None:
+            progress.start_product(product)
         outcome = _evaluate_product(config, args, product, methods)
         outcomes.append(outcome)
+        if progress is not None:
+            progress.update(
+                "running", f"product {outcome.status}, score_rows={outcome.row_count}"
+            )
     total = sum(outcome.row_count for outcome in outcomes)
     if total and args.source == "live":
+        _check_backtest_storage(scores)
         _promote_evaluated(config, outcomes, promotion_semantics)
     if skip_inputs is not None:
         _remember_evaluated_run(
@@ -1658,6 +1756,9 @@ def _remember_evaluated_run(
 def _evaluate_product(
     config: Config, args: argparse.Namespace, product: str, methods: tuple[str, ...]
 ) -> ProductBacktestOutcome:
+    from grounded_weather_forecast.backtest.access import (  # noqa: PLC0415
+        BacktestStorageError,
+    )
     from grounded_weather_forecast.backtest.score_storage import (  # noqa: PLC0415
         ScoreCoordinationProbeError,
         ScoreCoordinationReleaseError,
@@ -1671,7 +1772,11 @@ def _evaluate_product(
             if product == "minutely"
             else _run_matrix_backtest(config, args, product, methods)
         )
-    except (ScoreCoordinationReleaseError, ScoreCoordinationTimeout):
+    except (
+        BacktestStorageError,
+        ScoreCoordinationReleaseError,
+        ScoreCoordinationTimeout,
+    ):
         raise  # a failed shared directory guard is not product-local
     except Exception as exc:
         try:
@@ -1687,7 +1792,7 @@ def _evaluate_product(
             raise ScoreCoordinationProbeError(
                 config.dataset.dir / "scores", exc, probe
             ) from probe
-        detail = f"{type(exc).__name__}: {exc}"
+        detail = f"{type(exc).__name__}: {_backtest_error_detail(exc)}"
         if isinstance(exc, OSError):
             detail = (
                 f"{detail}; score directory={config.dataset.dir / 'scores'}; "
@@ -1745,7 +1850,44 @@ def _served_verification_pending(history: Path) -> int:
     return 0
 
 
-def _cmd_verify_served(config: Config) -> int:
+def _cmd_import_public_forecasts(config: Config, args: argparse.Namespace) -> int:
+    from grounded_weather_forecast.serve.publications import (  # noqa: PLC0415
+        import_publications,
+    )
+    from grounded_weather_forecast.shadow_artifacts import (  # noqa: PLC0415
+        timestamp,
+    )
+
+    archive = config.publication_archive
+    if archive is None:
+        print("public forecast import requires [reports.publication]", file=sys.stderr)
+        return 2
+    try:
+        counts = import_publications(
+            archive,
+            args.public_repo,
+            args.push_log,
+            timestamp(args.since),
+            timestamp(args.until),
+            dry_run=args.dry_run,
+        )
+    except (OSError, ValueError) as error:
+        print(f"public forecast import failed: {error}", file=sys.stderr)
+        return 1
+    action = (
+        "public forecast import dry run" if args.dry_run else "public forecast import"
+    )
+    print(
+        f"{action}: "
+        + ", ".join(
+            f"{counts[key]} {key}"
+            for key in ("accepted", "duplicate", "missing", "rejected")
+        )
+    )
+    return int(bool(counts["missing"] or counts["rejected"]))
+
+
+def _cmd_verify_served(config: Config, *, now: datetime | None = None) -> int:
     import sqlite3  # noqa: PLC0415
 
     from filelock import Timeout  # noqa: PLC0415
@@ -1756,7 +1898,11 @@ def _cmd_verify_served(config: Config) -> int:
         ledger_path,
         record_served_quality,
     )
+    from grounded_weather_forecast.reports.public_ranges import (  # noqa: PLC0415
+        public_interval_summary,
+    )
     from grounded_weather_forecast.reports.served_intervals import (  # noqa: PLC0415
+        release_first_issues,
         served_interval_summary,
         summary_lines,
         write_served_interval_report,
@@ -1765,33 +1911,67 @@ def _cmd_verify_served(config: Config) -> int:
         cohort_quality,
         scored_history,
     )
+    from grounded_weather_forecast.serve.history import load_history  # noqa: PLC0415
+    from grounded_weather_forecast.serve.publications import (  # noqa: PLC0415
+        load_publications,
+    )
 
     history = config.predict.history_path
+    now = now or datetime.now(UTC)
     try:
         minute, hourly, daily = build_truth(config)
         _refresh_station_receipt(config, minute)
+        source = load_history(history)
         scored = scored_history(
-            history, hourly, minute, daily, timezone=config.station.timezone
+            history,
+            hourly,
+            minute,
+            daily,
+            timezone=config.station.timezone,
+            history=source,
         )
         served = cohort_quality(scored)
-        if served.is_empty():
-            return _served_verification_pending(history)
-        added = record_served_quality(config, served)
-        intervals = served_interval_summary(scored, now=datetime.now(UTC))
-        report = write_served_interval_report(config.reports_dir, intervals)
+        added = record_served_quality(config, served, now=now)
+        intervals = served_interval_summary(
+            scored, now=now, first_issues=release_first_issues(source, now)
+        )
+        public = None
+        if config.publication_archive is not None:
+            try:
+                publications, rejected = load_publications(
+                    config.publication_archive, now=now
+                )
+            except (OSError, ValueError) as error:
+                publications, rejected = [], [str(error)]
+            public, invalid_rows = public_interval_summary(
+                publications, hourly, timezone=config.station.timezone, now=now
+            )
+            for observation in rejected + invalid_rows:
+                print(
+                    f"public forecast evidence skipped: {observation}", file=sys.stderr
+                )
+        report = write_served_interval_report(config.reports_dir, intervals, public)
     except (Timeout,) as exc:  # noqa: B013 -- distinguish lock contention from I/O
         print(f"served verification busy: {exc}", file=sys.stderr)
         return EXIT_CONTENTION
     except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as exc:
         print(f"served verification failed: {exc}", file=sys.stderr)
         return 1
-    print(
-        f"verified {served.height} served cohorts "
-        f"({served['n'].sum()} matched forecasts), added {added} new cohorts to "
-        f"{ledger_path(config, SERVED_QUALITY_LEDGER)}"
-    )
+    if served.is_empty():
+        _served_verification_pending(history)
+    else:
+        print(
+            f"verified {served.height} served cohorts "
+            f"({served['n'].sum()} matched forecasts), added {added} new cohorts to "
+            f"{ledger_path(config, SERVED_QUALITY_LEDGER)}"
+        )
     for line in summary_lines(intervals):
         print(line)
+    if public is not None and not public.is_empty:
+        for line in summary_lines(public, label="confirmed Open Sun"):
+            print(line)
+    else:
+        print("confirmed Open Sun interval coverage pending")
     print(f"wrote {report}")
     return 0
 
@@ -2806,6 +2986,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"config error: {exc}")
         return 2
+    if args.command == "import-public-forecasts":
+        return _cmd_import_public_forecasts(config, args)
     with diagnostic_progress() as progress:
         outcome: CommandOutcome | None = None
         error: BaseException | None = None

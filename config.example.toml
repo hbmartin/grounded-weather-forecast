@@ -177,5 +177,10 @@ minutely_tau_hours = 3.0
 [reports]
 dir = "reports"
 
+# [reports.publication]
+# archive_dir = "/path/to/configured/runtime/publish/forecast-evidence"
+# remote = "git@github.com:owner/open-sun.git"
+# branch = "data"
+
 [artifacts]
 dir = "artifacts"

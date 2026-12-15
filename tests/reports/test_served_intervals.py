@@ -10,6 +10,7 @@ from grounded_weather_forecast.reports.served_intervals import (
     MIN_DAYS,
     REPORT_NAME,
     render_served_intervals,
+    release_first_issues,
     served_interval_summary,
     summary_lines,
     variable_unit,
@@ -17,6 +18,7 @@ from grounded_weather_forecast.reports.served_intervals import (
 )
 from grounded_weather_forecast.reports.verification import (
     SCORED_SCHEMA,
+    cohort_quality,
     interval_metrics,
     scored_history,
     verify_history,
@@ -120,6 +122,8 @@ class TestIntervalMetrics:
     def test_unbanded_rows_report_no_rates(self):
         metrics = interval_metrics(_scored([_scored_row(START, 20.0, q05=None)]))
         assert metrics["n_interval"] == 0
+        assert metrics["n_interval_valid_times"] == 0
+        assert metrics["n_interval_valid_days"] == 0
         assert metrics["coverage90"] is None
         assert metrics["width90_median"] is None
 
@@ -276,7 +280,14 @@ def test_served_quality_ledger_without_interval_columns_still_reads(tmp_path):
     legacy = [
         name
         for name in evidence.SERVED_QUALITY_SCHEMA.names()
-        if name not in {"n_valid_times", "coverage90", "width90_median"}
+        if name
+        not in {
+            "n_valid_times",
+            "coverage90",
+            "width90_median",
+            "n_interval_valid_times",
+            "n_interval_valid_days",
+        }
     ]
     path = tmp_path / "served_quality.parquet"
     pl.DataFrame(
@@ -284,3 +295,29 @@ def test_served_quality_ledger_without_interval_columns_still_reads(tmp_path):
     ).write_parquet(path)
     frame = evidence.read_ledger(path, evidence.SERVED_QUALITY_SCHEMA)
     assert frame.schema == evidence.SERVED_QUALITY_SCHEMA
+
+
+def test_release_window_uses_unmatched_issue_and_renders_thin_release():
+    now = START + timedelta(days=20)
+    visible = _scored_row(now, 20.0, release_id="recent")
+    older = visible | {"release_id": "old"}
+    scored = _scored([visible, older])
+    history = _scored([visible, older | {"issued_at": START, "q05": None}])
+    summary = served_interval_summary(
+        scored, now=now, first_issues=release_first_issues(history, now)
+    )
+    assert summary.by_release["release_id"].unique().to_list() == ["recent"]
+    assert summary.by_release["status"].to_list() == ["thin", "thin"]
+    assert summary.pooled["coverage90_low"].null_count() == summary.pooled.height
+
+
+def test_point_days_do_not_inflate_interval_evidence():
+    rows = [
+        _scored_row(
+            START + timedelta(days=offset), 20.0, q05=19.0 if offset == 0 else None
+        )
+        for offset in range(9)
+    ]
+    row = cohort_quality(_scored(rows)).row(0, named=True)
+    assert row["n_valid_days"] == 9
+    assert row["n_interval_valid_times"] == row["n_interval_valid_days"] == 1

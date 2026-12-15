@@ -236,6 +236,8 @@ SERVED_QUALITY_SCHEMA = pl.Schema(
         "n_valid_times": pl.Int64(),
         "n_valid_days": pl.Int64(),
         "n_interval": pl.Int64(),
+        "n_interval_valid_times": pl.Int64(),
+        "n_interval_valid_days": pl.Int64(),
         "coverage90": pl.Float64(),
         "coverage90_time_weighted": pl.Float64(),
         "below90": pl.Float64(),

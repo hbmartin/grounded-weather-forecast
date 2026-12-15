@@ -866,7 +866,7 @@ The gap also drives the [live demotion gate](model-selection.md#6-the-live-demot
 `reports/served_intervals.py::served_interval_summary`, and
 `metrics/resampling.py::calendar_block_interval`*
 
-The published band is the served row's 5th to 95th percentile, read from
+The local band is the emitted row's 5th to 95th percentile, read from
 `quantiles_json` at the levels `"0.05"` and `"0.95"`. A band counts only when
 both bounds are finite and $q_{0.05} \le q_{0.95}$, and never for probability
 variables (`pop`): a band around a probability is not an interval for the 0/1
@@ -892,11 +892,17 @@ a random-start circular calendar-block bootstrap: **3-day** blocks over the
 calendar span with missing dates retained, **2000** replicates, seed
 **20261214**. Each replicate's statistic is the pooled ratio
 $\sum_d \text{hits}_d / \sum_d \text{pairs}_d$ over its resampled days.
-Fewer than two observed days gives no interval. The report also breaks
-coverage out by release (releases first issued in the last **14 days**), and by
-release and lead bucket for hourly `temp_c` and `humidity_pct`, the series the
-public feed draws as ranges. The served-quality ledger keeps the same counts
-and rates per release cohort, method, and lead bucket for every variable.
+Coverage intervals are omitted for thin cells and when a block spans the
+entire sample calendar. The report breaks out releases whose first recorded
+issue falls in the last **14 days**, using issue history before the truth join
+or band validity filter. Release tables also mark thin cells.
+
+Confirmed Open Sun coverage uses exact payloads from successful publisher
+receipts or bounded imports of verified Git commits from the push log. It
+scores explicit hourly temperature and humidity bands in the public payload
+units, using the earliest verified publication for each issue. Local point
+and interval counts remain in the served-quality ledger. The interval-specific
+time and day counts describe the scored-band sample.
 [Gneiting, Balabdaoui & Raftery (2007)](bibliography.md#verification-testing-and-selection)
 frame the goal: maximize sharpness subject to calibration.
 
