@@ -2,10 +2,12 @@ import fcntl
 import importlib.util
 import json
 import os
+import signal
 import shutil
 import subprocess
 import sys
 import threading
+import time
 import types
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -1990,17 +1992,57 @@ def test_launch_logs_missing_mount_once(runtime_launcher, tmp_path):
     assert not runtime_launcher.uv_calls.exists()
 
 
+def test_supervisor_cancellation_during_child_creation_is_cleaned_up(monkeypatch):
+    supervisor = load_script(SCRIPT.with_name("runtime_supervisor.py"))
+    handlers = {}
+    stopped = []
+    child = types.SimpleNamespace(stdout=None)
+    monkeypatch.setattr(signal, "signal", handlers.__setitem__)
+
+    def spawn(*_args, **_kwargs):
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(
+        supervisor, "startup_result", lambda *_: pytest.fail("startup was cancelled")
+    )
+    monkeypatch.setattr(
+        supervisor, "stop_group", lambda process: stopped.append(process)
+    )
+    assert supervisor.supervise("predict", "/project", "/volume", ["/job"]) == (
+        128 + signal.SIGTERM
+    )
+    assert stopped == [child]
+
+
 def test_startup_timeout_stops_and_reaps_owned_group(runtime_launcher, tmp_path):
     pidfile = tmp_path / "pid"
+    descendant = tmp_path / "descendant"
+    launch_python = tmp_path / "waiting_job.py"
+    launch_python.write_text(
+        f"""import os, signal, subprocess, sys, time
+from pathlib import Path
+
+Path({str(pidfile)!r}).write_text(str(os.getpid()))
+source = "import os, signal, time; from pathlib import Path; " \\
+         "signal.signal(signal.SIGTERM, signal.SIG_IGN); " \\
+         "Path(" + repr({str(descendant)!r}) + ").write_text(str(os.getpid())); " \\
+         "time.sleep(8)"
+with subprocess.Popen([sys.executable, "-c", source]) as child:
+    time.sleep(8)
+""",
+        encoding="utf-8",
+    )
     launcher_uv = Path(runtime_launcher.uv)
     launcher_uv.write_text(
-        f"#!/bin/sh\nprintf '%s\\n' \"$$\" >{quote(str(pidfile))}\nexec /bin/sleep 8\n",
+        f"#!/bin/sh\nexec {quote(sys.executable)} {quote(str(launch_python))}\n",
         encoding="utf-8",
     )
     supervisor = tmp_path / "runtime_supervisor.py"
     supervisor.write_text(
         supervisor.read_text().replace(
-            "STARTUP_TIMEOUT = 60.0", "STARTUP_TIMEOUT = 0.5"
+            "STARTUP_TIMEOUT = 60.0", "STARTUP_TIMEOUT = 1.0"
         )
     )
     result = runtime_launcher.run(
@@ -2016,6 +2058,16 @@ def test_startup_timeout_stops_and_reaps_owned_group(runtime_launcher, tmp_path)
     assert len(system_log_lines(runtime_launcher)) == expected_system_log_count()
     with pytest.raises(ProcessLookupError):
         os.kill(int(pidfile.read_text()), 0)
+    pid = int(descendant.read_text())
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError,):  # noqa: B013
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("TERM-ignoring descendant survived startup cleanup")
     assert not (runtime_launcher.runtime / "logs/predict.log").exists()
 
 
@@ -2261,14 +2313,15 @@ def test_launcher_refuses_misconfigured_wrapper_with_additional_uv_options(
     assert not runtime_launcher.uv_calls.exists()
 
 
+@pytest.mark.parametrize("options", [("-u",), ("-IW", "ignore"), ("-IX", "dev")])
 def test_launcher_refuses_direct_python_wrapper_with_interpreter_options(
-    runtime_launcher, tmp_path
+    runtime_launcher, tmp_path, options
 ):
     result = runtime_launcher.run(
         "predict",
         "0",
         sys.executable,
-        "-u",
+        *options,
         str(tmp_path / "hourly-predict-publish.py"),
     )
     assert result.returncode == 64
@@ -2309,7 +2362,49 @@ def test_launcher_diagnoses_unusable_python_before_bootstrap(
     assert not runtime_launcher.uv_calls.exists()
 
 
-def test_stage_plist_rejects_standalone_logging_mismatch(tmp_path):
+def test_launch_python_reaps_a_probe_with_an_incomplete_line(
+    runtime_launcher, tmp_path
+):
+    pidfile = tmp_path / "probe.pid"
+    python = tmp_path.with_name(f"{tmp_path.name}-partial-python")
+    python.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$$" >{quote(str(pidfile))}\n'
+        "printf rea\nexec /bin/sleep 8\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o700)
+    launcher = runtime_launcher.launcher
+    launcher.write_text(
+        launcher.read_text().replace("EPOCHREALTIME + 5.0", "EPOCHREALTIME + 0.3")
+    )
+    result = runtime_launcher.run(
+        "predict",
+        "1",
+        runtime_launcher.uv,
+        "run",
+        "native-job",
+        extra_env={"GWF_LAUNCH_PYTHON": str(python)},
+    )
+    assert result.returncode == 75
+    assert "cannot start launch Python within 5 seconds" in result.stderr
+    assert len(system_log_lines(runtime_launcher)) == expected_system_log_count()
+    assert not runtime_launcher.uv_calls.exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)
+
+
+@pytest.mark.parametrize(
+    "entry", [("-Ic", "pass"), ("-Im", "example"), ("-IWignore", "-c", "pass")]
+)
+def test_launcher_preserves_native_grouped_module_and_command_options(entry):
+    supervisor = load_script(SCRIPT.with_name("runtime_supervisor.py"))
+    command = ["/path/uv", "run", "python", *entry, "/tmp/hourly-predict-publish.py"]
+    assert supervisor.validate_logging_command("predict", "1", command) is None
+
+
+@pytest.mark.parametrize("options", [[], ["-IW", "ignore"], ["-IXdev"]])
+def test_stage_plist_rejects_standalone_logging_mismatch(tmp_path, options):
     import plistlib  # noqa: PLC0415
 
     staging = load_script(SCRIPT.with_name("stage_launch_bundle.py"))
@@ -2326,6 +2421,7 @@ def test_stage_plist_rejects_standalone_logging_mismatch(tmp_path):
                     "/path/uv",
                     "run",
                     "python",
+                    *options,
                     "/path/hourly-predict-publish.py",
                 ],
                 "EnvironmentVariables": {
