@@ -92,6 +92,30 @@ class TestConsensusTier:
         assert any(a.source == "a" for a in alarms)
         assert all(a.tier == "consensus" for a in alarms)
 
+    def test_partially_rejected_source_still_alarms(self):
+        """Provider QC nulls some of a broken source's values; the remaining
+        rows must still carry its deviation (NaN used to poison the group
+        mean, so a partly rejected source could never alarm)."""
+        matrix = swap_matrix().with_columns(
+            pl.when(pl.col("lead_hours") % 2 == 0)
+            .then(None)
+            .otherwise(pl.col("fx__a__temp_c"))
+            .alias("fx__a__temp_c")
+        )
+        alarms = consensus_alarms(matrix, TEMP)
+        assert any(a.source == "a" for a in alarms)
+
+    def test_partially_missing_healthy_source_stays_quiet(self):
+        matrix = synthetic_hourly_matrix(
+            days=40, sources=("a", "b", "c", "d", "e"), noise_sd=0.4, seed=52
+        ).with_columns(
+            pl.when(pl.col("lead_hours") % 2 == 0)
+            .then(None)
+            .otherwise(pl.col("fx__b__temp_c"))
+            .alias("fx__b__temp_c")
+        )
+        assert consensus_alarms(matrix, TEMP) == []
+
     def test_stationary_sources_stay_quiet(self):
         matrix = synthetic_hourly_matrix(
             days=40, sources=("a", "b", "c", "d", "e"), noise_sd=0.4, seed=52
@@ -238,6 +262,25 @@ class TestCommonMode:
         report = drift_report(truth_shift_matrix(), (TEMP,), None)
         headline = report.filter(pl.col("tier") == "common_mode").row(0, named=True)
         assert "run truth-qc" in headline["detail"]
+
+    def test_outlier_source_stays_pageable_inside_a_wall(self):
+        """A source whose own break dwarfs the shared shift must not be folded
+        into the common-mode headline (weatherapi, 2026-11-13)."""
+        matrix = truth_shift_matrix().with_columns(
+            pl.when(
+                pl.col("issue_time") > pl.col("issue_time").max() - pl.duration(days=25)
+            )
+            .then(pl.col("fx__a__temp_c") + 8.0)
+            .otherwise(pl.col("fx__a__temp_c"))
+            .alias("fx__a__temp_c")
+        )
+        report = drift_report(matrix, (TEMP,), None)
+        assert "common_mode" in report["tier"].to_list()
+        residual = report.filter(pl.col("tier") == "residual")
+        assert set(residual["source"].to_list()) == {"a"}
+        assert "stands out" in residual["detail"][0]
+        demoted = report.filter(pl.col("tier") == "residual_common")
+        assert "a" not in demoted["source"].to_list()
 
     def test_single_source_alarm_stays_per_source(self):
         report = drift_report(swap_matrix(offset=6.0), (TEMP,))

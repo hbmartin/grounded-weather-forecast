@@ -26,6 +26,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import polars as pl
@@ -62,6 +63,11 @@ COMMON_MODE_TIER = "common_mode"
 RESIDUAL_COMMON_TIER = "residual_common"
 _COMMON_MODE_SHARE = 2.0 / 3.0
 _MIN_COMMON_MODE_SOURCES = 3
+# A source whose largest excursion is this many times the median of its
+# alarmed peers' largest excursions broke on its own, not with the wall: it
+# stays pageable. Live 2026-12-16: weatherapi temp_c 1963 vs peers' median
+# 600 (3.3x); no other source on any variable exceeded 2.8x.
+_COMMON_MODE_OUTLIER_RATIO = 3.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +179,9 @@ def _fast_deviations(
     with np.errstate(invalid="ignore"):
         consensus = np.nanmedian(values, axis=1)
     deviations = values - consensus[:, np.newaxis]
+    # numpy turns a missing value into NaN, and a polars mean propagates NaN, so
+    # one QC-rejected hour would erase a whole (issue, bucket) cell. Restore
+    # missingness so a partly rejected source keeps its remaining deviations.
     return (
         pl.DataFrame(
             {
@@ -181,6 +190,7 @@ def _fast_deviations(
             }
             | {source: deviations[:, index] for index, source in enumerate(sources)}
         )
+        .fill_nan(None)
         .group_by("issue_time", "lead_bucket")
         .agg(*(pl.col(source).mean() for source in sources))
         .sort("issue_time", "lead_bucket")
@@ -404,6 +414,27 @@ def _common_mode_detail(truth_qc: Mapping[str, object] | None) -> str:
     )
 
 
+def _common_mode_standouts(
+    rows: list[dict[str, object]], variable_name: str
+) -> dict[str, float]:
+    """Sources whose own break dwarfs the shared one, with their peer ratio."""
+    peaks: dict[str, float] = {}
+    for row in rows:
+        if row["variable"] == variable_name and row["tier"] == "residual":
+            source = str(row["source"])
+            statistic = float(cast(float, row["statistic"]))
+            peaks[source] = max(peaks.get(source, statistic), statistic)
+    standouts: dict[str, float] = {}
+    for source, peak in peaks.items():
+        peers = [value for other, value in peaks.items() if other != source]
+        if len(peers) < _MIN_COMMON_MODE_SOURCES - 1:
+            continue
+        typical = float(np.median(peers))
+        if typical > 0.0 and peak >= _COMMON_MODE_OUTLIER_RATIO * typical:
+            standouts[source] = peak / typical
+    return standouts
+
+
 def _collapse_common_mode(
     rows: list[dict[str, object]],
     matrix: pl.DataFrame,
@@ -427,8 +458,16 @@ def _collapse_common_mode(
             continue
         if len(alarmed) / n_sources < _COMMON_MODE_SHARE:
             continue
+        standouts = _common_mode_standouts(collapsed, variable_name)
         for row in collapsed:
-            if row["variable"] == variable_name and row["tier"] == "residual":
+            if row["variable"] != variable_name or row["tier"] != "residual":
+                continue
+            if (ratio := standouts.get(str(row["source"]))) is not None:
+                row["detail"] = (
+                    f"{row['detail']}; stands out from the common-mode wall "
+                    f"({ratio:.1f}x the peers' median excursion)"
+                )
+            else:
                 row["tier"] = RESIDUAL_COMMON_TIER
         collapsed.insert(
             0,

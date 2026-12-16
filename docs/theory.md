@@ -600,9 +600,17 @@ rules:
 
 - **`mcs`** — the Model Confidence Set (Hansen–Lunde–Nason). A candidate is
   promoted only if it is *inside* the set and every reference is *outside* it.
-- **`seq_mcs`** — an anytime-valid betting e-process per candidate/reference pair;
-  the gate fires when accumulated wealth passes $1/\alpha$ by Ville's inequality.
-  This is the rule this deployment actually runs.
+- **`seq_mcs`** — a betting e-process per candidate/reference pair; the gate
+  fires when accumulated wealth passes $1/\alpha$. Ville's inequality makes
+  that anytime-valid only for the *conditional* null that each new loss
+  differential has non-positive mean given the past. Hourly weather errors are
+  strongly autocorrelated, so a regime favouring the candidate persists, the
+  adaptive bettor raises its stake into it, and wealth grows even when the
+  candidate's *average* skill is zero. Under zero-mean AR(1) differentials
+  with lag-1 correlation 0.5, the exact gate code reaches $e \ge 10$ in 44.5% of
+  1,500-step runs. The candidate is also chosen as the argmin before testing.
+  This deployment ran `seq_mcs` from 2026-08-07 and returned to `mcs` on
+  2026-12-16.
 - **`legacy`** — the original single-DM rule.
 
 Around them sit BH and e-BH false-discovery control over the comparison family,

@@ -1561,6 +1561,44 @@ def _apply_minutely_plan(
     return interpolated, "minutely_interp"
 
 
+@dataclass(frozen=True, slots=True)
+class _MinuteInputs:
+    """One minute's interpolated path value and its anchoring context."""
+
+    interpolated: float
+    now_forecast: float
+    observed: float | None
+    already_anchored: bool
+    minute: int
+
+
+def _minutely_construction(
+    inputs: _MinuteInputs, plan: MinutelyPlan | None, fallback_tau_hours: float
+) -> tuple[float, str]:
+    """The served minute value and its label: promoted plan or fallback decay.
+
+    Persistence never reads the hourly path, so it cannot anchor a second time:
+    a promoted persistence plan serves on any path. Path-dependent plans are
+    skipped on an already anchored path, which is interpolated unchanged.
+    """
+    overrides_anchor = (
+        plan is not None and plan.persistence and inputs.observed is not None
+    )
+    if plan is not None and (overrides_anchor or not inputs.already_anchored):
+        return _apply_minutely_plan(
+            plan,
+            inputs.interpolated,
+            inputs.observed,
+            inputs.now_forecast,
+            inputs.minute,
+        )
+    value = inputs.interpolated
+    if inputs.observed is not None and not inputs.already_anchored:
+        residual = inputs.observed - inputs.now_forecast
+        value += _anchor_weight(inputs.minute, fallback_tau_hours) * residual
+    return value, "anchored_hourly_blend"
+
+
 def _minutely_provenance(
     plan: MinutelyPlan | None, method: str, value: float | None
 ) -> Selection | None:
@@ -1580,8 +1618,10 @@ def minutely_product(
     When the selected hourly method is already an ``anchored_*`` blender, its
     fitted correction is baked into the path and the minutely product only
     interpolates — anchoring is applied exactly once, by whichever stage the
-    leaderboard promoted; a promoted minutely plan never overrides that (the
-    minutely evidence was built on un-anchored proxies). On un-anchored
+    leaderboard promoted; a promoted path-dependent minutely plan never
+    overrides that (the minutely evidence was built on un-anchored proxies).
+    Promoted persistence is the exception: it serves the fresh observation
+    without reading the path, so it applies on anchored paths too. On un-anchored
     paths, ``plans`` applies the promoted construction per minutely bucket;
     absent a plan the config decay stays the named no-evidence fallback.
     """
@@ -1621,18 +1661,17 @@ def minutely_product(
                 if bucket_label is not None
                 else None
             )
-            method_label = "anchored_hourly_blend"
-            if already_anchored or plan is None:
-                if observed is not None and not already_anchored:
-                    residual = observed - now_forecast
-                    interpolated += (
-                        _anchor_weight(minute, config.predict.minutely_tau_hours)
-                        * residual
-                    )
-            else:
-                interpolated, method_label = _apply_minutely_plan(
-                    plan, interpolated, observed, now_forecast, minute
-                )
+            interpolated, method_label = _minutely_construction(
+                _MinuteInputs(
+                    interpolated=interpolated,
+                    now_forecast=now_forecast,
+                    observed=observed,
+                    already_anchored=already_anchored,
+                    minute=minute,
+                ),
+                plan,
+                config.predict.minutely_tau_hours,
+            )
             values[name] = _finite(interpolated, hourly_variable(name))
             applied[name] = method_label
             if (

@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `launch-grounded` accepts a `neighbors` mode for a runtime-root
+  `ingest-neighbors` agent, logging to `logs/neighbors.log`.
+- Research note: [assessment of the comprehensive review](docs/research/review-assessment-2026-12-16.md).
 - `verify-served` scores the published 90% bands. Each served cohort records
   how often observations fell inside, below and above the band, its median
   width, and the distinct valid times and local days behind the forecast
@@ -166,6 +169,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Drift consensus alarms ignore QC-rejected values instead of turning a
+  source's whole (issue, bucket) cell into NaN, which had silenced the fast
+  tier for any partly rejected provider (weatherapi from 2026-11-14).
+- A source whose Page–Hinkley excursion is at least 3× its alarmed peers'
+  median stays pageable instead of being folded into a common-mode headline.
+- A promoted `minutely_persistence` plan serves even when the hourly winner is
+  an anchored blender; persistence does not read the hourly path.
 - Conformal calibration repair (proper chronological split state).
 - Backfilled ensemble vintages can no longer shadow the live-polled era.
 - `release_id` schema inference crash in served-forecast history append.

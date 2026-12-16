@@ -53,7 +53,7 @@ fi
 shift 2
 
 case "$mode" in
-  maintain|predict|publish|verify|station|collector|ensembles) ;;
+  maintain|predict|publish|verify|station|collector|ensembles|neighbors) ;;
   *) fail 64 "unsupported mode: $mode" ;;
 esac
 

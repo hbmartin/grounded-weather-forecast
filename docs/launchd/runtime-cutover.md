@@ -47,9 +47,10 @@ existing uv environment. The helper opens the required job log under the
 configured runtime root before invoking the job.
 
 `GWF_JOB_LOG_VIA_UV=1` works only when the job's command is the uv executable
-itself; the launcher refuses anything else with exit 64. The `poll` and
-`ingest-ensembles` templates start `/bin/sh -lc ...`, so replace that command
-with direct uv arguments before routing them through the launcher:
+itself; the launcher refuses anything else with exit 64. The `poll`,
+`ingest-ensembles` and `ingest-neighbors` templates start `/bin/sh -lc ...`, so
+replace that command with direct uv arguments before routing them through the
+launcher:
 
 - `poll`: `__LAUNCHER__ collector __COLLECTOR_REPO__ __UV__ --directory
   __COLLECTOR_REPO__ tool run --from "omni-weather-forecast-apis[cli]"
@@ -58,6 +59,9 @@ with direct uv arguments before routing them through the launcher:
 - `ingest-ensembles`: `__LAUNCHER__ ensembles __REPO__ __UV__ --directory
   __REPO__ run --project __REPO__ grounded-weather-forecast --config __REPO__/config.toml
   ingest-ensembles`
+- `ingest-neighbors`: `__LAUNCHER__ neighbors __REPO__ __UV__ --directory
+  __REPO__ run --project __REPO__ grounded-weather-forecast --config __REPO__/config.toml
+  ingest-neighbors`. Its job log is `logs/neighbors.log` under the runtime root.
 
 Standalone prediction and maintenance wrappers require
 `GWF_JOB_LOG_VIA_UV=off`. A different mode is refused at staging and startup.

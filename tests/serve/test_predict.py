@@ -2457,6 +2457,43 @@ class TestMinutelyPromotedPlan:
         assert not points[0].release_ids
         assert not points[0].selection_reasons
 
+    def test_persistence_plan_overrides_an_anchored_path(self, la_config):
+        """Persistence ignores the hourly path, so it cannot double-anchor:
+        the promoted plan serves even when the hourly winner is anchored
+        (live 2026-12: promoted persistence MAE 0.14 vs served anchored path
+        0.45 at 0-5m)."""
+        from grounded_weather_forecast.serve.predict import minutely_product
+
+        helper = TestMinutelySinglePass()
+        snapshot, path = helper.make_snapshot()
+        points = minutely_product(
+            snapshot,
+            {"temp_c": helper.blend(path, "anchored_fitted_grounded")},
+            la_config,
+            plans=self.plans("minutely_persistence", buckets=("0-5m",)),
+        )
+        assert points[0].temp_c == pytest.approx(10.0)
+        assert points[0].methods["temp_c"] == "minutely_persistence"
+        assert points[0].release_ids == {"temp_c": "minute-release"}
+        # the next bucket has no plan: the anchored path interpolates as before
+        assert points[9].methods["temp_c"] == "anchored_hourly_blend"
+
+    def test_persistence_without_observation_keeps_the_anchored_path(self, la_config):
+        from grounded_weather_forecast.serve.predict import minutely_product
+
+        helper = TestMinutelySinglePass()
+        snapshot, path = helper.make_snapshot()
+        snapshot = replace_snapshot_observation(snapshot, {})
+        points = minutely_product(
+            snapshot,
+            {"temp_c": helper.blend(path, "anchored_fitted_grounded")},
+            la_config,
+            plans=self.plans("minutely_persistence", buckets=("0-5m",)),
+        )
+        assert points[0].temp_c == pytest.approx(19.0 + 1.0 / 60.0, abs=0.001)
+        assert points[0].methods["temp_c"] == "anchored_hourly_blend"
+        assert not points[0].release_ids
+
     def test_missing_observation_degrades_to_labeled_interp(self, la_config):
         from grounded_weather_forecast.serve.predict import minutely_product
 

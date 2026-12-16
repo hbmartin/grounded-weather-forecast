@@ -281,10 +281,25 @@ Reading it:
 
 Beyond the sensor, the *pipeline* can drift.
 
-- **Provider drift** (`reports/drift.py`) — Page–Hinkley change detection on
-  per-provider error series, catching a provider that silently swapped its
-  backend model. This is the failure mode
+- **Provider drift** (`reports/drift.py`) catches a provider that silently swapped
+  its backend model. This is the failure mode
   [fixed share](combination.md#why-fixed-share-is-load-bearing) exists to absorb.
+  There are two tiers.
+  - **The fast tier needs no truth.** Each source's deviation from the
+    cross-source median is averaged per issue and lead bucket. A value that
+    provider QC rejected is missing and simply excluded from that average.
+    The tier alarms when the mean of the last 3 days sits more than 6 robust
+    standard errors from the source's own 21-day baseline.
+  - **The slow tier is Page–Hinkley** on each source's robustly standardized
+    residuals against truth.
+  - **Common-mode collapse.** When at least ⅔ of at least 3 sources raise
+    slow-tier alarms on one variable together, their rows are folded into one
+    `common_mode` headline, which the truth-QC neighbour verdict attributes.
+  - **Standout exemption.** A source whose largest excursion is at least 3× the
+    median of its alarmed peers' largest excursions stays pageable. The live
+    data that motivated this rule: weatherapi temperature, 2026-11-13, scored
+    1963 against a peer median of 600, while no other source on any variable
+    exceeded 2.8×.
 - **Baseline-relative truth alarm** (`reports/operations.py`) — fires when the
   *baselines* degrade together. If persistence and climatology both get worse at
   once, the likely explanation is not that weather became unpredictable but that

@@ -1778,6 +1778,14 @@ def test_launcher_shell_rollback_requires_matching_logging_mode(runtime_launcher
     assert "restored collector ran" in log.read_text()
 
 
+def test_launcher_accepts_the_neighbors_mode(runtime_launcher):
+    command = ("/bin/sh", "-c", "printf 'neighbours ingested\\n'")
+    result = runtime_launcher.run("neighbors", "0", *command)
+    assert result.returncode == 0, result.stderr
+    log = runtime_launcher.runtime / "logs/neighbors.log"
+    assert "neighbours ingested" in log.read_text()
+
+
 @pytest.mark.parametrize("logging", ["1", "off"])
 def test_launcher_refuses_missing_logging_helper(runtime_launcher, tmp_path, logging):
     (tmp_path / "launchd_paths.py").unlink()
