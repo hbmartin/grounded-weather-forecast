@@ -102,3 +102,34 @@ def test_legacy_invalid_context_ids_remain_rejected(context_id):
     assert selection_code_version(release, {}) is None
     assert selection_truth_semantics(release, {}, "temp_c") is None
     assert selection_code_version(release, {"code_version": "direct"}) == "direct"
+
+
+def test_open_runs_are_listed_and_abandoned_ones_limit_the_read(tmp_path):
+    path = tmp_path / "runs.parquet"
+    pl.DataFrame(
+        {
+            "command": ["backtest", "predict", "predict"],
+            "started_at": [
+                NOW - timedelta(hours=30),
+                NOW - timedelta(minutes=5),
+                START,
+            ],
+            "ended_at": [None, None, NOW],
+            "exit_code": [None, None, 0],
+            "failure_kind": [None, None, None],
+            "record_kind": ["started", "started", "invocation"],
+        },
+        schema_overrides={
+            "started_at": pl.Datetime("us", "UTC"),
+            "ended_at": pl.Datetime("us", "UTC"),
+            "exit_code": pl.Int64,
+            "failure_kind": pl.String,
+        },
+    ).write_parquet(path)
+    result = reader.read_runs(reader.Snapshot(), path, NOW)
+    assert [(run["command"], run["state"]) for run in result["open_runs"]] == [
+        ("backtest", "abandoned"),
+        ("predict", "running"),
+    ]
+    assert "abandoned_runs" in result["limitations"]
+    assert result["status"] == "ok"

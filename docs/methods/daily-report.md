@@ -162,6 +162,10 @@ leave unavailable payload fields absent, except that every realized slice explic
 *Implemented in: `clocks.py`, `run_health.py`, `health_policy.py`, `daily_read.py::read_runs`.*
 
 Eligible records have the requested command and a null, invocation or stage kind.
+`started` rows (runs with no recorded end) are not outcomes. They are listed
+separately as `open_runs`, each `running` or `abandoned` by
+`run_health.py::open_runs`, and any abandoned run adds the `abandoned_runs`
+limitation without changing the runs status.
 Shared aware-clock validation requires both a timezone and a non-null UTC offset, rejecting missing zones, overflow and reversed run
 intervals; future completions are outside the cutoff. Outcome fields are checked
 only after eligibility. A provably older malformed record produces informational

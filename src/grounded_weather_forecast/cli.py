@@ -1,12 +1,16 @@
 """Command-line interface: thin wrappers over library functions."""
 
 import argparse
+import errno
 import json
 import os
+import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from tempfile import gettempdir
 from typing import TYPE_CHECKING
@@ -1350,7 +1354,11 @@ def _cmd_backtest(config: Config, args: argparse.Namespace) -> CommandOutcome:
         return _run_backtest_command(config, args, result)
 
     runtime = Path(root)
-    progress = BacktestProgress(runtime / "backtest-progress/current.json", runtime)
+    progress = BacktestProgress(
+        runtime / "backtest-progress/current.json",
+        runtime,
+        fold_guard=partial(_check_backtest_storage, config.dataset.dir / "scores"),
+    )
     args = argparse.Namespace(**(vars(args) | {"_progress": progress}))
     progress.update("running", "backtest started")
     try:
@@ -1487,8 +1495,33 @@ def _check_backtest_storage(scores: Path, *, prepare: bool = False) -> None:
                 scores.mkdir(parents=True, exist_ok=True)
         probe_directory(Path(runtime) / "scratch")
         probe_directory(scores)
+        if prepare:
+            _require_score_space(scores)
     except (OSError,) as error:  # noqa: B013 -- shared storage failure blocks promotion
         raise BacktestStorageError(error) from error
+
+
+_SCORE_SPACE_FACTOR = 2
+
+
+def _require_score_space(scores: Path) -> None:
+    """Refuse to start when free space cannot hold another evaluation.
+
+    A run stages each score file beside its destination before publishing,
+    while the previous evaluation stays on disk, so it needs about twice the
+    largest existing score file.
+    """
+    largest = max(
+        (path.stat().st_size for path in scores.glob("scores_*.parquet")), default=0
+    )
+    required = _SCORE_SPACE_FACTOR * largest
+    if (free := shutil.disk_usage(scores).free) < required:
+        raise OSError(
+            errno.ENOSPC,
+            f"{free} bytes free, {required} needed "
+            f"({_SCORE_SPACE_FACTOR}x the largest score file)",
+            str(scores),
+        )
 
 
 def _backtest_products(
@@ -2939,14 +2972,9 @@ def _record_run(
                 '"failure_kind":"invalid_diagnostic_metadata",'
                 '"detail":"Optional diagnostic evidence could not be processed."}]'
             )
-        try:
-            dataset_print = dataset_fingerprint(config)
-        except (OSError, ValueError):
-            dataset_print = "unknown"
-        try:
-            config_print = config_fingerprint(config)
-        except (OSError, ValueError):
-            config_print = "unknown"
+        dataset_print, config_print = _ledger_fingerprints(
+            config, dataset_fingerprint, config_fingerprint
+        )
         record = runs.RunRecord(
             run_id=runs.run_id_for(args.command, started_at),
             command=args.command,
@@ -2964,9 +2992,76 @@ def _record_run(
             error_detail=error_detail,
             failure_details_json=diagnostic_json,
         )
-        runs.append_run(record, runs.runs_path(config))
-    except (Exception,):  # noqa: B013 - project style requires tuple clauses
-        return
+        path = runs.runs_path(config)
+        if (reason := runs.append_run(record, path)) is not None:
+            _warn_ledger(path, reason)
+    except (Exception,) as error:  # noqa: B013 - project style requires tuple clauses
+        _warn_ledger(None, f"{type(error).__name__}: {error}")
+
+
+def _ledger_fingerprints(
+    config: Config,
+    dataset_fingerprint: Callable[[Config], str],
+    config_fingerprint: Callable[[Config], str],
+) -> tuple[str, str]:
+    """Both fingerprints for a ledger row, ``unknown`` where unreadable."""
+    try:
+        dataset_print = dataset_fingerprint(config)
+    except (OSError, ValueError):
+        dataset_print = "unknown"
+    try:
+        config_print = config_fingerprint(config)
+    except (OSError, ValueError):
+        config_print = "unknown"
+    return dataset_print, config_print
+
+
+def _warn_ledger(path: Path | None, reason: str) -> None:
+    """Say on stderr that the ledger missed a row; never raises."""
+    with suppress(Exception):
+        print(
+            f"run ledger not updated{f' at {path}' if path else ''}: {reason}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _record_start(
+    config: Config, args: argparse.Namespace, *, started_at: datetime
+) -> None:
+    """Write the ``started`` row that the terminal row later replaces.
+
+    A run that dies without recording an end (a kill, a lost volume) then
+    still shows in the ledger, as abandoned once it is too old to be running.
+    """
+    try:
+        from grounded_weather_forecast import runs  # noqa: PLC0415
+        from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
+            config_fingerprint,
+            dataset_fingerprint,
+        )
+
+        dataset_print, config_print = _ledger_fingerprints(
+            config, dataset_fingerprint, config_fingerprint
+        )
+        record = runs.RunRecord(
+            run_id=runs.run_id_for(args.command, started_at),
+            command=args.command,
+            args_json=_args_summary(args),
+            started_at=started_at,
+            ended_at=None,
+            exit_code=None,
+            error=None,
+            dataset_fingerprint=dataset_print,
+            config_fingerprint=config_print,
+            code_version=__version__,
+            record_kind=runs.STARTED_KIND,
+        )
+        path = runs.runs_path(config)
+        if (reason := runs.append_run(record, path)) is not None:
+            _warn_ledger(path, reason)
+    except (Exception,) as error:  # noqa: B013 - telemetry never fails a command
+        _warn_ledger(None, f"{type(error).__name__}: {error}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2984,6 +3079,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if args.command == "import-public-forecasts":
         return _cmd_import_public_forecasts(config, args)
+    _record_start(config, args, started_at=started_at)
     with diagnostic_progress() as progress:
         outcome: CommandOutcome | None = None
         error: BaseException | None = None

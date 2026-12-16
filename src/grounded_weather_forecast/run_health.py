@@ -2,12 +2,26 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import polars as pl
 
 from grounded_weather_forecast.clocks import aware_utc
+
+STARTED_KIND = "started"
+# A started row older than this, with no terminal row, is abandoned. Backtest,
+# report and maintain runs have taken up to 9 h; nothing else takes 1 h.
+_LONG_COMMANDS = frozenset({"backtest", "maintain", "report"})
+_LONG_RUN_LIMIT = timedelta(hours=24)
+_RUN_LIMIT = timedelta(hours=6)
+_OPEN_RUNS_SCHEMA = pl.Schema(
+    {
+        "command": pl.String(),
+        "started_at": pl.Datetime("us", "UTC"),
+        "state": pl.String(),
+    }
+)
 
 
 def aware_moment(value: object) -> datetime | None:
@@ -114,4 +128,36 @@ def latest_attempt(
         assessment.latest.row
         if assessment.latest is not None and not assessment.unresolved
         else None
+    )
+
+
+def open_runs(frame: pl.DataFrame, now: datetime) -> pl.DataFrame:
+    """Started rows with no terminal row, with ``state`` running or abandoned.
+
+    The ledger replaces a ``started`` row with its terminal row under one
+    lock, so any ``started`` row left is a run with no recorded end.
+    """
+    if frame.is_empty() or not {"record_kind", "started_at", "command"}.issubset(
+        frame.columns
+    ):
+        return pl.DataFrame(schema=_OPEN_RUNS_SCHEMA)
+    cutoff = aware_moment(now)
+    if cutoff is None:
+        raise ValueError("open-run cutoff must be timezone-aware")
+    limit = (
+        pl.when(pl.col("command").is_in(_LONG_COMMANDS))
+        .then(pl.lit(_LONG_RUN_LIMIT))
+        .otherwise(pl.lit(_RUN_LIMIT))
+    )
+    return (
+        frame.filter(pl.col("record_kind") == STARTED_KIND)
+        .select(
+            "command",
+            "started_at",
+            pl.when(pl.lit(cutoff) - pl.col("started_at") > limit)
+            .then(pl.lit("abandoned"))
+            .otherwise(pl.lit("running"))
+            .alias("state"),
+        )
+        .sort("started_at")
     )

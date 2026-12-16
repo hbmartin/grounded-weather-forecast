@@ -2,10 +2,17 @@
 
 Bounded by age (90 days) and row count (50,000) so the 10-minute `predict`
 cadence cannot grow it without limit.
+
+Each invocation writes a ``started`` row at launch, and its terminal row
+replaces it under the same lock. A ``started`` row that survives therefore
+marks a run that is still going or that died without recording an end (an
+OOM kill, a lost volume, a power cut). ``run_health.open_runs`` tells the two
+apart by age.
 """
 
 import hashlib
 import os
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,9 +21,12 @@ import polars as pl
 from filelock import Timeout
 
 from grounded_weather_forecast.config import Config
+from grounded_weather_forecast.run_health import STARTED_KIND
 from grounded_weather_forecast.storage import atomic_write_parquet, locked_path
 
 _LOCK_TIMEOUT_SECONDS = 5.0
+_LOCK_ATTEMPTS = 3
+_LOCK_BACKOFF_SECONDS = 0.5
 _RETENTION_DAYS = 90
 _MAX_ROWS = 50_000
 ERROR_DETAIL_MAX_CHARS = 400
@@ -51,7 +61,7 @@ class RunRecord:
     command: str
     args_json: str
     started_at: datetime
-    ended_at: datetime
+    ended_at: datetime | None
     exit_code: int | None
     error: str | None
     dataset_fingerprint: str
@@ -110,25 +120,52 @@ def prune_runs(frame: pl.DataFrame, *, now: datetime) -> pl.DataFrame:
     ).tail(_MAX_ROWS)
 
 
-def append_run(record: RunRecord, path: Path, *, now: datetime | None = None) -> None:
-    """Append one ledger row; telemetry failures never reach the command."""
+def append_run(
+    record: RunRecord, path: Path, *, now: datetime | None = None
+) -> str | None:
+    """Append one ledger row; return why it was not recorded, or ``None``.
+
+    Telemetry failures never reach the command, but they are no longer silent:
+    the caller reports the returned reason. A busy lock is retried with
+    backoff before giving up.
+    """
     try:
         fresh = _to_frame(record)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with locked_path(path, timeout=_LOCK_TIMEOUT_SECONDS):
-            combined = pl.concat([load_runs(path), fresh]) if path.exists() else fresh
-            # The whole file is rewritten under the lock anyway, so pruning is
-            # free here — and without it the ledger grows without bound at the
-            # documented 10-minute `predict` cadence. The horizon comes from
-            # the wall clock, never from `record`: one row carrying a skewed
-            # future timestamp would otherwise set a horizon in the future and
-            # delete every genuinely recent row along with it.
-            atomic_write_parquet(
-                prune_runs(combined, now=now or datetime.now(tz=UTC)),
-                path,
-            )
-    except (OSError, ValueError, Timeout, pl.exceptions.PolarsError):
-        return
+    except (OSError, ValueError, pl.exceptions.PolarsError) as error:
+        return f"{type(error).__name__}: {error}"
+    for attempt in range(_LOCK_ATTEMPTS):
+        if attempt:
+            time.sleep(_LOCK_BACKOFF_SECONDS * 2 ** (attempt - 1))
+        try:
+            _rewrite(path, record, fresh, now or datetime.now(tz=UTC))
+        except (Timeout,):  # noqa: B013 -- retried below
+            continue
+        except (OSError, ValueError, pl.exceptions.PolarsError) as error:
+            return f"{type(error).__name__}: {error}"
+        return None
+    return f"ledger lock busy after {_LOCK_ATTEMPTS} attempts"
+
+
+def _rewrite(path: Path, record: RunRecord, fresh: pl.DataFrame, now: datetime) -> None:
+    with locked_path(path, timeout=_LOCK_TIMEOUT_SECONDS):
+        combined = fresh
+        if path.exists():
+            existing = load_runs(path)
+            if record.record_kind != STARTED_KIND:
+                existing = existing.filter(
+                    (pl.col("run_id") != record.run_id)
+                    | (pl.col("record_kind") != STARTED_KIND)
+                    | pl.col("record_kind").is_null()
+                )
+            combined = pl.concat([existing, fresh])
+        # The whole file is rewritten under the lock anyway, so pruning is
+        # free here — and without it the ledger grows without bound at the
+        # documented 10-minute `predict` cadence. The horizon comes from
+        # the wall clock, never from `record`: one row carrying a skewed
+        # future timestamp would otherwise set a horizon in the future and
+        # delete every genuinely recent row along with it.
+        atomic_write_parquet(prune_runs(combined, now=now), path)
 
 
 def read_runs(path: Path) -> pl.DataFrame:
@@ -164,8 +201,12 @@ def load_runs(path: Path) -> pl.DataFrame:
 
 def _to_frame(record: RunRecord) -> pl.DataFrame:
     started_at = _as_utc(record.started_at)
-    ended_at = _as_utc(record.ended_at)
-    duration_ms = int((ended_at - started_at).total_seconds() * 1000)
+    ended_at = _as_utc(record.ended_at) if record.ended_at is not None else None
+    duration_ms = (
+        int((ended_at - started_at).total_seconds() * 1000)
+        if ended_at is not None
+        else None
+    )
     row = {
         "run_id": record.run_id,
         "command": record.command,
@@ -181,7 +222,11 @@ def _to_frame(record: RunRecord) -> pl.DataFrame:
         "record_kind": record.record_kind,
         "parent_run_id": record.parent_run_id,
         "failure_kind": record.failure_kind,
-        "error_detail": normalize_error_detail(record.error_detail),
+        "error_detail": (
+            normalize_error_detail(record.error_detail)
+            if record.error_detail is not None
+            else None
+        ),
         "failure_details_json": record.failure_details_json,
     }
     return pl.DataFrame([row], schema=RUNS_SCHEMA)

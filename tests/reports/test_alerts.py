@@ -882,3 +882,39 @@ class TestBackendSwapIgnoresNoise:
         assert len(alerts) == 1
         assert "alpha -> beta" in alerts[0].message
         assert "times" not in alerts[0].message, "one flip is not flapping"
+
+
+def test_abandoned_runs_raise_an_amber_alert(tmp_path):
+    runs = pl.DataFrame(
+        {
+            "command": ["backtest", "predict", "predict"],
+            "started_at": [
+                NOW - timedelta(hours=30),
+                NOW - timedelta(hours=1),
+                NOW - timedelta(hours=2),
+            ],
+            "ended_at": [None, None, NOW - timedelta(hours=2)],
+            "exit_code": [None, None, 0],
+            "error": [None, None, None],
+            "record_kind": ["started", "started", "invocation"],
+        },
+        schema_overrides={"ended_at": pl.Datetime("us", "UTC")},
+    )
+    alerts = by_panel(
+        evaluate_alerts(make_inputs(tmp_path, runs=runs)), "runs-abandoned"
+    )
+    assert [(alert.severity, alert.zone) for alert in alerts] == [("amber", "A")]
+    assert alerts[0].message.startswith("1 run(s) started without recording an end")
+    assert "backtest" in alerts[0].message
+
+
+def test_running_runs_raise_no_abandoned_alert(tmp_path):
+    runs = pl.DataFrame(
+        {
+            "command": ["backtest"],
+            "started_at": [NOW - timedelta(hours=8)],
+            "record_kind": ["started"],
+        }
+    )
+    alerts = evaluate_alerts(make_inputs(tmp_path, runs=runs))
+    assert not by_panel(alerts, "runs-abandoned")

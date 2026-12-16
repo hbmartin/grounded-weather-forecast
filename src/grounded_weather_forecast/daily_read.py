@@ -28,6 +28,7 @@ from grounded_weather_forecast.health_policy import (
 from grounded_weather_forecast.run_health import (
     assess_attempts,
     aware_moment,
+    open_runs,
 )
 from grounded_weather_forecast.serve.provenance import (
     SelectionProvenance,
@@ -644,14 +645,37 @@ def read_runs(snapshot: Snapshot, path: Path, now: datetime) -> dict[str, Any]:
                 }
             )
     newest = max((row["ended_at"] for row in latest if row["ended_at"]), default=None)
+    unfinished = _open_runs(frame, now)
     return {
         "status": ("partial" if unresolved else "ok") if newest else "unknown",
         "latest_by_command": latest,
+        "open_runs": unfinished,
         "freshness": freshness(newest, now, evidence_age_limit()),
         "limitations": (["invalid_run_rows"] if unresolved else [])
         + (["superseded_invalid_run_rows"] if superseded else [])
+        + (
+            ["abandoned_runs"]
+            if any(run["state"] == "abandoned" for run in unfinished)
+            else []
+        )
         + ([] if newest else ["no_completed_runs_as_of"]),
     }
+
+
+def _open_runs(frame: pl.DataFrame, now: datetime) -> list[dict[str, Any]]:
+    """Started runs with no recorded end, as of ``now``."""
+    try:
+        rows = open_runs(frame, now).filter(pl.col("started_at") <= now)
+    except (pl.exceptions.PolarsError, TypeError, ValueError):
+        return []
+    return [
+        {
+            "command": row["command"],
+            "started_at": row["started_at"].isoformat(),
+            "state": row["state"],
+        }
+        for row in rows.iter_rows(named=True)
+    ]
 
 
 def read_pipeline(snapshot: Snapshot, path: Path, now: datetime) -> dict[str, Any]:

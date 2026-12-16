@@ -146,15 +146,25 @@ rewinding the public issue time.
 
 Managed backtests probe the configured scratch and score directories by
 writing, syncing, renaming and removing a disposable file in each directory.
-Each product reads its matrix and any required truth before fitting. The
-score writer repeats the directory probe before replacing a score file.
+The probe runs at launch and again at the start of every fold, so storage that
+goes away mid-run stops the backtest within one fold. On 2026-12-14 it only
+surfaced at the end of the hourly product, after 6.4 hours. The launch check
+also refuses to start with less free space than twice the largest score file,
+because a run stages each score file beside its destination while the previous
+evaluation stays on disk. Each product reads its matrix and any required truth
+before fitting. The score writer repeats the directory probe before replacing a
+score file.
 
 The maintenance log prints the failed operation and absolute path. An
 isolated input failure leaves that product's previous verified approval in
 place while the other requested products can still be evaluated. A failed
 shared storage probe stops promotion. Use the maintenance log and the
 [runtime backtest snapshot](../reference/outputs.md#scheduled-backtest-progress)
-to correlate failures with the product and fold. For a macOS access error,
+to correlate failures with the product and fold. A run killed before it could
+record its end keeps its `started` row in `data/runs.parquet`, and the
+dashboard raises *runs abandoned* once it is too old to be running. When the
+ledger itself cannot be written, the job log carries
+`run ledger not updated ...` with the reason. For a macOS access error,
 use a disposable LaunchAgent with the same launcher and interpreter to probe
 both directories and read the affected inputs. Compare its result with the
 job log and system diagnostics at the time of the failure.

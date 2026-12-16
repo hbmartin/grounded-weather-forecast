@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +28,10 @@ class BacktestProgress:
     variable: str | None = None
     method: str | None = None
     reported_write_error: bool = False
+    # Runs at every fold start; raising aborts the backtest. The scheduler
+    # passes the shared-storage probe, so storage lost mid-run fails within
+    # one fold instead of after the whole product (2026-12-14: 6.4 h).
+    fold_guard: Callable[[], None] | None = None
     _last_method_log: float | None = None
 
     def update(
@@ -90,6 +95,8 @@ class BacktestProgress:
         self.fold = index
         self.variable = self.method = None
         self.update("running", "fold started")
+        if self.fold_guard is not None:
+            self.fold_guard()
 
     def start_method(self, variable: str, method: str) -> None:
         self.variable, self.method = variable, method
