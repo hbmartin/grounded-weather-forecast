@@ -3,12 +3,14 @@ from datetime import timedelta
 
 import numpy as np
 import polars as pl
+import pytest
 from conftest import synthetic_hourly_matrix, utc
 
 from grounded_weather_forecast.contracts import hourly_variable
 from grounded_weather_forecast.reports.drift import (
     CONSENSUS_SKIPPED_TIER,
     RESIDUAL_SKIPPED_TIER,
+    _common_mode_standouts,
     consensus_alarms,
     drift_report,
     page_hinkley,
@@ -281,6 +283,24 @@ class TestCommonMode:
         assert "stands out" in residual["detail"][0]
         demoted = report.filter(pl.col("tier") == "residual_common")
         assert "a" not in demoted["source"].to_list()
+
+    def test_standout_needs_only_one_alarmed_peer(self):
+        """Two of three sources alarming is a wall; 300 against 80 stands out."""
+        rows: list[dict[str, object]] = [
+            {
+                "variable": "temp_c",
+                "tier": "residual",
+                "source": "a",
+                "statistic": 300.0,
+            },
+            {
+                "variable": "temp_c",
+                "tier": "residual",
+                "source": "b",
+                "statistic": 80.0,
+            },
+        ]
+        assert _common_mode_standouts(rows, "temp_c") == {"a": pytest.approx(3.75)}
 
     def test_single_source_alarm_stays_per_source(self):
         report = drift_report(swap_matrix(offset=6.0), (TEMP,))

@@ -426,8 +426,10 @@ def _common_mode_standouts(
             peaks[source] = max(peaks.get(source, statistic), statistic)
     standouts: dict[str, float] = {}
     for source, peak in peaks.items():
+        # Two alarms out of three sources already form a wall, so a single
+        # alarmed peer is enough to compare against.
         peers = [value for other, value in peaks.items() if other != source]
-        if len(peers) < _MIN_COMMON_MODE_SOURCES - 1:
+        if not peers:
             continue
         typical = float(np.median(peers))
         if typical > 0.0 and peak >= _COMMON_MODE_OUTLIER_RATIO * typical:
