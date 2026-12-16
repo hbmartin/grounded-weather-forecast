@@ -918,3 +918,21 @@ def test_running_runs_raise_no_abandoned_alert(tmp_path):
     )
     alerts = evaluate_alerts(make_inputs(tmp_path, runs=runs))
     assert not by_panel(alerts, "runs-abandoned")
+
+
+def test_a_recover_at_eight_and_a_half_hours_is_still_running(tmp_path):
+    runs = pl.DataFrame(
+        {
+            "command": ["recover", "predict"],
+            "started_at": [NOW - timedelta(hours=8.5), NOW - timedelta(hours=7)],
+            "record_kind": ["started", "started"],
+        }
+    )
+    alerts = by_panel(
+        evaluate_alerts(make_inputs(tmp_path, runs=runs)), "runs-abandoned"
+    )
+    assert len(alerts) == 1
+    assert "latest predict" in alerts[0].message
+    assert "24 h for backfill, backtest, maintain, recover, report" in (
+        alerts[0].threshold
+    )

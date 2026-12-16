@@ -11,8 +11,9 @@ from grounded_weather_forecast.clocks import aware_utc
 
 STARTED_KIND = "started"
 # A started row older than this, with no terminal row, is abandoned. Backtest,
-# report and maintain runs have taken up to 9 h; nothing else takes 1 h.
-_LONG_COMMANDS = frozenset({"backtest", "maintain", "report"})
+# report and maintain runs have taken up to 9 h; recover and backfill rerun a
+# backtest. Nothing else takes 1 h.
+_LONG_COMMANDS = frozenset({"backfill", "backtest", "maintain", "recover", "report"})
 _LONG_RUN_LIMIT = timedelta(hours=24)
 _RUN_LIMIT = timedelta(hours=6)
 _OPEN_RUNS_SCHEMA = pl.Schema(
@@ -131,11 +132,38 @@ def latest_attempt(
     )
 
 
+def open_run_limits() -> str:
+    """The abandonment limits, as alert and report text."""
+    hours = int(_RUN_LIMIT.total_seconds() // 3600)
+    long_hours = int(_LONG_RUN_LIMIT.total_seconds() // 3600)
+    return f"{hours} h; {long_hours} h for {', '.join(sorted(_LONG_COMMANDS))}"
+
+
+def _terminal_starts(frame: pl.DataFrame, cutoff: datetime) -> pl.DataFrame:
+    """Per command, the latest start of a run that recorded its end by ``cutoff``."""
+    ended = (
+        pl.col("ended_at").is_not_null() & (pl.col("ended_at") <= cutoff)
+        if "ended_at" in frame.columns
+        else pl.lit(value=True)
+    )
+    return (
+        frame.filter(
+            (pl.col("record_kind").is_null() | (pl.col("record_kind") != STARTED_KIND))
+            & ended
+        )
+        .group_by("command")
+        .agg(pl.col("started_at").max().alias("_superseded_before"))
+    )
+
+
 def open_runs(frame: pl.DataFrame, now: datetime) -> pl.DataFrame:
     """Started rows with no terminal row, with ``state`` running or abandoned.
 
     The ledger replaces a ``started`` row with its terminal row under one
-    lock, so any ``started`` row left is a run with no recorded end.
+    lock, so any ``started`` row left is a run with no recorded end. Once a
+    later run of the same command has recorded its end, the old row is
+    superseded and no longer listed: the failure it records has been
+    followed by a run that finished.
     """
     if frame.is_empty() or not {"record_kind", "started_at", "command"}.issubset(
         frame.columns
@@ -149,8 +177,13 @@ def open_runs(frame: pl.DataFrame, now: datetime) -> pl.DataFrame:
         .then(pl.lit(_LONG_RUN_LIMIT))
         .otherwise(pl.lit(_RUN_LIMIT))
     )
+    superseded_before = pl.col("_superseded_before")
     return (
         frame.filter(pl.col("record_kind") == STARTED_KIND)
+        .join(_terminal_starts(frame, cutoff), on="command", how="left")
+        .filter(
+            superseded_before.is_null() | (superseded_before <= pl.col("started_at"))
+        )
         .select(
             "command",
             "started_at",

@@ -1495,9 +1495,26 @@ def _check_backtest_storage(scores: Path, *, prepare: bool = False) -> None:
                 scores.mkdir(parents=True, exist_ok=True)
         probe_directory(Path(runtime) / "scratch")
         probe_directory(scores)
-        if prepare:
-            _require_score_space(scores)
     except (OSError,) as error:  # noqa: B013 -- shared storage failure blocks promotion
+        raise BacktestStorageError(error) from error
+
+
+def _check_score_capacity(scores: Path) -> None:
+    """Refuse an evaluation the disk cannot hold, once nothing cheaper is left.
+
+    Runs after abandoned score stages are reclaimed (their bytes count as
+    free) and after a verified skip has returned (a run that writes nothing
+    needs no space).
+    """
+    from grounded_weather_forecast.backtest.access import (  # noqa: PLC0415
+        BacktestStorageError,
+    )
+
+    if not os.environ.get("GWF_RUNTIME_ROOT"):
+        return
+    try:
+        _require_score_space(scores)
+    except (OSError,) as error:  # noqa: B013 -- no space blocks the evaluation
         raise BacktestStorageError(error) from error
 
 
@@ -1592,6 +1609,7 @@ def _backtest_products(
         if skipped:
             outcomes.extend(ProductBacktestOutcome(p, "skipped") for p in products)
             return result.command()
+    _check_score_capacity(scores)
     progress = getattr(args, "_progress", None)
     for product in products:
         if progress is not None:
@@ -2993,8 +3011,8 @@ def _record_run(
             failure_details_json=diagnostic_json,
         )
         path = runs.runs_path(config)
-        if (reason := runs.append_run(record, path)) is not None:
-            _warn_ledger(path, reason)
+        if (issue := runs.append_run(record, path)) is not None:
+            _warn_ledger(path, issue.reason, recorded=issue.recorded)
     except (Exception,) as error:  # noqa: B013 - project style requires tuple clauses
         _warn_ledger(None, f"{type(error).__name__}: {error}")
 
@@ -3016,11 +3034,12 @@ def _ledger_fingerprints(
     return dataset_print, config_print
 
 
-def _warn_ledger(path: Path | None, reason: str) -> None:
-    """Say on stderr that the ledger missed a row; never raises."""
+def _warn_ledger(path: Path | None, reason: str, *, recorded: bool = False) -> None:
+    """Say on stderr what went wrong with the ledger; never raises."""
+    status = "recorded with a warning" if recorded else "not updated"
     with suppress(Exception):
         print(
-            f"run ledger not updated{f' at {path}' if path else ''}: {reason}",
+            f"run ledger {status}{f' at {path}' if path else ''}: {reason}",
             file=sys.stderr,
             flush=True,
         )
@@ -3058,8 +3077,8 @@ def _record_start(
             record_kind=runs.STARTED_KIND,
         )
         path = runs.runs_path(config)
-        if (reason := runs.append_run(record, path)) is not None:
-            _warn_ledger(path, reason)
+        if (issue := runs.append_run(record, path)) is not None:
+            _warn_ledger(path, issue.reason, recorded=issue.recorded)
     except (Exception,) as error:  # noqa: B013 - telemetry never fails a command
         _warn_ledger(None, f"{type(error).__name__}: {error}")
 

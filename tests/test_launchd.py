@@ -426,9 +426,10 @@ def test_killed_report_is_failure_without_stamp_or_pruning(
     assert not any("prune-scores" in command for command in commands)
 
 
-def test_restore_refreshes_evidence_without_marking_dataset_rebuilt(
+def test_restore_rebuilds_and_refreshes_evidence_without_advancing_the_stamp(
     monkeypatch, tmp_path
 ):
+    """A restore evaluates the dataset the current code and config describe."""
     directory = tmp_path / "Library/Application Support/grounded-weather-forecast"
     directory.mkdir(parents=True)
     stamp = directory / "last-maintenance"
@@ -437,7 +438,9 @@ def test_restore_refreshes_evidence_without_marking_dataset_rebuilt(
     code, commands, _ = run_maintenance(monkeypatch, tmp_path, restore=True)
     assert code == 0
     assert any("backtest" in command for command in commands)
-    assert not any("build-dataset" in command for command in commands)
+    names = [command[command.index("--config") + 2] for command in commands]
+    assert names[: names.index("backtest")] == ["build-dataset", "alignment"]
+    assert "ingest-ensembles" not in names
     assert stamp.stat().st_mtime_ns == before
 
 
@@ -716,6 +719,8 @@ def test_maintenance_stage_order_and_restore_scope(monkeypatch, sunday):
     ]
     assert module.maintenance_steps(restore=False) == expected
     assert module.maintenance_steps(restore=True) == [
+        ["build-dataset"],
+        ["alignment"],
         ["backtest", "--source", "live"],
         ["truth-qc"],
         ["report"],
@@ -1360,6 +1365,41 @@ def test_late_synthetic_import_failure_continues_diagnostics(
     output = capsys.readouterr().out
     assert "backtest --source synthetic failed" in output
     assert "exit=1" in output
+
+
+def test_a_stopped_chain_lists_open_runs_in_the_job_log(monkeypatch, tmp_path, capsys):
+    """The dashboard alert is only as fresh as a report the chain never ran."""
+    from datetime import UTC, datetime, timedelta
+
+    from grounded_weather_forecast.runs import RunRecord, append_run
+
+    module = load_script(SCRIPT)
+    directory = tmp_path / "Library/Application Support/grounded-weather-forecast"
+    directory.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    started = datetime.now(UTC) - timedelta(hours=30)
+    ledger = tmp_path / "weather projects/forecast checkout/data/runs.parquet"
+    killed = RunRecord(
+        run_id="killed",
+        command="backtest",
+        args_json="{}",
+        started_at=started,
+        ended_at=None,
+        exit_code=None,
+        error=None,
+        dataset_fingerprint="d",
+        config_fingerprint="c",
+        code_version="test",
+        record_kind="started",
+    )
+    assert append_run(killed, ledger) is None
+    monkeypatch.setattr(module, "maintenance_steps", lambda **_: [["report"]])
+    monkeypatch.setattr(module, "run_stage", lambda _step, _paths: 1)
+    assert module.main([]) == 1
+    output = capsys.readouterr().out
+    assert f"open run: backtest started {started:%Y-%m-%d %H:%MZ} (abandoned)" in (
+        output
+    )
 
 
 def test_publication_oserror_is_runtime_failure(monkeypatch, capsys):

@@ -213,11 +213,61 @@ def test_preflight_refuses_a_disk_that_cannot_hold_another_evaluation(
         cli.shutil, "disk_usage", lambda _path: usage._replace(free=1999)
     )
     with pytest.raises(access.BacktestStorageError) as error:
-        cli._check_backtest_storage(scores, prepare=True)
+        cli._check_score_capacity(scores)
     assert "1999 bytes free, 2000 needed" in str(error.value)
-    # Only the launch check measures space; the per-fold probe does not.
+    # The access probes never measure space.
+    cli._check_backtest_storage(scores, prepare=True)
     cli._check_backtest_storage(scores)
     monkeypatch.setattr(
         cli.shutil, "disk_usage", lambda _path: usage._replace(free=2000)
     )
-    cli._check_backtest_storage(scores, prepare=True)
+    cli._check_score_capacity(scores)
+
+
+def test_abandoned_stages_are_reclaimed_before_space_is_measured(
+    tmp_path, monkeypatch, capsys
+):
+    """A killed run's stage is the space the next run needs."""
+    config = write_config(tmp_path)
+    runtime = tmp_path / "runtime"
+    (runtime / "scratch").mkdir(parents=True)
+    monkeypatch.setenv("GWF_RUNTIME_ROOT", str(runtime))
+    scores = config.dataset.dir / "scores"
+    scores.mkdir(parents=True)
+    final = scores / "scores_hourly_live_expanding_0000000000000000.parquet"
+    final.write_bytes(b"x" * 1000)
+    namespace = score_storage.SCORE_STAGE_NAMESPACE
+    stage = scores / f".{namespace}.{final.name}.{'0' * 16}.tmp"
+    stage.write_bytes(b"x" * 1000)
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(
+        cli.shutil,
+        "disk_usage",
+        lambda _path: usage._replace(free=1999 if stage.exists() else 2999),
+    )
+    evaluated = []
+
+    def run_product(_config, _args, product, _methods):
+        evaluated.append(product)
+        return ProductBacktestOutcome(product, "evaluated", 1)
+
+    monkeypatch.setattr(cli, "_run_matrix_backtest", run_product)
+    monkeypatch.setattr(
+        selection,
+        "promote_methods",
+        lambda *_args, **_options: selection.PromotionResult({}),
+    )
+    code = cli.main(
+        [
+            "--config",
+            str(tmp_path / "config.toml"),
+            "backtest",
+            "--methods",
+            "equal_weight",
+            "--products",
+            "hourly",
+        ]
+    )
+    assert not stage.exists()
+    assert evaluated == ["hourly"]
+    assert code == 0, capsys.readouterr().err

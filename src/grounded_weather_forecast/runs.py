@@ -120,45 +120,61 @@ def prune_runs(frame: pl.DataFrame, *, now: datetime) -> pl.DataFrame:
     ).tail(_MAX_ROWS)
 
 
+@dataclass(frozen=True, slots=True)
+class LedgerIssue:
+    """Something the caller must report about one ledger append.
+
+    ``recorded`` is true when the row was written anyway, into a new ledger
+    because the old one could not be parsed and was moved aside.
+    """
+
+    reason: str
+    recorded: bool = False
+
+
 def append_run(
     record: RunRecord, path: Path, *, now: datetime | None = None
-) -> str | None:
-    """Append one ledger row; return why it was not recorded, or ``None``.
+) -> LedgerIssue | None:
+    """Append one ledger row; return what went wrong, or ``None``.
 
     Telemetry failures never reach the command, but they are no longer silent:
     the caller reports the returned reason. A busy lock is retried with
-    backoff before giving up.
+    backoff before giving up. The ledger that is there is read strictly: one
+    that cannot be opened is left untouched and the row is not recorded, and
+    one that cannot be parsed is moved aside, so its rows are never silently
+    replaced by this one.
     """
     try:
         fresh = _to_frame(record)
         path.parent.mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError, pl.exceptions.PolarsError) as error:
-        return f"{type(error).__name__}: {error}"
+        return LedgerIssue(f"{type(error).__name__}: {error}")
     for attempt in range(_LOCK_ATTEMPTS):
         if attempt:
             time.sleep(_LOCK_BACKOFF_SECONDS * 2 ** (attempt - 1))
         try:
-            _rewrite(path, record, fresh, now or datetime.now(tz=UTC))
+            note = _rewrite(path, record, fresh, now or datetime.now(tz=UTC))
         except (Timeout,):  # noqa: B013 -- retried below
             continue
         except (OSError, ValueError, pl.exceptions.PolarsError) as error:
-            return f"{type(error).__name__}: {error}"
-        return None
-    return f"ledger lock busy after {_LOCK_ATTEMPTS} attempts"
+            return LedgerIssue(f"{type(error).__name__}: {error}")
+        return None if note is None else LedgerIssue(note, recorded=True)
+    return LedgerIssue(f"ledger lock busy after {_LOCK_ATTEMPTS} attempts")
 
 
-def _rewrite(path: Path, record: RunRecord, fresh: pl.DataFrame, now: datetime) -> None:
+def _rewrite(
+    path: Path, record: RunRecord, fresh: pl.DataFrame, now: datetime
+) -> str | None:
+    """Rewrite the ledger with ``fresh`` added; return a note if one was moved."""
     with locked_path(path, timeout=_LOCK_TIMEOUT_SECONDS):
-        combined = fresh
-        if path.exists():
-            existing = load_runs(path)
-            if record.record_kind != STARTED_KIND:
-                existing = existing.filter(
-                    (pl.col("run_id") != record.run_id)
-                    | (pl.col("record_kind") != STARTED_KIND)
-                    | pl.col("record_kind").is_null()
-                )
-            combined = pl.concat([existing, fresh])
+        existing, note = _existing_rows(path, now)
+        if record.record_kind != STARTED_KIND:
+            existing = existing.filter(
+                (pl.col("run_id") != record.run_id)
+                | (pl.col("record_kind") != STARTED_KIND)
+                | pl.col("record_kind").is_null()
+            )
+        combined = pl.concat([existing, fresh])
         # The whole file is rewritten under the lock anyway, so pruning is
         # free here — and without it the ledger grows without bound at the
         # documented 10-minute `predict` cadence. The horizon comes from
@@ -166,6 +182,28 @@ def _rewrite(path: Path, record: RunRecord, fresh: pl.DataFrame, now: datetime) 
         # future timestamp would otherwise set a horizon in the future and
         # delete every genuinely recent row along with it.
         atomic_write_parquet(prune_runs(combined, now=now), path)
+    return note
+
+
+def _existing_rows(path: Path, now: datetime) -> tuple[pl.DataFrame, str | None]:
+    """The ledger's rows, read strictly; call under the ledger lock.
+
+    An absent ledger is empty. An ``OSError`` (permissions, a lost volume)
+    propagates so the file is left as it is. A file that opens but does not
+    parse is moved aside rather than overwritten, and the note says where.
+    """
+    try:
+        return read_runs(path), None
+    except (FileNotFoundError,):  # noqa: B013 -- removed since the check
+        return pl.DataFrame(schema=RUNS_SCHEMA), None
+    except (pl.exceptions.PolarsError,) as error:  # noqa: B013 -- unparseable
+        stamp = _as_utc(now).strftime("%Y%m%dT%H%M%SZ")
+        aside = path.with_name(f"{path.stem}.unreadable-{stamp}{path.suffix}")
+        path.rename(aside)
+        return pl.DataFrame(schema=RUNS_SCHEMA), (
+            f"could not parse the ledger ({type(error).__name__}: {error}); "
+            f"moved it to {aside} and started a new one with this row"
+        )
 
 
 def read_runs(path: Path) -> pl.DataFrame:
@@ -188,10 +226,9 @@ def read_runs(path: Path) -> pl.DataFrame:
 def load_runs(path: Path) -> pl.DataFrame:
     """Read the ledger; absent files and older schemas load as null-filled.
 
-    A file that exists but cannot be parsed also reads as empty, which means
-    the next ``append_run`` rewrites it with only the fresh row. That is the
-    intended trade for telemetry — a corrupt ledger must not fail a command —
-    but it does discard whatever the file held.
+    A file that exists but cannot be read also reads as empty, so a corrupt
+    ledger never fails a reader. Writers do not use this: ``append_run``
+    reads strictly and never replaces rows it could not read.
     """
     try:
         return read_runs(path)

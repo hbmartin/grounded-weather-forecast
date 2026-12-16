@@ -216,6 +216,25 @@ adheres to [Semantic Versioning](https://semver.org/).
 - `[backtest] max_scored_lead_hours` below 96 is refused. Serving selects per
   lead bucket up to 96 h, so a lower cap would approve a method for leads it
   was never scored on.
+- A ledger write no longer replaces rows it could not read. A ledger that
+  cannot be opened is left untouched and the row is reported as not
+  recorded; one that cannot be parsed is moved aside to
+  `runs.unreadable-<UTC>.parquet` before a new one is started.
+- `recover` and `backfill` get the 24 h abandonment limit, since both rerun
+  a backtest; at 6 h a healthy recover was reported abandoned. A killed run
+  stops being listed once a later run of the same command finishes, instead
+  of alarming until the 90-day retention dropped it. The alert threshold
+  text is built from the constants.
+- The backtest's free-space check runs after abandoned score stages are
+  reclaimed and after a verified skip, so a disk filled by a killed run's
+  stage no longer blocks the run that would reclaim it, and a skip that
+  writes nothing is never refused.
+- A failed maintenance chain lists open runs in its job log, because the
+  dashboard alert is only as fresh as a `report` the chain never reached.
+- A restore (`daily-maintenance.py --restore`) rebuilds the dataset and
+  alignment before its backtest, so it evaluates the matrix the current code
+  and configuration describe. Installed wrappers pick this up at the next
+  bundle cutover.
 - The run ledger no longer loses runs silently. Each invocation writes a
   `started` row that its terminal row replaces, so a run killed before it can
   record an end stays visible: `read-daily-report` lists it under `open_runs`,
