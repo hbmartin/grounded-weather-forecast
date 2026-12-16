@@ -148,8 +148,19 @@ class AnalogEnsemble:
                 if usable.shape[0] == 0:
                     continue
                 outcomes = y_pool[usable]
-                point[row] = float(np.median(outcomes))
+                point[row] = self._summarize(outcomes)
                 quantiles[row] = np.quantile(outcomes, levels)
+
+    def _summarize(self, outcomes: FloatArray) -> float:
+        """Analog point: the mean for a probability, the median otherwise.
+
+        The median of binary wet/dry outcomes is 0 or 1, which minimizes
+        absolute error but maximizes Brier loss; the analog wet fraction is
+        the probability the analogs actually imply.
+        """
+        if self._kind is TargetKind.PROBABILITY:
+            return float(np.mean(outcomes))
+        return float(np.median(outcomes))
 
     def to_state(self) -> dict[str, object]:
         """Compact observability state: pool geometry, never the archive."""

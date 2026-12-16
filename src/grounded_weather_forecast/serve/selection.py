@@ -11,12 +11,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 
 import polars as pl
 
 from grounded_weather_forecast.config import Config
-from grounded_weather_forecast.contracts import RAIN_VARIABLES, TruthSemantics
+from grounded_weather_forecast.contracts import (
+    RAIN_VARIABLES,
+    TruthSemantics,
+    is_probability,
+)
 from grounded_weather_forecast.dataset.signatures import (
     product_signatures as _product_signatures,
 )
@@ -26,6 +30,7 @@ from grounded_weather_forecast.evaluation import (
     config_fingerprint,
     dataset_fingerprint,
 )
+from grounded_weather_forecast.metrics.selection_loss import metric_label
 from grounded_weather_forecast.reports.eprocess import (
     EProcessStore,
     product_eprocess_store,
@@ -147,6 +152,8 @@ class Selection:
     retained: bool = False
     training_cutoff: datetime | None = None
     legacy_context_missing: bool = False
+    # Backtest selection loss: Brier for a probability target, else MAE.
+    loss: float | None = None
 
 
 @dataclass(slots=True)
@@ -386,6 +393,7 @@ def _selection_payload(
             "code_version": selected.code_version,
             "n": selected.n,
             "mae": selected.mae,
+            "loss": selected.loss,
             "truth_semantics": selected.truth_semantics,
             "retained": selected.retained,
             **(
@@ -491,10 +499,12 @@ def _selections_from_release(release: Mapping[str, object]) -> SelectionMap | No
         reason = selection_mapping.get("reason")
         raw_n = selection_mapping.get("n", 0)
         raw_mae = selection_mapping.get("mae")
+        raw_loss = selection_mapping.get("loss")
         if not isinstance(method_id, str) or not isinstance(reason, str):
             continue
         n = int(raw_n) if isinstance(raw_n, (int, float)) else 0
         mae = float(raw_mae) if isinstance(raw_mae, (int, float)) else None
+        loss = float(raw_loss) if isinstance(raw_loss, (int, float)) else None
         selected_dataset = _release_selection_dataset_fingerprint(
             release, selection_mapping, use_evaluation_context=False
         )
@@ -518,6 +528,7 @@ def _selections_from_release(release: Mapping[str, object]) -> SelectionMap | No
             ),
             retained=bool(selection_mapping.get("retained", False)),
             training_cutoff=aware_timestamp(selection_mapping.get("training_cutoff")),
+            loss=loss,
             legacy_context_missing=selection_mapping.get("legacy_context_missing")
             is True,
         )
@@ -698,7 +709,7 @@ def _retained_incumbent(
         return None
     candidates = eligible_board_rows(
         board.filter(pl.col("method_id") == incumbent_method)
-    ).sort("mae")
+    ).sort("loss")
     if candidates.is_empty():
         return None
     incumbent_row = candidates.row(0, named=True)
@@ -721,6 +732,7 @@ def _retained_incumbent(
         code_version=str(frame["code_version"][0]),
         truth_semantics=slice_semantics,
         retained=True,
+        loss=_board_loss(incumbent_row),
     )
 
 
@@ -741,7 +753,13 @@ def _selection_from_row(
         truth_semantics=str(
             row.get("truth_semantics") or frame["semantics"][0] or "inst"
         ),
+        loss=_board_loss(row),
     )
+
+
+def _board_loss(row: Mapping[str, object]) -> float | None:
+    value = row.get("loss")
+    return float(value) if isinstance(value, (int, float)) else None
 
 
 def _pinned_selection(
@@ -1146,22 +1164,40 @@ def _live_verification(config: Config, now: datetime) -> pl.DataFrame:
     )
 
 
+class _LiveSkill(NamedTuple):
+    """Pooled realized error: case count, MAE, and the selection loss."""
+
+    n: int
+    mae: float
+    loss: float
+
+
+def _live_row_loss(row: Mapping[str, object]) -> float | None:
+    """A cohort's selection loss: MSE (``live_rmse`` squared) for a probability."""
+    if is_probability(str(row["variable"])):
+        live_rmse = row.get("live_rmse")
+        return float(live_rmse) ** 2 if isinstance(live_rmse, (int, float)) else None
+    live_mae = row.get("live_mae")
+    return float(live_mae) if isinstance(live_mae, (int, float)) else None
+
+
 def _pooled_live_skill(
     live: pl.DataFrame,
     eligible_releases: frozenset[str] | EligibleReleases | None,
-) -> dict[tuple[str, str, str, str], tuple[int, float]]:
+) -> dict[LiveKey, _LiveSkill]:
     """Realized skill per (product, variable, bucket, method), pooled by identity.
 
     ``verify_history`` scores each release cohort separately, which is right
     for a report but fatal for a gate: a release lives about a day, so a
     24-48h forecast's truth always arrives after its own cohort has been
     retired. Pooling the eligible cohorts is what lets long leads accumulate
-    evidence at all. The n-weighted mean is exact for MAE.
+    evidence at all. The n-weighted mean is exact for MAE and for the mean
+    squared error that is a probability target's Brier score.
     """
     required = {"product", "variable", "lead_bucket", "method_id", "release_id", "n"}
     if live.is_empty() or not required <= set(live.columns):
         return {}
-    totals: dict[LiveKey, tuple[int, float]] = {}
+    totals: dict[LiveKey, tuple[int, float, float]] = {}
     for row in live.iter_rows(named=True):
         release_id = row.get("release_id")
         key: LiveKey = (
@@ -1178,6 +1214,7 @@ def _pooled_live_skill(
             release_is_eligible = release_id in eligible_releases.get(key, frozenset())
         n = row.get("n")
         live_mae = row.get("live_mae")
+        live_loss = _live_row_loss(row)
         if (
             not isinstance(release_id, str)
             or not release_is_eligible
@@ -1185,19 +1222,35 @@ def _pooled_live_skill(
             or n <= 0
             or not isinstance(live_mae, (int, float))
             or not math.isfinite(float(live_mae))
+            or live_loss is None
+            or not math.isfinite(live_loss)
         ):
             continue
-        old_n, old_error = totals.get(key, (0, 0.0))
-        totals[key] = (old_n + n, old_error + float(live_mae) * n)
+        old_n, old_mae, old_loss = totals.get(key, (0, 0.0, 0.0))
+        totals[key] = (
+            old_n + n,
+            old_mae + float(live_mae) * n,
+            old_loss + live_loss * n,
+        )
     return {
-        key: (n, weighted_error / n)
-        for key, (n, weighted_error) in totals.items()
-        if n > 0 and math.isfinite(weighted_error)
+        key: _LiveSkill(n, weighted_mae / n, weighted_loss / n)
+        for key, (n, weighted_mae, weighted_loss) in totals.items()
+        if n > 0 and math.isfinite(weighted_mae) and math.isfinite(weighted_loss)
     }
 
 
+def _backtest_loss(selected: Selection, variable: str) -> float | None:
+    """The promise the live gate holds a method to, in its selection loss.
+
+    A probability target needs the recorded Brier score; a legacy release
+    without one cannot be compared and is left standing.
+    """
+    value = selected.loss if is_probability(variable) else selected.mae
+    return value if value is not None and math.isfinite(value) else None
+
+
 def _live_verdict(
-    pooled: Mapping[tuple[str, str, str, str], tuple[int, float]],
+    pooled: Mapping[LiveKey, _LiveSkill],
     key: SliceKey,
     selected: Selection,
     *,
@@ -1205,44 +1258,40 @@ def _live_verdict(
     min_n: int,
 ) -> str | None:
     """The demotion reason for this slice, or ``None`` to leave it standing."""
-    if selected.pinned or selected.mae is None or not math.isfinite(selected.mae):
+    promised = _backtest_loss(selected, key[1])
+    if selected.pinned or promised is None:
         return None
     product, variable, bucket = key
     measured = pooled.get((product, variable, bucket, selected.method_id))
     if measured is None:
         return None
-    n, live_mae = measured
-    if not math.isfinite(live_mae) or n < min_n or live_mae <= factor * selected.mae:
+    if measured.n < min_n or measured.loss <= factor * promised:
         return None
+    label = metric_label(variable)
     return (
-        f"demoted {selected.method_id}: live MAE {live_mae:.3f} vs "
-        f"backtest {selected.mae:.3f} (factor {factor}, n={n})"
+        f"demoted {selected.method_id}: live {label} {measured.loss:.3f} vs "
+        f"backtest {promised:.3f} (factor {factor}, n={measured.n})"
     )
 
 
 def _replacement_rank(
     key: SliceKey,
     candidate: Selection,
-    pooled: Mapping[LiveKey, tuple[int, float]],
-    winner_live_mae: float,
+    pooled: Mapping[LiveKey, _LiveSkill],
+    winner_live_loss: float,
     factor: float,
     min_n: int,
     order: int,
 ) -> tuple[float, int, int] | None:
-    if (
-        candidate.mae is None
-        or not math.isfinite(candidate.mae)
-        or candidate.mae < 0
-        or candidate.mae >= winner_live_mae
-    ):
+    promised = _backtest_loss(candidate, key[1])
+    if promised is None or promised < 0 or promised >= winner_live_loss:
         return None
-    score = candidate.mae
+    score = promised
     measured = pooled.get((*key, candidate.method_id))
-    if measured is not None and measured[0] >= min_n:
-        live_mae = measured[1]
-        if live_mae >= winner_live_mae or live_mae > factor * candidate.mae:
+    if measured is not None and measured.n >= min_n:
+        if measured.loss >= winner_live_loss or measured.loss > factor * promised:
             return None
-        score = max(score, live_mae)
+        score = max(score, measured.loss)
     return score, 0 if candidate.method_id == FALLBACK_METHOD else 1, order
 
 
@@ -1250,19 +1299,19 @@ def _gate_fallback(
     key: SliceKey,
     selected: Selection,
     choices: tuple[Selection, ...],
-    pooled: Mapping[LiveKey, tuple[int, float]],
+    pooled: Mapping[LiveKey, _LiveSkill],
     *,
     factor: float,
     min_n: int,
 ) -> Selection | None:
-    winner_live_mae = pooled[(*key, selected.method_id)][1]
+    winner_live_loss = pooled[(*key, selected.method_id)].loss
     ranked = [
         (rank, candidate)
         for order, candidate in enumerate(choices)
         if candidate.method_id != selected.method_id
         and (
             rank := _replacement_rank(
-                key, candidate, pooled, winner_live_mae, factor, min_n, order
+                key, candidate, pooled, winner_live_loss, factor, min_n, order
             )
         )
         is not None
@@ -1312,7 +1361,7 @@ def apply_live_gate(
             key, selected, choices, pooled, factor=factor, min_n=min_n
         )
         if diagnostics is not None:
-            n, live_mae = pooled[(*key, selected.method_id)]
+            measured = pooled[(*key, selected.method_id)]
             diagnostics.append(
                 GateVerdict(
                     *key,
@@ -1324,9 +1373,9 @@ def apply_live_gate(
                     if fallback is not None
                     else verdict.replace("demoted", "live gate failed for", 1)
                     + "; replacement blocked: no reference passes quality guard",
-                    live_mae,
+                    measured.mae,
                     float(selected.mae or 0.0),
-                    n,
+                    measured.n,
                 )
             )
         if fallback is None:

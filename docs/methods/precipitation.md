@@ -91,6 +91,16 @@ probability judged by MAE is a probability whose calibration nobody is checking:
 a forecaster who always says 0.1 on a 10%-rain climate has excellent MAE and has
 told you nothing.
 
+Selection uses the same rule. Every board ranking, DM, MCS and e-process
+comparison, winner's-curse correction and the live gate judge PoP by
+squared error, whose mean is the Brier score
+([model selection](model-selection.md#selection-loss)). Until 2026-12-16 they
+used absolute error, whose optimum is the median outcome: `analog_ensemble`'s
+PoP was then the analog median, always exactly 0 or 1, and it won slices on MAE.
+Its PoP point is now the analogs' wet fraction. Heads whose point is a
+distribution's median, or that only add intervals (`gbm_quantile`, `idr*`,
+`emos`, `conformal_*`), are not offered for PoP.
+
 Two calibration maps are registered — `pop_platt` and `pop_beta` — with the
 critical `_MIN_EACH_CLASS = 5` guard that returns the **identity map** when a
 window contains only one class. See

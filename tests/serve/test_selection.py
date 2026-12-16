@@ -284,6 +284,7 @@ class TestEvaluationContexts:
                 "code_version": "code1",
                 "n": 30,
                 "mae": 1.0,
+                "loss": 1.0,
                 "truth_semantics": "inst",
                 "retained": False,
                 "carried_forward": False,

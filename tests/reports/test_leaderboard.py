@@ -408,7 +408,10 @@ class TestDmCollapsesPseudoReplication:
 class TestDmComparisonProjection:
     @pytest.mark.parametrize(
         ("product", "lead_lo", "horizon"),
-        [("hourly", 2.0, 3), ("daily", 48.0, 3), ("minutely", 0.05, 4)],
+        # Ten collapsed valid times cap the lags at n - 2 = 8 once the product
+        # floor (hourly 24, minutely 60) lifts them above the lead; the daily
+        # floor of 2 matches its 2-day lead.
+        [("hourly", 2.0, 9), ("daily", 48.0, 3), ("minutely", 0.05, 9)],
     )
     def test_wide_partial_cases_preserve_collapsed_losses(
         self, product, lead_lo, horizon
@@ -460,7 +463,9 @@ class TestDmComparisonProjection:
                 reference_losses.append(np.mean(paired_reference))
         scores = pl.DataFrame(rows)
         method = scores.filter(pl.col("method_id") == "candidate")
-        skill, p_value = _dm_columns(scores, method, "reference", lead_lo, product)
+        skill, p_value = _dm_columns(
+            scores, method, "reference", lead_lo, product, variable="temp_c"
+        )
         method_loss = np.asarray(method_losses)
         reference_loss = np.asarray(reference_losses)
 
@@ -495,14 +500,19 @@ class TestDmComparisonProjection:
                 pl.col("issue_time") + pl.duration(days=1)
             )
         result = _dm_columns(
-            pl.concat([candidate, reference]), candidate, "reference", 1.0, "hourly"
+            pl.concat([candidate, reference]),
+            candidate,
+            "reference",
+            1.0,
+            "hourly",
+            variable="temp_c",
         )
 
         if case == "zero_loss":
             assert result[0] is None
             assert result[1] == pytest.approx(
                 diebold_mariano(
-                    candidate["y_pred"].to_numpy(), np.zeros(12), 2
+                    candidate["y_pred"].to_numpy(), np.zeros(12), 11
                 ).p_value,
                 rel=1e-12,
                 abs=1e-12,

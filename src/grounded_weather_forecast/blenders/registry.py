@@ -64,9 +64,24 @@ def supports_product(
         return False
     if variable.name in {"precip_mm", "pop"} and hourly_only:
         return False
-    # Gaussian/isotonic distribution heads make no sense for probabilities or
-    # zero-inflated precipitation; a dedicated occurrence/amount split owns
-    # those (improvement plan section 4 P2).
+    if variable.kind is TargetKind.PROBABILITY:
+        return not _quantile_point_head(method_id)
+    # Gaussian/isotonic distribution heads make no sense for zero-inflated
+    # precipitation; a dedicated occurrence/amount split owns those
+    # (improvement plan section 4 P2).
     distributional = method_id in {"emos", "idr"}
     skewed = variable.name in {"precip_mm", "precip_sum_mm"}
-    return not (distributional and (variable.kind is TargetKind.PROBABILITY or skewed))
+    return not (distributional and skewed)
+
+
+def _quantile_point_head(method_id: str) -> bool:
+    """A head whose point is a distribution's median, or an interval wrapper.
+
+    A probability point must be a mean, Brier's optimum: the median of a
+    wet/dry outcome distribution is 0 or 1. EMOS and IDR are distributional,
+    ``gbm_quantile`` serves its q50, and the conformal wrappers only add
+    intervals, which carry no meaning around a probability.
+    """
+    return method_id in {"emos", "gbm_quantile"} or method_id.startswith(
+        ("idr", "conformal_")
+    )

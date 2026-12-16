@@ -151,6 +151,18 @@ def daily_variable(name: str) -> VariableSpec:
     raise KeyError(msg)
 
 
+PROBABILITY_VARIABLES: frozenset[str] = frozenset(
+    spec.name
+    for spec in (*HOURLY_VARIABLES, *DAILY_VARIABLES)
+    if spec.kind is TargetKind.PROBABILITY
+)
+
+
+def is_probability(variable: str) -> bool:
+    """True when ``variable`` is a probability target in any product."""
+    return variable in PROBABILITY_VARIABLES
+
+
 def _encode_column_segment(segment: str) -> str:
     if not segment:
         raise ValueError("column-name segments must not be empty")

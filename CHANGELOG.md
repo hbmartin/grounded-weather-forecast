@@ -36,6 +36,15 @@ adheres to [Semantic Versioning](https://semver.org/).
   and the output directories. E-process wealth still resets when its betting
   rule changes. Existing evidence is invalidated once.
   ([ADR 0007](docs/adr/0007-evidence-identity-is-the-evaluation-import-closure.md))
+- PoP is selected on Brier score instead of MAE. Every ranking, DM/MCS/e-process
+  test, winner's-curse correction and the live gate use squared error for
+  probability targets (`loss` board column, `metrics/selection_loss.py`).
+  `analog_ensemble`'s PoP point is the analogs' wet fraction instead of a
+  0/1 median, and quantile-point heads (`gbm_quantile`, `idr*`, `emos`,
+  `conformal_*`) are no longer offered for PoP.
+- Dependence-aware gates: DM uses at least 24 (hourly), 60 (minutely) or 2
+  (daily) HAC lags at every lead, and the MCS, winner's-curse and retention
+  bootstraps default to 24/60/3-step blocks instead of n^(1/3).
 - Fitting and score-reader benchmarks checkpoint completed samples in retained,
   flushed scratch journals before final publication. Recovery failures preserve
   the original exception, safe-path Python launchers resolve sibling tooling,
