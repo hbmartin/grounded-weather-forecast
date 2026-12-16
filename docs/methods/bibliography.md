@@ -50,6 +50,7 @@ Three sections, kept deliberately separate:
 | Meng, X. & Taylor, J. W. (2022). Comparing probabilistic forecasts of the daily minimum and maximum temperature. | `blenders/daily_heads.py::DailyMarginalEmos` |
 | Schefzik, R. Ensemble copula coupling. | `blenders/daily_heads.py::DailyPathExtreme` (collapsed to the scalar extreme) |
 | Alduchov, O. A. & Eskridge, R. E. (1996). Improved Magnus form approximation of saturation vapor pressure. *J. Applied Meteorology* 35(4), 601–609. | `units.py` — dew point constants |
+| Teutschbein, C. & Seibert, J. (2012). Bias correction of regional climate model simulations for hydrological climate-change impact studies: review and evaluation of different methods. *Journal of Hydrology* 456–457, 12–29. | `blenders/grounding.py::fit_ratio` (linear scaling of precipitation: a multiplicative correction that keeps dry days dry) |
 
 ### Probability calibration
 

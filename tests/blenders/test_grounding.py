@@ -1,4 +1,5 @@
 import numpy as np
+import polars as pl
 import pytest
 from conftest import synthetic_hourly_matrix
 
@@ -8,9 +9,19 @@ from grounded_weather_forecast.blenders.grounding import (
     FREE_SLOPE,
     AffineGrounding,
     fit_affine,
+    fit_ratio,
 )
-from grounded_weather_forecast.contracts import hourly_variable
-from grounded_weather_forecast.dataset.matrix import to_supervised_slice
+from grounded_weather_forecast.blenders.registry import supports_product
+from grounded_weather_forecast.contracts import (
+    Product,
+    TruthSemantics,
+    daily_variable,
+    hourly_variable,
+)
+from grounded_weather_forecast.dataset.matrix import (
+    to_supervised_slice,
+    truth_column_for,
+)
 from grounded_weather_forecast.metrics.deterministic import mae
 
 TEMP = hourly_variable("temp_c")
@@ -179,3 +190,119 @@ class TestInverseMae:
         equal = get_factory("grounded_equal_weight")().fit(train).predict(train.x)
         weighted = get_factory("inverse_mae")().fit(train).predict(train.x)
         assert mae(weighted.point, train.y) < mae(equal.point, train.y)
+
+
+PRECIP = hourly_variable("precip_mm")
+
+
+def precip_matrix(days: int = 30) -> pl.DataFrame:
+    """Mostly dry hours; on storm days alpha forecasts half the rain, beta 80%."""
+    base = synthetic_hourly_matrix(days=days)
+    storm = (pl.col("valid_time").dt.day() % 7 == 0) & (pl.col("valid_hour_local") < 6)
+    truth = pl.when(storm).then(2.0).otherwise(0.0)
+    return base.drop(
+        [column for column in base.columns if "temp_c" in column]
+    ).with_columns(
+        truth.alias(truth_column_for(PRECIP, TruthSemantics.INSTANTANEOUS)),
+        (truth * 0.5).alias("fx__alpha__precip_mm"),
+        (truth * 0.8).alias("fx__beta__precip_mm"),
+    )
+
+
+class TestRatioGrounding:
+    def test_ratio_of_totals_is_shrunk_toward_one(self):
+        x = np.array([0.0, 1.0, 0.0, 1.0])
+        y = np.array([0.0, 2.0, 0.0, 2.0])
+        days = np.array([1, 1, 2, 3])
+        # Two wet days at ratio 2: weight 2 / (2 + 10).
+        assert fit_ratio(x, y, days, min_rows=1) == pytest.approx((0.0, 1.0 + 2 / 12))
+
+    def test_dry_training_is_identity(self):
+        assert fit_ratio(np.zeros(50), np.zeros(50)) == (0.0, 1.0)
+
+    def test_extreme_ratios_are_clipped(self):
+        x = np.full(200, 0.1)
+        y = np.full(200, 10.0)
+        _, slope = fit_ratio(x, y, np.arange(200), min_rows=1)
+        assert slope == pytest.approx(1.0 + (200 / 210) * 3.0)
+
+    def test_additive_fit_would_invent_rain(self):
+        """The defect this replaces: a positive intercept on dry rows."""
+        train = to_supervised_slice(precip_matrix(), PRECIP)
+        intercept, _ = fit_affine(train.x.values[:, 0], train.y)
+        assert intercept > 0.0
+
+    def test_dry_consensus_stays_dry(self):
+        train = to_supervised_slice(precip_matrix(), PRECIP)
+        grounding = AffineGrounding().fit(train)
+        corrected = grounding.transform(train.x)
+        dry = (train.x.values == 0.0) & train.x.availability
+        assert dry.any()
+        np.testing.assert_array_equal(corrected[dry], 0.0)
+        wet = (train.x.values > 0.0) & train.x.availability
+        assert (corrected[wet] > train.x.values[wet]).all()
+
+    def test_grounded_blend_serves_zero_when_every_source_is_dry(self):
+        matrix = precip_matrix()
+        train = to_supervised_slice(matrix, PRECIP)
+        blender = get_factory("grounded_equal_weight")().fit(train)
+        dry = to_supervised_slice(
+            matrix.with_columns(
+                pl.lit(0.0).alias("fx__alpha__precip_mm"),
+                pl.lit(0.0).alias("fx__beta__precip_mm"),
+            ),
+            PRECIP,
+        )
+        np.testing.assert_array_equal(blender.predict(dry.x).point, 0.0)
+
+    def test_temperature_keeps_the_additive_bias(self):
+        train = to_supervised_slice(
+            synthetic_hourly_matrix(days=20, biases={"alpha": 3.0, "beta": 0.0}), TEMP
+        )
+        corrected = AffineGrounding().fit(train).transform(train.x)
+        assert float(np.nanmean(corrected[:, 0] - train.y)) == pytest.approx(
+            0.0, abs=0.2
+        )
+
+
+@pytest.mark.parametrize(
+    "method_id",
+    [
+        "affine_equal_weight",
+        "conformal_ewma",
+        "ewma_daily10_equal_weight",
+        "ewma_daily40_equal_weight",
+        "ewma_grounded_equal_weight",
+        "ewma_inverse_mae",
+        "harmonic_grounded_equal_weight",
+    ],
+)
+def test_additive_amount_grounding_is_not_offered_for_precipitation(method_id):
+    assert not supports_product(method_id, Product.HOURLY, PRECIP)
+    assert not supports_product(
+        method_id, Product.DAILY, daily_variable("precip_sum_mm")
+    )
+    assert supports_product(method_id, Product.HOURLY, TEMP)
+
+
+def test_daily_ratio_counts_forecast_dates_not_issues():
+    """Many issues forecast the same date; the wet-day count must not see them."""
+    variable = daily_variable("precip_sum_mm")
+    dates = np.repeat(np.arange(30), 24).astype("datetime64[D]")
+    truth = np.where(np.arange(dates.shape[0]) // 24 % 10 == 0, 4.0, 0.0)
+    frame = pl.DataFrame(
+        {
+            "issue_time": np.arange(dates.shape[0])
+            .astype("datetime64[h]")
+            .astype("datetime64[us]"),
+            "forecast_date": dates,
+            "lead_days": np.zeros(dates.shape[0], dtype=np.int64),
+            "source_kind": ["live"] * dates.shape[0],
+            truth_column_for(variable, TruthSemantics.INSTANTANEOUS): truth,
+            "fxd__alpha__precip_sum_mm": truth / 2.0,
+        }
+    )
+    train = to_supervised_slice(frame, variable, daily=True)
+    state = AffineGrounding().fit(train).to_state()
+    # Three wet dates at ratio 2: weight 3 / (3 + 10), not 72 / 82.
+    assert state["alpha"]["global"] == pytest.approx([0.0, 1.0 + 3 / 13])

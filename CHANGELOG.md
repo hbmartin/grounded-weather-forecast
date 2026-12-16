@@ -186,6 +186,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Precipitation amounts no longer gain rain from grounding. Every
+  `AffineGrounding` corrects `precip_mm` and `precip_sum_mm` by a ratio of
+  totals through the origin, shrunk toward 1 by wet days, so a dry consensus
+  stays 0.0 mm. It had been served as 4.4 mm, with about 9.7 mm on dry D8–D9.
+  Additive amount groundings (EWMA, harmonic, `conformal_ewma`,
+  `affine_equal_weight`) are no longer offered for precipitation amounts.
 - Drift consensus alarms ignore QC-rejected values instead of turning a
   source's whole (issue, bucket) cell into NaN, which had silenced the fast
   tier for any partly rejected provider (weatherapi from 2026-11-14).
