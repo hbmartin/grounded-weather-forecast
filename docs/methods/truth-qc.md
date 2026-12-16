@@ -287,19 +287,51 @@ Beyond the sensor, the *pipeline* can drift.
   There are two tiers.
   - **The fast tier needs no truth.** Each source's deviation from the
     cross-source median is averaged per issue and lead bucket. A value that
-    provider QC rejected is missing and simply excluded from that average.
-    The tier alarms when the mean of the last 3 days sits more than 6 robust
-    standard errors from the source's own 21-day baseline.
+    provider QC rejected is missing and simply excluded from that average. A
+    row needs at least `_MIN_CONSENSUS_SOURCES = 4` finite forecasts to have a
+    consensus; with fewer, a lone forecast would be its own median and read as
+    a zero deviation, so the row's deviations are dropped. The tier alarms
+    when the mean of the last 3 days sits more than 6 robust standard errors
+    from the source's own 21-day baseline.
   - **The slow tier is Page–Hinkley** on each source's robustly standardized
     residuals against truth.
-  - **Common-mode collapse.** When at least ⅔ of at least 3 sources raise
-    slow-tier alarms on one variable together, their rows are folded into one
-    `common_mode` headline, which the truth-QC neighbour verdict attributes.
-  - **Standout exemption.** A source whose largest excursion is at least 3× the
-    median of its alarmed peers' largest excursions stays pageable. The live
-    data that motivated this rule: weatherapi temperature, 2026-11-13, scored
-    1963 against a peer median of 600, while no other source on any variable
-    exceeded 2.8×.
+  - **Truth-free peer evidence** (`peer_standouts`). For each pair of
+    sources, Page–Hinkley runs on their per-issue difference, on the issues
+    both forecast, per lead bucket. Each excursion is divided by its own alarm
+    threshold $\lambda = \max(25, 4\sqrt{n})$, so pairs with more shared
+    issues do not look more separated. A source's *separation* is its weakest
+    pair's value, over at least `_MIN_PEERS = 2` comparable peers. The source
+    stands out when its separation exceeds 1 (it separated from every peer)
+    and is at least `_STANDOUT_RATIO = 3` times the median separation of the
+    other sources in that bucket.
+    - A station shift moves every residual but no difference.
+    - Unequal issue counts and noise scales cannot create a standout, because
+      each difference uses only shared rows.
+    - The weakest pair keeps one broken source from making the peers it is
+      compared with look separated too.
+    - Live providers drift apart from each other all the time. On 2026-12-16
+      most temperature, humidity and wind sources separated from at least
+      half of their peers, so "separated" alone is not evidence. The ratio
+      sets the bar instead. weatherapi temperature separated 6.3× and 8.8×
+      the other sources' median in the 1–3 h and 12–24 h buckets. No other
+      source on those three variables exceeded 2.7× in the buckets checked.
+  - **When truth is in doubt, a red page needs that evidence.** Truth is in
+    doubt when at least ⅔ of at least 3 sources raise slow-tier alarms on one
+    variable together (a common-mode wall), or when a fresh truth-QC verdict
+    says the station drifted (latched `station_drift`, no more than
+    `_VERDICT_MAX_AGE` = 2 days older than the newest issue).
+    - A residual alarm with evidence in its own bucket stays `residual` (red).
+      Its detail gives the separation and its ratio to the other sources, and
+      repeats the station verdict when one applies.
+    - Inside a wall, a row without evidence folds into one `common_mode`
+      headline (amber), which the neighbour verdict attributes.
+    - Outside a wall, under a station verdict, a row without evidence drops
+      to `residual_suspect` (amber): check the station before the provider.
+
+    Peaks are no longer compared across lead buckets. Page–Hinkley grows with
+    the number of post-change issues, so a source with four times the issues
+    of its peers scored about four times their excursion after a shift in the
+    station alone, and paged red.
 - **Baseline-relative truth alarm** (`reports/operations.py`) — fires when the
   *baselines* degrade together. If persistence and climatology both get worse at
   once, the likely explanation is not that weather became unpredictable but that
