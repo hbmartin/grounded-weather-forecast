@@ -18,6 +18,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from grounded_weather_forecast.contracts import OROGRAPHIC_SCALE_BOUNDS, Product
+from grounded_weather_forecast.leads import HOURLY_HORIZON_HOURS
 
 
 class ConfigError(ValueError):
@@ -229,6 +230,9 @@ class BacktestConfig:
     initial_train_days: int
     step_days: int
     rolling_window_days: int
+    # Hourly test rows at or beyond this lead are not scored. Serving stops
+    # at HOURLY_HORIZON_HOURS, so longer leads cost fits that select nothing.
+    max_scored_lead_hours: int = HOURLY_HORIZON_HOURS
 
 
 @dataclass(frozen=True, slots=True)
@@ -775,6 +779,11 @@ def _backtest(raw: Mapping[str, Any]) -> BacktestConfig:
         rolling_window_days=_positive_int(
             section.get("rolling_window_days", 180),
             "rolling_window_days",
+            "backtest",
+        ),
+        max_scored_lead_hours=_positive_int(
+            section.get("max_scored_lead_hours", HOURLY_HORIZON_HOURS),
+            "max_scored_lead_hours",
             "backtest",
         ),
     )

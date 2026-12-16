@@ -300,6 +300,7 @@ fresh backtests and compatible approvals.
 | `initial_train_days` | int > 0 | `90` | archive span required before the first fold origin |
 | `step_days` | int > 0 | `7` | spacing between rolling origins |
 | `rolling_window_days` | int > 0 | `180` | training window length when `--window rolling` |
+| `max_scored_lead_hours` | int > 0 | `96` | hourly test rows at or beyond this lead are not scored |
 
 The issue-time span must exceed `initial_train_days` before the first test
 origin, more than 90 days by default, and usable training/test data must exist.
@@ -310,6 +311,13 @@ observation read, rather than publication `created_at` or backtest wall time.
 Neither field changes scientific configuration or dataset content fingerprints.
 A missing/malformed maturity cutoff cannot block positive scoring but cannot
 justify future-truth pending status. Legacy manifests remain scoreable.
+
+`max_scored_lead_hours` defaults to the served hourly horizon
+(`leads.py::HOURLY_HORIZON_HOURS`, 96), so the `96-168h`, `168-240h` and `240h+`
+buckets get no scores, boards or selections. Only test rows are capped. Training
+rows, fold origins and the daily aggregates built from hourly paths are
+unchanged, so the scores on leads below the cap equal an uncapped run's. Raise
+it, for example to `1000`, to score every hourly lead for research.
 
 ---
 

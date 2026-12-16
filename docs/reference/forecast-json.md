@@ -49,7 +49,7 @@ everything it needs.
 | `status_reason` | str or `null` | why, when degraded |
 | `release_ids` | list of str | every promoted release that contributed |
 | `minutely` | list | next 60 minutes |
-| `hourly` | list | next 48 hours |
+| `hourly` | list | leads below 96 hours (`leads.py::HOURLY_HORIZON_HOURS`) |
 | `daily` | list | next 10 local days |
 
 ### `status`

@@ -13,6 +13,12 @@ import polars as pl
 
 from grounded_weather_forecast.contracts import Product
 
+# The hourly product serves leads below this; the last served bucket is 48-96h.
+# The backtest scores hourly leads below ``[backtest] max_scored_lead_hours``,
+# which defaults to this, so every served lead has evidence and nothing else
+# is scored.
+HOURLY_HORIZON_HOURS = 96
+
 
 @dataclass(frozen=True, slots=True)
 class LeadBucket:

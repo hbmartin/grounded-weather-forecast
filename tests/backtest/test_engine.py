@@ -166,3 +166,47 @@ class TestVariableLookup:
     def test_unknown(self):
         with pytest.raises(ValueError, match="unknown variables"):
             variables_from_names(["nope"], HOURLY_VARIABLES)
+
+
+class TestScoredHorizon:
+    """Hourly scores stop at the served horizon; shorter leads are unchanged."""
+
+    def test_cap_drops_only_leads_at_or_beyond_it(self, tmp_path):
+        matrix = synthetic_hourly_matrix(days=25, max_lead=120, seed=3)
+        request = BacktestRequest(
+            variables=(hourly_variable("temp_c"),),
+            methods=("equal_weight", "grounded_equal_weight", "anchored_inverse_mse"),
+        )
+        scores = {}
+        for cap in (96, 1000):
+            (tmp_path / str(cap)).mkdir()
+            config = write_config(
+                tmp_path / str(cap),
+                extra_toml=(
+                    "\n[backtest]\ninitial_train_days = 10\nstep_days = 5\n"
+                    f"max_scored_lead_hours = {cap}\n"
+                ),
+            )
+            scores[cap] = run_backtest(matrix, request, config)
+        assert scores[96]["lead_hours"].max() < 96
+        assert scores[1000]["lead_hours"].max() >= 96
+        keys = ["method_id", "fold_origin", "issue_time", "valid_time"]
+        shorter = scores[1000].filter(pl.col("lead_hours") < 96).sort(keys)
+        assert shorter.height == scores[96].height
+        assert shorter.select(*keys, "y_pred", "y_true").equals(
+            scores[96].sort(keys).select(*keys, "y_pred", "y_true")
+        )
+
+    def test_default_cap_is_the_served_horizon(self, tmp_path):
+        from grounded_weather_forecast.leads import HOURLY_HORIZON_HOURS
+
+        assert write_config(tmp_path).backtest.max_scored_lead_hours == 96
+        assert HOURLY_HORIZON_HOURS == 96
+
+    def test_cap_must_be_positive(self, tmp_path):
+        from grounded_weather_forecast.config import ConfigError
+
+        with pytest.raises(ConfigError, match="max_scored_lead_hours"):
+            write_config(
+                tmp_path, extra_toml="\n[backtest]\nmax_scored_lead_hours = 0\n"
+            )
