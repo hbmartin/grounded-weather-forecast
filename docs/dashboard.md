@@ -206,7 +206,7 @@ constant — the alerting invents no policy:
 | truth thinning | `[dataset].min_hour_coverage` / `min_day_coverage` |
 | truth coverage unusable | coverage columns present but wholly null/NaN (red) |
 | stuck sensor | `QC_FLATLINE` bit; `[qc].flatline_minutes` |
-| provider drifting | `artifacts/drift.json` (consensus/residual tiers) |
+| provider drifting | `artifacts/drift.json`: `residual` is red; `consensus`, `common_mode` and `residual_suspect` are amber ([peer evidence](methods/truth-qc.md#7-pipeline-level-alarms)) |
 | grounding bias | `reports/leaderboard.py::CONSUMER_TOLERANCES` |
 | baseline implausible | structural heuristic (labeled as such — no knob) |
 | backend swap | leading-expert flip held 0.5d+ within the 3-day drift window |

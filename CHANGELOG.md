@@ -192,6 +192,19 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A station-only shift no longer pages a provider red. Inside a common-mode
+  wall, or under a fresh latched station-drift verdict, a residual alarm stays
+  red only when the source also stands out from its peers in the same lead
+  bucket on forecasts alone. Page–Hinkley runs on pairwise forecast
+  differences, and the source must separate from every peer by at least 3×
+  as much as the other sources did. Otherwise it folds into the amber `common_mode` headline, or drops
+  to the new amber `residual_suspect` tier. The previous standout rule
+  compared peak excursions across buckets, so a source with four times its
+  peers' issues paged red after a truth-only shift.
+- The consensus drift tier needs four finite forecasts in a row, not only four
+  provider columns. A lone forecast was its own median: when its peers went
+  missing, an unchanged source alarmed, and a source issued more often than
+  its peers was skipped as degenerate.
 - The climatology-damped precipitation reference serves a zero consensus as
   0.0 mm. Its damping mixed the positive amount climatology into a dry
   ratio-grounded consensus, so any fitted α below 1 turned it back into rain

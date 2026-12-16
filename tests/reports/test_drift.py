@@ -4,19 +4,20 @@ from datetime import timedelta
 import numpy as np
 import polars as pl
 import pytest
-from conftest import synthetic_hourly_matrix, utc
+from conftest import synthetic_hourly_matrix, utc, write_config
 
 from grounded_weather_forecast.contracts import hourly_variable
 from grounded_weather_forecast.reports.drift import (
     CONSENSUS_SKIPPED_TIER,
     RESIDUAL_SKIPPED_TIER,
-    _common_mode_standouts,
     consensus_alarms,
     drift_report,
     page_hinkley,
+    peer_standouts,
     residual_alarms,
     write_drift_artifact,
 )
+from grounded_weather_forecast.reports.alerts import AlertInputs, evaluate_alerts
 
 TEMP = hourly_variable("temp_c")
 PRECIP = hourly_variable("precip_mm")
@@ -280,27 +281,9 @@ class TestCommonMode:
         assert "common_mode" in report["tier"].to_list()
         residual = report.filter(pl.col("tier") == "residual")
         assert set(residual["source"].to_list()) == {"a"}
-        assert "stands out" in residual["detail"][0]
+        assert "separated from every peer" in residual["detail"][0]
         demoted = report.filter(pl.col("tier") == "residual_common")
         assert "a" not in demoted["source"].to_list()
-
-    def test_standout_needs_only_one_alarmed_peer(self):
-        """Two of three sources alarming is a wall; 300 against 80 stands out."""
-        rows: list[dict[str, object]] = [
-            {
-                "variable": "temp_c",
-                "tier": "residual",
-                "source": "a",
-                "statistic": 300.0,
-            },
-            {
-                "variable": "temp_c",
-                "tier": "residual",
-                "source": "b",
-                "statistic": 80.0,
-            },
-        ]
-        assert _common_mode_standouts(rows, "temp_c") == {"a": pytest.approx(3.75)}
 
     def test_single_source_alarm_stays_per_source(self):
         report = drift_report(swap_matrix(offset=6.0), (TEMP,))
@@ -317,3 +300,226 @@ class TestCommonMode:
         assert "common_mode" in alarm_tiers
         assert "residual_common" not in alarm_tiers
         assert "residual_common" in note_tiers
+
+
+STATION_DRIFT = {"drift_verdict": {"latched": True, "attribution": "station_drift"}}
+
+
+def shifted(matrix, *, forecast=None, truth=0.0, forecast_days=25, truth_days=3):
+    """Shift some sources' forecasts and, separately, the verifying truth."""
+    newest_issue = matrix["issue_time"].max()
+    newest_valid = matrix["valid_time"].max()
+    late_issue = pl.col("issue_time") > newest_issue - timedelta(days=forecast_days)
+    late_valid = pl.col("valid_time") > newest_valid - timedelta(days=truth_days)
+    columns = [
+        pl.when(late_issue)
+        .then(pl.col(f"fx__{source}__temp_c") + offset)
+        .otherwise(pl.col(f"fx__{source}__temp_c"))
+        .alias(f"fx__{source}__temp_c")
+        for source, offset in (forecast or {}).items()
+    ]
+    columns.append(
+        pl.when(late_valid)
+        .then(pl.col("t__temp_c__inst") + truth)
+        .otherwise(pl.col("t__temp_c__inst"))
+        .alias("t__temp_c__inst")
+    )
+    return matrix.with_columns(columns)
+
+
+def covered_unequally(matrix, frequent="a"):
+    """Peers forecast one issue in four and agree exactly with ``frequent``."""
+    sparse = pl.col("issue_time").dt.hour() % 12 != 0
+    peers = [c for c in matrix.columns if c.startswith("fx__") and frequent not in c]
+    return matrix.with_columns(
+        pl.when(sparse).then(None).otherwise(pl.col(f"fx__{frequent}__temp_c")).alias(c)
+        for c in peers
+    )
+
+
+def provider_alerts(matrix, truth_qc, tmp_path):
+    path = tmp_path / "drift.json"
+    write_drift_artifact(drift_report(matrix, (TEMP,), truth_qc), path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    inputs = AlertInputs(
+        config=write_config(tmp_path), now=utc(2026, 3, 1), drift=payload
+    )
+    return [
+        alert
+        for alert in evaluate_alerts(inputs)
+        if alert.panel_id == "provider-drifting"
+    ]
+
+
+def red_sources(alerts):
+    return {alert.message.split(" ")[0] for alert in alerts if alert.severity == "red"}
+
+
+class TestStandoutEvidence:
+    """A residual alarm inside a wall pages red only with truth-free evidence."""
+
+    def test_genuine_break_in_a_three_source_wall_pages_red(self, tmp_path):
+        matrix = shifted(
+            synthetic_hourly_matrix(days=40, sources=("a", "b", "c"), noise_sd=0.4),
+            forecast={"a": 8.0},
+            truth=6.0,
+        )
+        alerts = provider_alerts(matrix, None, tmp_path)
+        assert red_sources(alerts) == {"a"}
+        assert any("common_mode" in alert.message for alert in alerts)
+        assert all(
+            "separated from every peer" in alert.message
+            for alert in alerts
+            if alert.severity == "red"
+        )
+
+    def test_full_coverage_source_is_not_red_for_a_station_shift(self, tmp_path):
+        """4x the issues used to mean 4x the excursion, and a red standout."""
+        matrix = shifted(
+            covered_unequally(
+                synthetic_hourly_matrix(
+                    days=40,
+                    sources=("a", "b", "c", "d", "e"),
+                    noise_sd=0.4,
+                    snapshots_per_day=8,
+                )
+            ),
+            truth=2.0,
+            truth_days=10,
+        )
+        alerts = provider_alerts(matrix, STATION_DRIFT, tmp_path)
+        assert red_sources(alerts) == set()
+        headlines = [alert for alert in alerts if "common_mode" in alert.message]
+        assert len(headlines) == 1
+        assert headlines[0].severity == "amber"
+
+    def test_unequal_noise_cannot_page_red_for_a_station_shift(self, tmp_path):
+        """The quiet provider alarms alone (no wall) because each source is
+        standardized by its own noise; a station verdict needs peer evidence."""
+        matrix = shifted(
+            synthetic_hourly_matrix(
+                days=100,
+                sources=("a", "b", "c"),
+                noise_sd={"a": 0.3, "b": 3.0, "c": 3.0},
+                seed=4,
+                max_lead=24,
+            ),
+            truth=1.0,
+            truth_days=8,
+        )
+        alerts = provider_alerts(matrix, STATION_DRIFT, tmp_path)
+        assert red_sources(alerts) == set()
+        suspect = [alert for alert in alerts if "residual_suspect" in alert.message]
+        assert suspect
+        assert all(alert.severity == "amber" for alert in suspect)
+        assert all("check the station" in alert.message for alert in suspect)
+
+    def test_lone_alarm_without_a_station_verdict_still_pages_red(self, tmp_path):
+        matrix = shifted(
+            synthetic_hourly_matrix(
+                days=100,
+                sources=("a", "b", "c"),
+                noise_sd={"a": 0.3, "b": 3.0, "c": 3.0},
+                seed=4,
+                max_lead=24,
+            ),
+            truth=1.0,
+            truth_days=8,
+        )
+        assert red_sources(provider_alerts(matrix, None, tmp_path)) == {"a"}
+
+    def test_genuine_break_under_a_station_verdict_carries_the_verdict(self, tmp_path):
+        matrix = shifted(
+            synthetic_hourly_matrix(days=40, sources=("a", "b", "c"), noise_sd=0.4),
+            forecast={"a": 8.0},
+            truth=6.0,
+        )
+        alerts = provider_alerts(matrix, STATION_DRIFT, tmp_path)
+        assert red_sources(alerts) == {"a"}
+        assert all(
+            "station truth is also suspect" in alert.message
+            for alert in alerts
+            if alert.severity == "red"
+        )
+
+    def test_a_stale_station_verdict_is_not_cited(self):
+        matrix = shifted(
+            synthetic_hourly_matrix(days=40, sources=("a", "b", "c"), noise_sd=0.4),
+            truth=6.0,
+        )
+        stale = {
+            "drift_verdict": STATION_DRIFT["drift_verdict"]
+            | {"as_of_date": "2025-12-01"}
+        }
+        headline = drift_report(matrix, (TEMP,), stale).filter(
+            pl.col("tier") == "common_mode"
+        )
+        assert "suspect station truth" not in headline["detail"][0]
+        assert "run truth-qc" in headline["detail"][0]
+
+    def test_peer_evidence_ignores_a_station_shift(self):
+        matrix = shifted(
+            synthetic_hourly_matrix(days=40, sources=("a", "b", "c", "d")),
+            truth=6.0,
+        )
+        assert peer_standouts(matrix, "temp_c") == {}
+
+    def test_sources_drifting_apart_together_are_not_evidence(self):
+        """Live 2026-12-16: most sources separated from half their peers."""
+        sources = ("a", "b", "c", "d", "e")
+        base = synthetic_hourly_matrix(days=40, sources=sources)
+        staggered = {s: 0.6 * rank for rank, s in enumerate(sources)}
+        assert peer_standouts(shifted(base, forecast=staggered), "temp_c") == {}
+        broken = shifted(base, forecast=staggered | {"c": 6.0})
+        standouts = peer_standouts(broken, "temp_c")
+        assert standouts
+        assert {source for source, _bucket in standouts} == {"c"}
+
+
+class TestConsensusSupport:
+    """A consensus needs four finite forecasts in the row, not in the schema."""
+
+    def test_vanished_peers_do_not_make_an_unchanged_source_alarm(self):
+        """Alone, ``a`` is its own median: its usual +1 deviation reads as 0."""
+        matrix = synthetic_hourly_matrix(
+            days=40,
+            sources=("a", "b", "c", "d", "e"),
+            noise_sd=0.4,
+            seed=51,
+            biases={"a": 1.0},
+        )
+        late = pl.col("issue_time") > matrix["issue_time"].max() - timedelta(days=3)
+        matrix = matrix.with_columns(
+            pl.when(late).then(None).otherwise(pl.col(column)).alias(column)
+            for column in (
+                "fx__b__temp_c",
+                "fx__c__temp_c",
+                "fx__d__temp_c",
+                "fx__e__temp_c",
+            )
+        )
+        assert consensus_alarms(matrix, TEMP) == []
+
+    def test_frequent_source_is_not_skipped_as_degenerate(self):
+        matrix = synthetic_hourly_matrix(
+            days=40,
+            sources=("a", "b", "c", "d", "e"),
+            noise_sd=0.4,
+            snapshots_per_day=8,
+        )
+        sparse = pl.col("issue_time").dt.hour() % 12 != 0
+        matrix = matrix.with_columns(
+            pl.when(sparse).then(None).otherwise(pl.col(column)).alias(column)
+            for column in (
+                "fx__b__temp_c",
+                "fx__c__temp_c",
+                "fx__d__temp_c",
+                "fx__e__temp_c",
+            )
+        )
+        skipped = [
+            alarm
+            for alarm in consensus_alarms(matrix, TEMP)
+            if alarm.tier == CONSENSUS_SKIPPED_TIER
+        ]
+        assert skipped == []

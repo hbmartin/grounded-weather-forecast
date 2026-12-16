@@ -22,9 +22,11 @@ track record (fixed share already gives graceful re-entry either way).
 """
 
 import json
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from itertools import combinations
 from pathlib import Path
 from typing import cast
 
@@ -54,6 +56,9 @@ _SCALE_ABS_EPSILON = 1e-3  # metric milliunits: below any weather-scale signal
 _SCALE_IQR_FRACTION = 0.1  # per-variable floor as a share of the window IQR
 _DEGENERATE_NEAR_SHARE = 0.9  # residual share at the median that disables PH
 _MIN_ROWS = 48
+# A consensus needs a crowd in the row itself, not just in the schema: a lone
+# finite forecast is its own median and reads as a zero deviation.
+_MIN_CONSENSUS_SOURCES = 4
 
 RESIDUAL_SKIPPED_TIER = "residual_skipped"
 CONSENSUS_SKIPPED_TIER = "consensus_skipped"
@@ -61,13 +66,21 @@ COMMON_MODE_TIER = "common_mode"
 # Per-source residual rows folded into a common-mode headline keep their
 # data but leave the pageable-alert stream.
 RESIDUAL_COMMON_TIER = "residual_common"
+# A lone residual alarm under a latched station-drift verdict, with no
+# truth-free evidence: an amber alarm, never a red page.
+RESIDUAL_SUSPECT_TIER = "residual_suspect"
 _COMMON_MODE_SHARE = 2.0 / 3.0
 _MIN_COMMON_MODE_SOURCES = 3
-# A source whose largest excursion is this many times the median of its
-# alarmed peers' largest excursions broke on its own, not with the wall: it
-# stays pageable. Live 2026-12-16: weatherapi temp_c 1963 vs peers' median
-# 600 (3.3x); no other source on any variable exceeded 2.8x.
-_COMMON_MODE_OUTLIER_RATIO = 3.0
+# When truth is in doubt, a residual alarm stays pageable only if the source
+# separated from every peer on forecasts alone, and by far more than the
+# other sources did. Two peers is all a three-source wall has. Live
+# 2026-12-16: weatherapi temp_c separated 6.3x and 8.8x the other sources'
+# median in 1-3h and 12-24h; nothing else on temp_c, humidity_pct or
+# wind_speed_ms exceeded 2.7x.
+_MIN_PEERS = 2
+_STANDOUT_RATIO = 3.0
+# A neighbor verdict older than this is not cited as the cause of a wall.
+_VERDICT_MAX_AGE = timedelta(days=2)
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,13 +92,17 @@ class DriftAlarm:
     detail: str
 
 
+def _ph_lambda(n: int) -> float:
+    return max(_PH_LAMBDA_FLOOR, _PH_LAMBDA_SCALE * float(np.sqrt(n)))
+
+
 def _upward_page_hinkley(
     values: FloatArray, delta: float = _PH_DELTA, lam: float | None = None
 ) -> tuple[bool, float]:
     if values.shape[0] < 2:
         return False, 0.0
     if lam is None:
-        lam = max(_PH_LAMBDA_FLOOR, _PH_LAMBDA_SCALE * float(np.sqrt(values.shape[0])))
+        lam = _ph_lambda(values.shape[0])
     cumulative = 0.0
     minimum = 0.0
     maximum_excursion = 0.0
@@ -168,7 +185,7 @@ def _fast_deviations(
     sources = sorted(
         {c.split("__")[1] for c in columns if c.endswith(f"__{variable.name}")}
     )
-    if len(sources) < 4:  # a consensus needs a crowd
+    if len(sources) < _MIN_CONSENSUS_SOURCES:
         return None
     frame = matrix.select(
         "issue_time",
@@ -176,9 +193,10 @@ def _fast_deviations(
         *(pl.col(fx_col(source, variable.name)).alias(source) for source in sources),
     )
     values = frame.select(sources).to_numpy().astype(np.float64)
-    with np.errstate(invalid="ignore"):
-        consensus = np.nanmedian(values, axis=1)
+    support = np.isfinite(values).sum(axis=1)
+    consensus = _row_median(values)
     deviations = values - consensus[:, np.newaxis]
+    deviations[support < _MIN_CONSENSUS_SOURCES] = np.nan
     # numpy turns a missing value into NaN, and a polars mean propagates NaN, so
     # one QC-rejected hour would erase a whole (issue, bucket) cell. Restore
     # missingness so a partly rejected source keeps its remaining deviations.
@@ -195,6 +213,13 @@ def _fast_deviations(
         .agg(*(pl.col(source).mean() for source in sources))
         .sort("issue_time", "lead_bucket")
     )
+
+
+def _row_median(values: FloatArray) -> FloatArray:
+    """Median of the finite values in each row; NaN for a row with none."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmedian(values, axis=1)
 
 
 def consensus_alarms(matrix: pl.DataFrame, variable: VariableSpec) -> list[DriftAlarm]:
@@ -374,8 +399,62 @@ def residual_alarms(
     return alarms
 
 
-def _variable_source_count(matrix: pl.DataFrame, variable_name: str) -> int:
-    return len(
+def _fresh_drift_verdict(
+    truth_qc: Mapping[str, object] | None, as_of: date | None
+) -> Mapping[str, object] | None:
+    """The neighbor verdict, unless it predates the matrix by ``_VERDICT_MAX_AGE``."""
+    if not isinstance(truth_qc, Mapping):
+        return None
+    block = truth_qc.get("drift_verdict")
+    if not isinstance(block, Mapping):
+        return None
+    stamp = block.get("as_of_date")
+    if as_of is not None and isinstance(stamp, str):
+        try:
+            verdict_date = date.fromisoformat(stamp)
+        except ValueError:
+            return None
+        if as_of - verdict_date > _VERDICT_MAX_AGE:
+            return None
+    return cast(Mapping[str, object], block)
+
+
+def _station_drift_latched(verdict: Mapping[str, object] | None) -> bool:
+    return (
+        verdict is not None
+        and bool(verdict.get("latched"))
+        and verdict.get("attribution") == "station_drift"
+    )
+
+
+def _common_mode_detail(verdict: Mapping[str, object] | None) -> str:
+    """One interpretable line in place of a wall of per-source alarms."""
+    if verdict is not None:
+        if _station_drift_latched(verdict):
+            return (
+                "suspect station truth: the neighbor cross-check holds a "
+                "latched station-drift verdict — do not trust these "
+                "residual alarms as provider failures"
+            )
+        if verdict.get("attribution") == "regime":
+            return (
+                "regime event: the neighbor network shifted too — expect "
+                "NWP to catch up and the alarms to clear"
+            )
+        if verdict.get("exceeded") is False:
+            return (
+                "neighbor cross-check is clean — a shared forecast-model "
+                "regression or a local regime NWP misses; watch for "
+                "reversion (regimes revert, drifts persist)"
+            )
+    return (
+        "no current neighbor cross-check verdict available to arbitrate — run "
+        "truth-qc for attribution"
+    )
+
+
+def _variable_sources(matrix: pl.DataFrame, variable_name: str) -> list[str]:
+    return sorted(
         {
             column.split("__")[1]
             for column in matrix.columns
@@ -384,57 +463,151 @@ def _variable_source_count(matrix: pl.DataFrame, variable_name: str) -> int:
     )
 
 
-def _common_mode_detail(truth_qc: Mapping[str, object] | None) -> str:
-    """One interpretable line in place of a wall of per-source alarms."""
-    if isinstance(truth_qc, Mapping):
-        block = truth_qc.get("drift_verdict")
-        if isinstance(block, Mapping):
-            attribution = block.get("attribution")
-            latched = bool(block.get("latched"))
-            if latched and attribution == "station_drift":
-                return (
-                    "suspect station truth: the neighbor cross-check holds a "
-                    "latched station-drift verdict — do not trust these "
-                    "residual alarms as provider failures"
-                )
-            if attribution == "regime":
-                return (
-                    "regime event: the neighbor network shifted too — expect "
-                    "NWP to catch up and the alarms to clear"
-                )
-            if block.get("exceeded") is False:
-                return (
-                    "neighbor cross-check is clean — a shared forecast-model "
-                    "regression or a local regime NWP misses; watch for "
-                    "reversion (regimes revert, drifts persist)"
-                )
+def _pair_differences(
+    matrix: pl.DataFrame, variable_name: str, sources: list[str]
+) -> pl.DataFrame:
+    """Per issue and lead bucket, the mean difference of each pair of sources."""
     return (
-        "no neighbor cross-check verdict available to arbitrate — run "
-        "truth-qc for attribution"
+        _with_lead_bucket(matrix)
+        .select(
+            "issue_time",
+            "lead_bucket",
+            *(
+                (
+                    pl.col(fx_col(first, variable_name))
+                    - pl.col(fx_col(second, variable_name))
+                ).alias(f"{first}|{second}")
+                for first, second in combinations(sources, 2)
+            ),
+        )
+        .fill_nan(None)
+        .group_by("issue_time", "lead_bucket")
+        .agg(pl.exclude("issue_time", "lead_bucket").mean())
+        .sort("issue_time", "lead_bucket")
     )
 
 
-def _common_mode_standouts(
-    rows: list[dict[str, object]], variable_name: str
-) -> dict[str, float]:
-    """Sources whose own break dwarfs the shared one, with their peer ratio."""
-    peaks: dict[str, float] = {}
-    for row in rows:
-        if row["variable"] == variable_name and row["tier"] == "residual":
-            source = str(row["source"])
-            statistic = float(cast(float, row["statistic"]))
-            peaks[source] = max(peaks.get(source, statistic), statistic)
-    standouts: dict[str, float] = {}
-    for source, peak in peaks.items():
-        # Two alarms out of three sources already form a wall, so a single
-        # alarmed peer is enough to compare against.
-        peers = [value for other, value in peaks.items() if other != source]
-        if not peers:
-            continue
-        typical = float(np.median(peers))
-        if typical > 0.0 and peak >= _COMMON_MODE_OUTLIER_RATIO * typical:
-            standouts[source] = peak / typical
+def _separation(series: FloatArray) -> float | None:
+    """Page-Hinkley excursion over its own alarm threshold; ``None`` if too short.
+
+    Dividing by the threshold, which grows with the series length, keeps
+    pairs with more shared issues from looking more separated. A
+    near-constant difference (two sources serving the same model) is 0.
+    """
+    if series.shape[0] < _MIN_ROWS:
+        return None
+    robust = _residual_scale(series)
+    if robust.degenerate:
+        return 0.0
+    standardized: FloatArray = np.clip(
+        (series - robust.center) / robust.scale, -_PH_CLIP_SIGMA, _PH_CLIP_SIGMA
+    )
+    _, excursion = page_hinkley(standardized)
+    return excursion / _ph_lambda(series.shape[0])
+
+
+def _peer_separation(
+    matrix: pl.DataFrame, variable_name: str, sources: list[str]
+) -> dict[str, dict[str, float]]:
+    """bucket -> source -> its weakest separation from any comparable peer."""
+    weakest: dict[str, dict[str, list[float]]] = {}
+    pairs = list(combinations(sources, 2))
+    for bucket_key, frame in (
+        _pair_differences(matrix, variable_name, sources)
+        .partition_by("lead_bucket", as_dict=True)
+        .items()
+    ):
+        bucket = weakest.setdefault(str(bucket_key[0]), {})
+        for first, second in pairs:
+            series = frame[f"{first}|{second}"].drop_nulls().to_numpy()
+            if (separation := _separation(series.astype(np.float64))) is None:
+                continue
+            bucket.setdefault(first, []).append(separation)
+            bucket.setdefault(second, []).append(separation)
+    return {
+        bucket: {
+            source: min(values)
+            for source, values in by_source.items()
+            if len(values) >= _MIN_PEERS
+        }
+        for bucket, by_source in weakest.items()
+    }
+
+
+def peer_standouts(
+    matrix: pl.DataFrame, variable_name: str
+) -> dict[tuple[str, str], tuple[float, float]]:
+    """Truth-free evidence that a source broke on its own.
+
+    Returns (source, bucket) -> (separation, ratio). Page-Hinkley runs on the
+    per-issue difference between each pair of sources over the issues both
+    forecast, and a source's separation is its weakest pair's excursion over
+    the alarm threshold. It stands out when that exceeds 1 (it separated from
+    every comparable peer, at least ``_MIN_PEERS``) and ``_STANDOUT_RATIO``
+    times the median separation of the other sources in the bucket. A shift
+    in the verifying station moves no difference; shared rows make issue
+    counts and noise scales irrelevant; and the weakest pair keeps one broken
+    source from making the peers it is compared with look separated too.
+    """
+    sources = _variable_sources(matrix, variable_name)
+    if len(sources) <= _MIN_PEERS:
+        return {}
+    standouts: dict[tuple[str, str], tuple[float, float]] = {}
+    for bucket, separation in _peer_separation(matrix, variable_name, sources).items():
+        for source, value in separation.items():
+            others = [v for other, v in separation.items() if other != source]
+            typical = float(np.median(others)) if others else 0.0
+            ratio = value / typical if typical > 0.0 else float("inf")
+            if value > 1.0 and ratio >= _STANDOUT_RATIO:
+                standouts[(source, bucket)] = (value, ratio)
     return standouts
+
+
+def _evidence_detail(
+    row: dict[str, object],
+    standout: tuple[float, float],
+    verdict: Mapping[str, object] | None,
+) -> str:
+    separation, ratio = standout
+    times = (
+        "every other source separated less"
+        if ratio == float("inf")
+        else (f"{ratio:.1f}x the other sources in this bucket")
+    )
+    detail = (
+        f"{row['detail']}; also separated from every peer on forecasts alone "
+        f"(weakest pair at {separation:.1f}x its Page-Hinkley threshold, "
+        f"{times}), so it broke on its own"
+    )
+    if _station_drift_latched(verdict):
+        detail += (
+            "; station truth is also suspect (latched station-drift verdict), "
+            "so the residual size overstates the provider's own break"
+        )
+    return detail
+
+
+def _judge_residuals(
+    rows: list[dict[str, object]],
+    standouts: Mapping[tuple[str, str], tuple[float, float]],
+    verdict: Mapping[str, object] | None,
+    *,
+    common: bool,
+) -> None:
+    """Keep a residual alarm pageable only with truth-free peer evidence."""
+    for row in rows:
+        key = (str(row["source"]), str(row["lead_bucket"]))
+        if (standout := standouts.get(key)) is not None:
+            row["detail"] = _evidence_detail(row, standout, verdict)
+        elif common:
+            row["tier"] = RESIDUAL_COMMON_TIER
+        else:
+            row["tier"] = RESIDUAL_SUSPECT_TIER
+            row["detail"] = (
+                f"{row['detail']}; station truth is suspect (latched "
+                "station-drift verdict) and the source did not stand out from "
+                "its peers: check the station before the provider"
+            )
 
 
 def _collapse_common_mode(
@@ -442,35 +615,47 @@ def _collapse_common_mode(
     matrix: pl.DataFrame,
     truth_qc: Mapping[str, object] | None,
 ) -> list[dict[str, object]]:
-    """Fold per-source residual walls into one attributed headline per variable.
+    """Ask residual alarms for truth-free evidence when truth is in doubt.
 
-    When most sources alarm on the same variable at once, the per-source
-    rows say nothing about which source broke — the common factor is the
-    verifying station or the regional regime, and the truth-QC neighbor
-    verdict is the arbiter (future-work #24's cross-method invariant).
+    Truth is in doubt when most sources alarm on one variable at once (a
+    common-mode wall), or when a fresh neighbor verdict says the station
+    drifted. The residuals alone cannot then say which source broke, so a
+    residual alarm stays pageable (red) only with evidence from
+    ``peer_standouts`` in the same lead bucket. Without it, a wall row
+    folds into one attributed headline per variable (future-work #24's
+    cross-method invariant) and a lone alarm under a station verdict drops
+    to the amber ``residual_suspect`` tier.
     """
+    newest = matrix["issue_time"].max() if "issue_time" in matrix.columns else None
+    verdict = _fresh_drift_verdict(
+        truth_qc, newest.date() if isinstance(newest, datetime) else None
+    )
+    station_suspect = _station_drift_latched(verdict)
     by_variable: dict[str, set[str]] = {}
     for row in rows:
         if row["tier"] == "residual":
             by_variable.setdefault(str(row["variable"]), set()).add(str(row["source"]))
     collapsed = list(rows)
     for variable_name, alarmed in sorted(by_variable.items()):
-        n_sources = _variable_source_count(matrix, variable_name)
-        if n_sources < _MIN_COMMON_MODE_SOURCES:
+        n_sources = len(_variable_sources(matrix, variable_name))
+        common = (
+            n_sources >= _MIN_COMMON_MODE_SOURCES
+            and len(alarmed) / n_sources >= _COMMON_MODE_SHARE
+        )
+        if not (common or station_suspect):
             continue
-        if len(alarmed) / n_sources < _COMMON_MODE_SHARE:
+        _judge_residuals(
+            [
+                row
+                for row in collapsed
+                if row["variable"] == variable_name and row["tier"] == "residual"
+            ],
+            peer_standouts(matrix, variable_name),
+            verdict,
+            common=common,
+        )
+        if not common:
             continue
-        standouts = _common_mode_standouts(collapsed, variable_name)
-        for row in collapsed:
-            if row["variable"] != variable_name or row["tier"] != "residual":
-                continue
-            if (ratio := standouts.get(str(row["source"]))) is not None:
-                row["detail"] = (
-                    f"{row['detail']}; stands out from the common-mode wall "
-                    f"({ratio:.1f}x the peers' median excursion)"
-                )
-            else:
-                row["tier"] = RESIDUAL_COMMON_TIER
         collapsed.insert(
             0,
             {
@@ -481,7 +666,7 @@ def _collapse_common_mode(
                 "statistic": float(len(alarmed)),
                 "detail": (
                     f"{len(alarmed)}/{n_sources} sources threw residual "
-                    f"alarms together; {_common_mode_detail(truth_qc)}"
+                    f"alarms together; {_common_mode_detail(verdict)}"
                 ),
             },
         )
