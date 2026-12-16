@@ -88,6 +88,36 @@ such a cell can emit a slope of several hundred and destroy the forecast. Both
 guards fail to the identity map, which is the honest answer: *we learned nothing
 here, so we change nothing.*
 
+### Precipitation amounts: ratio grounding
+
+*Implemented in: `blenders/grounding.py::fit_ratio`, `AffineGrounding.fit`*
+
+For `precip_mm` and `precip_sum_mm` (`contracts.PRECIP_AMOUNTS`), every
+`AffineGrounding` fits a line through the origin instead of an intercept:
+
+$$\hat{y} = r\,x, \qquad r = 1 + \frac{d}{d + d_0}\left(\operatorname{clip}\!\left(\frac{\sum y}{\sum x},\ 0.25,\ 4\right) - 1\right)$$
+
+- $d$ counts the distinct valid days on which the source or the station was
+  wet: the UTC day of `valid_time` for hourly rows, `forecast_date` for daily
+  rows, and wet rows when the matrix has neither.
+- $d_0 = 10$ (`_RATIO_PRIOR_WET_DAYS`). Wet days are counted rather than rows
+  because one storm fills many rows, and its total is what the ratio leans on.
+- Training with no wet case, or no forecast rain, returns the identity.
+- The result is stored as $(0, r)$. The bucket blend of §2 therefore keeps the
+  intercept at exactly zero, and a dry consensus stays 0.0.
+
+The additive intercept this replaces learned $\bar{y} - \bar{x}$ of 2.2–5.9 mm
+at lead 0 from eight wet days, one of them a 166.9 mm storm. It served a
+0.0 mm consensus as 4.4 mm and added about 9.7 mm to dry D8 and D9 days.
+
+Methods that still shift an amount additively are not offered for
+precipitation amounts (`blenders/registry.py::_ADDITIVE_AMOUNT_GROUNDING`):
+
+- the EWMA and harmonic groundings;
+- `conformal_ewma`;
+- `affine_equal_weight`, whose free slope the ratio fit ignores, so it would
+  only duplicate `grounded_equal_weight`.
+
 ---
 
 ## 2. Per-bucket empirical-Bayes shrinkage

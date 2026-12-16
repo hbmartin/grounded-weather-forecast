@@ -15,6 +15,11 @@ grounding exists to remove. A bias-only correction is equivariant to level
 shifts and cannot do that. Set ``slope_shrinkage`` above zero to buy the slope
 back once the training window is seasonally representative; the leaderboard
 carries both variants so the data, not this docstring, decides.
+
+Precipitation amounts are the exception. An intercept turns a dry consensus
+into rain: per-source mean(y - x) at lead 0 was 2.2-5.9 mm on eight wet days,
+and a 0.0 mm consensus served as 4.4 mm. Amounts get ``y ~ r*x`` through the
+origin instead (``fit_ratio``), so zero stays zero.
 """
 
 from dataclasses import dataclass, field
@@ -23,7 +28,9 @@ from typing import Literal
 import numpy as np
 
 from grounded_weather_forecast.blenders.protocol import FittedBuckets, PerBucketFitter
+from grounded_weather_forecast.blenders.row_time import time_us
 from grounded_weather_forecast.contracts import (
+    PRECIP_AMOUNTS,
     FloatArray,
     ForecastMatrix,
     SupervisedSlice,
@@ -40,6 +47,12 @@ FREE_SLOPE = 1.0
 _MIN_FIT_ROWS = 24
 _MIN_VARIANCE = 1e-9
 _MAX_ABS_SLOPE = 5.0
+# Ratio grounding: the observed ratio of totals is shrunk toward 1 as if it
+# had been joined by this many wet days at ratio 1. Wet days, not wet rows:
+# one storm fills many rows, and its total is what the ratio leans on.
+_RATIO_PRIOR_WET_DAYS = 10.0
+_RATIO_BOUNDS = (0.25, 4.0)
+_DAY_US = 86_400_000_000
 
 type InterceptEstimator = Literal["mean", "median"]
 
@@ -83,6 +96,42 @@ def fit_affine(
     return y_mean - slope * x_mean, slope
 
 
+def _day_labels(x: ForecastMatrix) -> np.ndarray | None:
+    """Each row's valid day: the UTC day of ``valid_time`` (hourly) or the
+    ``forecast_date`` (daily), or ``None`` when the matrix carries neither."""
+    if (valid := time_us(x, "valid_time")) is not None:
+        return valid // _DAY_US
+    if (dates := time_us(x, "forecast_date")) is not None:
+        return dates // _DAY_US
+    return None
+
+
+def fit_ratio(
+    x: FloatArray,
+    y: FloatArray,
+    days: np.ndarray | None = None,
+    min_rows: int = _MIN_FIT_ROWS,
+) -> tuple[float, float]:
+    """Fit ``y ~ r*x`` through the origin for a zero-inflated amount.
+
+    ``r`` is the ratio of totals, clipped to ``_RATIO_BOUNDS`` and shrunk
+    toward 1 by ``d / (d + _RATIO_PRIOR_WET_DAYS)``, where ``d`` counts the
+    distinct ``days`` with a wet forecast or observation (wet rows when no
+    day labels exist). Returned as ``(0, r)`` so the affine machinery, and
+    its bucket blend, keep the intercept at exactly zero.
+    """
+    if x.shape[0] < min_rows:
+        return IDENTITY
+    wet = (x > 0.0) | (y > 0.0)
+    total_x, total_y = float(x.sum()), float(y.sum())
+    if not wet.any() or total_x <= 0.0:
+        return IDENTITY
+    wet_days = np.unique(days[wet]).shape[0] if days is not None else int(wet.sum())
+    ratio = float(np.clip(total_y / total_x, *_RATIO_BOUNDS))
+    weight = wet_days / (wet_days + _RATIO_PRIOR_WET_DAYS)
+    return 0.0, 1.0 + weight * (ratio - 1.0)
+
+
 def _blend_affine(
     local: tuple[float, float],
     global_state: tuple[float, float],
@@ -124,12 +173,21 @@ class AffineGrounding:
         self._sources = train.x.sources
         self.buckets = buckets_for_product(train.x.product)
         values, y = train.x.values, train.y
+        amount = train.variable.name in PRECIP_AMOUNTS
+        days = _day_labels(train.x) if amount else None
         for index, source in enumerate(self._sources):
 
             def fit_one(rows: np.ndarray, index: int = index) -> tuple[float, float]:
                 available = rows[train.x.availability[rows, index]]
                 # min_rows=1: the fitter's shrinkage blend, not an identity
                 # cliff, is what guards thin buckets here.
+                if amount:
+                    return fit_ratio(
+                        values[available, index],
+                        y[available],
+                        days[available] if days is not None else None,
+                        min_rows=1,
+                    )
                 return fit_affine(
                     values[available, index],
                     y[available],

@@ -325,6 +325,9 @@ Quasi-logarithmic (error grows that way), with edges on the provider raggedness
 cliffs (24/48/168/240 h — where providers' horizons actually end). `leads.py` is
 the single source of truth: change it there and every fit, every score and every
 report follows. Fewer buckets = more data per bucket but less lead resolution.
+The hourly product serves leads below 96 h, so by default the backtest scores
+only the buckets up to `48-96h`; `[backtest] max_scored_lead_hours` raises that
+cap ([configuration](reference/configuration.md#backtest)).
 
 ### QC thresholds (`[qc]` in config)
 

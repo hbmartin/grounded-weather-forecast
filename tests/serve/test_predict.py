@@ -1405,7 +1405,7 @@ class TestSnapshot:
         assert late.height > 0
         assert late["ewagg__coverage_frac"].min() == pytest.approx(1.0)
         assert late["path__nws__max"].drop_nulls().len() == late.height
-        assert build_snapshot(config, NOW).hourly["lead_hours"].max() <= 96
+        assert build_snapshot(config, NOW).hourly["lead_hours"].max() < 96
 
     def test_as_of_view(self, config):
         snapshot = build_snapshot(config, NOW)
