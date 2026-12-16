@@ -300,7 +300,7 @@ fresh backtests and compatible approvals.
 | `initial_train_days` | int > 0 | `90` | archive span required before the first fold origin |
 | `step_days` | int > 0 | `7` | spacing between rolling origins |
 | `rolling_window_days` | int > 0 | `180` | training window length when `--window rolling` |
-| `max_scored_lead_hours` | int > 0 | `96` | hourly test rows at or beyond this lead are not scored |
+| `max_scored_lead_hours` | int ≥ 96 | `96` | hourly test rows at or beyond this lead are not scored |
 
 The issue-time span must exceed `initial_train_days` before the first test
 origin, more than 90 days by default, and usable training/test data must exist.
@@ -317,7 +317,10 @@ justify future-truth pending status. Legacy manifests remain scoreable.
 buckets get no scores, boards or selections. Only test rows are capped. Training
 rows, fold origins and the daily aggregates built from hourly paths are
 unchanged, so the scores on leads below the cap equal an uncapped run's. Raise
-it, for example to `1000`, to score every hourly lead for research.
+it, for example to `1000`, to score every hourly lead for research. A value
+below 96 is refused: serving selects per lead bucket up to 96 h, so a 72 h cap
+would elect the `48-96h` bucket from leads 48–71 only, and a 48 h cap would
+leave that bucket without evidence.
 
 ---
 
