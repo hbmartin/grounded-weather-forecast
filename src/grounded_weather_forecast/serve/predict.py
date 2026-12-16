@@ -71,6 +71,7 @@ from grounded_weather_forecast.dataset.truth import observed_rainfall
 from grounded_weather_forecast.evaluation import dataset_fingerprint
 from grounded_weather_forecast.health_policy import STATION_ANCHOR_MAX_AGE
 from grounded_weather_forecast.leads import (
+    HOURLY_HORIZON_HOURS,
     MINUTELY_BUCKETS,
     daily_bucket,
     hourly_bucket,
@@ -125,7 +126,6 @@ from grounded_weather_forecast.serve.surrogate import (
 )
 
 MINUTELY_HORIZON_MINUTES = 60
-HOURLY_HORIZON_HOURS = 96
 DAILY_HORIZON_DAYS = 10
 OBS_STALENESS = STATION_ANCHOR_MAX_AGE
 _MINUTELY_VARIABLES = (
@@ -228,7 +228,8 @@ def build_snapshot(
         config,
         ensembles_daily=active_ensembles_daily(config),
     ).filter(pl.col("lead_days") < DAILY_HORIZON_DAYS)
-    hourly = full_hourly.filter(pl.col("lead_hours") <= HOURLY_HORIZON_HOURS)
+    # Strictly below: lead 96 h opens the 96-168h bucket, which is not scored.
+    hourly = full_hourly.filter(pl.col("lead_hours") < HOURLY_HORIZON_HOURS)
     minutely = archive.minutely.filter(
         (pl.col("fetched_at") <= issue_time)
         & (

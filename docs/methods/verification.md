@@ -200,6 +200,21 @@ Fold plans are computed in epoch microseconds. Both **expanding** and **rolling*
 different questions: expanding asks *what do you know?*, rolling asks *what have
 you learned lately?*
 
+### Scored hourly horizon
+
+*Implemented in: `backtest/engine.py::_scored_lead_mask`, `leads.py::HOURLY_HORIZON_HOURS`*
+
+Hourly test rows are scored only when $\ell < L_{\max}$, where
+$L_{\max}$ is `[backtest] max_scored_lead_hours`. It defaults to
+`HOURLY_HORIZON_HOURS` = 96, the horizon the hourly product serves
+(`serve/predict.py` keeps $\ell < 96$), so the last scored bucket is `48-96h`.
+
+The cap applies to the test set only. Training rows, fold origins and
+`truth_known_at` are as above, and the daily product is never capped. Blender
+predictions are row-wise given the fitted state, so a capped run's scores equal
+an uncapped run's on every lead both score. The longer buckets used to cost a fit
+on every fold for selections that no served value used.
+
 ### Evaluation outcomes and snapshot clock
 
 *Implemented in: `backtest/splits.py`, `backtest/outcomes.py`,

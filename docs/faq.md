@@ -191,8 +191,9 @@ Degraded status prints to stderr, so `--out -` still gives clean JSON on stdout.
 `n` is the number of scored cases in that slice, and it is printed precisely so a
 thin slice announces its own lack of power rather than hiding behind a p-value.
 
-Small `n` usually means: a short archive, a long lead bucket (a 240h+ bucket
-needs 10 days of archive per case), a variable few providers publish, or a method
+Small `n` usually means: a short archive, a long lead bucket (a `48-96h` case
+needs four days of archive; the longer hourly buckets are not scored unless
+`[backtest] max_scored_lead_hours` is raised), a variable few providers publish, or a method
 that **abstained** on most rows because it could not fit. The last is by design —
 see [Methods: notation §6](methods/notation.md#6-abstention-is-a-first-class-outcome).
 

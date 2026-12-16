@@ -11,6 +11,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 
+import numpy as np
+import numpy.typing as npt
 import polars as pl
 
 from grounded_weather_forecast.backtest.outcomes import BacktestDiagnostics
@@ -63,6 +65,20 @@ class BacktestRequest:
         if isinstance(self.semantics, dict):
             return self.semantics.get(variable.name, TruthSemantics.INSTANTANEOUS)
         return self.semantics
+
+
+def _scored_lead_mask(
+    matrix: pl.DataFrame, request: BacktestRequest, config: Config
+) -> npt.NDArray[np.bool_] | None:
+    """Hourly rows short enough to be served, or ``None`` to score every row.
+
+    Only test rows are capped: training rows, fold origins and the daily
+    aggregates built from hourly paths are unchanged, so a capped run's
+    scores equal an uncapped run's on the leads both score.
+    """
+    if request.daily:
+        return None
+    return matrix["lead_hours"].to_numpy() < config.backtest.max_scored_lead_hours
 
 
 def _lead_and_valid(
@@ -135,11 +151,17 @@ def iter_backtest_scores(
     progress = diagnostics.progress if diagnostics is not None else None
     if progress is not None:
         progress.planned(len(folds))
+    scored_lead = _scored_lead_mask(matrix, request, config)
     for fold_index, fold in enumerate(folds, 1):
         if progress is not None:
             progress.start_fold(fold_index)
+        test_rows = (
+            fold.test_rows
+            if scored_lead is None
+            else fold.test_rows[scored_lead[fold.test_rows]]
+        )
         train_frame = matrix[fold.train_rows]
-        test_frame = matrix[fold.test_rows]
+        test_frame = matrix[test_rows]
         for variable in request.variables:
             semantics = semantics_by_variable[variable.name]
             truth_column = truth_column_for(variable, semantics)
@@ -152,7 +174,7 @@ def iter_backtest_scores(
                 for method in request.methods
             ):
                 diagnostics.observe_tests(
-                    truth_known[fold.test_rows],
+                    truth_known[test_rows],
                     usable_training=not train_scored.is_empty(),
                 )
             if train_scored.is_empty() or test_scored.is_empty():

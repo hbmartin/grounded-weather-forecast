@@ -28,6 +28,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The backtest scores hourly leads below 96 h only, the horizon the hourly
+  product serves (`[backtest] max_scored_lead_hours`, default 96). The
+  `96-168h`, `168-240h` and `240h+` buckets drew fits on every fold and
+  selected nothing that is served. Training rows, fold origins and the daily
+  aggregates are unchanged. Serving now stops strictly below 96 h, so every
+  served lead falls in a scored bucket.
 - Evidence identity covers only the code that writes scores. `code_identity()`
   digests the static import closure of the backtest engines, blenders and
   dataset build, instead of every package file, so serving, report, dashboard
