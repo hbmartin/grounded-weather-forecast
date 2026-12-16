@@ -217,7 +217,7 @@ def product_eprocess_store(
         cache[product] = EProcessStore.load(
             config.artifacts_dir / "eprocess" / f"{product}_live.json",
             config_fingerprint(config),
-            code_identity(),
+            code_identity(__name__),
         )
     return cache[product]
 

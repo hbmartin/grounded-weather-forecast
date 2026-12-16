@@ -27,7 +27,12 @@ synoptic_token = "$SYNOPTIC_TOKEN"
 
 No other setting consults the environment. Everything else is in the file, which
 is what makes the `config_fingerprint` a complete description of how a run was
-configured.
+configured. The fingerprint deliberately leaves out `[promotion]`, `[reports]
+dir`, `[artifacts] dir`, `[dashboard.interval_expectations]` and
+`[reports.publication]`. They decide where evidence goes and how it is judged,
+not what a score row contains, so changing them keeps existing evaluations and
+approvals valid
+([ADR 0007](../adr/0007-evidence-identity-is-the-evaluation-import-closure.md)).
 
 ---
 

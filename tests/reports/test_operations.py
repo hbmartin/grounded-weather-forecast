@@ -469,12 +469,18 @@ class TestIdentityChanges:
     def test_config_change_names_the_keys(self, tmp_path):
         before = write_config(tmp_path)
         operations.identity_changes(before, now=NOW)
-        after = write_config(tmp_path, extra_toml="\n[promotion]\nalpha = 0.2\n")
+        after = write_config(tmp_path, extra_toml="\n[backtest]\nstep_days = 14\n")
         changes = operations.identity_changes(after, now=NOW)
         assert changes.height == 1
         row = changes.row(0, named=True)
         assert row["kind"] == "config"
-        assert "promotion.alpha" in row["detail"]
+        assert "backtest.step_days" in row["detail"]
+
+    def test_promotion_change_is_not_an_evidence_identity_change(self, tmp_path):
+        before = write_config(tmp_path)
+        operations.identity_changes(before, now=NOW)
+        after = write_config(tmp_path, extra_toml="\n[promotion]\nalpha = 0.2\n")
+        assert operations.identity_changes(after, now=NOW).is_empty()
 
     def test_code_change_is_recorded(self, tmp_path, monkeypatch):
         config = write_config(tmp_path)

@@ -28,6 +28,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Evidence identity covers only the code that writes scores. `code_identity()`
+  digests the static import closure of the backtest engines, blenders and
+  dataset build, instead of every package file, so serving, report, dashboard
+  and operations commits no longer degrade serving, force a 6–8 h re-backtest,
+  or reset live-gate evidence. `config_fingerprint` leaves out `[promotion]`
+  and the output directories. E-process wealth still resets when its betting
+  rule changes. Existing evidence is invalidated once.
+  ([ADR 0007](docs/adr/0007-evidence-identity-is-the-evaluation-import-closure.md))
 - Fitting and score-reader benchmarks checkpoint completed samples in retained,
   flushed scratch journals before final publication. Recovery failures preserve
   the original exception, safe-path Python launchers resolve sibling tooling,

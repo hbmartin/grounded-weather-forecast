@@ -25,7 +25,12 @@ class ConfigError(ValueError):
 
 
 def config_fingerprint(config: "Config") -> str:
-    """Stable evaluation identity, available without importing persistence."""
+    """Stable evaluation identity, available without importing persistence.
+
+    Hashes ``repr(config)``, so a field declared ``repr=False`` stays out:
+    output locations, promotion rules and report presentation decide where
+    evidence goes and how it is judged, never what a score row contains.
+    """
     return hashlib.sha256(repr(config).encode()).hexdigest()[:16]
 
 
@@ -320,10 +325,12 @@ class Config:
     ensembles: EnsemblesConfig
     backtest: BacktestConfig
     predict: PredictConfig
-    promotion: PromotionConfig
+    # Selection reads scores without changing them; a rule change takes effect
+    # at the next report rather than invalidating every evaluation.
+    promotion: PromotionConfig = field(repr=False)
     truth_qc: TruthQcConfig
-    reports_dir: Path
-    artifacts_dir: Path
+    reports_dir: Path = field(repr=False)
+    artifacts_dir: Path = field(repr=False)
     neighbors: NeighborsConfig = NeighborsConfig()
     orographic_prior: OrographicPrior | None = None
     # Report presentation settings do not change the evidence fingerprint.
