@@ -59,3 +59,39 @@ class TestDieboldMariano:
             diebold_mariano(np.zeros(10), np.zeros(10), horizon_steps=0)
         with pytest.raises(ValueError, match="less than sample count"):
             diebold_mariano(np.zeros(10), np.zeros(10), horizon_steps=10)
+
+
+class TestBandwidthIsNotTheHorizon:
+    """2026-12-16 review (C2): the 24-lag floor was also passed as HLN's h."""
+
+    def clear_difference(self, n, seed=5):
+        rng = np.random.default_rng(seed)
+        loss_b = np.abs(rng.normal(size=n)) + 1.0
+        return loss_b - 0.5 + rng.normal(scale=0.3, size=n), loss_b
+
+    def test_hln_uses_the_horizon_only(self):
+        loss_a, loss_b = self.clear_difference(60)
+        floor_as_horizon = diebold_mariano(loss_a, loss_b, horizon_steps=25)
+        floor_as_bandwidth = diebold_mariano(
+            loss_a, loss_b, horizon_steps=1, hac_lags=24
+        )
+        # Same bandwidth, so the HAC variance is identical; only HLN differs.
+        assert abs(floor_as_bandwidth.statistic) > abs(floor_as_horizon.statistic)
+        assert floor_as_bandwidth.significant
+
+    def test_a_short_series_at_a_wide_bandwidth_has_no_p_value(self):
+        loss_a, loss_b = self.clear_difference(30)
+        result = diebold_mariano(loss_a, loss_b, horizon_steps=1, hac_lags=24)
+        assert result.p_value is None
+        assert not result.significant
+        assert result.mean_loss_diff == pytest.approx(-0.5, abs=0.2)
+        assert diebold_mariano(loss_a, loss_b).significant
+
+    def test_the_wider_of_horizon_and_floor_sets_the_bandwidth(self):
+        loss_a, loss_b = self.clear_difference(200)
+        by_floor = diebold_mariano(loss_a, loss_b, horizon_steps=3, hac_lags=10)
+        by_horizon = diebold_mariano(loss_a, loss_b, horizon_steps=11)
+        # Bandwidth 10 both ways; HLN differs only through h (3 vs 11).
+        assert by_floor.p_value is not None
+        assert by_horizon.p_value is not None
+        assert abs(by_floor.statistic) > abs(by_horizon.statistic)

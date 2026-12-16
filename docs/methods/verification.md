@@ -133,10 +133,11 @@ $d_t = \ell^A_t - \ell^B_t$.
 $$\text{DM} = \frac{\bar{d}}{\sqrt{\widehat{\operatorname{Var}}(\bar{d})}} \cdot \text{HLN}(n, h)$$
 
 **Bartlett-kernel HAC variance.** At multi-hour leads, consecutive forecast errors
-are serially correlated and the naive variance is far too small:
+are serially correlated and the naive variance is far too small. With bandwidth
+$L$:
 
 $$\widehat{\operatorname{Var}}(\bar{d}) = \frac{1}{n}\left(\hat\gamma_0 +
-2\sum_{j=1}^{\min(h-1,\,n-1)} \left(1 - \frac{j}{h}\right)\hat\gamma_j\right)$$
+2\sum_{j=1}^{\min(L,\,n-1)} \left(1 - \frac{j}{L+1}\right)\hat\gamma_j\right)$$
 
 floored at 0 (a truncated HAC estimator can go negative).
 
@@ -145,19 +146,27 @@ because these slices have hundreds rather than millions of samples:
 
 $$\text{HLN}(n, h) = \sqrt{\frac{n + 1 - 2h + h(h-1)/n}{n}}$$
 
-**Horizon.** `reports/leaderboard.py::_dm_columns` sets the number of
-lags $h - 1$ from the comparison's shortest lead $\ell$, counted in the
-product's step (hours, minutes or days):
+**Horizon and bandwidth are separate.** `reports/leaderboard.py::_dm_columns`
+sets the forecast horizon $h$ from the comparison's shortest lead $\ell$,
+counted in the product's step (hours, minutes or days), and passes the floor
+$f$ as `hac_lags`:
 
-$$h - 1 = \min\bigl(\max(\ell, f),\ \max(47, f),\ n - 2\bigr)$$
+$$h - 1 = \min\bigl(\ell,\ \max(47, f),\ n - 2\bigr),
+\qquad L = \max(h - 1,\ f)$$
 
 The floor $f$ is 24 for hourly, 60 for minutely and 2 for daily
 (`_DM_LAG_FLOOR`). Collapsed losses stay correlated for about a day at every
-lead, so a 0–1 h comparison no longer runs with zero lags. The differentials
-are absolute errors, or squared errors for PoP
+lead, so a 0–1 h comparison runs with 24 lags rather than none. The floor
+widens only the HAC bandwidth $L$; HLN uses $h$. Until 2026-12 the floor was
+passed as $h$ itself, so HLN shrank every short-series statistic toward zero
+($p \approx 1$ for $n \le 25$ hourly). The differentials are absolute
+errors, or squared errors for PoP
 ([selection loss](model-selection.md#selection-loss)).
 
-**Guards.** `MIN_SAMPLES = 8`; $h \ge 1$ and $h < n$ required. A zero variance
+**Guards.** `MIN_SAMPLES = 8`; $h \ge 1$ and $h < n$ required. With
+$n < 2(L + 1)$ the variance cannot be estimated at that bandwidth, so the
+p-value is null (not significant) rather than a number that only looks like
+evidence: 50 hourly, 122 minutely or 6 daily samples at the floors. A zero variance
 with a nonzero mean yields $\pm\infty$ and $p = 0$ — the honest reading of "these
 two methods differ identically on every case".
 

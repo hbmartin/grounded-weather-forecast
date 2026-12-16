@@ -87,7 +87,7 @@ class TestSliceCorrection:
         assert first == second
 
 
-def curse_scores(n_times=120, k=6, spread=0.0, seed=3):
+def curse_scores(n_times=200, k=6, spread=0.0, seed=3):
     """k methods over shared valid times; spread=0 means a pure near-tie."""
     rng = np.random.default_rng(seed)
     rows = []
@@ -114,6 +114,20 @@ def curse_scores(n_times=120, k=6, spread=0.0, seed=3):
             for m in range(k)
         )
     return pl.DataFrame(rows)
+
+
+def pop_scores(n_times=200, k=4, seed=5):
+    """Probability forecasts of a rain/no-rain outcome, scored by Brier."""
+    rng = np.random.default_rng(seed)
+    frame = curse_scores(n_times=n_times, k=k, seed=seed)
+    outcome = rng.random(n_times) < 0.3
+    truth = pl.Series(np.repeat(outcome.astype(float), k))
+    noise = pl.Series(rng.normal(0.0, 0.15, n_times * k))
+    return frame.with_columns(
+        pl.lit("pop").alias("variable"),
+        truth.alias("y_true"),
+        (0.3 + noise).clip(0.0, 1.0).alias("y_pred"),
+    )
 
 
 def winners_row(gate=None, mae=0.8, method_id="m0"):
@@ -157,6 +171,47 @@ class TestWinnerCurseAdjusted:
         assert row["mae_debiased"] > row["mae"]
         assert row["mae_hybrid"] is not None
         assert row["mae_hybrid_upper"] >= row["mae_hybrid"]
+
+    def test_mae_slice_names_its_metric(self):
+        row = self.adjusted().row(0, named=True)
+        assert row["curse_metric"] == "mae"
+        assert row["loss_debiased"] == row["mae_debiased"]
+        assert row["loss_hybrid"] == row["mae_hybrid"]
+
+    def test_brier_correction_stays_out_of_the_mae_columns(self):
+        scores = pop_scores()
+        collapsed = (
+            scores.group_by("method_id")
+            .agg((pl.col("y_pred") - pl.col("y_true")).pow(2).mean().alias("brier"))
+            .sort("brier")
+        )
+        method_id = str(collapsed["method_id"][0])
+        brier = float(collapsed["brier"][0])
+        winners = pl.DataFrame(
+            [
+                winners_row(method_id=method_id, mae=0.45)
+                | {"variable": "pop", "loss": brier}
+            ]
+        )
+        row = winner_curse_adjusted(
+            winners, scores, promotion=PromotionConfig(mcs_bootstrap=300)
+        ).row(0, named=True)
+        assert row["curse_metric"] == "brier"
+        assert row["winner_bias"] is not None
+        assert row["loss_debiased"] == pytest.approx(brier - row["winner_bias"])
+        assert row["mae_debiased"] is None
+        assert row["mae_hybrid"] is None
+        assert row["mae_hybrid_upper"] is None
+
+    def test_brier_row_without_a_loss_is_not_shifted_from_its_mae(self):
+        scores = pop_scores()
+        winners = pl.DataFrame([winners_row(method_id="m0") | {"variable": "pop"}])
+        row = winner_curse_adjusted(
+            winners, scores, promotion=PromotionConfig(mcs_bootstrap=300)
+        ).row(0, named=True)
+        assert row["curse_metric"] == "brier"
+        assert row["loss_debiased"] is None
+        assert row["mae_debiased"] is None
 
     def test_gated_reference_rows_stay_null(self):
         adjusted = self.adjusted(gate="mcs_not_separated")
@@ -205,7 +260,7 @@ class TestWinnerCurseAdjusted:
 
 
 def test_incumbent_retention_ignores_unrelated_sparse_method():
-    winner = curse_scores(n_times=20, k=1).with_columns(
+    winner = curse_scores(n_times=200, k=1).with_columns(
         pl.lit("winner").alias("method_id")
     )
     incumbent = winner.with_columns(pl.lit("incumbent").alias("method_id"))
@@ -232,6 +287,22 @@ class TestWinnerCurseVerdicts:
         verdicts = winner_curse_verdicts(winners)
         assert abs(verdicts["winner_bias_mean"] - (-0.03)) < 1e-12
         assert verdicts["winner_bias_slices"] == 2.0
+        assert verdicts["near_tie_slices"] == 1.0
+
+    def test_brier_bias_is_kept_apart_from_the_mae_mean(self):
+        winners = pl.DataFrame(
+            {
+                "curse_metric": ["mae", "brier", "mae", None],
+                "winner_bias": [-0.04, -0.5, -0.02, -0.06],
+                "near_tie_flag": [False, True, False, False],
+            }
+        )
+        verdicts = winner_curse_verdicts(winners)
+        # A legacy row without a metric was an MAE slice.
+        assert verdicts["winner_bias_mean"] == pytest.approx(-0.04)
+        assert verdicts["winner_bias_slices"] == 3.0
+        assert verdicts["winner_bias_brier_mean"] == pytest.approx(-0.5)
+        assert verdicts["winner_bias_brier_slices"] == 1.0
         assert verdicts["near_tie_slices"] == 1.0
 
     def test_empty_or_uncorrected_yields_nothing(self):

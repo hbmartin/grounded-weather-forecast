@@ -245,7 +245,7 @@ def mcs_scores(n_times, candidate_offset=0.0, reference_offset=0.0, seed=1):
 
 class TestDecisionScopedMatrix:
     def test_sparse_bystander_cannot_thin_the_gate(self):
-        scores = mcs_scores(40, candidate_offset=0.05, reference_offset=5.0)
+        scores = mcs_scores(200, candidate_offset=0.05, reference_offset=5.0)
         sparse = (
             scores.filter(pl.col("method_id") == "candidate")
             .head(3)
@@ -265,8 +265,8 @@ class TestDecisionScopedMatrix:
         )
         row = winners.row(0, named=True)
         # Before the decision-scoped matrix, the sparse bystander's 3 common
-        # cases collapsed the all-method intersection below the 8-row floor
-        # and the gate returned "mcs_thin_matrix" instead of promoting.
+        # cases collapsed the all-method intersection below the thin-data
+        # floor and the gate returned "mcs_thin_matrix" instead of promoting.
         assert row["method_id"] == "candidate"
         assert row["gate"] is None
 
@@ -428,7 +428,7 @@ class TestEbhAdjusted:
 
 def daily_scores(
     buckets=("D3-4", "D5-7", "D8-10"),
-    times_per_bucket=5,
+    times_per_bucket=9,
     candidate_offset=0.05,
     reference_offset=5.0,
     seed=21,
@@ -512,8 +512,9 @@ class TestPooledDailyGate:
         )
 
     def test_thin_far_bucket_promotes_through_the_pool(self):
-        # Each fine bucket has 5 valid times (below the 8 floor); the pool
-        # reaches 15 and the candidate separates cleanly.
+        # Each fine bucket has 9 dates, three 3-day bootstrap blocks: too few
+        # for the MCS alone. The pool reaches 27 dates (nine blocks) and the
+        # candidate separates cleanly.
         winners = slice_winners(
             self.far_board(), scores=daily_scores(), rule="mcs", alpha=0.1
         )
@@ -566,7 +567,7 @@ class TestMcsGateReasons:
         assert gate == "mcs_thin_matrix"
 
     def test_not_separated(self):
-        scores = mcs_scores(20, candidate_offset=0.5, reference_offset=0.5)
+        scores = mcs_scores(200, candidate_offset=0.5, reference_offset=0.5)
         result, gate = _mcs_gate(
             self.CANDIDATE, self.REFERENCES, scores, self.METHODS, alpha=0.1
         )
@@ -574,7 +575,7 @@ class TestMcsGateReasons:
         assert gate == "mcs_not_separated"
 
     def test_promoted(self):
-        scores = mcs_scores(40, candidate_offset=0.05, reference_offset=5.0)
+        scores = mcs_scores(200, candidate_offset=0.05, reference_offset=5.0)
         result, gate = _mcs_gate(
             self.CANDIDATE, self.REFERENCES, scores, self.METHODS, alpha=0.1
         )

@@ -29,6 +29,7 @@ from grounded_weather_forecast.leads import (
     DAILY_BUCKET_LABELS,
     HOURLY_BUCKET_LABELS,
 )
+from grounded_weather_forecast.metrics.selection_loss import metric_label
 from grounded_weather_forecast.reports.leaderboard import CONSUMER_TOLERANCES
 from grounded_weather_forecast.reports.truth_qc import (
     TruthQCFreshness,
@@ -668,7 +669,7 @@ def _divergence_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
         f"min_live_n = {promotion.min_live_n}"
     )
     live = inputs.live_vs_backtest
-    needed = {"product", "variable", "method_id", "n", "live_mae", "backtest_mae"}
+    needed = {"product", "variable", "method_id", "n", "live_loss", "backtest_loss"}
     if live.is_empty() or not needed <= set(live.columns):
         return (
             _not_evaluable(
@@ -677,14 +678,18 @@ def _divergence_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
         )
     alerts: list[Alert] = []
     for row in live.iter_rows(named=True):
+        # The comparison the live gate makes: the selection loss, so a
+        # probability slice is judged by Brier, not by its MAE.
+        measured, promised = row["live_loss"], row["backtest_loss"]
         if (
-            row["live_mae"] is None
-            or row["backtest_mae"] is None
+            measured is None
+            or promised is None
             or row["n"] is None
             or row["n"] < promotion.min_live_n
-            or row["live_mae"] <= promotion.live_gap_factor * row["backtest_mae"]
+            or measured <= promotion.live_gap_factor * promised
         ):
             continue
+        label = metric_label(str(row["variable"]))
         alerts.append(
             Alert(
                 severity="red",
@@ -692,14 +697,35 @@ def _divergence_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
                 panel_id="serving-diverged",
                 message=(
                     f"{row['method_id']} [{row['product']}.{row['variable']}] "
-                    f"live MAE {row['live_mae']:.2f} vs backtest "
-                    f"{row['backtest_mae']:.2f} (n={row['n']}) — the serving "
-                    "path has diverged from what the backtest promised"
+                    f"live {label} {measured:.3f} vs backtest {promised:.3f} "
+                    f"(n={row['n']}) — the serving path has diverged from what "
+                    "the backtest promised"
                 ),
                 threshold=threshold,
             )
         )
     return tuple(alerts)
+
+
+def _config_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
+    """A pin or gate reference the system cannot honour stops promotion."""
+    from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
+        servable_config_problems,
+    )
+
+    return tuple(
+        Alert(
+            severity="red",
+            zone="F",
+            panel_id="config-unservable",
+            message=(
+                f"{entry}: {problem}; promotion refuses to run until it is "
+                "fixed (serving ignores a bad pin and keeps its approvals)"
+            ),
+            threshold="serve/selection.py::servable_config_problems",
+        )
+        for entry, problem in servable_config_problems(inputs.config).items()
+    )
 
 
 def _lineage_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
@@ -953,6 +979,7 @@ def evaluate_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
         *_baseline_alerts(inputs),
         *_backend_swap_alerts(inputs),
         *_divergence_alerts(inputs),
+        *_config_alerts(inputs),
         *_serving_alerts(inputs),
         *_abandoned_run_alerts(inputs),
         *_lineage_alerts(inputs),

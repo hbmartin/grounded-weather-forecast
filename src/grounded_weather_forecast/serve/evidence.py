@@ -21,6 +21,26 @@ _CONTEXT_IDENTITY_COLUMNS = ("dataset_fingerprint", "evaluation_created_at")
 _LOGGER = logging.getLogger(__name__)
 
 
+class UnservableConfigError(ValueError):
+    """A pin or gate reference names a method its target cannot run.
+
+    Raised before an approval is committed. A pin would otherwise be approved
+    and then refused by every ``predict``; a reference the engine never scores
+    would leave the slice with no fresh evidence that satisfies its gate.
+    ``problems`` maps the config entry (``[predict.methods] hourly.pop``) to
+    the reason, which names the method.
+    """
+
+    failure_kind = "promotion_config_unservable"
+
+    def __init__(self, problems: Mapping[str, str]) -> None:
+        self.problems = dict(problems)
+        listed = "; ".join(
+            f"{entry}: {reason}" for entry, reason in sorted(self.problems.items())
+        )
+        super().__init__(f"configuration cannot be served: {listed}")
+
+
 class PromotionEvidenceError(ValueError):
     """Invalid promotion scores or provenance with structured diagnostics."""
 
@@ -63,6 +83,11 @@ class GateVerdict:
     live_mae: float
     backtest_mae: float
     n: int
+    # The gate's own comparison, in the slice's selection loss (``mae`` or
+    # ``brier``); the MAE fields above stay for older readers.
+    metric: str | None = None
+    live_loss: float | None = None
+    backtest_loss: float | None = None
 
 
 @dataclass(slots=True)

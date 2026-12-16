@@ -302,6 +302,7 @@ Sequenced by highest accuracy, calibration, and reliability payoff per unit of c
 2. **Fix `truth-qc` persistence & pagination**: Paginate NWS METAR queries and persist observations to a local parquet store (sharing infrastructure with `neighbor_obs_v2.parquet`) so SNHT drift attribution and radiation-shield checks have full 30-day overlap.
 3. **Fix `sea_level_pressure_expr`**: Replace instantaneous `temp_c` in `units.py:74-102` with WMO 12-hour mean temperature (or standard-atmosphere altimeter reduction) to remove the `-0.853` / `3.24 hPa` artificial diurnal wave.
 4. **Enable shipped site features in `config.toml`**: Turn on `[precipitation.orographic_prior]` (`scale = 1.24`, `effective_from = 2026-12-01`) and configure `[neighbors]` (`ingest-neighbors`) so `nbr__*` features and outage surrogates protect against future receiver hangs.
+   - _Erratum (2026-12-16):_ the key is `effective_at`, a timezone-aware timestamp: `effective_at = 2026-12-01T00:00:00-08:00`. `effective_from` is not a key, so the table above leaves `effective_at` missing and every job stops with a `ConfigError` ([configuration](../reference/configuration.md)).
 5. **Fix `daily_matrix` & `rain_counter` bugs**: Normalize `path__*` coverage by each provider's native step cadence (unblocking `path__nbm__*`), gate `ewagg__*` on `coverage_frac >= 0.8`, null hours with dropped `> 10 min` rain-gap increments, and consider `totalrain` instead of `eventrain`.
 
 ### Phase 2 — Repair Scoring, Selection & Promotion Integrity

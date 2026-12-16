@@ -20,6 +20,7 @@ import polars as pl
 from grounded_weather_forecast.contracts import (
     DAILY_VARIABLES,
     HOURLY_VARIABLES,
+    PROBABILITY_VARIABLES,
     TargetKind,
     TruthSemantics,
     hourly_variable,
@@ -33,6 +34,7 @@ from grounded_weather_forecast.leads import (
 )
 from grounded_weather_forecast.metrics.deterministic import bias, mae, rmse
 from grounded_weather_forecast.metrics.probabilistic import empirical_coverage
+from grounded_weather_forecast.metrics.selection_loss import BRIER, MAE
 from grounded_weather_forecast.serve.history import load_history, station_history
 
 _MIN_SCORED = 5
@@ -401,28 +403,47 @@ def cohort_quality(scored: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def _n_weighted(value: pl.Expr) -> pl.Expr:
+    """``n``-weighted mean over the rows where ``value`` is present."""
+    present = value.is_not_null() & pl.col("n").is_not_null()
+    weight = pl.col("n").filter(present).sum()
+    return pl.when(weight > 0).then(
+        (value * pl.col("n")).filter(present).sum() / weight
+    )
+
+
 def compare_to_backtest(live: pl.DataFrame, board: pl.DataFrame) -> pl.DataFrame:
-    """Live MAE beside the backtest's expectation for the same method."""
+    """Live skill beside the backtest's expectation for the same method.
+
+    ``metric`` names the slice's selection loss: ``mae``, or ``brier`` for a
+    probability target. ``live_loss`` (live Brier is ``live_rmse`` squared)
+    and ``backtest_loss`` are in it, and ``loss_gap`` is their difference: the
+    comparison the live gate makes. The MAE columns stay for readers. A board
+    from before the ``loss`` column falls back to its MAE for MAE slices and
+    leaves a Brier slice without a promise.
+    """
     if live.is_empty() or board.is_empty():
         return live
     identity = ["product", "variable", "lead_bucket", "method_id"]
     if "truth_semantics" in live.columns and "truth_semantics" in board.columns:
         identity.insert(2, "truth_semantics")
-    expected = (
-        board.drop_nulls("mae")
-        .group_by(*identity)
-        .agg(
-            ((pl.col("mae") * pl.col("n")).sum() / pl.col("n").sum()).alias(
-                "backtest_mae"
-            )
-        )
+    brier = pl.col("variable").is_in(sorted(PROBABILITY_VARIABLES))
+    promised = pl.col("loss") if "loss" in board.columns else pl.lit(None)
+    expected = board.group_by(*identity).agg(
+        _n_weighted(pl.col("mae")).alias("backtest_mae"),
+        _n_weighted(
+            pl.when(brier).then(promised).otherwise(pl.coalesce(promised, "mae"))
+        ).alias("backtest_loss"),
     )
+    metric = pl.when(brier).then(pl.lit(BRIER)).otherwise(pl.lit(MAE))
+    live_loss = pl.when(brier).then(pl.col("live_rmse").pow(2)).otherwise("live_mae")
     return (
-        live.join(
-            expected,
-            on=identity,
-            how="left",
+        live.join(expected, on=identity, how="left")
+        .with_columns(
+            metric.alias("metric"),
+            (pl.col("live_mae") - pl.col("backtest_mae")).alias("mae_gap"),
+            live_loss.cast(pl.Float64).alias("live_loss"),
         )
-        .with_columns((pl.col("live_mae") - pl.col("backtest_mae")).alias("mae_gap"))
+        .with_columns((pl.col("live_loss") - pl.col("backtest_loss")).alias("loss_gap"))
         .sort("product", "variable", "lead_bucket", "live_mae")
     )

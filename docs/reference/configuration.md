@@ -363,6 +363,18 @@ deliberate override of the system's own evidence rather than a tuning knob.
 Without training truth or a release, a pin to `grounded_equal_weight` can
 serve the provider mean labelled `equal_weight` as a cold start.
 
+A pin must be servable: a registered method, on a served product variable, that
+the method supports (no quantile point head for `pop`, for example). Otherwise
+promotion stops with `UnservableConfigError` before committing an approval, and
+serving ignores the pin with a logged warning (`report` raises a red
+`config unservable` alert) until the pin is fixed.
+
+!!! note "Retired for rain amounts: `grounded_median_equal_weight`"
+    Since 2026-12 the median twin is withheld for `precip_mm` and
+    `precip_sum_mm`, where it was bit-identical to ratio grounding. Replace a
+    pin or reference to it for those variables with `grounded_equal_weight`,
+    which serves the same values.
+
 ---
 
 ## `[promotion]` — the statistical gate
@@ -383,6 +395,12 @@ Per-variable overrides of the default reference set
 (`best_provider`, `equal_weight`, `damped_grounded_equal_weight`). The leaderboard
 computes columns for the *union* of defaults and overrides, so a pinned
 `skill_vs_equal_weight` column never silently changes meaning.
+
+Each listed method must be one the engine scores for that variable in every
+product it gates (hourly and daily): registered, and not withheld by
+`supports_product`. An unscorable reference stops promotion with
+`UnservableConfigError` and a red `config unservable` alert, because no fresh
+evaluation could satisfy the gate.
 
 Full treatment: [Methods: model selection](../methods/model-selection.md).
 

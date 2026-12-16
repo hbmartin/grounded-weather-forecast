@@ -12,6 +12,7 @@ The review is right about *what* is broken and often wrong about *why*.
 - **About a third of its mechanisms are wrong.** These include why `drift.md` missed weatherapi, why daily CQR is inert, why the daily e-process starves, and why the alignment vote flips.
 - **Several of its remedies would cause harm:**
   - the literal orographic config key raises `ConfigError` in every job;
+    - _Erratum (2026-12-16):_ the working form is `effective_at = 2026-12-01T00:00:00-08:00`, a timezone-aware timestamp ([configuration](../reference/configuration.md)).
   - CRPS-driven selection worsens the served point;
   - a cross-source MAD filter on wind would remove the best wind source.
 - **Its live-quality picture rests on a thin sample.** It covers 8–14 valid days for hourly, 5 for daily (four of them in the 2026-12-01 atmospheric river), and 3 for daily precip (89 of 101 pairs from one dry day). `served_intervals.md` marks these cells "thin"; the review dropped that caveat.

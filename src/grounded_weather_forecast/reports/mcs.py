@@ -14,6 +14,7 @@ of the published procedure, not a wrapper around a heavyweight dependency.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from types import MappingProxyType
 from typing import Final
 
@@ -33,6 +34,19 @@ _SEED = 20260718
 PRODUCT_BLOCK_LENGTHS: Final[Mapping[str, int]] = MappingProxyType(
     {"hourly": 24, "daily": 3, "minutely": 60}
 )
+PRODUCT_STEPS: Final[Mapping[str, timedelta]] = MappingProxyType(
+    {
+        "hourly": timedelta(hours=1),
+        "daily": timedelta(days=1),
+        "minutely": timedelta(minutes=1),
+    }
+)
+# A moving-block bootstrap is only as good as the number of distinct blocks
+# it can draw. Two equal-skill methods at alpha = 0.1 (simulated in
+# tests/reports/test_mcs.py) were falsely separated 28-42% of the time with
+# two blocks, and 11-22% with eight or more. Blocks are counted in clock
+# time, because a slice's valid times have gaps: rows alone overstate them.
+MIN_BLOCKS = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +68,36 @@ def _block_indices(
     offsets = np.arange(block_length)
     indices = (starts[:, :, np.newaxis] + offsets) % n_times
     return indices.reshape(n_bootstrap, -1)[:, :n_times]
+
+
+@dataclass(frozen=True, slots=True)
+class CollapsedLosses:
+    """Common-case losses, one row per valid time, one column per method."""
+
+    losses: FloatArray
+    method_ids: tuple[str, ...]
+    valid_times: np.ndarray
+
+    def clock_blocks(self, product: str | None, block_length: int | None) -> int:
+        """Distinct block-length windows of clock time that hold a row."""
+        if self.valid_times.shape[0] == 0:
+            return 0
+        steps = PRODUCT_BLOCK_LENGTHS.get(product or "")
+        length = (
+            block_length if block_length is not None and block_length > 0 else steps
+        )
+        step = PRODUCT_STEPS.get(product or "")
+        if length is None or step is None:
+            # An unknown product has no clock: fall back to row-count blocks.
+            rows = self.valid_times.shape[0]
+            return rows // block_length_for(product, rows, block_length)
+        span = np.timedelta64(length * step)
+        offsets = (self.valid_times - self.valid_times.min()) // span
+        return int(np.unique(offsets).shape[0])
+
+    def thin(self, product: str | None, block_length: int | None = None) -> bool:
+        """Too few clock-time blocks for the bootstrap to be trusted."""
+        return self.clock_blocks(product, block_length) < MIN_BLOCKS
 
 
 def block_length_for(
@@ -192,15 +236,35 @@ def collapsed_loss_frame(
     return collapsed, methods
 
 
+def collapsed_losses(
+    slice_scores: pl.DataFrame,
+    *,
+    method_ids: tuple[str, ...] | None = None,
+) -> CollapsedLosses | None:
+    """The collapsed common-case losses with the valid time of each row."""
+    built = collapsed_loss_frame(slice_scores, method_ids=method_ids)
+    if built is None:
+        return None
+    collapsed, methods = built
+    return CollapsedLosses(
+        losses=collapsed.select(list(methods)).to_numpy().astype(np.float64),
+        method_ids=methods,
+        valid_times=_naive_times(collapsed["valid_time"]),
+    )
+
+
+def _naive_times(column: pl.Series) -> np.ndarray:
+    """Valid times as naive UTC ``datetime64[us]`` for clock arithmetic."""
+    if isinstance(column.dtype, pl.Datetime) and column.dtype.time_zone is not None:
+        column = column.dt.replace_time_zone(None)
+    return column.cast(pl.Datetime("us")).to_numpy()
+
+
 def collapsed_loss_matrix(
     slice_scores: pl.DataFrame,
     *,
     method_ids: tuple[str, ...] | None = None,
 ) -> tuple[FloatArray, tuple[str, ...]] | None:
     """The collapsed common-case losses as a (n_times, n_methods) array."""
-    built = collapsed_loss_frame(slice_scores, method_ids=method_ids)
-    if built is None:
-        return None
-    collapsed, methods = built
-    matrix = collapsed.select(list(methods)).to_numpy().astype(np.float64)
-    return matrix, methods
+    built = collapsed_losses(slice_scores, method_ids=method_ids)
+    return None if built is None else (built.losses, built.method_ids)

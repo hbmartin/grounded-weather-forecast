@@ -151,6 +151,10 @@ def test_live_gate_holds_a_probability_to_its_brier_promise():
     # The ledger's MAE columns stay MAE.
     assert verdict.live_mae == pytest.approx(0.2)
     assert verdict.backtest_mae == pytest.approx(0.2)
+    # The measurement the gate made is recorded beside them, in Brier.
+    assert verdict.metric == "brier"
+    assert verdict.live_loss == pytest.approx(0.16)
+    assert verdict.backtest_loss == pytest.approx(0.05)
 
 
 def test_live_gate_leaves_a_probability_without_a_recorded_brier():
