@@ -4,6 +4,7 @@ the backtest engine constructs a fresh blender per fold (a leakage defense)."""
 from collections.abc import Callable
 
 from grounded_weather_forecast.contracts import (
+    PRECIP_AMOUNTS,
     Blender,
     Product,
     TargetKind,
@@ -17,6 +18,20 @@ _REGISTRY: dict[str, BlenderFactory] = {}
 # distribution head) are simply never fitted off-scope; the engine and
 # serving already consult supports_product per (product, variable) pair.
 _VARIABLE_SCOPE: dict[str, frozenset[str]] = {}
+# Methods that shift a precipitation amount by an additive bias, which turns a
+# dry consensus into rain. Grounded blends correct amounts by a ratio instead
+# (``fit_ratio``), so the free-slope affine variant would only duplicate them.
+_ADDITIVE_AMOUNT_GROUNDING = frozenset(
+    {
+        "affine_equal_weight",
+        "conformal_ewma",
+        "ewma_daily10_equal_weight",
+        "ewma_daily40_equal_weight",
+        "ewma_grounded_equal_weight",
+        "ewma_inverse_mae",
+        "harmonic_grounded_equal_weight",
+    }
+)
 
 
 class UnknownMethodError(KeyError):
@@ -61,6 +76,8 @@ def supports_product(
         return True
     scope = _VARIABLE_SCOPE.get(method_id)
     if scope is not None and variable.name not in scope:
+        return False
+    if variable.name in PRECIP_AMOUNTS and method_id in _ADDITIVE_AMOUNT_GROUNDING:
         return False
     if variable.name in {"precip_mm", "pop"} and hourly_only:
         return False

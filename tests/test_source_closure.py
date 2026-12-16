@@ -131,7 +131,12 @@ def test_evidence_closure_covers_the_code_that_writes_scores():
 
 def test_code_identity_labels_version_and_digest():
     assert re.fullmatch(r".+\+[0-9a-f]{12}", code_identity())
-    assert code_identity() == code_identity()
+
+
+def test_code_identity_is_deterministic():
+    first = code_identity()
+    code_identity.cache_clear()
+    assert code_identity() == first
 
 
 def test_eprocess_identity_also_covers_its_betting_rule():

@@ -97,6 +97,21 @@ active source of error.* And the only reason it was caught is that `bias` is
 reported as its own column. A leaderboard showing only MAE would have shown
 grounding as merely "not helping", and the mechanism would have gone unnoticed.
 
+## Addendum (2026-12-16): precipitation amounts are ratio-grounded
+
+Bias-only is the right default for continuous variables, which are
+equivariant to level shifts. A precipitation amount is not: it is zero most of
+the time, and an intercept turns a dry consensus into rain. The December
+storms taught every source an intercept of 2.2–5.9 mm at lead 0, and serving
+added 4.4 mm to a dry day.
+
+Amounts are therefore grounded multiplicatively, through the origin, by a
+ratio of totals shrunk toward 1 by the number of wet days
+([Methods §1](../methods/grounding.md#precipitation-amounts-ratio-grounding)).
+The lesson above applies again: a correction must be equivariant to the
+variable's structure. For temperature that structure is a level shift; for
+rain it is zero.
+
 ## Related
 
 - [Methods: grounding](../methods/grounding.md) — the estimator, the shrinkage,

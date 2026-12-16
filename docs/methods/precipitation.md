@@ -207,6 +207,13 @@ data**: genuine provider diversity is what the blend relies on.
 
 ## 5. Precipitation-aware methods
 
+### Ratio grounding
+
+Every grounded blend corrects an amount by a ratio through the origin, not by
+an intercept, so a dry consensus is served as 0.0 mm. The estimator, its
+shrinkage and the methods withheld from amounts are in
+[grounding §1](grounding.md#precipitation-amounts-ratio-grounding).
+
 ### CSGD
 
 `csgd_emos` is the one method whose distributional assumption matches the
