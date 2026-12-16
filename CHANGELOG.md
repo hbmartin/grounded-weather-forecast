@@ -186,6 +186,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The run ledger no longer loses runs silently. Each invocation writes a
+  `started` row that its terminal row replaces, so a run killed before it can
+  record an end stays visible: `read-daily-report` lists it under `open_runs`,
+  and the dashboard raises *runs abandoned* once it is too old to be running.
+  A busy ledger lock is retried with backoff, and a row that still cannot be
+  written is reported on stderr instead of dropped. The Dec 14 backtest
+  failure left no row at all.
+- Managed backtests re-probe shared storage at every fold and refuse to start
+  with less free space than twice the largest score file. Storage lost mid-run
+  now stops the run within one fold; on Dec 14 it surfaced after 6.4 h.
 - Drift consensus alarms ignore QC-rejected values instead of turning a
   source's whole (issue, bucket) cell into NaN, which had silenced the fast
   tier for any partly rejected provider (weatherapi from 2026-11-14).

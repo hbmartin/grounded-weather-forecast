@@ -37,7 +37,7 @@ Written by `build-dataset` unless noted.
 | `manifest.json` | per-file SHA-256 plus the **dataset fingerprint** |
 | `predict_history.parquet` | written by `predict` and `publish`; every accepted served forecast |
 | `predict_history.surrogate-issues.json` | durable index of issues that used a neighbour stand-in, retained across history rewrites by older publishers |
-| `runs.parquet` | parsed command invocations and maintenance/recovery child stages (`record_kind`, `parent_run_id`, `failure_kind`, nullable `failure_details_json` component diagnostics); older ledgers remain readable; pruned to 90 days / 50k rows |
+| `runs.parquet` | parsed command invocations, their `started` rows until each ends, and maintenance/recovery child stages (`record_kind`, `parent_run_id`, `failure_kind`, nullable `failure_details_json` component diagnostics); older ledgers remain readable; pruned to 90 days / 50k rows |
 | `scores/` | written by `backtest` |
 | `served_forecasts/` | archived served documents |
 
@@ -577,7 +577,14 @@ marking invalid fields; an `invalid_diagnostic_metadata` fallback retains a core
 run row when optional processing fails. These are informational damage markers,
 not execution failures. They cannot replace the command's return or original
 exception/cancellation, and do not add ledger columns. Ledger storage remains best
-effort. Public warnings use fixed explanations rather than raw diagnostic prose.
+effort, but not silent: a busy lock is retried three times with backoff, and a
+row that still cannot be written prints `run ledger not updated ...: <reason>`
+on stderr. Each invocation first writes a `started` row (`record_kind =
+"started"`, null `ended_at`, `exit_code` and `duration_ms`), which its terminal
+row replaces under the same lock. A surviving `started` row is a run with no
+recorded end: `run_health.py::open_runs` calls it *running* until it is older
+than 6 hours (24 hours for `backtest`, `report` and `maintain`), then
+*abandoned*. Outcome readers ignore `started` rows. Public warnings use fixed explanations rather than raw diagnostic prose.
 Field validation follows cached declared annotations, accepts supported primitive
 subclasses and enums, and normalizes them to JSON primitives while keeping bool
 distinct from int. Each field is assessed once per serialization snapshot.

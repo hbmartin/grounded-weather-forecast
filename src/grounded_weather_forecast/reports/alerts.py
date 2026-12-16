@@ -34,6 +34,7 @@ from grounded_weather_forecast.reports.truth_qc import (
     TruthQCFreshness,
     truth_qc_age_limit,
 )
+from grounded_weather_forecast.run_health import open_runs
 from grounded_weather_forecast.serve.approvals import approval_sort_key
 
 type Severity = Literal["red", "amber", "info"]
@@ -191,6 +192,28 @@ def _provider_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
             )
         )
     return tuple(alerts)
+
+
+def _abandoned_run_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
+    """Runs that started and never recorded an end, too old to be running."""
+    abandoned = open_runs(inputs.runs, inputs.now).filter(
+        pl.col("state") == "abandoned"
+    )
+    if abandoned.is_empty():
+        return ()
+    latest = abandoned.row(abandoned.height - 1, named=True)
+    return (
+        Alert(
+            severity="amber",
+            zone="A",
+            panel_id="runs-abandoned",
+            message=(
+                f"{abandoned.height} run(s) started without recording an end; "
+                f"latest {latest['command']} at {latest['started_at']:%Y-%m-%d %H:%MZ}"
+            ),
+            threshold="run_health.py::open_runs (6 h; 24 h for backtest, report, maintain)",
+        ),
+    )
 
 
 def _serving_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
@@ -931,6 +954,7 @@ def evaluate_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
         *_backend_swap_alerts(inputs),
         *_divergence_alerts(inputs),
         *_serving_alerts(inputs),
+        *_abandoned_run_alerts(inputs),
         *_lineage_alerts(inputs),
         *_unreadable_artifact_alerts(inputs),
         *_truth_qc_alerts(inputs),

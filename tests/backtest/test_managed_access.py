@@ -1,6 +1,7 @@
 import errno
 import json
 import os
+import shutil
 from pathlib import Path
 
 import polars as pl
@@ -154,3 +155,69 @@ def test_managed_failures_have_paths_and_only_shared_loss_blocks_promotion(
             in error
         )
     assert final.read_text() == "previous score"
+
+
+def test_storage_lost_mid_run_fails_at_the_next_fold(tmp_path, monkeypatch, capsys):
+    """2026-12-14: access went away mid-run and surfaced only after 6.4 h."""
+    write_config(tmp_path)
+    runtime = tmp_path / "runtime"
+    (runtime / "scratch").mkdir(parents=True)
+    monkeypatch.setenv("GWF_RUNTIME_ROOT", str(runtime))
+    monkeypatch.setenv(COMMAND_OUTCOME_PATH, str(runtime / "scratch/outcome.json"))
+    folds = []
+
+    def denied(_directory):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    def run_product(_config, args, product, _methods):
+        args._progress.start_product(product)
+        args._progress.planned(3)
+        for index in (1, 2, 3):
+            args._progress.start_fold(index)
+            folds.append((product, index))
+            monkeypatch.setattr(access, "probe_directory", denied)
+        return ProductBacktestOutcome(product, "evaluated", 1)
+
+    monkeypatch.setattr(cli, "_run_matrix_backtest", run_product)
+    code = cli.main(
+        [
+            "--config",
+            str(tmp_path / "config.toml"),
+            "backtest",
+            "--methods",
+            "equal_weight",
+            "--products",
+            "hourly,daily",
+        ]
+    )
+    assert code == 1
+    assert folds == [("hourly", 1)]
+    result = json.loads((runtime / "scratch/outcome.json").read_text())
+    assert result["failure_kind"] == "backtest_storage"
+    assert "Operation not permitted" in capsys.readouterr().err
+
+
+def test_preflight_refuses_a_disk_that_cannot_hold_another_evaluation(
+    tmp_path, monkeypatch
+):
+    runtime = tmp_path / "runtime"
+    (runtime / "scratch").mkdir(parents=True)
+    scores = tmp_path / "scores"
+    scores.mkdir()
+    (scores / "scores_hourly_live_expanding_0000000000000000.parquet").write_bytes(
+        b"x" * 1000
+    )
+    monkeypatch.setenv("GWF_RUNTIME_ROOT", str(runtime))
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(
+        cli.shutil, "disk_usage", lambda _path: usage._replace(free=1999)
+    )
+    with pytest.raises(access.BacktestStorageError) as error:
+        cli._check_backtest_storage(scores, prepare=True)
+    assert "1999 bytes free, 2000 needed" in str(error.value)
+    # Only the launch check measures space; the per-fold probe does not.
+    cli._check_backtest_storage(scores)
+    monkeypatch.setattr(
+        cli.shutil, "disk_usage", lambda _path: usage._replace(free=2000)
+    )
+    cli._check_backtest_storage(scores, prepare=True)

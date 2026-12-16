@@ -458,6 +458,50 @@ class TestRunLedger:
         assert row["error"] == "KeyboardInterrupt"
         assert row["exit_code"] is None
 
+    def test_run_that_dies_unrecorded_leaves_its_started_row(
+        self, tmp_path, monkeypatch
+    ):
+        config = write_config(tmp_path)
+        seen = []
+
+        def killed(_config):
+            # The started row is on disk while the command runs.
+            seen.extend(load_runs(config.dataset.dir / "runs.parquet")["record_kind"])
+            raise SystemExit(137)
+
+        monkeypatch.setattr("grounded_weather_forecast.cli._cmd_qc", killed)
+        monkeypatch.setattr(cli_module, "_record_run", lambda *_a, **_k: None)
+        with pytest.raises(SystemExit):
+            main(["--config", str(tmp_path / "config.toml"), "qc"])
+        assert seen == ["started"]
+        row = load_runs(config.dataset.dir / "runs.parquet").row(0, named=True)
+        assert (row["command"], row["record_kind"], row["ended_at"]) == (
+            "qc",
+            "started",
+            None,
+        )
+
+    def test_ledger_failure_is_reported_on_stderr(self, tmp_path, monkeypatch, capsys):
+        write_config(tmp_path)
+        make_station_db(
+            tmp_path / "station.db",
+            [("2026-07-13 19:21:03", {"outTemp": 70.0, "outHumi": 50.0})],
+        )
+        monkeypatch.setattr(
+            "grounded_weather_forecast.runs.append_run",
+            lambda *_a, **_k: "OSError: Operation not permitted",
+        )
+        assert main(["--config", str(tmp_path / "config.toml"), "qc"]) == 0
+        warnings = [
+            line
+            for line in capsys.readouterr().err.splitlines()
+            if line.startswith("run ledger not updated")
+        ]
+        assert len(warnings) == 2  # the started row and the terminal row
+        assert all(
+            line.endswith("OSError: Operation not permitted") for line in warnings
+        )
+
     def test_fingerprint_captured_from_manifest(self, tmp_path):
         config = write_config(tmp_path)
         make_station_db(

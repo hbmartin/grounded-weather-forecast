@@ -127,7 +127,10 @@ def test_recorder_fallback_attempts_core_row_once(
             invoke()
     else:
         assert invoke() == outcome
-    assert len(writes) == 1
+    # main() also writes a started row first; the terminal row replaces it.
+    terminal = [record for record in writes if record.record_kind != "started"]
+    assert len(terminal) == 1
+    assert len(writes) == (1 if embedded else 2)
     saved = runs.read_runs(runs.runs_path(config))
     assert saved.height == 1
     assert "invalid_diagnostic_metadata" in saved["failure_details_json"][0]

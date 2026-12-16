@@ -6,6 +6,7 @@ import polars as pl
 from filelock import FileLock
 
 from grounded_weather_forecast import runs as runs_module
+from grounded_weather_forecast.run_health import open_runs
 from grounded_weather_forecast.runs import (
     RUNS_SCHEMA,
     RunRecord,
@@ -146,6 +147,7 @@ def test_write_failure_is_swallowed(tmp_path, monkeypatch):
 
 
 def test_lock_timeout_is_swallowed(tmp_path, monkeypatch):
+    monkeypatch.setattr(runs_module, "_LOCK_BACKOFF_SECONDS", 0.0)
     monkeypatch.setattr(runs_module, "_LOCK_TIMEOUT_SECONDS", 0.05)
     path = tmp_path / "runs.parquet"
     with FileLock(path.with_suffix(".parquet.lock")):
@@ -305,3 +307,99 @@ def test_future_timestamp_does_not_move_the_retention_horizon(tmp_path):
     append_run(future, path, now=TEST_NOW)
 
     assert load_runs(path)["run_id"].to_list() == [recent.run_id, "future"]
+
+
+class TestStartedRows:
+    """A started row marks a run until its terminal row replaces it."""
+
+    def test_terminal_row_replaces_its_started_row(self, tmp_path):
+        path = tmp_path / "runs.parquet"
+        terminal = _record(command="backtest")
+        started = replace(
+            terminal,
+            ended_at=None,
+            exit_code=None,
+            record_kind=runs_module.STARTED_KIND,
+        )
+        other = replace(_record(command="predict", offset_s=5), record_kind="started")
+        assert append_run(started, path, now=TEST_NOW) is None
+        assert append_run(other, path, now=TEST_NOW) is None
+        row = load_runs(path).filter(pl.col("command") == "backtest").row(0, named=True)
+        assert row["record_kind"] == "started"
+        assert row["ended_at"] is None
+        assert row["duration_ms"] is None
+        assert append_run(terminal, path, now=TEST_NOW) is None
+        frame = load_runs(path)
+        assert frame.select("command", "record_kind").rows() == [
+            ("predict", "started"),
+            ("backtest", "invocation"),
+        ]
+
+    def test_busy_lock_is_retried_then_reported(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(runs_module, "_LOCK_TIMEOUT_SECONDS", 0.01)
+        monkeypatch.setattr(runs_module, "_LOCK_BACKOFF_SECONDS", 0.0)
+        attempts = []
+        rewrite = runs_module._rewrite
+
+        def counted(*args):
+            attempts.append(1)
+            return rewrite(*args)
+
+        monkeypatch.setattr(runs_module, "_rewrite", counted)
+        path = tmp_path / "runs.parquet"
+        with FileLock(path.with_suffix(".parquet.lock")):
+            reason = append_run(_record(), path, now=TEST_NOW)
+        assert reason == "ledger lock busy after 3 attempts"
+        assert len(attempts) == 3
+
+    def test_write_failure_is_reported(self, tmp_path, monkeypatch):
+        def boom(frame, path):
+            raise OSError("Operation not permitted")
+
+        monkeypatch.setattr(runs_module, "atomic_write_parquet", boom)
+        reason = append_run(_record(), tmp_path / "runs.parquet", now=TEST_NOW)
+        assert reason == "OSError: Operation not permitted"
+
+
+class TestOpenRuns:
+    def frame(self, *rows):
+        return pl.DataFrame(
+            [
+                {
+                    "command": command,
+                    "started_at": TEST_NOW - timedelta(hours=age_h),
+                    "record_kind": kind,
+                }
+                for command, age_h, kind in rows
+            ],
+            schema={
+                "command": pl.String,
+                "started_at": pl.Datetime("us", "UTC"),
+                "record_kind": pl.String,
+            },
+        )
+
+    def test_age_limit_depends_on_the_command(self):
+        frame = self.frame(
+            ("backtest", 25, "started"),
+            ("predict", 7, "started"),
+            ("backtest", 7, "started"),
+            ("predict", 1, "started"),
+            ("predict", 30, "invocation"),
+        )
+        result = open_runs(frame, TEST_NOW)
+        assert result.select("command", "state").rows() == [
+            ("backtest", "abandoned"),
+            ("predict", "abandoned"),
+            ("backtest", "running"),
+            ("predict", "running"),
+        ]
+
+    def test_ledgers_without_started_rows_have_no_open_runs(self):
+        assert open_runs(pl.DataFrame(), TEST_NOW).columns == [
+            "command",
+            "started_at",
+            "state",
+        ]
+        legacy = self.frame(("predict", 30, "invocation")).drop("record_kind")
+        assert open_runs(legacy, TEST_NOW).is_empty()

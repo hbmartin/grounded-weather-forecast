@@ -201,6 +201,7 @@ constant — the alerting invents no policy:
 | ingestion stalled / anchor lost | `serve/predict.py::OBS_STALENESS` (30 min); `[forecasts].max_forecast_age_hours` |
 | provider dropped / aged out | `[forecasts].max_forecast_age_hours`; `manifest.sources` |
 | serving refused | `NoForecastDataError` via the runs ledger |
+| runs abandoned | `run_health.py::open_runs`: a `started` ledger row with no end, older than 6 h (24 h for `backtest`, `report`, `maintain`) |
 | serving degraded | `Forecast.status_reason` (`no_evidence_reason`) |
 | truth thinning | `[dataset].min_hour_coverage` / `min_day_coverage` |
 | truth coverage unusable | coverage columns present but wholly null/NaN (red) |
