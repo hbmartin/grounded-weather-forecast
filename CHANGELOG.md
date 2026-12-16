@@ -181,7 +181,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   source's whole (issue, bucket) cell into NaN, which had silenced the fast
   tier for any partly rejected provider (weatherapi from 2026-11-14).
 - A source whose Page–Hinkley excursion is at least 3× its alarmed peers'
-  median stays pageable instead of being folded into a common-mode headline.
+  median stays pageable instead of being folded into a common-mode headline,
+  including when it has a single alarmed peer (two of three sources alarming).
 - A promoted `minutely_persistence` plan serves even when the hourly winner is
   an anchored blender; persistence does not read the hourly path.
 - Conformal calibration repair (proper chronological split state).
