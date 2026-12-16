@@ -21,6 +21,7 @@ from grounded_weather_forecast.dataset.matrix import to_supervised_slice
 from grounded_weather_forecast.metrics.deterministic import mae
 
 TEMP = hourly_variable("temp_c")
+PRECIP = hourly_variable("precip_mm")
 FX_COLUMNS = ("fx__alpha__temp_c", "fx__beta__temp_c")
 TRUTH_COLUMNS = ("t__temp_c__inst", "t__temp_c__mean")
 
@@ -96,3 +97,52 @@ class TestDampedBlend:
         far = leads >= 240.0
         assert np.allclose(point[far], point[far][0])
         assert abs(point[far][0] - y.mean()) < 1.0
+
+
+def _amount_slice(variable, n=480, seed=11):
+    """Providers carry no signal, so the fitted damping leans on climatology."""
+    rng = np.random.default_rng(seed)
+    y = np.where(rng.random(n) < 0.4, rng.exponential(2.0, n), 0.0)
+    values = rng.exponential(2.0, (n, 2))
+    x = ForecastMatrix.build(
+        sources=("s0", "s1"),
+        values=values,
+        lead_hours=np.full(n, 2.0),
+        features=pl.DataFrame({"valid_hour_local": np.arange(n) % 24}),
+    )
+    return SupervisedSlice(x=x, y=y, variable=variable, source_kind=SourceKind.LIVE)
+
+
+def _rows(values):
+    n = values.shape[0]
+    return ForecastMatrix.build(
+        sources=("s0", "s1"),
+        values=values,
+        lead_hours=np.full(n, 2.0),
+        features=pl.DataFrame({"valid_hour_local": np.arange(n) % 24}),
+    )
+
+
+class TestAmountZeroConsensus:
+    """A dry consensus stays dry; only a row with no providers is climatology."""
+
+    def test_zero_consensus_is_served_as_zero(self):
+        train = _amount_slice(PRECIP)
+        fitted = get_factory("damped_grounded_equal_weight")().fit(train)
+        assert fitted.to_state()["alpha"]["global"] < 1.0
+        dry = fitted.predict(_rows(np.zeros((24, 2)))).point
+        assert dry.tolist() == [0.0] * 24
+
+    def test_no_providers_still_falls_back_to_climatology(self):
+        train = _amount_slice(PRECIP)
+        fitted = get_factory("damped_grounded_equal_weight")().fit(train)
+        missing = fitted.predict(_rows(np.full((24, 2), np.nan))).point
+        assert np.isfinite(missing).all()
+        assert (missing > 0.0).any()
+
+    def test_continuous_zero_consensus_is_still_damped(self):
+        train = _amount_slice(TEMP)
+        fitted = get_factory("damped_grounded_equal_weight")().fit(train)
+        assert fitted.to_state()["alpha"]["global"] < 1.0
+        point = fitted.predict(_rows(np.zeros((24, 2)))).point
+        assert (point > 0.0).any()

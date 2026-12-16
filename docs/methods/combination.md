@@ -147,6 +147,14 @@ forecast should decay toward climatology; this is Monhart et al.'s
 lead-dependent correction, learned rather than imposed. It is also one of the
 three default leaderboard references.
 
+For precipitation amounts (`contracts.py::PRECIP_AMOUNTS`) a base of exactly
+zero is served as zero (`damped.py::_damp`): $\hat{y} = 0$ wherever
+$\text{base} = 0$, and the formula above elsewhere. The $\alpha$ search scores
+this same rule. The harmonic climatology of an amount is positive, so without
+the zero case any $\alpha < 1$ would turn the ratio-grounded dry consensus back
+into rain. A row with no base value at all (no provider) still falls back to
+climatology.
+
 ---
 
 ## 4. Gradient-boosted stacking

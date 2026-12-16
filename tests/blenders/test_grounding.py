@@ -274,10 +274,11 @@ class TestRatioGrounding:
         "ewma_daily40_equal_weight",
         "ewma_grounded_equal_weight",
         "ewma_inverse_mae",
+        "grounded_median_equal_weight",
         "harmonic_grounded_equal_weight",
     ],
 )
-def test_additive_amount_grounding_is_not_offered_for_precipitation(method_id):
+def test_amount_duplicates_and_additive_grounding_are_withheld(method_id):
     assert not supports_product(method_id, Product.HOURLY, PRECIP)
     assert not supports_product(
         method_id, Product.DAILY, daily_variable("precip_sum_mm")

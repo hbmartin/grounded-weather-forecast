@@ -203,10 +203,13 @@ class TestScoredHorizon:
         assert write_config(tmp_path).backtest.max_scored_lead_hours == 96
         assert HOURLY_HORIZON_HOURS == 96
 
-    def test_cap_must_be_positive(self, tmp_path):
+    @pytest.mark.parametrize("cap", [0, 48, 72, 95])
+    def test_cap_below_the_served_horizon_is_refused(self, tmp_path, cap):
+        """A 72 h cap would elect the 48-96h bucket from leads 48-71 alone."""
         from grounded_weather_forecast.config import ConfigError
 
         with pytest.raises(ConfigError, match="max_scored_lead_hours"):
             write_config(
-                tmp_path, extra_toml="\n[backtest]\nmax_scored_lead_hours = 0\n"
+                tmp_path,
+                extra_toml=f"\n[backtest]\nmax_scored_lead_hours = {cap}\n",
             )
