@@ -616,7 +616,8 @@ unavailable storage, partial inputs, and unreadable inputs fail. `required` also
 when both are absent; `off` skips. Corrupt files fail in the backtest child.
 Scheduling-only settings are validated after acquiring the job lock and before
 checking the success stamp. Restore ignores synthetic scheduling settings,
-remains live-only, and never updates the maintenance stamp. Unlike
+rebuilds the dataset and alignment before its backtest, remains live-only, and
+never updates the maintenance stamp. Unlike
 routine maintenance, standalone `--restore` returns 3 after diagnostics if live
 evaluation is pending. CLI `recover` stops at that pending result and returns 3;
 neither claims restoration completed.

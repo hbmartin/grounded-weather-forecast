@@ -111,7 +111,12 @@ def stamp_success(stamp: Path, started_at: float) -> None:
 
 
 def maintenance_steps(*, restore: bool) -> list[list[str]]:
-    steps = [] if restore else [["ingest-ensembles"], ["build-dataset"], ["alignment"]]
+    # A restore rebuilds the dataset as well: after a config change the
+    # retained matrix still describes the old configuration, and evaluating it
+    # would approve methods for a dataset nothing serves.
+    steps = [["build-dataset"], ["alignment"]]
+    if not restore:
+        steps.insert(0, ["ingest-ensembles"])
     # A scheduled run re-scores nothing new while the station is down; a restore
     # always evaluates, because it exists to re-establish evidence.
     steps.append(
@@ -123,6 +128,37 @@ def maintenance_steps(*, restore: bool) -> list[list[str]]:
         steps.append(["backtest", "--source", "synthetic"])
     steps.extend([["truth-qc"], ["report"], ["prune-scores"]])
     return steps
+
+
+def report_open_runs(paths: RuntimePaths) -> None:
+    """List runs with no recorded end in the job log; never raises.
+
+    The dashboard's *runs abandoned* alert is only as fresh as the last
+    ``report``, which a stopped chain never reached, so the job log carries
+    the ledger's own answer.
+    """
+    try:
+        from grounded_weather_forecast.config import (  # noqa: PLC0415 -- guarded
+            dataset_config,
+        )
+        from grounded_weather_forecast.run_health import (  # noqa: PLC0415
+            open_runs,
+        )
+        from grounded_weather_forecast.runs import load_runs  # noqa: PLC0415
+
+        ledger = paths.project / dataset_config(paths.raw_config).dir / "runs.parquet"
+        unfinished = open_runs(load_runs(ledger), datetime.now(UTC))
+    except (Exception,) as exc:  # noqa: B013 -- diagnostics never fail the job
+        print(f"open runs unavailable: {exc}", flush=True)
+        return
+    if unfinished.is_empty():
+        print("open runs: none", flush=True)
+    for row in unfinished.iter_rows(named=True):
+        print(
+            f"open run: {row['command']} started "
+            f"{row['started_at']:%Y-%m-%d %H:%MZ} ({row['state']})",
+            flush=True,
+        )
 
 
 def synthetic_mode(paths: RuntimePaths) -> tuple[str, Path]:
@@ -384,6 +420,7 @@ def maintain(
                     break
         if failures:
             print(f"maintenance failed stages: {', '.join(failures)}", flush=True)
+            report_open_runs(paths)
             return 1
         if pending:
             print(

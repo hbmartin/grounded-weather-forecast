@@ -117,6 +117,36 @@ def test_load_corrupt_parquet_returns_empty_schema_frame(tmp_path):
     assert frame.schema == RUNS_SCHEMA
 
 
+class TestStrictRewrite:
+    """A writer never replaces rows it could not read (2026-12-16 review)."""
+
+    def test_an_unreadable_ledger_is_left_untouched(self, tmp_path):
+        path = tmp_path / "runs.parquet"
+        append_run(_record(command="qc"), path, now=TEST_NOW)
+        before = path.read_bytes()
+        path.chmod(0)
+        try:
+            issue = append_run(_record(command="report"), path, now=TEST_NOW)
+        finally:
+            path.chmod(0o644)
+        assert issue is not None
+        assert not issue.recorded
+        assert issue.reason.startswith("PermissionError")
+        assert path.read_bytes() == before
+        assert load_runs(path)["command"].to_list() == ["qc"]
+
+    def test_an_unparseable_ledger_is_moved_aside(self, tmp_path):
+        path = tmp_path / "runs.parquet"
+        path.write_bytes(b"not a parquet file")
+        issue = append_run(_record(), path, now=TEST_NOW)
+        aside = tmp_path / "runs.unreadable-20260719T000000Z.parquet"
+        assert issue is not None
+        assert issue.recorded
+        assert str(aside) in issue.reason
+        assert aside.read_bytes() == b"not a parquet file"
+        assert load_runs(path).height == 1
+
+
 def test_load_normalization_failure_returns_empty_schema_frame(tmp_path, monkeypatch):
     class BrokenFrame:
         columns = RUNS_SCHEMA.names()
@@ -349,7 +379,7 @@ class TestStartedRows:
         path = tmp_path / "runs.parquet"
         with FileLock(path.with_suffix(".parquet.lock")):
             reason = append_run(_record(), path, now=TEST_NOW)
-        assert reason == "ledger lock busy after 3 attempts"
+        assert reason == runs_module.LedgerIssue("ledger lock busy after 3 attempts")
         assert len(attempts) == 3
 
     def test_write_failure_is_reported(self, tmp_path, monkeypatch):
@@ -358,7 +388,7 @@ class TestStartedRows:
 
         monkeypatch.setattr(runs_module, "atomic_write_parquet", boom)
         reason = append_run(_record(), tmp_path / "runs.parquet", now=TEST_NOW)
-        assert reason == "OSError: Operation not permitted"
+        assert reason == runs_module.LedgerIssue("OSError: Operation not permitted")
 
 
 class TestOpenRuns:
@@ -393,6 +423,57 @@ class TestOpenRuns:
             ("predict", "abandoned"),
             ("backtest", "running"),
             ("predict", "running"),
+        ]
+
+    def test_recover_and_backfill_have_the_long_limit(self):
+        """Both rerun a backtest, which has taken 8.5 h (2026-12-16 review)."""
+        frame = self.frame(
+            ("recover", 8.5, "started"),
+            ("backfill", 8.5, "started"),
+            ("recover", 25, "started"),
+        )
+        result = open_runs(frame, TEST_NOW)
+        assert result.select("command", "state").rows() == [
+            ("recover", "abandoned"),
+            ("recover", "running"),
+            ("backfill", "running"),
+        ]
+
+    def test_a_later_finished_run_supersedes_a_started_row(self):
+        """A killed run stops alarming once the same command finishes again."""
+
+        def row(command, age_h, kind, ended_h):
+            return {
+                "command": command,
+                "started_at": TEST_NOW - timedelta(hours=age_h),
+                "ended_at": None
+                if ended_h is None
+                else TEST_NOW - timedelta(hours=ended_h),
+                "record_kind": kind,
+            }
+
+        frame = pl.DataFrame(
+            [
+                row("maintain", 40, "started", None),
+                row("backtest", 40, "started", None),
+                row("maintain", 30, "invocation", 22),
+                row("report", 10, "invocation", 9),
+            ],
+            schema={
+                "command": pl.String,
+                "started_at": pl.Datetime("us", "UTC"),
+                "ended_at": pl.Datetime("us", "UTC"),
+                "record_kind": pl.String,
+            },
+        )
+        assert open_runs(frame, TEST_NOW).select("command", "state").rows() == [
+            ("backtest", "abandoned")
+        ]
+        # Read as of before the later run ended, the killed run is still open.
+        before = TEST_NOW - timedelta(hours=23)
+        assert open_runs(frame, before).select("command", "state").rows() == [
+            ("maintain", "running"),
+            ("backtest", "running"),
         ]
 
     def test_ledgers_without_started_rows_have_no_open_runs(self):

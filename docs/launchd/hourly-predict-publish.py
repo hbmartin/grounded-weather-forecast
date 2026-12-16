@@ -139,7 +139,7 @@ RESTORE_LOG: Path | None = None
 
 
 def maybe_spawn_restore(paths: RuntimePaths) -> None:
-    """One detached backtest+report when serving degraded on a code change.
+    """One detached rebuild+backtest+report when serving degraded on a code change.
 
     Only the "implementation changed" reason is restorable by a cycle:
     dataset/config-fingerprint changes resolve at the next 06:30 build, and

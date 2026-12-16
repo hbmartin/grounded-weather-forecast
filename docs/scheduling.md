@@ -285,8 +285,10 @@ and fail on broken links, missing storage, partial, unreadable, or corrupt input
 come from the active project's configuration; relative paths resolve from that
 project. This scheduling setting does not change the scientific config fingerprint.
 Routine scheduling settings are validated after the lock is acquired and before
-the success-stamp check. Restore ignores synthetic settings, performs only live
-evaluation, and leaves the success stamp untouched.
+the success-stamp check. Restore ignores synthetic settings, rebuilds the
+dataset and alignment (not ensembles) so it evaluates the matrix the current
+code and configuration describe, performs only live evaluation, and leaves the
+success stamp untouched.
 The hourly job's standalone `--restore` child returns 3 after diagnostics when
 evaluation is pending, retaining the incomplete recovery status.
 

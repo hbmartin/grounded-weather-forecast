@@ -133,3 +133,28 @@ def test_open_runs_are_listed_and_abandoned_ones_limit_the_read(tmp_path):
     ]
     assert "abandoned_runs" in result["limitations"]
     assert result["status"] == "ok"
+
+
+def test_a_recover_at_eight_and_a_half_hours_does_not_limit_the_read(tmp_path):
+    path = tmp_path / "runs.parquet"
+    pl.DataFrame(
+        {
+            "command": ["recover"],
+            "started_at": [NOW - timedelta(hours=8.5)],
+            "ended_at": [None],
+            "exit_code": [None],
+            "failure_kind": [None],
+            "record_kind": ["started"],
+        },
+        schema_overrides={
+            "started_at": pl.Datetime("us", "UTC"),
+            "ended_at": pl.Datetime("us", "UTC"),
+            "exit_code": pl.Int64,
+            "failure_kind": pl.String,
+        },
+    ).write_parquet(path)
+    result = reader.read_runs(reader.Snapshot(), path, NOW)
+    assert [(run["command"], run["state"]) for run in result["open_runs"]] == [
+        ("recover", "running")
+    ]
+    assert "abandoned_runs" not in result["limitations"]

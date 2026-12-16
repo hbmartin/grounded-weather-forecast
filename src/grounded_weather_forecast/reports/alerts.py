@@ -34,7 +34,7 @@ from grounded_weather_forecast.reports.truth_qc import (
     TruthQCFreshness,
     truth_qc_age_limit,
 )
-from grounded_weather_forecast.run_health import open_runs
+from grounded_weather_forecast.run_health import open_run_limits, open_runs
 from grounded_weather_forecast.serve.approvals import approval_sort_key
 
 type Severity = Literal["red", "amber", "info"]
@@ -211,7 +211,7 @@ def _abandoned_run_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
                 f"{abandoned.height} run(s) started without recording an end; "
                 f"latest {latest['command']} at {latest['started_at']:%Y-%m-%d %H:%MZ}"
             ),
-            threshold="run_health.py::open_runs (6 h; 24 h for backtest, report, maintain)",
+            threshold=f"run_health.py::open_runs ({open_run_limits()})",
         ),
     )
 

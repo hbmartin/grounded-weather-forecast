@@ -194,14 +194,17 @@ config-fingerprint/code-identity transition (secrets redacted).
 
 The alert strip at the top is computed at generation time by
 `reports/alerts.py`. Every threshold names an existing config knob or module
-constant — the alerting invents no policy:
+constant — the alerting invents no policy. Alerts are only as fresh as the
+last `report`: a maintenance chain that stops before `report` leaves the
+previous strip in place. `read-daily-report` and the maintenance job log,
+which lists open runs whenever the chain fails, are authoritative.
 
 | Alert | Threshold source |
 |---|---|
 | ingestion stalled / anchor lost | `serve/predict.py::OBS_STALENESS` (30 min); `[forecasts].max_forecast_age_hours` |
 | provider dropped / aged out | `[forecasts].max_forecast_age_hours`; `manifest.sources` |
 | serving refused | `NoForecastDataError` via the runs ledger |
-| runs abandoned | `run_health.py::open_runs`: a `started` ledger row with no end, older than 6 h (24 h for `backtest`, `report`, `maintain`) |
+| runs abandoned | `run_health.py::open_runs`: a `started` ledger row with no end and no later finished run of the same command, older than 6 h (24 h for `backfill`, `backtest`, `maintain`, `recover`, `report`) |
 | serving degraded | `Forecast.status_reason` (`no_evidence_reason`) |
 | truth thinning | `[dataset].min_hour_coverage` / `min_day_coverage` |
 | truth coverage unusable | coverage columns present but wholly null/NaN (red) |

@@ -231,6 +231,28 @@ class TestBacktestSkip:
         assert self.run(e2e_config) == 0
         assert "score rows" in capsys.readouterr().out
 
+    def test_a_verified_skip_needs_no_free_space(self, e2e_config, capsys, monkeypatch):
+        """Only a run that will write scores is held to the capacity check."""
+        import shutil
+
+        from grounded_weather_forecast import cli
+
+        (runtime := e2e_config / "runtime" / "scratch").mkdir(parents=True)
+        monkeypatch.setenv("GWF_RUNTIME_ROOT", str(runtime.parent))
+        assert main(["--config", str(e2e_config / "config.toml"), "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        scores = e2e_config / "data" / "scores"
+        largest = max(p.stat().st_size for p in scores.glob("scores_*.parquet"))
+        usage = shutil.disk_usage(scores)
+        short = usage._replace(free=2 * largest - 1)
+        monkeypatch.setattr(cli.shutil, "disk_usage", lambda _path: short)
+        capsys.readouterr()
+
+        assert self.run(e2e_config) == 0
+        assert "backtest skipped" in capsys.readouterr().out
+        assert self.run(e2e_config, "--window", "rolling") == 1
+        assert f"{2 * largest - 1} bytes free" in capsys.readouterr().err
+
     def test_without_the_flag_the_backtest_always_runs(self, e2e_config, capsys):
         config_arg = ["--config", str(e2e_config / "config.toml")]
         assert main([*config_arg, "build-dataset"]) == 0

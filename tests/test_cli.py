@@ -13,7 +13,7 @@ from grounded_weather_forecast.backtest.engine import BacktestRequest
 from grounded_weather_forecast.cli import build_parser, main
 from grounded_weather_forecast.contracts import HOURLY_VARIABLES, TruthSemantics
 from grounded_weather_forecast.dataset.neighbors import NeighborChecks
-from grounded_weather_forecast.runs import load_runs
+from grounded_weather_forecast.runs import LedgerIssue, load_runs
 from grounded_weather_forecast.serve.predict import UnsupportedMethodError
 
 
@@ -489,7 +489,7 @@ class TestRunLedger:
         )
         monkeypatch.setattr(
             "grounded_weather_forecast.runs.append_run",
-            lambda *_a, **_k: "OSError: Operation not permitted",
+            lambda *_a, **_k: LedgerIssue("OSError: Operation not permitted"),
         )
         assert main(["--config", str(tmp_path / "config.toml"), "qc"]) == 0
         warnings = [

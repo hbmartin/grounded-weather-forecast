@@ -579,12 +579,18 @@ not execution failures. They cannot replace the command's return or original
 exception/cancellation, and do not add ledger columns. Ledger storage remains best
 effort, but not silent: a busy lock is retried three times with backoff, and a
 row that still cannot be written prints `run ledger not updated ...: <reason>`
-on stderr. Each invocation first writes a `started` row (`record_kind =
+on stderr. Writers read the existing ledger strictly. A ledger that cannot be
+opened (permissions, a lost volume) is left untouched and the row is not
+recorded. One that opens but cannot be parsed is moved aside to
+`runs.unreadable-<UTC>.parquet`, so its rows are kept for inspection; the row
+starts a new ledger, and stderr says `run ledger recorded with a warning ...`.
+Readers stay lenient and read an unreadable ledger as empty. Each invocation first writes a `started` row (`record_kind =
 "started"`, null `ended_at`, `exit_code` and `duration_ms`), which its terminal
 row replaces under the same lock. A surviving `started` row is a run with no
 recorded end: `run_health.py::open_runs` calls it *running* until it is older
-than 6 hours (24 hours for `backtest`, `report` and `maintain`), then
-*abandoned*. Outcome readers ignore `started` rows. Public warnings use fixed explanations rather than raw diagnostic prose.
+than 6 hours (24 hours for `backfill`, `backtest`, `maintain`, `recover` and
+`report`), then *abandoned*. Once a later run of the same command has recorded
+its end, the row is superseded and no longer listed. Outcome readers ignore `started` rows. Public warnings use fixed explanations rather than raw diagnostic prose.
 Field validation follows cached declared annotations, accepts supported primitive
 subclasses and enums, and normalizes them to JSON primitives while keeping bool
 distinct from int. Each field is assessed once per serialization snapshot.
