@@ -441,7 +441,11 @@ are registered and scored on minutely lead buckets like any other method:
 
 Serving consults the promoted construction **per (variable, minutely bucket)** —
 so `0-5m` may serve persistence while `45-60m` serves interpolation, which is
-exactly the crossover the physics implies. The config's `minutely_tau_hours` is
+exactly the crossover the physics implies. When the hourly winner is an
+`anchored_*` blender, its path already carries the anchor, so path-dependent
+constructions are skipped and the anchored path is interpolated. A promoted
+`minutely_persistence` still serves, because it never reads the path. Without
+a fresh observation the anchored path stays in place. The config's `minutely_tau_hours` is
 the **no-evidence fallback only**: until a minutely leaderboard exists the
 selection map is empty, `_minutely_plans` returns `None`, and the fallback path
 runs untouched.

@@ -206,8 +206,9 @@ arrived — and some is noise. The system tracks this: `reports/selection_churn.
 reports how often the served method changes, and a high churn rate is itself a
 signal that slices are too thin to decide.
 
-The promotion gate exists to suppress exactly this. If churn is high, consider
-whether `[promotion] rule` should be the stricter `seq_mcs`.
+The promotion gate exists to suppress exactly this. If churn is high, keep
+`[promotion] rule = "mcs"` rather than `seq_mcs`: on autocorrelated hourly
+losses the sequential gate promotes far more readily, not less.
 
 ### Why is a method missing from a slice entirely?
 

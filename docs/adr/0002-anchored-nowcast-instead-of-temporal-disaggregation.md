@@ -73,7 +73,11 @@ labels — not being predicted per-minute by statistical fiat.
   entirely, and incidentally lets the model learn that providers' stated daily
   highs run systematically low relative to *this* thermometer.
 - Because the constructions compete on a leaderboard, the crossover between
-  persistence and interpolation is measured rather than asserted.
+  persistence and interpolation is measured rather than asserted. A promoted
+  persistence plan serves even under an anchored hourly winner, because it never
+  reads the hourly path. Until 2026-12-16 it was skipped there, and 0–5 minute
+  temperature served the anchored path at roughly three times persistence's
+  backtest error ([Methods §8](../methods/combination.md#8-minutely-path-constructions)).
 
 **Costs.**
 

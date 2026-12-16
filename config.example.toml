@@ -33,14 +33,23 @@ db_path = "crestline_forecasts.sqlite"
 # As with the station DB, keep false while the collector writes a WAL database.
 immutable = false
 # Empty = every source discovered in the archive; otherwise an allowlist of slugs.
+# An allowlist also drops a source's archived rows, which matters for a source
+# with a single stray fetch: no training row then has every source present, and
+# inverse_covariance can never fit. Drop a provider whose backend changed
+# (drift.md shows it) rather than relying on provider QC: QC's 8 degC
+# min_deviation floor passed 89% of a +10 degC broken temperature feed.
 sources = []
 max_forecast_age_hours = 12.0
 # Null one variable of one source at matrix build without excluding the source
 # entirely, for providers whose signal is genuinely bad for a single field.
-# exclude = ["weatherapi:dew_point_c"]
+# Entries are "source:variable". Stormglass's "sg" blend reports surface
+# pressure, not sea-level pressure, so exclude it at a mountain site.
+# exclude = ["weatherapi:dew_point_c", "stormglass_sg:pressure_sea_hpa"]
 
 # Per-source lead cap in hours: rows beyond the cap are dropped at matrix
-# build, trimming a provider's degraded horizon tail.
+# build, trimming a provider's degraded horizon tail. Stormglass's free tier
+# allows 10 requests a day; HTTP 402 means that quota is spent, not that a
+# subscription lapsed.
 # [forecasts.max_lead_hours]
 # stormglass_sg = 120
 

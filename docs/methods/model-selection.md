@@ -266,7 +266,11 @@ Then one of three rules (`[promotion] rule`):
 | `mcs` | candidate **in** the MCS and every reference **out** of it |
 | `seq_mcs` | e-process wealth $\ge \ln(1/\alpha)$ against every reference |
 
-`seq_mcs` is the rule this deployment runs. `alpha = 0.1`.
+`mcs` is the rule this deployment runs (since 2026-12-16; it ran `seq_mcs`
+from 2026-08-07). `alpha = 0.1`. `seq_mcs` remains available, but its wealth
+grows on serially correlated loss differentials even when mean skill is zero
+([theory](../theory.md#but-dm-is-no-longer-what-decides-promotion),
+[assessment](../research/review-assessment-2026-12-16.md#seq_mcs-is-anti-conservative)).
 
 Gate failures can fall back to the best eligible reference by MAE, with
 `equal_weight` breaking exact ties. To attribute a shortfall to overflow, count
