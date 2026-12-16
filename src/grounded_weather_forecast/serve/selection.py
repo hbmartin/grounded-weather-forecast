@@ -425,6 +425,22 @@ def _make_release(
     )
 
 
+def _carried_forward(
+    carried: Mapping[SliceKey, Selection], selections: Mapping[SliceKey, Selection]
+) -> frozenset[SliceKey]:
+    """Slices whose final choice keeps the prior approval's method and evaluation.
+
+    This holds whether the promotion left the slice out of scope or re-elected
+    it from unchanged scores: either way the release reuses approved evidence.
+    """
+    return frozenset(
+        key
+        for key, prior in carried.items()
+        if (selections[key].method_id, selections[key].evaluation_id)
+        == (prior.method_id, prior.evaluation_id)
+    )
+
+
 def _compatible_releases(
     config: Config, *, match_dataset: bool, snapshot: ApprovalSnapshot | None = None
 ) -> list[dict[str, object]]:
@@ -1068,15 +1084,12 @@ def _promote_methods(
             gate_verdicts=tuple(diagnostics),
             provenance=provenance,
         )
-    carried_forward = frozenset(
-        key
-        for key, prior in carried.items()
-        if key not in elected
-        and selections[key].method_id == prior.method_id
-        and selections[key].evaluation_id == prior.evaluation_id
-    )
     release = _make_release(
-        config, selections, evidence, dataset, carried_forward=carried_forward
+        config,
+        selections,
+        evidence,
+        dataset,
+        carried_forward=_carried_forward(carried, selections),
     )
     commit = publish_approval(
         release, config.artifacts_dir / "releases", current, snapshot=snapshot
