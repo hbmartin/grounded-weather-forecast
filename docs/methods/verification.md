@@ -208,6 +208,8 @@ Hourly test rows are scored only when $\ell < L_{\max}$, where
 $L_{\max}$ is `[backtest] max_scored_lead_hours`. It defaults to
 `HOURLY_HORIZON_HOURS` = 96, the horizon the hourly product serves
 (`serve/predict.py` keeps $\ell < 96$), so the last scored bucket is `48-96h`.
+`config.py::_scored_lead_cap` refuses $L_{\max} < 96$, which would approve a
+method for served leads it was never scored on.
 
 The cap applies to the test set only. Training rows, fold origins and
 `truth_known_at` are as above, and the daily product is never capped. Blender

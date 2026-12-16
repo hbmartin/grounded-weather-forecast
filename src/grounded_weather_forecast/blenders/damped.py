@@ -11,6 +11,11 @@ lead-dependent station corrections; the harmonic method's standing 240h+
 leaderboard win is the local evidence). Alpha is a direct MAE grid search
 per bucket with empirical-Bayes shrinkage toward the global fit, and the
 plain blend is recovered exactly at the ``alpha = 1`` boundary.
+
+For precipitation amounts a consensus of exactly zero is served as zero:
+the dry climatology mean is positive, so mixing it in would turn a dry
+forecast into rain the same way additive grounding did. Only a row with no
+base signal at all falls back to climatology.
 """
 
 from dataclasses import dataclass
@@ -27,6 +32,7 @@ from grounded_weather_forecast.blenders.protocol import (
 )
 from grounded_weather_forecast.blenders.registry import BlenderFactory, register
 from grounded_weather_forecast.contracts import (
+    PRECIP_AMOUNTS,
     Blender,
     BlendResult,
     ForecastMatrix,
@@ -44,6 +50,14 @@ def _blend_alpha(local: float, global_state: float, weight: float) -> float:
     return weight * local + (1.0 - weight) * global_state
 
 
+def _damp(
+    alpha: float, base: np.ndarray, climatology: np.ndarray, *, keep_zero: bool
+) -> np.ndarray:
+    """The damped point; an amount's zero consensus stays exactly zero."""
+    damped = alpha * base + (1.0 - alpha) * climatology
+    return np.where(base == 0.0, 0.0, damped) if keep_zero else damped
+
+
 @dataclass
 class DampedBlend:
     """``alpha * base + (1 - alpha) * climatology`` with per-bucket alpha."""
@@ -52,10 +66,12 @@ class DampedBlend:
     method_id: str = "damped_grounded_equal_weight"
     _kind: TargetKind = TargetKind.CONTINUOUS
     _variable: VariableSpec | None = None
+    _keep_zero: bool = False
 
     def fit(self, train: SupervisedSlice) -> Self:
         self._kind = train.variable.kind
         self._variable = train.variable
+        self._keep_zero = train.variable.name in PRECIP_AMOUNTS
         self._base = self.base_factory().fit(train)
         self._climatology = HarmonicClimatology().fit(train)
         base_point = self._base.predict(train.x).point
@@ -68,13 +84,16 @@ class DampedBlend:
             )
             if not usable.any():
                 return 0.0  # no base signal in this bucket: pure climatology
-            base_residual = (base_point[rows] - y[rows])[usable]
-            climatology_residual = (climatology_point[rows] - y[rows])[usable]
+            base = base_point[rows][usable]
+            climatology = climatology_point[rows][usable]
+            truth = y[rows][usable]
+            # Score exactly what predict serves, zero rule included.
             losses = [
                 float(
                     np.mean(
                         np.abs(
-                            alpha * base_residual + (1.0 - alpha) * climatology_residual
+                            _damp(alpha, base, climatology, keep_zero=self._keep_zero)
+                            - truth
                         )
                     )
                 )
@@ -96,7 +115,12 @@ class DampedBlend:
         point = np.full(x.n_rows, np.nan)
 
         def use(alpha: float, rows: np.ndarray) -> None:
-            damped = alpha * base_point[rows] + (1.0 - alpha) * climatology_point[rows]
+            damped = _damp(
+                alpha,
+                base_point[rows],
+                climatology_point[rows],
+                keep_zero=self._keep_zero,
+            )
             # A row without base signal degrades to pure climatology — the
             # method's own alpha -> 0 limit — rather than "no opinion".
             point[rows] = np.where(np.isfinite(damped), damped, climatology_point[rows])

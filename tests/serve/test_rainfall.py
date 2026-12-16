@@ -1,5 +1,5 @@
-from datetime import timedelta
 from copy import deepcopy
+from datetime import date, timedelta
 
 import polars as pl
 import pytest
@@ -7,11 +7,14 @@ from conftest import canonical_minute_frame, utc, write_config
 
 from grounded_weather_forecast.contracts import TruthSemantics, hourly_variable
 from grounded_weather_forecast.dataset.truth import observed_rainfall
+from grounded_weather_forecast.leads import HOURLY_HORIZON_HOURS
 from grounded_weather_forecast.serve.predict import (
     UnsupportedMethodError,
     _blend_variable,
 )
 from grounded_weather_forecast.serve.rainfall import (
+    ACCUMULATION_FLOOR,
+    HOURLY_SUM,
     RainfallEffects,
     RainfallTimeline,
     fill_minutely_rain,
@@ -569,9 +572,10 @@ def test_native_probability_crossing_half_hour_midnight_floors_following_day():
 
 
 def test_shared_timeline_parses_each_point_once(monkeypatch):
-    import grounded_weather_forecast.serve.rainfall as module
     from datetime import datetime
     from types import SimpleNamespace
+
+    import grounded_weather_forecast.serve.rainfall as module
 
     hours = [hour(NOW + timedelta(hours=i)) for i in range(96)]
     points = minutes(NOW)
@@ -619,3 +623,35 @@ def test_shared_timeline_keeps_interval_boundaries_after_minute_replacements():
         for p in points
         if p.precip_intensity_mmh is not None
     ) == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize(
+    ("issue", "old_filter_completed_day4"),
+    [(utc(2026, 12, 17, 7), True), (utc(2026, 12, 17, 6, 45), False)],
+)
+def test_served_horizon_leaves_the_day_holding_lead_96_a_lower_bound(
+    issue, old_filter_completed_day4
+):
+    """Hourly points stop below 96 h, so a 23:00-local issue cannot complete D+4.
+
+    Lead 96 is the last hour of that local day. An issue at :45 never had it
+    (its leads run 0.25 to 95.25), so only a manual issue on the hour changes.
+    """
+    path = [utc(2026, 12, 17, 7) + timedelta(hours=i) for i in range(100)]
+
+    def reconciled(keep):
+        parents = [daily(date(2026, 12, 19)), daily(date(2026, 12, 20))]
+        hours = [
+            hour(t, 1.0, 0.6) for t in path if keep((t - issue).total_seconds() / 3600)
+        ]
+        reconcile(parents, hours, issue=issue)
+        return parents
+
+    day3, day4 = reconciled(lambda lead: lead < HOURLY_HORIZON_HOURS)
+    assert day3.methods["precip_sum_mm"] == HOURLY_SUM
+    assert day3.values["precip_sum_mm"] == pytest.approx(24.0)
+    assert day4.methods["precip_sum_mm"] == ACCUMULATION_FLOOR
+    assert day4.values["precip_sum_mm"] == pytest.approx(23.0)
+    _, old_day4 = reconciled(lambda lead: lead <= HOURLY_HORIZON_HOURS)
+    old_complete = old_day4.methods["precip_sum_mm"] == HOURLY_SUM
+    assert old_complete is old_filter_completed_day4

@@ -781,12 +781,25 @@ def _backtest(raw: Mapping[str, Any]) -> BacktestConfig:
             "rolling_window_days",
             "backtest",
         ),
-        max_scored_lead_hours=_positive_int(
-            section.get("max_scored_lead_hours", HOURLY_HORIZON_HOURS),
-            "max_scored_lead_hours",
-            "backtest",
-        ),
+        max_scored_lead_hours=_scored_lead_cap(section),
     )
+
+
+def _scored_lead_cap(section: Mapping[str, Any]) -> int:
+    """Serving selects per lead bucket up to the served horizon, so a lower cap
+    would approve a method for leads it was never scored on."""
+    cap = _positive_int(
+        section.get("max_scored_lead_hours", HOURLY_HORIZON_HOURS),
+        "max_scored_lead_hours",
+        "backtest",
+    )
+    if cap < HOURLY_HORIZON_HOURS:
+        msg = (
+            f"'max_scored_lead_hours' in [backtest] must be at least the served "
+            f"hourly horizon ({HOURLY_HORIZON_HOURS}); got {cap}"
+        )
+        raise ConfigError(msg)
+    return cap
 
 
 def _truth_qc(raw: Mapping[str, Any]) -> TruthQcConfig:

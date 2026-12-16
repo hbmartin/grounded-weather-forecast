@@ -212,7 +212,9 @@ data**: genuine provider diversity is what the blend relies on.
 Every grounded blend corrects an amount by a ratio through the origin, not by
 an intercept, so a dry consensus is served as 0.0 mm. The estimator, its
 shrinkage and the methods withheld from amounts are in
-[grounding §1](grounding.md#precipitation-amounts-ratio-grounding).
+[grounding §1](grounding.md#precipitation-amounts-ratio-grounding). The
+climatology-damped reference keeps that zero too
+([combination §3](combination.md#damped-blend)).
 
 ### CSGD
 
@@ -355,6 +357,12 @@ steps. Minute intervals use `(start, end]`; hourly day membership uses
 - A complete future local day uses the exact sum of its hourly accumulations,
   with **23, 24, or 25 hours** according to the station timezone. Partial days
   receive a lower bound rather than treating absent hours as dry.
+- Hourly points stop below the served horizon (lead < 96 h), so the local day
+  that holds lead 96 is never complete. A scheduled issue at :45 has leads
+  0.25–95.25 h and was never affected. A manual issue exactly on the hour,
+  for example 23:00 local, loses lead 96 as the last hour of D+4: that day's
+  amount becomes the `rainfall_accumulation_floor` lower bound over 23 hours,
+  and its PoP a floor over the same hours.
 - Today's lower bound includes causal, QC-clean station counter increments
   since local midnight, the native minute prefix before the first future hour, and
   remaining hourly rain. The event counter is not itself today's rain. Gaps

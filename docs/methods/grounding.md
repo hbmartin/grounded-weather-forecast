@@ -110,13 +110,14 @@ The additive intercept this replaces learned $\bar{y} - \bar{x}$ of 2.2–5.9 mm
 at lead 0 from eight wet days, one of them a 166.9 mm storm. It served a
 0.0 mm consensus as 4.4 mm and added about 9.7 mm to dry D8 and D9 days.
 
-Methods that still shift an amount additively are not offered for
-precipitation amounts (`blenders/registry.py::_ADDITIVE_AMOUNT_GROUNDING`):
+These methods are not offered for precipitation amounts
+(`blenders/registry.py::_WITHHELD_FOR_AMOUNTS`):
 
-- the EWMA and harmonic groundings;
-- `conformal_ewma`;
-- `affine_equal_weight`, whose free slope the ratio fit ignores, so it would
-  only duplicate `grounded_equal_weight`.
+- the EWMA and harmonic groundings and `conformal_ewma`, which still shift an
+  amount additively;
+- `affine_equal_weight` and `grounded_median_equal_weight`. The ratio fit
+  ignores the free slope and the median intercept, so both would duplicate
+  `grounded_equal_weight` bit for bit.
 
 ---
 

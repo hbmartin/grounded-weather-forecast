@@ -18,10 +18,12 @@ _REGISTRY: dict[str, BlenderFactory] = {}
 # distribution head) are simply never fitted off-scope; the engine and
 # serving already consult supports_product per (product, variable) pair.
 _VARIABLE_SCOPE: dict[str, frozenset[str]] = {}
-# Methods that shift a precipitation amount by an additive bias, which turns a
-# dry consensus into rain. Grounded blends correct amounts by a ratio instead
-# (``fit_ratio``), so the free-slope affine variant would only duplicate them.
-_ADDITIVE_AMOUNT_GROUNDING = frozenset(
+# Methods withheld from precipitation amounts. Most shift an amount by an
+# additive bias, which turns a dry consensus into rain. Grounded blends correct
+# amounts by a ratio instead (``fit_ratio``), which ignores both the free slope
+# and the intercept rule, so the affine and median variants would only
+# duplicate ``grounded_equal_weight`` bit for bit.
+_WITHHELD_FOR_AMOUNTS = frozenset(
     {
         "affine_equal_weight",
         "conformal_ewma",
@@ -29,6 +31,7 @@ _ADDITIVE_AMOUNT_GROUNDING = frozenset(
         "ewma_daily40_equal_weight",
         "ewma_grounded_equal_weight",
         "ewma_inverse_mae",
+        "grounded_median_equal_weight",
         "harmonic_grounded_equal_weight",
     }
 )
@@ -77,7 +80,7 @@ def supports_product(
     scope = _VARIABLE_SCOPE.get(method_id)
     if scope is not None and variable.name not in scope:
         return False
-    if variable.name in PRECIP_AMOUNTS and method_id in _ADDITIVE_AMOUNT_GROUNDING:
+    if variable.name in PRECIP_AMOUNTS and method_id in _WITHHELD_FOR_AMOUNTS:
         return False
     if variable.name in {"precip_mm", "pop"} and hourly_only:
         return False

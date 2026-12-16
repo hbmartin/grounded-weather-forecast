@@ -192,6 +192,17 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The climatology-damped precipitation reference serves a zero consensus as
+  0.0 mm. Its damping mixed the positive amount climatology into a dry
+  ratio-grounded consensus, so any fitted α below 1 turned it back into rain
+  (0.26 mm hourly in a low-skill reproduction). A row with no provider still
+  falls back to climatology, and the α search scores the same rule.
+- `grounded_median_equal_weight` is no longer offered for precipitation
+  amounts. Ratio grounding ignores its median intercept, so it duplicated
+  `grounded_equal_weight` bit for bit.
+- `[backtest] max_scored_lead_hours` below 96 is refused. Serving selects per
+  lead bucket up to 96 h, so a lower cap would approve a method for leads it
+  was never scored on.
 - The run ledger no longer loses runs silently. Each invocation writes a
   `started` row that its terminal row replaces, so a run killed before it can
   record an end stays visible: `read-daily-report` lists it under `open_runs`,
