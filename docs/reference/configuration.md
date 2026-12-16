@@ -364,7 +364,7 @@ serve the provider mean labelled `equal_weight` as a cold start.
 | `min_live_n` | int > 0 | `24` | scored live cases required before demotion can fire |
 | `report_gap_threshold` | float > 0 | `0.15` | relative gap above which a slice is listed under "Approved-method backtest gaps" |
 | `mcs_bootstrap` | int > 0 | `500` | moving-block bootstrap replicates |
-| `mcs_block_length` | int ≥ 0 | `0` | block length; `0` means $\approx n^{1/3}$ |
+| `mcs_block_length` | int ≥ 0 | `0` | block length; `0` means the product default (hourly 24, daily 3, minutely 60, at most half the series) |
 
 ### `[promotion.references]`
 

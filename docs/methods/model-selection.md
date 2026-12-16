@@ -54,11 +54,17 @@ independent ones.
 | `_DEFAULT_BOOTSTRAP` | 500 |
 | `_MIN_TIMES` | 8 |
 | `_SEED` | 20260718 |
-| `block_length` | $\lceil n^{1/3} \rfloor$ by default |
+| `block_length` | hourly 24, daily 3, minutely 60 by default; $\lceil n^{1/3} \rfloor$ for an unknown product; at most $n/2$ |
 
 **Moving-block bootstrap.** Loss differentials are serially correlated, so an iid
 bootstrap understates variance. `_block_indices` draws circular blocks (indices
-wrap modulo $n_{\text{times}}$) of length $\approx n^{1/3}$ — Künsch/Politis–Romano.
+wrap modulo $n_{\text{times}}$) — Künsch/Politis–Romano. The length follows the
+product, not $n^{1/3}$ (`reports/mcs.py::block_length_for`). Collapsed losses
+tick in the product's own step and stay correlated for about a day of weather
+regime. The live slices' lag-1 autocorrelation was 0.48–0.95, which
+$n^{1/3}$ blocks of 4–11 resampled as nearly independent. The same length
+drives the winner's-curse bootstrap and the retention guard. A positive
+`[promotion] mcs_block_length` overrides it.
 
 **`_MIN_TIMES = 8`: below eight distinct valid times, nothing is eliminated.**
 Thinness is never evidence. A three-observation slice cannot rule anything out,
@@ -241,6 +247,30 @@ would silently change the sample the headline number refers to.
 
 ## 5. Promotion gates
 
+### Selection loss
+
+*Implemented in: `metrics/selection_loss.py`*
+
+Every ranking and test below uses one loss per target kind. A probability
+target (PoP) uses squared error, so its mean is the Brier score. Every other
+target uses absolute error, whose mean is the MAE.
+
+The board carries this as its `loss` column, next to the reported `mae`.
+Squared error is used for probabilities because it is strictly proper for a
+binary outcome: only the true probability minimizes it. Absolute error is
+minimized by the median outcome, 0 or 1.
+
+The rule applies to:
+
+- the board order and the reference fallback;
+- DM skill and losses, so PoP skill is a Brier skill score;
+- the MCS loss matrix, the e-process and the incumbent retention guard;
+- the winner's-curse shifts, which apply to the selection loss;
+- the gap ratio in "Blocked promotions";
+- the live gate (§6).
+
+`best_mae` and `mae_gap` remain true MAE.
+
 *Implemented in: `reports/leaderboard.py::slice_winners`,
 `reports/leaderboard.py::_slice_choice`, `reports/leaderboard.py::_mcs_gate`,
 `reports/leaderboard.py::_pooled_daily_gate`,
@@ -374,6 +404,13 @@ its backtest promise fails the live gate:
 
 $$\text{live gate fails if } \quad \text{live\_mae} > \texttt{live\_gap\_factor} \times \text{backtest\_mae}
 \quad \text{with } n \ge \texttt{min\_live\_n}$$
+
+For a probability target both sides are Brier scores in place of MAE. The live
+side is the n-weighted mean of `live_rmse`², which is exact for mean squared
+error. The backtest side is the `loss` recorded on the selection; a release
+without one leaves the slice standing. Replacement candidates are ranked in
+the same loss. The live-gate ledger's `live_mae` and `backtest_mae` stay MAE,
+and the verdict text names the Brier comparison.
 
 `live_gap_factor = 1.5`, `min_live_n = 24`, evidence window
 `_LIVE_EVIDENCE_WINDOW = 14 days`.

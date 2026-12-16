@@ -42,6 +42,7 @@ from scipy.stats import norm
 from grounded_weather_forecast.backtest.scores import with_default_score_semantics
 from grounded_weather_forecast.reports.mcs import (
     _block_indices,
+    block_length_for,
     collapsed_loss_matrix,
 )
 from grounded_weather_forecast.selection_decisions import argmin_selected
@@ -168,6 +169,7 @@ def _slice_correction(
     n_bootstrap: int,
     block_length: int | None,
     alpha: float,
+    product: str | None = None,
 ) -> dict[str, object]:
     """Both estimators for one slice's collapsed common-case loss matrix."""
     n_times, n_methods = losses.shape
@@ -178,7 +180,7 @@ def _slice_correction(
     if n_times < _MIN_TIMES or n_methods < 2:
         return result
     rng = np.random.default_rng(_SEED)
-    length = block_length or max(1, round(n_times ** (1.0 / 3.0)))
+    length = block_length_for(product, n_times, block_length)
     indices = _block_indices(rng, n_times, length, n_bootstrap)
     replicate_means = losses[indices].mean(axis=1)  # (B, k)
     column_means = losses.mean(axis=0)
@@ -274,8 +276,12 @@ def winner_curse_adjusted(
                     n_bootstrap=n_bootstrap,
                     block_length=block_length,
                     alpha=alpha,
+                    product=str(row["product"]),
                 )
-                mae = float(row["mae"])
+                # The deltas are in the selection loss the matrix holds:
+                # MAE, or Brier for a probability target.
+                loss = row.get("loss")
+                mae = float(loss if isinstance(loss, (int, float)) else row["mae"])
                 bias = correction["winner_bias"]
                 record["winner_bias"] = bias
                 if bias is not None:
@@ -369,9 +375,11 @@ def should_retain_incumbent(
     n_bootstrap = (
         promotion.mcs_bootstrap if promotion is not None else _DEFAULT_BOOTSTRAP
     )
-    block_length = (
-        promotion.mcs_block_length if promotion is not None else None
-    ) or max(1, round(n_times ** (1.0 / 3.0)))
+    block_length = block_length_for(
+        str(winner_row["product"]),
+        n_times,
+        promotion.mcs_block_length if promotion is not None else None,
+    )
     indices = _block_indices(rng, n_times, block_length, n_bootstrap)
     se = float(np.std(diffs[indices].mean(axis=1)))
     if not math.isfinite(se) or se <= 0.0:

@@ -145,6 +145,18 @@ because these slices have hundreds rather than millions of samples:
 
 $$\text{HLN}(n, h) = \sqrt{\frac{n + 1 - 2h + h(h-1)/n}{n}}$$
 
+**Horizon.** `reports/leaderboard.py::_dm_columns` sets the number of
+lags $h - 1$ from the comparison's shortest lead $\ell$, counted in the
+product's step (hours, minutes or days):
+
+$$h - 1 = \min\bigl(\max(\ell, f),\ \max(47, f),\ n - 2\bigr)$$
+
+The floor $f$ is 24 for hourly, 60 for minutely and 2 for daily
+(`_DM_LAG_FLOOR`). Collapsed losses stay correlated for about a day at every
+lead, so a 0–1 h comparison no longer runs with zero lags. The differentials
+are absolute errors, or squared errors for PoP
+([selection loss](model-selection.md#selection-loss)).
+
 **Guards.** `MIN_SAMPLES = 8`; $h \ge 1$ and $h < n$ required. A zero variance
 with a nonzero mean yields $\pm\infty$ and $p = 0$ — the honest reading of "these
 two methods differ identically on every case".

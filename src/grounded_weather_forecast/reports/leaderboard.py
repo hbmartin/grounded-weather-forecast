@@ -17,7 +17,12 @@ import polars as pl
 from scipy import stats
 
 from grounded_weather_forecast.backtest.scores import with_default_score_semantics
-from grounded_weather_forecast.contracts import MINUTELY_REFERENCES, TruthSemantics
+from grounded_weather_forecast.contracts import (
+    MINUTELY_REFERENCES,
+    PROBABILITY_VARIABLES,
+    TruthSemantics,
+    is_probability,
+)
 from grounded_weather_forecast.selection_decisions import (
     ELIGIBILITY,
     POOLED_SCOPE,
@@ -37,6 +42,10 @@ from grounded_weather_forecast.metrics.probabilistic import (
     empirical_coverage,
     pinball_loss,
     pit_from_quantiles,
+)
+from grounded_weather_forecast.metrics.selection_loss import (
+    point_loss,
+    selection_metric,
 )
 from grounded_weather_forecast.reports.score_quantiles import (
     InvalidScoreQuantilesError,
@@ -207,8 +216,14 @@ def _probabilistic_columns(
     }
 
 
+# Minimum Bartlett HAC lags per product, in the product's own step. The
+# measured lag-1 autocorrelation of collapsed loss differentials is 0.48-0.95
+# even at 0-1h, where the lead-derived lag count was zero.
+_DM_LAG_FLOOR: Mapping[str, int] = {"hourly": 24, "minutely": 60, "daily": 2}
+
+
 def _collapsed_losses(paired: pl.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """One mean absolute loss per valid_time, in temporal order.
+    """One mean selection loss per valid_time, in temporal order.
 
     Dozens of consecutive snapshots forecast the same valid hour, so raw
     per-row losses are massively pseudo-replicated; collapsing makes the DM
@@ -235,11 +250,13 @@ def _dm_columns(
     lead_lo: float,
     product: str,
     *,
+    variable: str,
     reference_scores: pl.DataFrame | None = None,
 ) -> tuple[float | None, float | None]:
     """Skill and DM p-value of a method against one reference method.
 
-    Compared on pairwise-common cases only, then collapsed per valid_time.
+    Compared on pairwise-common cases only, then collapsed per valid_time,
+    on the variable's selection loss (squared error for a probability).
     """
     comparison_columns = ("issue_time", "valid_time", "y_pred", "y_true")
     # Projection avoids unnecessary column/view allocations. Long string
@@ -262,15 +279,15 @@ def _dm_columns(
         )
         .drop_nulls(["y_pred", "y_pred_ref"])
         .with_columns(
-            (pl.col("y_pred") - pl.col("y_true")).abs().alias("loss_method"),
-            (pl.col("y_pred_ref") - pl.col("y_true")).abs().alias("loss_reference"),
+            point_loss(variable).alias("loss_method"),
+            point_loss(variable, prediction="y_pred_ref").alias("loss_reference"),
         )
     )
     if paired.height == 0:
         return None, None
     loss_method, loss_reference = _collapsed_losses(paired)
-    reference_mae = float(loss_reference.mean())
-    skill = 1.0 - float(loss_method.mean()) / reference_mae if reference_mae else None
+    reference_loss = float(loss_reference.mean())
+    skill = 1.0 - float(loss_method.mean()) / reference_loss if reference_loss else None
     if loss_method.shape[0] < _MIN_DM_SAMPLES:
         return skill, None
     # The collapsed loss series ticks in the product's own step (minutes for
@@ -284,7 +301,11 @@ def _dm_columns(
             lead_steps = lead_lo * 60.0
         case _:
             lead_steps = lead_lo
-    horizon_steps = int(max(0, min(lead_steps, 47, loss_method.shape[0] - 2))) + 1
+    # Collapsed losses keep about a day of autocorrelation at every lead, so
+    # short leads get at least that many HAC lags rather than none.
+    floor = _DM_LAG_FLOOR.get(product, 0)
+    lags = min(max(lead_steps, floor), max(47, floor), loss_method.shape[0] - 2)
+    horizon_steps = int(max(0, lags)) + 1
     result = diebold_mariano(loss_method, loss_reference, horizon_steps)
     return skill, result.p_value
 
@@ -318,18 +339,23 @@ def _metric_columns(
 ) -> dict[str, float | None]:
     if method_scores.is_empty():
         return {
-            **dict.fromkeys(("mae", "rmse", "bias", "pct_within", "brier")),
+            **dict.fromkeys(("mae", "rmse", "bias", "pct_within", "brier", "loss")),
             **_PROBABILISTIC_EMPTY,
         }
     pred = method_scores["y_pred"].to_numpy()
     y = method_scores["y_true"].to_numpy()
     tolerance = CONSUMER_TOLERANCES.get(variable)
-    return {
+    point = {
         "mae": mae(pred, y),
         "rmse": rmse(pred, y),
         "bias": bias(pred, y),
         "pct_within": pct_within(pred, y, tolerance) if tolerance is not None else None,
-        "brier": brier(pred, y) if variable == "pop" else None,
+        "brier": brier(pred, y) if is_probability(variable) else None,
+    }
+    return {
+        **point,
+        # The selection loss every gate ranks on: Brier for a probability.
+        "loss": point[selection_metric(variable)],
         **_probabilistic_columns(method_scores, strict_quantiles=strict_quantiles),
     }
 
@@ -437,6 +463,7 @@ def leaderboard(
                         reference,
                         lead_lo,
                         product,
+                        variable=variable,
                         reference_scores=reference_frames[reference],
                     )
                 )
@@ -450,8 +477,8 @@ def leaderboard(
     return pl.DataFrame(
         rows,
         infer_schema_length=None,
-        schema_overrides={"mae": pl.Float64, "rmse": pl.Float64},
-    ).sort("product", "variable", "lead_bucket", "mae", nulls_last=True)
+        schema_overrides={"mae": pl.Float64, "rmse": pl.Float64, "loss": pl.Float64},
+    ).sort("product", "variable", "lead_bucket", "loss", nulls_last=True)
 
 
 def aggregate_leaderboard(board: pl.DataFrame) -> pl.DataFrame:
@@ -509,7 +536,7 @@ def _legacy_gate(
 def _reference_fallback(
     references: tuple[dict[str, object], ...],
 ) -> dict[str, object] | None:
-    """The best reference by MAE; equal_weight only breaks exact ties.
+    """The best reference by selection loss; equal_weight only breaks exact ties.
 
     Preferring the incumbent by name defeated the point of a multi-member
     safety class: with damped_grounded_equal_weight as a reference, a gate
@@ -518,9 +545,10 @@ def _reference_fallback(
     """
 
     def rank(row: dict[str, object]) -> tuple[float, int]:
-        value = row["mae"]
-        mae = float(value) if isinstance(value, (int, float)) else float("inf")
-        return (mae, 0 if row["method_id"] == "equal_weight" else 1)
+        # A hand-built row without a loss column ranks on MAE, as boards do.
+        value = row.get("loss", row.get("mae"))
+        loss = float(value) if isinstance(value, (int, float)) else float("inf")
+        return (loss, 0 if row["method_id"] == "equal_weight" else 1)
 
     return min(
         (row for row in references if not row.get("n_overflow")),
@@ -590,6 +618,13 @@ def _reference_availability(
     return _ReferenceAvailability(cases, frozenset(short_references))
 
 
+def _slice_product(slice_scores: pl.DataFrame) -> str | None:
+    """The single product a slice's scores belong to, when they say."""
+    if "product" not in slice_scores.columns or slice_scores.is_empty():
+        return None
+    return str(slice_scores["product"][0])
+
+
 def _mcs_gate(
     candidate: dict[str, object],
     references: tuple[dict[str, object], ...],
@@ -624,6 +659,7 @@ def _mcs_gate(
         alpha=alpha,
         n_bootstrap=n_bootstrap,
         block_length=block_length,
+        product=_slice_product(slice_scores),
     )
     candidate_id = str(candidate["method_id"])
     reference_ids = tuple(str(reference["method_id"]) for reference in references)
@@ -697,7 +733,7 @@ def _pooled_daily_gate(
     board = leaderboard(scores, references=references)
     if board.is_empty():
         return None
-    eligible = eligible_board_rows(board).sort("mae")
+    eligible = eligible_board_rows(board).sort("loss")
     if eligible.is_empty():
         return None
     if settings.rule == "seq_mcs" and settings.eprocess_store is None:
@@ -832,7 +868,7 @@ def _gated_candidate(
         return _GateDecision(candidate)
     reference_board = board.filter(pl.col("method_id").is_in(references))
     comparator_rows = tuple(
-        _sample_eligible_rows(reference_board).sort("mae").iter_rows(named=True)
+        _sample_eligible_rows(reference_board).sort("loss").iter_rows(named=True)
     )
     missing = frozenset(references) - {str(row["method_id"]) for row in comparator_rows}
     overflowed = frozenset(
@@ -967,7 +1003,7 @@ def _slice_choice(
     references: tuple[str, ...],
     settings: _GateSettings,
 ) -> dict[str, object] | None:
-    clean = without_recorded_overflow(group).drop_nulls("mae").sort("mae")
+    clean = without_recorded_overflow(group).drop_nulls("loss").sort("loss")
     best = clean.row(0, named=True) if not clean.is_empty() else None
     eligible = _sample_eligible_rows(clean)
     if eligible.is_empty():
@@ -988,6 +1024,23 @@ def _slice_choice(
     if decision.winner is None:
         return None
     return _annotate_winner(decision.winner, best, eligible, decision.reason)
+
+
+def with_selection_loss(board: pl.DataFrame) -> pl.DataFrame:
+    """Add the ``loss`` column a board built without it ranks on.
+
+    Brier for a probability target, MAE otherwise, as ``leaderboard`` sets it.
+    """
+    if "loss" in board.columns or "mae" not in board.columns:
+        return board
+    loss = pl.col("mae").cast(pl.Float64)
+    if "brier" in board.columns:
+        loss = (
+            pl.when(pl.col("variable").is_in(sorted(PROBABILITY_VARIABLES)))
+            .then(pl.col("brier").cast(pl.Float64))
+            .otherwise(loss)
+        )
+    return board.with_columns(loss.alias("loss"))
 
 
 def slice_winners(
@@ -1017,6 +1070,7 @@ def slice_winners(
         if "truth_semantics" in board.columns:
             empty_keys.insert(2, "truth_semantics")
         return _empty_winners(empty_keys)
+    board = with_selection_loss(board)
     normalized_scores = (
         with_default_score_semantics(scores) if scores is not None else None
     )
@@ -1036,6 +1090,7 @@ def slice_winners(
         "method_id",
         "n",
         "mae",
+        "loss",
         "best_method_id",
         "best_mae",
         "best_n",
@@ -1100,19 +1155,20 @@ def _annotate_winner(
     ):
         # The board minimum never even reached the statistical gates.
         gate = ELIGIBILITY
-    best_value = best.get("mae") if best is not None else None
-    best_mae = best_value if isinstance(best_value, (int, float)) else None
-    served_mae = (
-        candidate["mae"] if isinstance(candidate["mae"], (int, float)) else None
-    )
+    best_mae = _finite_metric(best, "mae")
+    served_mae = _finite_metric(candidate, "mae")
     mae_gap = (
         float(served_mae) - float(best_mae)
         if served_mae is not None and best_mae is not None
         else None
     )
+    # The relative gap is in the selection loss that chose the board minimum:
+    # MAE, or Brier for a probability target, whose minimum may have more MAE.
+    best_loss = _finite_metric(best, "loss")
+    served_loss = _finite_metric(candidate, "loss")
     gap_ratio = (
-        float(served_mae) / float(best_mae) - 1.0
-        if served_mae is not None and best_mae is not None and best_mae > 0
+        served_loss / best_loss - 1.0
+        if served_loss is not None and best_loss is not None and best_loss > 0
         else None
     )
     return {
@@ -1129,6 +1185,11 @@ def _annotate_winner(
     }
 
 
+def _finite_metric(row: Mapping[str, object] | None, column: str) -> float | None:
+    value = row.get(column) if row is not None else None
+    return float(value) if isinstance(value, (int, float)) else None
+
+
 def _empty_winners(keys: list[str]) -> pl.DataFrame:
     """Typed empty frame: the winner columns no longer all exist on the board."""
     return pl.DataFrame(
@@ -1137,6 +1198,7 @@ def _empty_winners(keys: list[str]) -> pl.DataFrame:
             "method_id": pl.String,
             "n": pl.Int64,
             "mae": pl.Float64,
+            "loss": pl.Float64,
             "best_method_id": pl.String,
             "best_mae": pl.Float64,
             "best_n": pl.Int64,

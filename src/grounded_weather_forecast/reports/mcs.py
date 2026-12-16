@@ -12,16 +12,27 @@ This is the t-max variant with a moving-block bootstrap — the compact core
 of the published procedure, not a wrapper around a heavyweight dependency.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Final
 
 import numpy as np
 import polars as pl
 
 from grounded_weather_forecast.contracts import FloatArray
+from grounded_weather_forecast.metrics.selection_loss import point_loss
 
 _DEFAULT_BOOTSTRAP = 500
 _MIN_TIMES = 8
 _SEED = 20260718
+# Collapsed losses tick in the product's own step. Their autocorrelation lasts
+# about a day of weather regime: 24 hourly steps, the 60 steps of a minutely
+# hour, and about 3 days for daily slices. n ** (1/3) blocks (4-11 on the
+# live slices) resampled lag-1 correlations of 0.48-0.95 as if independent.
+PRODUCT_BLOCK_LENGTHS: Final[Mapping[str, int]] = MappingProxyType(
+    {"hourly": 24, "daily": 3, "minutely": 60}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,19 +56,39 @@ def _block_indices(
     return indices.reshape(n_bootstrap, -1)[:, :n_times]
 
 
+def block_length_for(
+    product: str | None, n_times: int, configured: int | None = None
+) -> int:
+    """Bootstrap block length: configured, else the product default.
+
+    ``configured`` None or non-positive selects the product's default, or
+    ``n_times ** (1/3)`` for an unknown product. Capped at half the series so
+    the bootstrap always joins at least two blocks.
+    """
+    if configured is not None and configured > 0:
+        return configured
+    default = PRODUCT_BLOCK_LENGTHS.get(
+        product or "", max(1, round(n_times ** (1.0 / 3.0)))
+    )
+    return max(1, min(default, n_times // 2))
+
+
 def model_confidence_set(
     losses: FloatArray,
     method_ids: tuple[str, ...],
     alpha: float = 0.1,
     n_bootstrap: int = _DEFAULT_BOOTSTRAP,
     block_length: int | None = None,
+    *,
+    product: str | None = None,
 ) -> McsResult:
     """MCS over a (n_times, n_methods) loss matrix (one row per valid time).
 
     Returns every method the data cannot distinguish from the best at level
     ``alpha``. With fewer than ``_MIN_TIMES`` rows nothing can be eliminated
     and all methods survive — thinness is never evidence. ``block_length``
-    None or non-positive selects the ``n_times ** (1/3)`` default.
+    None or non-positive selects the ``product``'s default
+    (``block_length_for``).
     """
     n_times, n_methods = losses.shape
     if n_methods != len(method_ids):
@@ -66,8 +97,7 @@ def model_confidence_set(
     if n_times < _MIN_TIMES or n_methods < 2:
         return McsResult(survivors=tuple(method_ids), p_values={})
     rng = np.random.default_rng(_SEED)
-    if block_length is None or block_length <= 0:
-        block_length = max(1, round(n_times ** (1.0 / 3.0)))
+    block_length = block_length_for(product, n_times, block_length)
     indices = _block_indices(rng, n_times, block_length, n_bootstrap)
     active = list(range(n_methods))
     p_values: dict[str, float] = {}
@@ -109,6 +139,17 @@ def model_confidence_set(
     return McsResult(survivors=survivors, p_values=p_values)
 
 
+def _slice_loss(slice_scores: pl.DataFrame) -> pl.Expr:
+    """The slice variable's selection loss; absolute error without a label."""
+    if "variable" not in slice_scores.columns:
+        return (pl.col("y_pred") - pl.col("y_true")).abs()
+    variables = slice_scores["variable"].unique().to_list()
+    if len(variables) > 1:
+        msg = f"a loss matrix covers one variable, got {sorted(variables)}"
+        raise ValueError(msg)
+    return point_loss(str(variables[0])) if variables else pl.lit(0.0)
+
+
 def collapsed_loss_frame(
     slice_scores: pl.DataFrame,
     *,
@@ -139,7 +180,7 @@ def collapsed_loss_frame(
     if common.is_empty():
         return None
     collapsed = (
-        common.with_columns((pl.col("y_pred") - pl.col("y_true")).abs().alias("loss"))
+        common.with_columns(_slice_loss(slice_scores).alias("loss"))
         .group_by("valid_time", "method_id")
         .agg(pl.col("loss").mean())
         .pivot(on="method_id", index="valid_time", values="loss")
