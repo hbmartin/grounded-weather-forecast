@@ -1,6 +1,7 @@
 # Daily reporting read contract
 
 *Implemented in: `daily_read.py`, `daily_read_contract.py`, `serve/provenance.py`, `support_paths.py`;
+`serve/selection.py::_carried_forward`;
 `health_policy.py::truth_qc_freshness`; the station receipt rule is
 `daily_read.py::_receipt_component`; the recorder bypass and schema-1 error
 boundary are in `cli.py::_read_daily`.*
@@ -54,12 +55,15 @@ fallback. Reader imports do not resolve home, import writers or create locks.
 ## Product promotion evidence
 
 Each scored selection in a new release records whether it kept the prior
-approval's evaluation evidence. The report sets `carried_forward` when at least one
-selection for that product carries its evidence forward. A fresh evaluation
-can keep the incumbent method while using new evidence. If none of the
-selections is explicitly carried and a legacy record leaves the disposition
-unknown, both `carried_forward` and `carried_forward_known` are false. Evaluation IDs and
-freshness clocks remain available when present.
+approval's evaluation evidence. A selection carries its evidence forward when its
+method and evaluation ID match the prior approval's, whether the promotion left
+the slice out of scope or re-elected it from unchanged scores. The report sets
+`carried_forward` when at least one selection for that product carries its
+evidence forward. A fresh evaluation can keep the incumbent method while using
+new evidence. If none of the selections is explicitly carried and a legacy
+record leaves the disposition unknown, both `carried_forward` and
+`carried_forward_known` are false. Evaluation IDs and freshness clocks remain
+available when present.
 
 ## Health and freshness
 

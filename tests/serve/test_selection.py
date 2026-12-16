@@ -1,6 +1,7 @@
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -1385,37 +1386,43 @@ def near_tie_scores(created, evaluation_id, best_method, *, rival_offset=1.05):
     return pl.DataFrame(rows).cast(SCORES_SCHEMA)
 
 
+def _pin_promotion_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(selection_module, "dataset_fingerprint", lambda _: "ds1")
+    monkeypatch.setattr(selection_module, "config_fingerprint", lambda _: "cfg1")
+    monkeypatch.setattr(selection_module, "code_identity", lambda: "code1")
+
+
+def _write_product_scores(
+    scores_dir: Path, product: str, name: str, day: int, winner: str
+) -> None:
+    scores = near_tie_scores(
+        utc(2026, 8, day), name, winner, rival_offset=2.0
+    ).with_columns(pl.lit('["nws"]').alias("source_set_json"))
+    if product == "daily":
+        scores = scores.with_columns(
+            pl.lit("daily").alias("product"),
+            pl.lit("temp_max_c").alias("variable"),
+            pl.lit("D1").alias("lead_bucket"),
+        )
+    write_scores(scores, scores_path(scores_dir, product, "live", "expanding", name))
+
+
 @pytest.mark.parametrize("completed", ["hourly", "daily"])
 def test_partial_promotion_carries_excluded_incumbent_and_context(
     tmp_path, monkeypatch, completed
 ):
     config = write_config(tmp_path)
     scores_dir = tmp_path / "scores"
-    monkeypatch.setattr(selection_module, "dataset_fingerprint", lambda _: "ds1")
-    monkeypatch.setattr(selection_module, "config_fingerprint", lambda _: "cfg1")
-    monkeypatch.setattr(selection_module, "code_identity", lambda: "code1")
-
-    def write(product, name, day, winner):
-        scores = near_tie_scores(
-            utc(2026, 8, day), name, winner, rival_offset=2.0
-        ).with_columns(pl.lit('["nws"]').alias("source_set_json"))
-        if product == "daily":
-            scores = scores.with_columns(
-                pl.lit("daily").alias("product"),
-                pl.lit("temp_max_c").alias("variable"),
-                pl.lit("D1").alias("lead_bucket"),
-            )
-        write_scores(
-            scores, scores_path(scores_dir, product, "live", "expanding", name)
-        )
-
-    write("hourly", "hour-old", 1, "inverse_mse")
-    write("daily", "day-old", 1, "inverse_mse")
+    _pin_promotion_identity(monkeypatch)
+    _write_product_scores(scores_dir, "hourly", "hour-old", 1, "inverse_mse")
+    _write_product_scores(scores_dir, "daily", "day-old", 1, "inverse_mse")
     original = select_methods(config, scores_dir)
     daily_key = ("daily", "temp_max_c", "D1")
     assert daily_key in original
-    write("hourly", "hour-new", 2, "cluster_equal_weight")
-    write("daily", "day-excluded", 2, "cluster_equal_weight")
+    _write_product_scores(scores_dir, "hourly", "hour-new", 2, "cluster_equal_weight")
+    _write_product_scores(
+        scores_dir, "daily", "day-excluded", 2, "cluster_equal_weight"
+    )
     promoted = select_methods(config, scores_dir, products=frozenset({completed}))
     hourly_key = ("hourly", "temp_c", "24-48h")
     updated, carried = (
@@ -1447,6 +1454,30 @@ def test_partial_promotion_carries_excluded_incumbent_and_context(
     before = set(release.parent.glob("*.json"))
     assert select_methods(config, scores_dir, products=frozenset()) == historical
     assert set(release.parent.glob("*.json")) == before
+
+
+def test_full_promotion_marks_unchanged_evidence_carried_forward(tmp_path, monkeypatch):
+    # Re-electing a slice from its unchanged evaluation reuses the prior
+    # approval's evidence, even when another product forces a new release.
+    config = write_config(tmp_path)
+    scores_dir = tmp_path / "scores"
+    _pin_promotion_identity(monkeypatch)
+    _write_product_scores(scores_dir, "hourly", "hour-old", 1, "inverse_mse")
+    _write_product_scores(scores_dir, "daily", "day-old", 1, "inverse_mse")
+    daily_key = ("daily", "temp_max_c", "D1")
+    hourly_key = ("hourly", "temp_c", "24-48h")
+    original = select_methods(config, scores_dir)
+    _write_product_scores(scores_dir, "hourly", "hour-new", 2, "cluster_equal_weight")
+    promoted = select_methods(config, scores_dir)
+    assert promoted[daily_key].evaluation_id == "day-old"
+    assert promoted[daily_key].method_id == original[daily_key].method_id
+    assert promoted[hourly_key].evaluation_id == "hour-new"
+    release = (
+        config.artifacts_dir / "releases" / f"{promoted[daily_key].release_id}.json"
+    )
+    stored = json.loads(release.read_text())["selections"]
+    assert stored[".".join(daily_key)]["carried_forward"] is True
+    assert stored[".".join(hourly_key)]["carried_forward"] is False
     monkeypatch.setattr(selection_module, "code_identity", lambda: "changed-code")
     assert select_methods(config, scores_dir, products=frozenset()) == {}
 
