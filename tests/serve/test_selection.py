@@ -1454,6 +1454,8 @@ def test_partial_promotion_carries_excluded_incumbent_and_context(
     before = set(release.parent.glob("*.json"))
     assert select_methods(config, scores_dir, products=frozenset()) == historical
     assert set(release.parent.glob("*.json")) == before
+    monkeypatch.setattr(selection_module, "code_identity", lambda: "changed-code")
+    assert select_methods(config, scores_dir, products=frozenset()) == {}
 
 
 def test_full_promotion_marks_unchanged_evidence_carried_forward(tmp_path, monkeypatch):
@@ -1478,8 +1480,6 @@ def test_full_promotion_marks_unchanged_evidence_carried_forward(tmp_path, monke
     stored = json.loads(release.read_text())["selections"]
     assert stored[".".join(daily_key)]["carried_forward"] is True
     assert stored[".".join(hourly_key)]["carried_forward"] is False
-    monkeypatch.setattr(selection_module, "code_identity", lambda: "changed-code")
-    assert select_methods(config, scores_dir, products=frozenset()) == {}
 
 
 class TestIncumbentRetention:
