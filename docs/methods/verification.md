@@ -467,7 +467,11 @@ latter, and a number quietly averaging the two would be worse than no number.
 
 Identity is tracked by three fingerprints — `dataset_fingerprint` (byte-level,
 over stably-sorted parquet), `config_fingerprint`, and `code_identity` — and
-new elections require matching fingerprints. Approved decisions may survive a
+new elections require matching fingerprints. `code_identity` digests only the
+modules reachable by import from the backtest engines, blenders and dataset
+build, and `config_fingerprint` leaves out `[promotion]` and the output
+directories, so serving, report and dashboard changes keep evidence valid
+([ADR 0007](../adr/0007-evidence-identity-is-the-evaluation-import-closure.md)). Approved decisions may survive a
 new dataset fingerprint only under the compatibility checks above; original
 evidence retains its own fingerprint. See
 [ADR 0005](../adr/0005-promoted-model-releases-are-the-serving-boundary.md).

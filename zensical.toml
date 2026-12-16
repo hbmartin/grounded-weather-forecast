@@ -84,6 +84,7 @@ nav = [
       { "Grounding defaults to bias-only" = "adr/0004-grounding-defaults-to-bias-only.md" },
       { "Promoted releases are the serving boundary" = "adr/0005-promoted-model-releases-are-the-serving-boundary.md" },
       { "Neighbour observations are features, not truth" = "adr/0006-neighbour-observations-are-features-not-truth.md" },
+      { "Evidence identity is the evaluation import closure" = "adr/0007-evidence-identity-is-the-evaluation-import-closure.md" },
     ] },
   ] },
 ]

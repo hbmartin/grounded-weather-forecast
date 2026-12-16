@@ -4,7 +4,9 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
+from typing import Final
 
 from grounded_weather_forecast import __version__
 from grounded_weather_forecast.config import Config
@@ -12,6 +14,11 @@ from grounded_weather_forecast.config import (
     config_fingerprint as config_fingerprint,  # noqa: PLC0414 - compatibility export
 )
 from grounded_weather_forecast.contracts import TruthSemantics
+from grounded_weather_forecast.source_closure import (
+    import_closure,
+    module_files,
+    source_digest,
+)
 from grounded_weather_forecast.storage import atomic_write_text, locked_path
 
 ACTIVE_RELEASE_FILE = "active_release.json"
@@ -30,22 +37,54 @@ def dataset_fingerprint(config: Config) -> str:
     return str(raw.get("fingerprint", "unknown"))
 
 
-def code_identity() -> str:
-    """Version plus a digest of the implementation that produced evidence.
+# The modules that turn a dataset and a config into score rows: the backtest
+# engines, the score frame, every blender, and the dataset build that computes
+# truth (the dataset fingerprint counts rows, so a changed truth formula needs
+# this identity to rotate). Serving, selection, reports and the dashboard read
+# that evidence without changing it, so their commits keep it valid; the live
+# gate is what catches serving that drifts from its backtest promise.
+EVIDENCE_ROOTS: Final = (
+    "grounded_weather_forecast.backtest.engine",
+    "grounded_weather_forecast.backtest.minutely",
+    "grounded_weather_forecast.backtest.scores",
+    "grounded_weather_forecast.blenders.orographic",
+    "grounded_weather_forecast.blenders.registry",
+    "grounded_weather_forecast.dataset.alignment",
+    "grounded_weather_forecast.dataset.evaluation_snapshot",
+    "grounded_weather_forecast.dataset.matrix",
+    "grounded_weather_forecast.dataset.truth",
+)
+# Plumbing reachable from the roots that never sets a number: storage probes,
+# score publication leases, receipts, progress, outcome codes and run records.
+EVIDENCE_BOUNDARY: Final = frozenset(
+    {
+        "grounded_weather_forecast.backtest.access",
+        "grounded_weather_forecast.backtest.outcomes",
+        "grounded_weather_forecast.backtest.progress",
+        "grounded_weather_forecast.backtest.score_receipt",
+        "grounded_weather_forecast.backtest.score_storage",
+        "grounded_weather_forecast.runs",
+        "grounded_weather_forecast.status",
+    }
+)
+
+
+@cache
+def code_identity(*extra_roots: str) -> str:
+    """Version plus a digest of the source that produces evaluation evidence.
 
     Package versions are release labels, not implementation identities: a
-    checkout can change serving or blender code several times before the next
-    release. Live evidence must not cross that boundary, so backtests record a
-    deterministic digest of the installed first-party Python sources.
+    checkout can change blender code several times before the next release.
+    Evidence must not cross that boundary, so it records a digest of the
+    first-party modules reachable from ``EVIDENCE_ROOTS``. ``extra_roots``
+    extends the closure for state that also depends on its own consumer, such
+    as e-process wealth on its betting rule.
     """
-    package = Path(__file__).parent
-    digest = hashlib.sha256()
-    for path in sorted(package.rglob("*.py")):
-        digest.update(path.relative_to(package).as_posix().encode())
-        digest.update(b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
-    return f"{__version__}+{digest.hexdigest()[:12]}"
+    modules = module_files(Path(__file__).parent)
+    closure = import_closure(
+        modules, (*EVIDENCE_ROOTS, *extra_roots), EVIDENCE_BOUNDARY
+    )
+    return f"{__version__}+{source_digest(modules, closure)[:12]}"
 
 
 def active_release_path(artifacts_dir: Path) -> Path:

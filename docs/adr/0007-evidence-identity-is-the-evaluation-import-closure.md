@@ -1,0 +1,69 @@
+# Evidence identity is the evaluation import closure
+
+## Status
+
+Accepted (2026-12-16).
+
+## Context
+
+Every score row, release and live-gate record carries a `code_version`. Serving
+accepts an approved choice only if its `code_version` matches the running code,
+and the live gate pools served errors only across matching versions.
+
+Until this decision, `code_identity()` hashed every Python file in the package.
+Of the 200 commits from 2026-09-16 to 2026-12-16, 161 changed one of those
+files. Most of them changed the dashboard, reports, the CLI or operations code,
+which cannot change a score. Each one still:
+
+- made the serving forecast degraded until a 6–8 h backtest finished;
+- reset the live gate's evidence. Live demotions of PoP winners on Dec 6–11
+  vanished at the next deploy, and the demoted method served again.
+
+`config_fingerprint` had the same problem on the configuration side. It hashed
+`repr(config)`, which includes the promotion rule and the output directories.
+Neither of these changes what a score row contains.
+
+## Decision
+
+1. **Code identity is a static import closure.**
+   - `code_identity()` hashes the first-party modules reachable from
+     `EVIDENCE_ROOTS`: the backtest engines, the score frame, the blender
+     registry, and the dataset build that computes truth. The build is
+     included because the dataset fingerprint counts rows, so a changed truth
+     formula would otherwise reuse old evidence.
+   - The walk reads every `import` statement at any depth, including
+     function-local and `TYPE_CHECKING` imports. The package never imports
+     first-party modules by string.
+   - It stops at `EVIDENCE_BOUNDARY`: plumbing that never sets a number
+     (storage probes, score publication leases, receipts, progress, outcome
+     codes, run records).
+2. **Serving, selection, reports and the dashboard are outside the closure.**
+   - They read evidence without changing it.
+   - A serving change that makes served values drift from the backtest
+     promise is the live gate's job (`live_gap_factor`), not the identity's.
+3. **E-process wealth adds its own rule.**
+   - The store is keyed by `code_identity("…reports.eprocess")`.
+   - A changed bettor is a different null hypothesis, so wealth still resets
+     when the betting code changes.
+4. **The config fingerprint drops the selection and output settings.**
+   - `Config.promotion`, `reports_dir` and `artifacts_dir` are `repr=False`,
+     following `interval_expectations` and `publication_archive`.
+   - A promotion-rule change takes effect at the next `report`.
+
+## Consequences
+
+- **Fewer rotations.** Under the closure measured at this decision, 70 of the
+  161 package-changing commits in that window would have rotated the identity,
+  57% fewer than before. `config.py` is the largest remaining source (28
+  commits): it defines resolved defaults and constants the dataset code
+  imports directly.
+- **Serving changes land immediately.** A change to `serve/predict.py`, such as
+  a minutely construction, takes effect under the current approvals rather
+  than after a re-backtest. Its effect then shows up in `verify-served` and
+  the live gate.
+- **One-time reset.** Every stored `code_version` and `config_fingerprint`
+  changes once. The deploy that ships this needs one full backtest and report,
+  as any code change did before.
+- **Boundaries need upkeep.** A module added to the boundary must truly never
+  set a number. A new first-party import inside the closure is picked up
+  automatically.

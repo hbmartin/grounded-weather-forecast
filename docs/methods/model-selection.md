@@ -130,7 +130,8 @@ Two operational properties make this safe to run nightly:
   revised — which is precisely what anytime validity requires.
 - **Reset on identity change.** The store resets on a `config_fingerprint` or
   code-version change, because a different implementation is a different null
-  hypothesis. It is deliberately **not** keyed to the dataset fingerprint: new
+  hypothesis. Its code version extends the evidence closure with
+  `reports/eprocess.py`, so a changed bettor also resets it. It is deliberately **not** keyed to the dataset fingerprint: new
   data arriving is the normal case, and resetting on it would destroy the
   accumulated evidence the method exists to accumulate.
 
