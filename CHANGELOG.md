@@ -248,9 +248,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   whole UTC hours is separate: it decides which local midnights the hours
   can tile, so a fractional-offset day is a lower bound under it (intervals
   aligned to the offset would tile it), and a Lord Howe change day under any
-  one-hour intervals. A day whose hourly starts repeat now gets neither an
-  exact sum nor a floor: the completeness check compared sets of starts, so
-  a repeat passed and both rows were summed.
+  one-hour intervals. A day whose hourly starts repeat now gets no hourly
+  sum or floor, though today still floors at its observed rain: the
+  completeness check compared sets of starts, so a repeat passed and both
+  rows were summed. Its probability stays the maximum over every contained
+  forecast, so conflicting probabilities at one start raise it.
 - Evidence identity covers only the code that writes scores. `code_identity()`
   digests the static import closure of the backtest engines, blenders and
   dataset build, instead of every package file, so serving, report, dashboard
@@ -528,8 +530,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   four elections in a replay (hourly 12–24, 24–48 and 48–96 h, and raw daily
   D2). At 48–96 h it chose a method with higher MAE on that replay (0.2052 →
   0.2154 mm), so amounts keep the residual fit. The margin is narrow: the
-  damped fallback had the lower wet-hour MAE, and dropping 2026-12-04 alone
-  reverses the ranking. Under `seq_mcs`, which the host still runs, with fresh
+  damped fallback had the lower MAE on wet forecast rows (92 distinct hours
+  on 10 dates), and dropping 2026-12-04 alone reverses the ranking. The
+  replay used the pre-cutover providers; without WeatherAPI and Weatherbit a
+  fixed-method refit keeps the order (0.2012 against 0.2129 mm), and the
+  election is re-run on the cutover dataset before the switch. Under `seq_mcs`, which the host still runs, with fresh
   wealth, 48–96 h moved the other way (the residual fit elected the damped
   fallback at 0.2594 mm, the served-expression fit `equal_weight` at 0.2052
   mm). (A retrospective replay that reconciled D2 with each fit's elected
@@ -537,7 +542,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   served-expression fit: 4.5819 mm against 4.6651 mm over 745 retained
   issue/date forecasts on 34 target dates. The backtest predicts only hours
   with finite hourly precipitation truth, so refits supplied 423 missing
-  starts; the scored hours alone gave 4.5502 against 4.6389 mm. Without
+  starts and matched all 2,385 overlapping recorded predictions per fit and
+  method; the scored hours alone gave 4.5502 against 4.6389 mm. Without
   2026-12-01 the residual fit leads, 2.9443 against 3.1824 mm, and under the
   fresh-wealth `seq_mcs` elections it leads by far, 3.2216 against 5.0025
   mm.)

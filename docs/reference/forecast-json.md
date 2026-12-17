@@ -249,8 +249,9 @@ with a finite amount. Hourly points stop below 96 hours, so the day must also en
 less than 97 elapsed hours after the issue. Every exact sum and lower bound
 assumes the day's hourly intervals are unique and do not overlap. That
 assumption about the upstream archive holds in all live data but is not
-checked, except that a repeated start leaves the day with neither a sum nor
-a floor; see [precipitation](../methods/precipitation.md). Which local
+checked, except that a repeated start leaves the day with no hourly sum or
+floor (today keeps its observed rain as a floor); see
+[precipitation](../methods/precipitation.md). Which local
 midnights can be tiled is a separate question of alignment: the archive's
 intervals start on whole UTC hours, so an ordinary day in a
 fractional-offset zone (Asia/Kolkata, Asia/Kathmandu, or Australia/Lord_Howe

@@ -423,8 +423,11 @@ def reconcile_daily_rain(
     A partial day's sum is a lower bound on the assumption that its hourly
     intervals are unique and do not overlap
     (``RainfallTimeline.hours_between``). A day whose hourly starts repeat
-    gets neither: summing both rows could count one hour's rain twice. Its
-    daily probability is a maximum, which a repeat cannot inflate.
+    gets neither from the hourly path, since summing both rows could count
+    one hour's rain twice; today keeps the rain already observed as its
+    floor. The daily probability is the maximum over every contained
+    forecast, so conflicting probabilities at one start raise it to the
+    larger.
     """
     zone = ZoneInfo(timezone)
     today = issue_time.astimezone(zone).date()
@@ -443,23 +446,21 @@ def reconcile_daily_rain(
         repeated = len(set(starts)) < len(starts)
         complete = not repeated and _complete_day(hours, starts, start, end)
         total = sum(v for v in amounts if v is not None)
+        observed = (observed_today_mm or 0.0) if day == today else 0.0
         if day == today:
-            total += observed_today_mm or 0.0
-            total += _today_prefix(
+            total += observed + _today_prefix(
                 minutely, min(starts, default=end), issue_time, end, timeline
             )
-        old = _finite(point.values.get("precip_sum_mm"))
-        if not repeated and (complete or total > (old or 0.0) + 1e-12):
-            _set_rain(
-                point,
-                "precip_sum_mm",
-                total,
-                HOURLY_SUM if complete else ACCUMULATION_FLOOR,
-                "sum of complete local-day hourly path"
-                if complete
-                else "at least observed rain today plus remaining hourly/minute rain; partial coverage is a lower bound",
-                effects=effects,
+        if (
+            amount := _reconciled_amount(
+                repeated=repeated,
+                complete=complete,
+                total=total,
+                observed=observed,
+                old=_finite(point.values.get("precip_sum_mm")),
             )
+        ) is not None:
+            _set_rain(point, "precip_sum_mm", *amount, effects=effects)
         _daily_probability(
             point,
             hours,
@@ -476,6 +477,33 @@ def reconcile_daily_rain(
             and observed_today_mm >= threshold_mm,
             effects=effects,
         )
+
+
+def _reconciled_amount(
+    *, repeated: bool, complete: bool, total: float, observed: float, old: float | None
+) -> tuple[float, str, str] | None:
+    """The daily amount, method and reason to set, or ``None`` to keep it."""
+    if repeated:
+        # Hourly rows at a repeated start are ambiguous; observed rain is not.
+        # Refusing every floor dropped today's observed rain (2026-12-17 review).
+        if observed > (old or 0.0) + 1e-12:
+            return (
+                observed,
+                ACCUMULATION_FLOOR,
+                "at least observed rain today; the hourly path repeats a start,"
+                " so it adds nothing",
+            )
+        return None
+    if complete:
+        return total, HOURLY_SUM, "sum of complete local-day hourly path"
+    if total > (old or 0.0) + 1e-12:
+        return (
+            total,
+            ACCUMULATION_FLOOR,
+            "at least observed rain today plus remaining hourly/minute rain;"
+            " partial coverage is a lower bound",
+        )
+    return None
 
 
 def rainfall_status_reason(effects: RainfallEffects) -> str | None:
