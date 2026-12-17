@@ -98,6 +98,8 @@ def _verification_panel(ctx: DashboardContext, derived: Derived) -> Panel:
         rows.append(
             (
                 label,
+                fmt(row.get("release_id")),
+                fmt(row.get("truth_semantics")),
                 fmt(row.get("metric")),
                 fmt(row.get("n")),
                 fmt(row.get("live_loss"), 3),
@@ -106,7 +108,7 @@ def _verification_panel(ctx: DashboardContext, derived: Derived) -> Panel:
                 fmt(row.get("live_bias"), 3),
             )
         )
-        classes.append(("", "", "", "", "", gap_class, ""))
+        classes.append(("", "", "", "", "", "", "", gap_class, ""))
     return Panel(
         panel_id="f1",
         title="Served vs realized (loss_gap)",
@@ -120,6 +122,8 @@ def _verification_panel(ctx: DashboardContext, derived: Derived) -> Panel:
         table=TableSpec(
             columns=(
                 "slice",
+                "release",
+                "truth",
                 "metric",
                 "n",
                 "live_loss",

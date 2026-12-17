@@ -4,6 +4,7 @@ Score statistics come from the collector's compact summaries. Verification
 and correlation are derived here once for zone builders and alert evaluation.
 """
 
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -70,8 +71,12 @@ def _k_eff(correlation: pl.DataFrame) -> float | None:
 
 
 def _live_gate(ctx: DashboardContext) -> tuple[LiveGateReview | None, str | None]:
-    """The gate's review of the current approvals, or why there is none."""
-    if ctx.approval_snapshot is None or ctx.truth_hourly is None:
+    """The gate's review of the current approvals, or why there is none.
+
+    It reads station truth, as promotion's gate does, not the dataset's
+    saved truth tables the served-vs-realized panel uses.
+    """
+    if ctx.approval_snapshot is None:
         return None, None
     if ctx.approval_fault is not None:
         return None, ctx.approval_fault.message()
@@ -80,10 +85,9 @@ def _live_gate(ctx: DashboardContext) -> tuple[LiveGateReview | None, str | None
             ctx.config,
             ctx.approval_snapshot,
             now=ctx.now,
-            truth=(ctx.truth_minute, ctx.truth_hourly, ctx.truth_daily),
             semantics_flag=ctx.approval_semantics,
         )
-    except (OSError, ValueError, pl.exceptions.PolarsError) as error:
+    except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as error:
         return None, f"{type(error).__name__}: {error}"
     return review, None
 

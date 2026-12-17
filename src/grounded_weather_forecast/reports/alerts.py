@@ -672,16 +672,18 @@ def _slice_label(product: str, variable: str, bucket: str) -> str:
 
 
 def _divergence_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
-    """The live gate's own verdicts on the current approvals.
+    """The live gate's verdict on the current approvals.
 
-    ``serve.selection.live_gate_review`` runs the gate promotion runs, on
-    the approvals serving resolves, over the gate's evidence: station-anchored
-    cohorts from the last 14 days, pooled over each approval's eligible
-    releases and judged per truth target, then the current serving build
-    alone. A slice is red exactly when the next promotion would demote it or
-    record it as blocked. An approved probability slice without a recorded
-    Brier is not evaluable, and pinned slices, which the gate never judges,
-    are listed.
+    ``serve.selection.live_gate_review`` runs promotion's gate on the
+    approvals serving resolves, over the gate's evidence: station truth,
+    station-anchored cohorts from the last 14 days, pooled over each
+    approval's eligible releases and judged per truth target, then the
+    current serving build alone. A slice is red when that gate fails it now.
+    A promotion first elects from the newest scores, so it may replace the
+    slice before gating it. With no approval to judge, or none with
+    ``min_live_n`` eligible cases, the panel is not evaluable; slices still
+    below that floor, approved probability slices without a recorded Brier,
+    and pinned slices, which the gate never judges, are listed.
     """
     from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
         gate_reason,
@@ -715,12 +717,7 @@ def _divergence_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
         )
         for verdict in review.failures
     ]
-    if not review.evaluated:
-        alerts.append(
-            _not_evaluable(
-                "F", "serving-diverged", "no realized served forecasts", threshold
-            )
-        )
+    alerts.extend(_gate_coverage_alerts(review, promotion.min_live_n, threshold))
     if review.unpromised:
         unpromised = ", ".join(
             f"{method_id} {_slice_label(product, variable, bucket)}"
@@ -743,6 +740,46 @@ def _divergence_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
                 zone="F",
                 panel_id="serving-diverged",
                 message=f"pinned in [predict.methods], never live-gated: {pinned}",
+                threshold=threshold,
+            )
+        )
+    return tuple(alerts)
+
+
+def _gate_coverage_alerts(
+    review: "LiveGateReview", floor: int, threshold: str
+) -> tuple[Alert, ...]:
+    """Whether the gate had anything to judge, and which slices wait on cases."""
+    if not review.approved:
+        reason = "no compatible approvals for the live gate to judge"
+        return (_not_evaluable("F", "serving-diverged", reason, threshold),)
+    alerts: list[Alert] = []
+    if not review.judged:
+        reason = (
+            f"none of {review.approved} approved slices has {floor} eligible "
+            "served cases"
+        )
+        alerts.append(_not_evaluable("F", "serving-diverged", reason, threshold))
+    if review.pending:
+        counted = [(key, n) for key, n in review.pending if n]
+        listed = ", ".join(
+            f"{_slice_label(product, variable, bucket)} ({n})"
+            for (product, variable, bucket, _method), n in counted
+        )
+        none = len(review.pending) - len(counted)
+        parts = [
+            part for part in (listed, f"{none} with none yet" if none else "") if part
+        ]
+        alerts.append(
+            Alert(
+                severity="info",
+                zone="F",
+                panel_id="serving-diverged",
+                message=(
+                    f"{len(review.pending)} of {review.approved} approved slices "
+                    f"below {floor} eligible served cases, not yet gated: "
+                    + "; ".join(parts)
+                ),
                 threshold=threshold,
             )
         )

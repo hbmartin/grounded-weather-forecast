@@ -129,6 +129,21 @@ adheres to [Semantic Versioning](https://semver.org/).
   listed as never gated. The served-vs-realized panel compares each cohort
   with the promise its own release recorded, instead of n-weighting every
   live board on disk, archived evaluations included.
+- The `serving diverged` alert reads station truth, as promotion's gate does.
+  The dataset's saved truth tables gave 10 failures where station truth gave
+  13 on one cutoff. The served-vs-realized panel keeps the saved tables.
+- A slice with a valid `[predict.methods]` pin is never live-gated, whatever
+  method its approval holds. An `inverse_mse` approval under an `equal_weight`
+  pin was gated in promotion and shown red on the dashboard while the pin
+  served.
+- The `serving diverged` alert says when it has nothing to judge: no
+  compatible approval, or none with `min_live_n` pooled eligible cases. It
+  lists approvals still below that floor with their counts. It used to stay
+  silent whenever any cohort existed, eligible or not.
+- The served-vs-realized panel resolves a release's truth target from its
+  evaluation context when the selection does not record it, instead of
+  treating it as matching any target, and shows each row's release and truth
+  target.
 
 - The backtest scores hourly leads below 96 h only, the horizon the hourly
   product serves (`[backtest] max_scored_lead_hours`, default 96). The

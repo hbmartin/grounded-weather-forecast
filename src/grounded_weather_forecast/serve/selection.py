@@ -1169,10 +1169,14 @@ def _gate_completed(
     snapshot: ApprovalSnapshot,
 ) -> tuple[GateVerdict, ...]:
     pinned = _pins(config)
+    # A pinned slice serves its pin, so no approval under it is gated: a pin
+    # over a different method leaves that approval out, and one over the
+    # same method is marked pinned, which the gate skips.
     in_scope = {
         key: replace(choice, pinned=pinned.get(key[:2]) == choice.method_id)
         for key, choice in selections.items()
-        if products is None or key[0] in products
+        if (products is None or key[0] in products)
+        and pinned.get(key[:2]) in (None, choice.method_id)
     }
     diagnostics: list[GateVerdict] = []
     if in_scope:
@@ -1731,13 +1735,17 @@ class LiveGateReview(NamedTuple):
     words (``gate_reason``). ``unpromised`` are approved probability slices
     with live evidence but no recorded Brier, which the gate cannot judge.
     ``pins`` are the ``[predict.methods]`` entries, which it never judges.
-    ``evaluated`` is whether any live evidence existed.
+    ``approved`` counts the gated approvals (pinned slices excluded);
+    ``judged`` those with ``min_live_n`` pooled eligible cases; ``pending``
+    the rest, each with its pooled eligible case count.
     """
 
     failures: tuple[GateVerdict, ...]
     unpromised: tuple[LiveKey, ...]
     pins: tuple[tuple[str, str], ...]
-    evaluated: bool
+    approved: int
+    judged: int
+    pending: tuple[tuple[LiveKey, int], ...]
 
 
 def live_gate_review(
@@ -1749,19 +1757,28 @@ def live_gate_review(
     snapshot: ApprovalSnapshot | None = None,
     evidence: LiveEvidence | None = None,
 ) -> LiveGateReview:
-    """Run the live gate over the approvals serving resolves now.
+    """The live gate's verdict on the approvals serving resolves now.
 
-    The same functions promotion uses (``live_evidence``,
-    ``_eligible_release_ids``, ``apply_live_gate``), on the same approvals,
-    so a dashboard alert and the next promotion agree on which slices fail.
-    No replacement candidates are offered: a failing slice is reported, and
+    The same functions promotion's gate uses (``live_evidence``,
+    ``_eligible_release_ids``, ``apply_live_gate``), on the current
+    approvals, with pinned slices left out as promotion leaves them out. A
+    promotion first elects from the newest scores, so it may replace a slice
+    before gating it; this review does not predict that election. No
+    replacement candidates are offered: a failing slice is reported, and
     whether a reference replaces it is promotion's decision.
     """
     snapshot = snapshot or read_approval_snapshot(
         config.artifacts_dir / "releases", as_of=now
     )
     evidence = evidence if evidence is not None else live_evidence(config, now)
-    approved = _approved_choices(config, semantics, dataset_id, snapshot=snapshot)
+    pins = _pins(config)
+    approved = {
+        key: choice
+        for key, choice in _approved_choices(
+            config, semantics, dataset_id, snapshot=snapshot
+        ).items()
+        if key[:2] not in pins
+    }
     selections = {key: choice.selection for key, choice in approved.items()}
     eligible = _eligible_release_ids(
         config,
@@ -1787,17 +1804,26 @@ def live_gate_review(
         sorted(
             live_key
             for key, selected in selections.items()
-            if not selected.pinned
-            and is_probability(key[1])
+            if is_probability(key[1])
             and _backtest_loss(selected, key[1]) is None
             and (live_key := (*key, selected.method_id)) in pooled
         )
     )
+    counts = {
+        (*key, selected.method_id): skill.n
+        if (skill := pooled.get((*key, selected.method_id))) is not None
+        else 0
+        for key, selected in selections.items()
+    }
+    floor = config.promotion.min_live_n
+    pending = tuple(sorted((key, n) for key, n in counts.items() if n < floor))
     return LiveGateReview(
         tuple(failures),
         unpromised,
-        tuple(sorted(_pins(config))),
-        not evidence.pooled.is_empty(),
+        tuple(sorted(pins)),
+        len(selections),
+        len(counts) - len(pending),
+        pending,
     )
 
 

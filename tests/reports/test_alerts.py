@@ -480,10 +480,17 @@ def gate_failure(detail: str, variable: str = "temp_c"):
     )
 
 
-def review(failures=(), unpromised=(), pins=(), evaluated=True):
+def review(failures=(), unpromised=(), pins=(), approved=1, judged=1, pending=()):
     from grounded_weather_forecast.serve.selection import LiveGateReview
 
-    return LiveGateReview(tuple(failures), tuple(unpromised), tuple(pins), evaluated)
+    return LiveGateReview(
+        tuple(failures),
+        tuple(unpromised),
+        tuple(pins),
+        approved,
+        judged,
+        tuple(pending),
+    )
 
 
 def test_serving_diverged_states_the_gates_own_verdict(tmp_path):
@@ -516,9 +523,12 @@ def test_serving_diverged_states_the_gates_own_verdict(tmp_path):
             {"live_gate_fault": "OSError: history unreadable"},
             "the live gate could not read its evidence: OSError: history unreadable",
         ),
-        ({"live_gate": review(evaluated=False)}, "no realized served forecasts"),
+        (
+            {"live_gate": review(approved=0, judged=0)},
+            "no compatible approvals for the live gate to judge",
+        ),
     ],
-    ids=["no-review", "fault", "no-evidence"],
+    ids=["no-review", "fault", "no-approvals"],
 )
 def test_serving_diverged_without_evidence_is_not_evaluable(tmp_path, inputs, reason):
     (alert,) = by_panel(
@@ -526,6 +536,33 @@ def test_serving_diverged_without_evidence_is_not_evaluable(tmp_path, inputs, re
     )
     assert not alert.evaluable
     assert alert.message == f"not evaluable yet: {reason}"
+
+
+def test_a_gate_with_nothing_at_its_floor_says_so(tmp_path):
+    """Old cohorts with no eligible case kept the alert silent: neither a
+    failure nor "not evaluable" (2026-12-17 review)."""
+    pending = [
+        (("hourly", "temp_c", "0-1h", "boa"), 12),
+        (("hourly", "temp_c", "1-3h", "boa"), 0),
+        (("daily", "temp_max_c", "D1", "gbm"), 0),
+    ]
+    alerts = by_panel(
+        evaluate_alerts(
+            make_inputs(
+                tmp_path, live_gate=review(approved=3, judged=0, pending=pending)
+            )
+        ),
+        "serving-diverged",
+    )
+    unevaluable, pending_line = sorted(alerts, key=lambda alert: alert.evaluable)
+    assert (unevaluable.evaluable, pending_line.evaluable) == (False, True)
+    assert unevaluable.message == (
+        "not evaluable yet: none of 3 approved slices has 24 eligible served cases"
+    )
+    assert pending_line.message == (
+        "3 of 3 approved slices below 24 eligible served cases, not yet gated: "
+        "[hourly.temp_c 0-1h] (12); 2 with none yet"
+    )
 
 
 def test_an_unpromised_brier_slice_is_not_evaluable(tmp_path):
