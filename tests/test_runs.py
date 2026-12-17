@@ -135,16 +135,47 @@ class TestStrictRewrite:
         assert path.read_bytes() == before
         assert load_runs(path)["command"].to_list() == ["qc"]
 
-    def test_an_unparseable_ledger_is_moved_aside(self, tmp_path):
+    def test_an_unparseable_ledger_is_archived(self, tmp_path):
         path = tmp_path / "runs.parquet"
         path.write_bytes(b"not a parquet file")
         issue = append_run(_record(), path, now=TEST_NOW)
-        aside = tmp_path / "runs.unreadable-20260719T000000Z.parquet"
+        aside = tmp_path / "runs.unreadable-20260719T000000000000Z.parquet"
         assert issue is not None
         assert issue.recorded
         assert str(aside) in issue.reason
         assert aside.read_bytes() == b"not a parquet file"
         assert load_runs(path).height == 1
+
+    def test_two_quarantines_in_one_instant_keep_both_archives(self, tmp_path):
+        path = tmp_path / "runs.parquet"
+        for content in (b"first corrupt ledger", b"second corrupt ledger"):
+            path.write_bytes(content)
+            issue = append_run(_record(), path, now=TEST_NOW)
+            assert issue is not None
+            assert issue.recorded
+        archives = sorted(tmp_path.glob("runs.unreadable-*.parquet"))
+        assert len(archives) == 2
+        assert {archive.read_bytes() for archive in archives} == {
+            b"first corrupt ledger",
+            b"second corrupt ledger",
+        }
+
+    def test_a_failed_replacement_keeps_the_ledger_and_names_the_archive(
+        self, tmp_path, monkeypatch
+    ):
+        path = tmp_path / "runs.parquet"
+        path.write_bytes(b"not a parquet file")
+
+        def full(_frame, _path):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(runs_module, "atomic_write_parquet", full)
+        issue = append_run(_record(), path, now=TEST_NOW)
+        (aside,) = tmp_path.glob("runs.unreadable-*.parquet")
+        assert path.read_bytes() == b"not a parquet file"  # never missing
+        assert issue is not None
+        assert not issue.recorded
+        assert str(aside) in issue.reason
 
 
 def test_load_normalization_failure_returns_empty_schema_frame(tmp_path, monkeypatch):
@@ -475,6 +506,69 @@ class TestOpenRuns:
             ("maintain", "running"),
             ("backtest", "running"),
         ]
+
+    @staticmethod
+    def work_frame(*rows):
+        """Rows of (command, age_h, kind, ended_h, args_json, exit_code)."""
+        return pl.DataFrame(
+            [
+                {
+                    "command": command,
+                    "started_at": TEST_NOW - timedelta(hours=age_h),
+                    "ended_at": None
+                    if ended_h is None
+                    else TEST_NOW - timedelta(hours=ended_h),
+                    "record_kind": kind,
+                    "args_json": args_json,
+                    "exit_code": exit_code,
+                }
+                for command, age_h, kind, ended_h, args_json, exit_code in rows
+            ],
+            schema={
+                "command": pl.String,
+                "started_at": pl.Datetime("us", "UTC"),
+                "ended_at": pl.Datetime("us", "UTC"),
+                "record_kind": pl.String,
+                "args_json": pl.String,
+                "exit_code": pl.Int64,
+            },
+        )
+
+    def test_only_a_run_of_the_same_work_supersedes(self):
+        live = '{"source": "live", "window": "expanding"}'
+        synthetic = '{"source": "synthetic", "window": "expanding"}'
+        frame = self.work_frame(
+            ("backtest", 40, "started", None, live, None),
+            ("backtest", 30, "invocation", 29, synthetic, 0),
+        )
+        assert open_runs(frame, TEST_NOW).select("command", "state").rows() == [
+            ("backtest", "abandoned")
+        ]
+        # A later live backtest, with or without the skip flag, does clear it.
+        skipping = (
+            '{"skip_if_truth_unchanged": true, "source": "live", "window": "expanding"}'
+        )
+        cleared = pl.concat(
+            [frame, self.work_frame(("backtest", 20, "invocation", 12, skipping, 0))]
+        )
+        assert open_runs(cleared, TEST_NOW).is_empty()
+
+    def test_a_contention_exit_supersedes_nothing(self):
+        live = '{"source": "live"}'
+        frame = self.work_frame(
+            ("backtest", 2, "started", None, live, None),
+            ("backtest", 1, "invocation", 1, live, 75),
+        )
+        assert open_runs(frame, TEST_NOW).select("command", "state").rows() == [
+            ("backtest", "running")
+        ]
+
+    def test_rows_without_arguments_match_on_the_command(self):
+        frame = self.work_frame(
+            ("maintain", 40, "started", None, None, None),
+            ("maintain", 30, "invocation", 22, "{}", 0),
+        )
+        assert open_runs(frame, TEST_NOW).is_empty()
 
     def test_ledgers_without_started_rows_have_no_open_runs(self):
         assert open_runs(pl.DataFrame(), TEST_NOW).columns == [

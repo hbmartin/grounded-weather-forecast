@@ -1485,19 +1485,38 @@ def _backtest_targets(
     return methods, products
 
 
-def _check_backtest_storage(scores: Path, *, prepare: bool = False) -> None:
+def _prepare_score_directory(scores: Path) -> None:
+    """Create the score directory and confirm it can be listed, writing nothing.
+
+    Runs before abandoned stages are reclaimed: a volume too full for the
+    write probe still needs that cleanup, so only the probe after it may
+    demand free space.
+    """
+    from grounded_weather_forecast.backtest.access import (  # noqa: PLC0415
+        BacktestStorageError,
+        storage_operation,
+    )
+
+    if not os.environ.get("GWF_RUNTIME_ROOT"):
+        return
+    try:
+        with storage_operation("prepare score directory", scores):
+            scores.mkdir(parents=True, exist_ok=True)
+        with storage_operation("list score directory", scores), os.scandir(scores):
+            pass
+    except (OSError,) as error:  # noqa: B013 -- shared storage failure blocks promotion
+        raise BacktestStorageError(error) from error
+
+
+def _check_backtest_storage(scores: Path) -> None:
     from grounded_weather_forecast.backtest.access import (  # noqa: PLC0415
         BacktestStorageError,
         probe_directory,
-        storage_operation,
     )
 
     if not (runtime := os.environ.get("GWF_RUNTIME_ROOT")):
         return
     try:
-        if prepare:
-            with storage_operation("prepare score directory", scores):
-                scores.mkdir(parents=True, exist_ok=True)
         probe_directory(Path(runtime) / "scratch")
         probe_directory(scores)
     except (OSError,) as error:  # noqa: B013 -- shared storage failure blocks promotion
@@ -1558,11 +1577,14 @@ def _backtest_products(
     )
 
     scores = config.dataset.dir / "scores"
-    _check_backtest_storage(scores, prepare=True)
+    # Reclaim abandoned stages before anything writes: on a full volume the
+    # write probe itself needs the space they hold.
+    _prepare_score_directory(scores)
     temporary = cleanup_score_temporaries(scores)
     _print_score_temporaries(scores, temporary.deleted, temporary.freed_mb)
     for note in temporary.skipped:
         print(f"skipped {note}")
+    _check_backtest_storage(scores)
     try:
         methods, products = _backtest_targets(config, args)
     except ValueError as exc:

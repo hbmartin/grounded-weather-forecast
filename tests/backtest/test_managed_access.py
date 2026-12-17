@@ -216,7 +216,7 @@ def test_preflight_refuses_a_disk_that_cannot_hold_another_evaluation(
         cli._check_score_capacity(scores)
     assert "1999 bytes free, 2000 needed" in str(error.value)
     # The access probes never measure space.
-    cli._check_backtest_storage(scores, prepare=True)
+    cli._prepare_score_directory(scores)
     cli._check_backtest_storage(scores)
     monkeypatch.setattr(
         cli.shutil, "disk_usage", lambda _path: usage._replace(free=2000)
@@ -271,3 +271,56 @@ def test_abandoned_stages_are_reclaimed_before_space_is_measured(
     assert not stage.exists()
     assert evaluated == ["hourly"]
     assert code == 0, capsys.readouterr().err
+
+
+def test_a_full_volume_reclaims_stages_before_the_write_probe(
+    tmp_path, monkeypatch, capsys
+):
+    """ENOSPC on the probe must not keep the cleanup from freeing the space."""
+    config = write_config(tmp_path)
+    runtime = tmp_path / "runtime"
+    (runtime / "scratch").mkdir(parents=True)
+    monkeypatch.setenv("GWF_RUNTIME_ROOT", str(runtime))
+    scores = config.dataset.dir / "scores"
+    scores.mkdir(parents=True)
+    final = scores / "scores_hourly_live_expanding_0000000000000000.parquet"
+    namespace = score_storage.SCORE_STAGE_NAMESPACE
+    stage = scores / f".{namespace}.{final.name}.{'0' * 16}.tmp"
+    stage.write_bytes(b"x" * 1000)
+    probed_with_stage = []
+    real_probe = access.probe_directory
+
+    def full_until_reclaimed(directory):
+        probed_with_stage.append(stage.exists())
+        if stage.exists():
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_probe(directory)
+
+    monkeypatch.setattr(access, "probe_directory", full_until_reclaimed)
+    monkeypatch.setattr(
+        cli,
+        "_run_matrix_backtest",
+        lambda _config, _args, product, _methods: ProductBacktestOutcome(
+            product, "evaluated", 1
+        ),
+    )
+    monkeypatch.setattr(
+        selection,
+        "promote_methods",
+        lambda *_args, **_options: selection.PromotionResult({}),
+    )
+    code = cli.main(
+        [
+            "--config",
+            str(tmp_path / "config.toml"),
+            "backtest",
+            "--methods",
+            "equal_weight",
+            "--products",
+            "hourly",
+        ]
+    )
+    assert not stage.exists()
+    assert probed_with_stage
+    assert not any(probed_with_stage)
+    assert code == 0

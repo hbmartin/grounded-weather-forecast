@@ -807,3 +807,47 @@ def test_recover_flags_reach_recheck_backtest_and_report(tmp_path, monkeypatch):
         "backtest",
         "report",
     ]
+
+
+def test_a_contended_retry_does_not_clear_the_running_backtest(tmp_path, monkeypatch):
+    """The lock holder is still running: the retry that hit the lock and
+    exited 75 must leave it listed, then let it age to abandoned."""
+    from grounded_weather_forecast.run_health import open_runs  # noqa: PLC0415
+    from grounded_weather_forecast.runs import RunRecord, append_run  # noqa: PLC0415
+
+    config = write_config(tmp_path)
+    holder_started = datetime.now(UTC) - timedelta(minutes=5)
+    arguments = '{"source": "live", "window": "expanding"}'
+    issue = append_run(
+        RunRecord(
+            run_id="holder",
+            command="backtest",
+            args_json=arguments,
+            started_at=holder_started,
+            ended_at=None,
+            exit_code=None,
+            error=None,
+            dataset_fingerprint="d",
+            config_fingerprint="c",
+            code_version="v",
+            record_kind="started",
+        ),
+        runs_path(config),
+    )
+    assert issue is None
+    monkeypatch.setattr(storage_module, "PIPELINE_LOCK_TIMEOUT_S", 0.05)
+    with FileLock(config.dataset.dir / "pipeline.lock"):
+        code = main(
+            ["--config", str(tmp_path / "config.toml"), "backtest", "--source", "live"]
+        )
+    assert code == EXIT_CONTENTION
+    ledger = load_runs(runs_path(config))
+    assert EXIT_CONTENTION in ledger["exit_code"].to_list()
+    now = datetime.now(UTC)
+    assert open_runs(ledger, now).select("command", "state").rows() == [
+        ("backtest", "running")
+    ]
+    later = now + timedelta(hours=25)
+    assert open_runs(ledger, later).select("command", "state").rows() == [
+        ("backtest", "abandoned")
+    ]

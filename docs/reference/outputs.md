@@ -581,16 +581,26 @@ effort, but not silent: a busy lock is retried three times with backoff, and a
 row that still cannot be written prints `run ledger not updated ...: <reason>`
 on stderr. Writers read the existing ledger strictly. A ledger that cannot be
 opened (permissions, a lost volume) is left untouched and the row is not
-recorded. One that opens but cannot be parsed is moved aside to
-`runs.unreadable-<UTC>.parquet`, so its rows are kept for inspection; the row
-starts a new ledger, and stderr says `run ledger recorded with a warning ...`.
+recorded. One that opens but cannot be parsed is archived as
+`runs.unreadable-<UTC microseconds>.parquet` (a hard link that never replaces an
+earlier archive; a taken name gets a `-1`, `-2` ... suffix), so its rows are
+kept for inspection. The new ledger then replaces it atomically, so
+`runs.parquet` is never missing; the row starts that new ledger, and stderr says
+`run ledger recorded with a warning ...`. If the replacement fails, the
+unparseable ledger stays in place and the reason names the archive.
 Readers stay lenient and read an unreadable ledger as empty. Each invocation first writes a `started` row (`record_kind =
 "started"`, null `ended_at`, `exit_code` and `duration_ms`), which its terminal
 row replaces under the same lock. A surviving `started` row is a run with no
 recorded end: `run_health.py::open_runs` calls it *running* until it is older
 than 6 hours (24 hours for `backfill`, `backtest`, `maintain`, `recover` and
-`report`), then *abandoned*. Once a later run of the same command has recorded
-its end, the row is superseded and no longer listed. Outcome readers ignore `started` rows. Public warnings use fixed explanations rather than raw diagnostic prose.
+`report`), then *abandoned*. Once a later run of the same work has recorded
+its end, the row is superseded and no longer listed. The same work is the same
+command with the same recorded arguments, apart from
+`skip_if_truth_unchanged` (`run_health.py::work_key`): a synthetic backtest
+does not supersede a live one. A run that exited on lock contention (75)
+supersedes nothing, since the run holding the lock is still going. The
+maintenance job log lists open runs from a strict read of the ledger and prints
+`open runs unavailable: <reason>` when the ledger cannot be read. Outcome readers ignore `started` rows. Public warnings use fixed explanations rather than raw diagnostic prose.
 Field validation follows cached declared annotations, accepts supported primitive
 subclasses and enums, and normalizes them to JSON primitives while keeping bool
 distinct from int. Each field is assessed once per serialization snapshot.

@@ -286,20 +286,27 @@ adheres to [Semantic Versioning](https://semver.org/).
 - The backtest's free-space check runs after abandoned score stages are
   reclaimed and after a verified skip, so a disk filled by a killed run's
   stage no longer blocks the run that would reclaim it, and a skip that
-  writes nothing is never refused.
+  writes nothing is never refused. The reclaim also runs before the
+  write-access probe, which needs space for its own file.
 - A failed maintenance chain lists open runs in its job log, because the
-  dashboard alert is only as fresh as a `report` the chain never reached.
+  dashboard alert is only as fresh as a `report` the chain never reached. An
+  unreadable ledger prints `open runs unavailable`, never `open runs: none`.
 - A restore (`daily-maintenance.py --restore`) rebuilds the dataset and
   alignment before its backtest, so it evaluates the matrix the current code
-  and configuration describe. Installed wrappers pick this up at the next
-  bundle cutover.
+  and configuration describe. If either rebuild fails, it skips the backtest
+  and fails instead of scoring the old matrix under the new configuration.
+  Installed wrappers pick this up at the next bundle cutover.
 - The run ledger no longer loses runs silently. Each invocation writes a
   `started` row that its terminal row replaces, so a run killed before it can
   record an end stays visible: `read-daily-report` lists it under `open_runs`,
   and the dashboard raises *runs abandoned* once it is too old to be running.
   A busy ledger lock is retried with backoff, and a row that still cannot be
   written is reported on stderr instead of dropped. The Dec 14 backtest
-  failure left no row at all.
+  failure left no row at all. Only a later finished run of the same work
+  clears an open run: a lock-contention exit or a synthetic backtest no
+  longer hides a live one. An unparseable ledger is archived under a unique
+  name that never overwrites an earlier archive, and `runs.parquet` is
+  replaced atomically, so it is never missing.
 - Managed backtests re-probe shared storage at every fold and refuse to start
   with less free space than twice the largest score file. Storage lost mid-run
   now stops the run within one fold; on Dec 14 it surfaced after 6.4 h.
