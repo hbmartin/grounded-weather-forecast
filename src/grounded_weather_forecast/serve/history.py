@@ -56,8 +56,8 @@ HISTORY_SCHEMA: pl.Schema = pl.Schema(
     }
 )
 # Columns an archived document reproduces exactly (everything but the build).
-_DOCUMENT_COLUMNS = tuple(
-    name for name in HISTORY_SCHEMA.names() if name != "serving_build"
+_DOCUMENT_COLUMNS: tuple[str, ...] = tuple(
+    name for name in HISTORY_SCHEMA if name != "serving_build"
 )
 
 _HOURS_PER_DAY = 24.0
@@ -461,9 +461,7 @@ def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
         ):
             continue
         confirmed.append(
-            rows.join(
-                expected, on=list(_DOCUMENT_COLUMNS), how="semi", nulls_equal=True
-            )
+            rows.join(expected, on=_DOCUMENT_COLUMNS, how="semi", nulls_equal=True)
         )
     return pl.concat(confirmed) if confirmed else history.clear()
 

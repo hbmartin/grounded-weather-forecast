@@ -599,8 +599,8 @@ def _forecast_spread(
     }
 
 
-def _standardized_pair(series: FloatArray, *, spread_floor: float) -> FloatArray | None:
-    """Robustly standardized pair differences; ``None`` for a constant series.
+def _pair_scale(series: FloatArray, *, spread_floor: float) -> float | None:
+    """A pair's robust scale over its whole history; ``None`` if constant.
 
     Only a constant difference (two sources serving the same model) has no
     separation. A near-constant one, such as an identical baseline before a
@@ -608,12 +608,21 @@ def _standardized_pair(series: FloatArray, *, spread_floor: float) -> FloatArray
     rounding blips do not.
     """
     robust = _residual_scale(series)
-    scale = robust.scale
-    if robust.degenerate:
-        if float(np.ptp(series)) <= _SCALE_ABS_EPSILON:
-            return None
-        scale = max(scale, spread_floor)
-    return np.clip((series - robust.center) / scale, -_PH_CLIP_SIGMA, _PH_CLIP_SIGMA)
+    if not robust.degenerate:
+        return robust.scale
+    if float(np.ptp(series)) <= _SCALE_ABS_EPSILON:
+        return None
+    return max(robust.scale, spread_floor)
+
+
+def _standardized(values: FloatArray, scale: float) -> FloatArray:
+    """``values`` about their own median, in ``scale`` units, clipped.
+
+    Centring on the values being tested keeps clipping from hiding a change
+    in a pair that already sits far from its usual level.
+    """
+    centred = (values - float(np.median(values))) / scale
+    return np.clip(centred, -_PH_CLIP_SIGMA, _PH_CLIP_SIGMA)
 
 
 def _separation(standardized: FloatArray) -> float:
@@ -648,8 +657,8 @@ def _event_separation(
     """A pair's separation, as evidence for one residual event when given.
 
     The scale comes from the pair's whole history (at least ``_MIN_ROWS``
-    shared issues). For an event, only a change across the event's window
-    counts: a split that recovered before the event, or one the pair never
+    shared issues); the tested rows are centred on their own median. For an
+    event, only a change across the event's window counts: a split that recovered before the event, or one the pair never
     forecast into, cannot corroborate it. A provider that broke well before
     the event and stayed broken shows no change across it: its break is
     evidence only for an alarm that starts with it.
@@ -660,9 +669,11 @@ def _event_separation(
     window = None if event is None else _event_window(present["issue_time"], event)
     if event is not None and window is None:
         return None
-    if (standardized := _standardized_pair(series, spread_floor=spread_floor)) is None:
+    if (scale := _pair_scale(series, spread_floor=spread_floor)) is None:
         return 0.0
-    return _separation(standardized if window is None else standardized[window])
+    return _separation(
+        _standardized(series if window is None else series[window], scale)
+    )
 
 
 def _weakest_separations(

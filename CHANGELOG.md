@@ -226,6 +226,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   persistence check on the whole history mistook its recovery for a split, and
   a pair with no rows in the event fell back to older ones. A provider that
   broke before the alarm and stayed broken joins the alarm's amber headline.
+  Each tested window is centred on its own median before clipping, so a pair
+  that was already far apart and moves further during the alarm still counts.
   On 2026-12-16, weatherapi temperature stays red only at 24–48 h, the one
   bucket whose alarm starts with its break. Its six other buckets fold into
   the "10/11 sources" common-mode headline. No other alarm changes.

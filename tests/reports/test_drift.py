@@ -731,6 +731,15 @@ class TestEventWindow:
         assert separation is not None
         assert separation > 1.0
 
+    def test_a_further_change_in_an_already_distant_pair_is_evidence(self):
+        # Centred on the whole history, 20 and 30 both clip to the same
+        # ceiling; centred on the window, the change is plain.
+        present = self.pair([0.0] * 170 + [20.0] * 15 + [30.0] * 15)
+        event = self.span(present, 185, 199)
+        separation = _event_separation(present, "a|b", 1.0, event)
+        assert separation is not None
+        assert separation > 1.0
+
     def test_a_pair_with_no_rows_in_the_event_is_not_evidence(self):
         present = self.pair([0.0] * 20 + [-8.0] * 30)
         newest = present["issue_time"][-1]
