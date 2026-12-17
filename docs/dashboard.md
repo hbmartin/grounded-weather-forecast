@@ -123,7 +123,11 @@ lifetime share shown beside it: a lifetime figure alone is diluted by every
 healthy row ever served, so a currently-degraded system would read green once
 enough history accumulated. When a live score file exists but cannot be read
 or scored, the verification panel says so in red rather than reporting the
-young-archive "not enough realized forecasts" message.
+young-archive "not enough realized forecasts" message. When no scored cohort
+has a comparable promise (each served a method, truth target or release
+without one), the panel is `info` and says so, not green. A station database
+that cannot be read (a malformed SQLite file, say) is listed among the
+unreadable inputs, and the dashboard is still written.
 Selection reasons use a stacked bar for one served date and a stacked area
 chart for multiple dates.
 
@@ -214,7 +218,7 @@ which lists open runs whenever the chain fails, are authoritative.
 | grounding bias | `reports/leaderboard.py::CONSUMER_TOLERANCES` |
 | baseline implausible | structural heuristic (labeled as such — no knob) |
 | backend swap | leading-expert flip held 0.5d+ within the 3-day drift window |
-| serving diverged | the live gate's verdict on the current approvals (`serve/selection.py::live_gate_review`), not a forecast of the next promotion, which elects first: `[promotion].live_gap_factor`, `min_live_n`, 14-day station-anchored evidence on station truth pooled over each approval's eligible releases, then the current serving build, in the selection loss (Brier for PoP; not evaluable when the approval has no Brier). Not evaluable with no compatible approval, or none at `min_live_n` eligible cases; approvals below that floor are listed with their counts. Pinned slices are never gated and are listed |
+| serving diverged | the live gate's verdict on the current approvals (`serve/selection.py::live_gate_review`), not a forecast of the next promotion, which elects first: `[promotion].live_gap_factor`, `min_live_n`, 14-day station-anchored evidence on station truth pooled over each approval's eligible releases, then the current serving build, in the selection loss (Brier for PoP). A slice is judged only with `min_live_n` eligible cases and a finite backtest promise (MAE, or Brier for PoP); one with live cases and no promise is named as not evaluable by its missing metric. Not evaluable with no compatible approval, or none judged (the message counts slices below the floor and slices without a promise); approvals below that floor are listed with their counts. Pinned slices are never gated and are listed |
 | config unservable | `serve/selection.py::servable_config_problems`: a `[predict.methods]` pin or `[promotion.references]` method that cannot be served or scored |
 | artifacts stale | manifest vs release fingerprints |
 | silent-empty states | manifest sources/snapshots/rows; `LOCATION_TOLERANCE` |

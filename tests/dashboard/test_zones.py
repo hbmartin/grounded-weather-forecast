@@ -357,6 +357,34 @@ def test_zone_f_verification_labels_include_lead_bucket(tmp_path):
     assert [row[1:3] for row in panel.table.rows] == [("r1", "inst"), ("r2", "mean")]
 
 
+def test_zone_f_verification_without_any_promise_is_not_green(tmp_path):
+    """The panel stayed ok when every promise was null, so nothing compared
+    showed as healthy (2026-12-17 review)."""
+    config = write_config(tmp_path)
+    live = pl.DataFrame(
+        {
+            "product": ["hourly"],
+            "variable": ["temp_c"],
+            "lead_bucket": ["0-1h"],
+            "method_id": ["boa"],
+            "release_id": ["r1"],
+            "truth_semantics": ["inst"],
+            "metric": ["mae"],
+            "n": [10],
+            "live_loss": [1.0],
+            "backtest_loss": [None],
+            "loss_gap": [None],
+            "live_bias": [0.0],
+        }
+    )
+    panel = serving._verification_panel(
+        DashboardContext(config=config, now=NOW), Derived(verification=live)
+    )
+    assert panel.status == "info"
+    assert panel.intro is not None
+    assert "comparable promise" in panel.intro
+
+
 def test_zone_f_reasons_use_total_frequency_then_name(tmp_path):
     config = write_config(tmp_path)
     reasons = ["z-dominant"] * 5 + list("abcdefghi")

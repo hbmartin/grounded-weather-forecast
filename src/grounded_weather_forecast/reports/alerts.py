@@ -718,20 +718,7 @@ def _divergence_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
         for verdict in review.failures
     ]
     alerts.extend(_gate_coverage_alerts(review, promotion.min_live_n, threshold))
-    if review.unpromised:
-        unpromised = ", ".join(
-            f"{method_id} {_slice_label(product, variable, bucket)}"
-            for product, variable, bucket, method_id in review.unpromised
-        )
-        alerts.append(
-            _not_evaluable(
-                "F",
-                "serving-diverged",
-                "no backtest Brier to compare (an approval from before the loss "
-                f"column): {unpromised}",
-                threshold,
-            )
-        )
+    alerts.extend(_unpromised_alerts(review, threshold))
     if review.pins:
         pinned = ", ".join(f"{product}.{variable}" for product, variable in review.pins)
         alerts.append(
@@ -746,6 +733,31 @@ def _divergence_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
     return tuple(alerts)
 
 
+def _unpromised_alerts(review: "LiveGateReview", threshold: str) -> list[Alert]:
+    """Approved slices with live cases but no finite promise, per metric."""
+    from grounded_weather_forecast.contracts import is_probability  # noqa: PLC0415
+
+    missing = {
+        "Brier": "no backtest Brier to compare (an approval from before the loss "
+        "column)",
+        "MAE": "no backtest MAE to compare",
+    }
+    alerts: list[Alert] = []
+    for metric, reason in missing.items():
+        listed = ", ".join(
+            f"{method_id} {_slice_label(product, variable, bucket)}"
+            for product, variable, bucket, method_id in review.unpromised
+            if (metric == "Brier") == is_probability(variable)
+        )
+        if listed:
+            alerts.append(
+                _not_evaluable(
+                    "F", "serving-diverged", f"{reason}: {listed}", threshold
+                )
+            )
+    return alerts
+
+
 def _gate_coverage_alerts(
     review: "LiveGateReview", floor: int, threshold: str
 ) -> tuple[Alert, ...]:
@@ -755,9 +767,14 @@ def _gate_coverage_alerts(
         return (_not_evaluable("F", "serving-diverged", reason, threshold),)
     alerts: list[Alert] = []
     if not review.judged:
+        unpromised = review.approved - len(review.pending)
         reason = (
             f"none of {review.approved} approved slices has {floor} eligible "
             "served cases"
+            if not unpromised
+            else f"none of {review.approved} approved slices can be judged: "
+            f"{len(review.pending)} below {floor} eligible served cases, "
+            f"{unpromised} without a finite backtest promise"
         )
         alerts.append(_not_evaluable("F", "serving-diverged", reason, threshold))
     if review.pending:

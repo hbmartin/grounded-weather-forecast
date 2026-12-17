@@ -5,6 +5,7 @@ drives the corresponding panel's loud "not yet" state instead of an error.
 """
 
 import json
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -229,7 +230,12 @@ def _releases(
     )
 
 
-def _qc_summary(config: Config) -> pl.DataFrame | None:
+def _qc_summary(config: Config, failures: list[str]) -> pl.DataFrame | None:
+    """Station QC flags, or ``None``; an unreadable database is named.
+
+    A malformed database raised ``sqlite3.DatabaseError`` out of collection,
+    so the previous dashboard stayed in place (2026-12-17 review).
+    """
     from grounded_weather_forecast.dataset.qc import (  # noqa: PLC0415
         QC_FLATLINE,
         apply_causal_qc,
@@ -262,6 +268,9 @@ def _qc_summary(config: Config) -> pl.DataFrame | None:
             }
         )
         return summary.join(active, on="channel", how="left")
+    except (sqlite3.Error,):  # noqa: B013 -- project style requires tuple clauses
+        failures.append(f"station/{config.station.db_path.name}")
+        return None
     except (OSError, ValueError, pl.exceptions.PolarsError):
         return None
 
@@ -424,7 +433,7 @@ def collect_context(
             unreadable,
             label=f"dataset/{paths.truth_daily.name}",
         ),
-        qc=_qc_summary(config),
+        qc=_qc_summary(config, unreadable),
         hourly_matrix=_try_parquet(
             hourly_live, unreadable, label=f"dataset/{hourly_live.name}"
         ),

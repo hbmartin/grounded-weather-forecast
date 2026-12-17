@@ -186,3 +186,16 @@ def test_corrupt_optional_artifacts_still_write_dashboard(tmp_path):
 
     assert "operator console" in text
     assert "dataset <code>unknown</code>" in text
+
+
+def test_a_malformed_station_database_still_writes_dashboard(tmp_path):
+    """An invalid SQLite file raised DatabaseError from collection, and the
+    previous dashboard stayed byte for byte (2026-12-17 review)."""
+    config = write_config(tmp_path)
+    previous = write_dashboard(config, now=NOW).read_bytes()
+    config.station.db_path.write_bytes(b"not a sqlite database" * 64)
+
+    text = write_dashboard(config, now=NOW).read_text(encoding="utf-8")
+
+    assert text.encode("utf-8") != previous
+    assert f"station/{config.station.db_path.name}" in text

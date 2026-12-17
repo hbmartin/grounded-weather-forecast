@@ -162,6 +162,19 @@ adheres to [Semantic Versioning](https://semver.org/).
   evaluation context when the selection does not record it, instead of
   treating it as matching any target, and shows each row's release and truth
   target.
+- The `serving diverged` alert counts a slice as judged only when it has
+  `min_live_n` eligible cases and a finite backtest promise. Six hourly PoP
+  slices without a Brier counted as judged, and a mature temperature approval
+  without an MAE kept the alert silent. Every slice with live cases and no
+  promise is now named by its missing metric.
+- Promotion reads no live-gate evidence when every slice in scope is pinned.
+  A pin over the approval's own method stayed in the gate's input, so a
+  product-scoped promotion failed when the station database was unavailable.
+- The dashboard is written when the station database is malformed. QC
+  collection did not catch `sqlite3.Error`, so the previous dashboard stayed
+  in place; the database is now listed among the unreadable inputs.
+- The served-vs-realized panel is `info`, not green, when no scored cohort has
+  a comparable promise.
 
 - The backtest scores hourly leads below 96 h only, the horizon the hourly
   product serves (`[backtest] max_scored_lead_hours`, default 96). The
