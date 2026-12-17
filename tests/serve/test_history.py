@@ -1071,6 +1071,56 @@ def test_an_alias_that_cannot_be_read_defers_the_archive(tmp_path, monkeypatch):
     assert load_archived_forecast(path, ISSUED.isoformat()) == revised
 
 
+def test_an_unreadable_canonical_archive_defers_the_write(tmp_path, monkeypatch):
+    """With no alias, nothing read the canonical archive before the unchanged
+    check, which took an EIO for "differs" and replaced the file it could not
+    read (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    (canonical,) = (tmp_path / "served_forecasts").glob("*.json")
+    before = canonical.read_bytes()
+    real_read = history_module.read_regular_bytes
+
+    def failing_read(target, signature):
+        if Path(target) == canonical:
+            raise OSError(5, "Input/output error")
+        return real_read(target, signature)
+
+    monkeypatch.setattr(history_module, "read_regular_bytes", failing_read)
+    revised = make_forecast(21.0)
+    with pytest.raises(ForecastArchiveUnreadableError, match="Input/output"):
+        append_history(revised, path)
+    assert canonical.read_bytes() == before
+    monkeypatch.setattr(history_module, "read_regular_bytes", real_read)
+    assert append_history(revised, path) == 0
+    assert archived(path) == revised
+
+
+def test_a_seeded_nan_alias_stays_retryable_when_removal_fails(tmp_path, monkeypatch):
+    """Seeded from a legacy "NaN" alias, the canonical file holds the alias's
+    text, yet parses unequal to it. When removing the alias failed, the retry
+    took the two for a conflict and replaced the canonical file beside the
+    alias, an issue no later append could read (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    alias = legacy_only_alias(path, lambda raw: raw.update(latitude="NaN"))
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, missing_ok=False):
+        if self == alias:
+            raise OSError(5, "Input/output error")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    revised = make_forecast(21.0)
+    with pytest.raises(OSError, match="Input/output"):
+        append_history(revised, path)
+    assert alias.exists()
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert append_history(revised, path) == 0
+    assert not alias.exists()
+    assert archived(path) == revised
+
+
 def test_a_legacy_only_archive_moves_to_its_canonical_name(tmp_path):
     path = tmp_path / "history.parquet"
     append_history(make_forecast(), path)

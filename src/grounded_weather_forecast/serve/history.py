@@ -240,7 +240,7 @@ def _archive_document(forecast: Forecast, history_path: Path) -> None:
     target = directory / _archive_name(issue)
     document = forecast.to_json()
     _retire_equivalent_aliases(history_path, issue, target)
-    if _regular_text(target) != document:
+    if _canonical_text(target) != document:
         atomic_write_text(document, target)
 
 
@@ -257,7 +257,7 @@ def _retire_equivalent_aliases(history_path: Path, issue: str, target: Path) -> 
     if (equivalent := _equivalent_aliases(history_path, issue, target)) is None:
         return
     aliases, held = equivalent
-    if _regular_text(target) is None:
+    if _canonical_text(target) is None:
         # The alias's own text, from the read that validated it: a second
         # read could fail where validation did not (2026-12-17 review), and
         # reserializing dropped fields the document carried, or failed on a
@@ -267,13 +267,26 @@ def _retire_equivalent_aliases(history_path: Path, issue: str, target: Path) -> 
         alias.unlink(missing_ok=True)
 
 
-def _regular_text(path: Path) -> str | None:
-    """A regular file's text; ``None`` for a missing file, link or other kind."""
+def _canonical_text(path: Path) -> str | None:
+    """The canonical archive's text; ``None`` when it is missing, a link or
+    another kind of file, or not text, so that it is replaced.
+
+    Raises ``ForecastArchiveUnreadableError`` when it cannot be read, so
+    nothing is written: an issue archived only under its canonical name
+    skipped every other read, and an unreadable file was replaced
+    (2026-12-17 review).
+    """
     try:
         if (signature := regular_signature(path)) is None:
             return None
-        return read_regular_bytes(path, signature).decode("utf-8")
-    except (OSError, ValueError):
+        payload = read_regular_bytes(path, signature)
+    except (OSError,) as error:  # noqa: B013 -- unknown contents, so defer
+        raise ForecastArchiveUnreadableError(
+            f"cannot read archived forecast {path}: {error}"
+        ) from error
+    try:
+        return payload.decode("utf-8")
+    except (UnicodeDecodeError,):  # noqa: B013 -- not a document, so replace it
         return None
 
 
@@ -379,9 +392,12 @@ def _archived_forecast(
         forecast, text = _read_archived_forecast(path, issue)
         if chosen is None:
             chosen = ArchivedDocument(path, forecast, text)
-        elif replace(chosen.forecast, issued_at=issue) != replace(
-            forecast, issued_at=issue
-        ):
+        elif text != chosen.text and replace(
+            chosen.forecast, issued_at=issue
+        ) != replace(forecast, issued_at=issue):
+            # Identical text is one document even where parsing makes it
+            # unequal to itself (a legacy "NaN" coordinate), so a seeded
+            # alias whose removal failed stays retryable (2026-12-17 review).
             raise ForecastArchiveConflictError(
                 f"conflicting archived forecasts for {issue}: {chosen.path} and {path}"
             )

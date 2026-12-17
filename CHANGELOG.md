@@ -142,12 +142,15 @@ adheres to [Semantic Versioning](https://semver.org/).
   name missing its document is given the alias's own text, from the read
   that validated it: a second read could fail on its own, and reserializing
   the parsed alias dropped fields it carried or failed on a legacy value the
-  parser coerces. An archive that cannot be listed or read stops the write
-  (`ForecastArchiveUnreadableError`) and a retry finishes it; taking an
-  unreadable alias for none wrote the new document beside it, a conflict
-  once the alias read again. The
-  unchanged-document shortcut reads only a regular file, so a link in its
-  place is replaced rather than followed.
+  parser coerces. Archives with identical text are one document, so an
+  alias whose removal failed after seeding agrees with the canonical file
+  even when its coordinate parses unequal to itself (`"NaN"`). An archive
+  that cannot be listed or read, the canonical file included, stops the
+  write (`ForecastArchiveUnreadableError`) and a retry finishes it; taking
+  an unreadable alias for none wrote the new document beside it, a conflict
+  once the alias read again, and an unreadable canonical file was replaced
+  unread. The unchanged-document shortcut reads only a regular file, so a
+  link in its place is replaced rather than followed.
 - `append_history` leaves the issue's archive holding the document it was
   given, even when it adds no rows. After A, B, then A again at one instant,
   the archive kept B, so the live gate scored B's rows. A `status_reason`
