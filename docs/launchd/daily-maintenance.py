@@ -304,8 +304,13 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
     except (OSError,) as error:  # noqa: B013 -- a full scratch must not block reclamation
         # The child is what reclaims stale score temporaries, so a full
         # scratch still runs it: without an outcome file, the exit code alone
-        # classifies the stage (no continuation exemption). It stays managed,
-        # so its progress and per-fold storage probes still run.
+        # classifies the stage (no continuation exemption). A project that
+        # reads MANAGED_BACKTEST stays managed, so its progress and per-fold
+        # storage probes still run. One that reads only the outcome path (main
+        # between the per-fold probe, #198, and the marker, #210; never
+        # deployed) runs unmanaged here, and the score writer's own probe is
+        # its last check. The deployed project before them has no per-fold
+        # probe, and the wrapper ships with its project.
         print(
             f"create backtest scratch stage in "
             f"{scratch or 'the configured temp directory'}: {error}; "
