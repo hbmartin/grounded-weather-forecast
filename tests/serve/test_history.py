@@ -144,27 +144,64 @@ def test_the_archive_holds_the_latest_document_after_a_reissue(tmp_path):
     assert append_history(second, path) == 2
     assert append_history(first, path) == 0
     assert archived(path) == first
-    # Two hourly rows, and the daily high both documents share, once.
-    assert load_history(path).height == 3
+    # Each document is recorded whole, as revisions 1 and 2.
+    assert load_history(path).height == 4
     kept = station_history(load_history(path), path)
     assert kept.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [20.0]
+    assert kept["revision"].to_list() == [1, 1]
 
 
 def test_a_revision_counts_each_unchanged_row_once(tmp_path):
     """A revision that changed only the hourly temperature recorded the daily
     high again; both copies matched the archive, so the live gate counted
-    one case twice (2026-12-17 review)."""
+    one case twice (2026-12-17 review). Keeping one copy instead stamped it
+    with the revision's build, which kept it after the first document was
+    restored, so build b2 was judged on b1's daily case (2026-12-17 review)."""
     path = tmp_path / "history.parquet"
     assert append_history(make_forecast(), path, serving_build="b1") == 2
     assert append_history(make_forecast(temp=21.0), path, serving_build="b2") == 2
+    assert load_history(path).height == 4
     kept = station_history(load_history(path), path)
-    daily = kept.filter(pl.col("product") == "daily")
-    assert daily.height == 1
-    assert daily["serving_build"].to_list() == ["b2"]
+    assert kept.sort("product")["serving_build"].to_list() == ["b2", "b2"]
     assert kept.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [21.0]
-    # Serving the first document again restores it from rows already kept.
+    # Serving the first document again adds nothing, and its own rows count.
     assert append_history(make_forecast(), path, serving_build="b3") == 0
-    assert station_history(load_history(path), path).height == 2
+    restored = station_history(load_history(path), path)
+    assert restored.sort("product")["serving_build"].to_list() == ["b1", "b1"]
+    assert restored.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [20.0]
+
+
+def test_restored_issues_give_the_revising_build_no_cases(tmp_path):
+    """24 issues served by b1, revised by b2, then restored: b2 inherited
+    every shared daily case and failed its current-build gate on b1's
+    errors, while b1 kept none of them (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    for hour in range(24):
+        issue = (ISSUED + timedelta(hours=hour)).isoformat()
+        first = replace(make_forecast(), issued_at=issue)
+        append_history(first, path, serving_build="b1")
+        append_history(
+            replace(make_forecast(21.0), issued_at=issue), path, serving_build="b2"
+        )
+        assert append_history(first, path, serving_build="b2") == 0
+    kept = station_history(load_history(path), path)
+    assert kept.height == 48
+    assert kept["serving_build"].unique().to_list() == ["b1"]
+
+
+def test_rows_written_before_revisions_count_once(tmp_path):
+    """History rows without a revision fall back to matching the archive row
+    by row, each row once."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    append_history(make_forecast(21.0), path)
+    append_history(make_forecast(), path)
+    legacy = load_history(path).with_columns(
+        pl.lit(None, dtype=pl.Int64).alias("revision")
+    )
+    kept = station_history(legacy, path)
+    assert kept.height == 2
+    assert kept.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [20.0]
 
 
 def test_a_document_differing_outside_its_rows_is_archived(tmp_path):
@@ -388,8 +425,8 @@ class TestHistory:
         path = tmp_path / "history.parquet"
         assert append_history(make_forecast(20.0), path) == 2
         assert append_history(make_forecast(21.0), path) == 2
-        # The unchanged daily high is kept once.
-        assert load_history(path).height == 3
+        assert load_history(path).height == 4
+        assert load_history(path)["revision"].to_list() == [1, 1, 2, 2]
         replayed = load_archived_forecast(path, ISSUED.isoformat())
         assert replayed is not None
         assert replayed.to_json() == make_forecast(21.0).to_json()
@@ -434,9 +471,11 @@ class TestHistory:
 
         assert rows_added == (2,) * len(temperatures)
         stored = load_history(path)
-        # Every hourly row survives; the daily high all of them share, once.
-        assert stored.filter(pl.col("product") == "hourly").height == len(temperatures)
-        assert stored.filter(pl.col("product") == "daily").height == 1
+        assert stored.height == 2 * len(temperatures)
+        # Serialized appends number the revisions without a gap or repeat.
+        assert sorted(stored["revision"].unique().to_list()) == list(
+            range(1, len(temperatures) + 1)
+        )
 
     def test_daily_history_uses_local_midnight(self):
         rows = forecast_to_rows(make_forecast())

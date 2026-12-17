@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -53,11 +53,16 @@ HISTORY_SCHEMA: pl.Schema = pl.Schema(
         # row; null for rows written before it was recorded. Not part of the
         # public document, so rows rebuilt from an archive cannot carry it.
         "serving_build": pl.String(),
+        # Which document of its issue appended the row: 1 for the first, one
+        # more for each different document served for the same instant; null
+        # for rows written before it was recorded. Each document is appended
+        # whole, so the archived one's rows are found as one revision.
+        "revision": pl.Int64(),
     }
 )
-# Columns an archived document reproduces exactly (everything but the build).
+# Columns an archived document reproduces exactly (not who appended it).
 _DOCUMENT_COLUMNS: tuple[str, ...] = tuple(
-    name for name in HISTORY_SCHEMA if name != "serving_build"
+    name for name in HISTORY_SCHEMA if name not in {"serving_build", "revision"}
 )
 
 _HOURS_PER_DAY = 24.0
@@ -191,6 +196,7 @@ def forecast_to_rows(
                 "observation_source"
             ),
             pl.lit(serving_build, dtype=pl.String()).alias("serving_build"),
+            pl.lit(None, dtype=pl.Int64()).alias("revision"),
         )
         .select(HISTORY_SCHEMA.names())
         .cast(HISTORY_SCHEMA)
@@ -524,10 +530,43 @@ def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
             pl.exceptions.PolarsError,
         ):
             continue
-        confirmed.append(
-            rows.join(expected, on=_DOCUMENT_COLUMNS, how="semi", nulls_equal=True)
-        )
+        confirmed.append(_archived_revision(rows, expected))
     return pl.concat(confirmed) if confirmed else history.clear()
+
+
+def _same_rows(left: pl.DataFrame, right: pl.DataFrame) -> bool:
+    """Whether two frames hold the same document rows, ignoring order."""
+    columns = list(_DOCUMENT_COLUMNS)
+    return left.height == right.height and all(
+        one.join(other, on=columns, how="anti", nulls_equal=True).is_empty()
+        for one, other in ((left, right), (right, left))
+    )
+
+
+def _archived_revision(rows: pl.DataFrame, expected: pl.DataFrame) -> pl.DataFrame:
+    """An issue's rows for its archived document, each counted once.
+
+    The newest revision holding exactly the archived document's rows carries
+    the build that served it. Matching row by row instead counted a row
+    shared by two revisions twice, and keeping one copy per row attributed
+    a restored document's rows to the build of the revision in between
+    (2026-12-17 reviews). Rows written before revisions were recorded fall
+    back to that row match, each row once, preferring such a row's own copy.
+    """
+    revisions = rows.drop_nulls("revision")
+    for revision in sorted(revisions["revision"].unique().to_list(), reverse=True):
+        candidate = revisions.filter(pl.col("revision") == revision)
+        if _same_rows(candidate, expected):
+            return candidate
+    matched = rows.with_row_index("_order").join(
+        expected, on=_DOCUMENT_COLUMNS, how="semi", nulls_equal=True
+    )
+    return (
+        matched.sort("revision", descending=True, nulls_last=False)
+        .unique(subset=list(_DOCUMENT_COLUMNS), keep="first")
+        .sort("_order")
+        .drop("_order")
+    )
 
 
 def append_history(
@@ -537,12 +576,12 @@ def append_history(
 
     ``serving_build`` is the serving identity of the process that produced
     ``forecast``, so the live gate can judge a serving change on its own.
-    A document whose every row is already recorded, identical in everything
-    the document carries (``_DOCUMENT_COLUMNS``), is a reissue and adds
-    nothing, so it cannot add cases or restamp their build. Any other
-    document, including a different one for the same instant, is recorded
-    whole, each of its rows once: a row it shares with an earlier document
-    of the issue replaces that copy, stamped with this build. Either way the issue's archive ends up holding this document
+    A document already recorded as one of the issue's revisions, identical
+    in everything the document carries (``_DOCUMENT_COLUMNS``), is a reissue
+    and adds nothing, so it cannot add cases or restamp their build. Any
+    other document, including a different one for the same instant, is
+    recorded whole as the issue's next revision; ``station_history`` counts
+    only the archived revision's rows. Either way the issue's archive ends up holding this document
     (``_archive_document``), so a reissue after another document repairs it,
     as does a retry after a failed archive write. Only rows of the same
     issue are compared, so the check does not grow with the history.
@@ -556,41 +595,57 @@ def append_history(
         same_issue = existing.join(
             fresh.select("issued_at").unique(), on="issued_at", how="semi"
         )
-        unrecorded = fresh.join(
-            same_issue.select(_DOCUMENT_COLUMNS).unique(),
-            on=list(_DOCUMENT_COLUMNS),
-            how="anti",
-            nulls_equal=True,
-        )
         added = 0
-        if not unrecorded.is_empty():
+        if not _recorded(same_issue, fresh):
             _record_surrogate_issue(path, existing, forecast)
-            atomic_write_parquet(pl.concat([_without(existing, fresh), fresh]), path)
+            latest = same_issue.select(pl.col("revision").max().fill_null(0)).item()
+            revision = cast(int, latest) + 1
+            stamped = fresh.with_columns(
+                pl.lit(revision, dtype=pl.Int64()).alias("revision")
+            )
+            atomic_write_parquet(pl.concat([existing, stamped]), path)
             added = fresh.height
         _archive_document(forecast, path)
     return added
 
 
-def _without(existing: pl.DataFrame, fresh: pl.DataFrame) -> pl.DataFrame:
-    """``existing`` less the rows ``fresh`` records again.
+def _recorded(same_issue: pl.DataFrame, fresh: pl.DataFrame) -> bool:
+    """Whether ``fresh`` is a document already recorded for its issue.
 
-    A revision of an issue repeats its unchanged rows. Kept twice, both
-    copies matched the archive, so one row counted as two cases in the live
-    gate's pools (2026-12-17 review). The copy kept carries the build that
-    last served it.
+    One of the issue's revisions holds exactly its rows; rows written before
+    revisions were recorded need only contain every one of them. A new issue
+    has no rows to compare.
     """
-    return existing.join(
-        fresh.select(_DOCUMENT_COLUMNS),
-        on=list(_DOCUMENT_COLUMNS),
-        how="anti",
-        nulls_equal=True,
+    if same_issue.is_empty():
+        return False
+    revisions = same_issue.drop_nulls("revision")
+    if any(
+        _same_rows(rows, fresh)
+        for _, rows in revisions.group_by("revision", maintain_order=True)
+    ):
+        return True
+    legacy = same_issue.filter(pl.col("revision").is_null())
+    return (
+        not legacy.is_empty()
+        and fresh.join(
+            legacy.select(_DOCUMENT_COLUMNS).unique(),
+            on=list(_DOCUMENT_COLUMNS),
+            how="anti",
+            nulls_equal=True,
+        ).is_empty()
     )
 
 
 def load_history(path: Path) -> pl.DataFrame:
-    if not path.exists():
+    """The served history, empty when there is none.
+
+    Only a missing file is empty: one behind a directory that denies access
+    raises, where ``Path.exists`` (from Python 3.14) called it missing.
+    """
+    try:
+        frame = pl.read_parquet(path, glob=False)
+    except (FileNotFoundError,):  # noqa: B013 -- nothing served yet
         return pl.DataFrame(schema=HISTORY_SCHEMA)
-    frame = pl.read_parquet(path, glob=False)
     missing = [
         pl.lit(None, dtype=dtype).alias(column)
         for column, dtype in HISTORY_SCHEMA.items()

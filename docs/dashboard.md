@@ -128,8 +128,10 @@ has a comparable promise (each served a method, truth target or release
 without one), the panel is `info` and says so, not green. An MAE slice's
 promise is its recorded MAE, as the live gate reads it, never the recorded
 loss in its place. A station database that cannot be read (a malformed SQLite
-file, or one that exists but will not open) is listed among the unreadable
-inputs, and the dashboard is still written.
+file, one that exists but will not open, or one behind a directory that
+denies access) is listed among the unreadable inputs, and the dashboard is
+still written. The other inputs are named the same way: only one that is
+missing is left out.
 Selection reasons use a stacked bar for one served date and a stacked area
 chart for multiple dates.
 
