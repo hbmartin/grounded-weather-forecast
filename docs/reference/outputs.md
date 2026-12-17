@@ -579,26 +579,36 @@ not execution failures. They cannot replace the command's return or original
 exception/cancellation, and do not add ledger columns. Ledger storage remains best
 effort, but not silent: a busy lock is retried three times with backoff, and a
 row that still cannot be written prints `run ledger not updated ...: <reason>`
-on stderr. Writers read the existing ledger strictly. A ledger that cannot be
-opened (permissions, a lost volume) is left untouched and the row is not
-recorded. One that opens but cannot be parsed is archived as
+on stderr. Writers read the existing ledger strictly: only a missing file reads
+as empty, and the bytes are read before they are parsed, without an `exists()`
+check (on Python 3.14 that reports any `stat` error, such as EIO, as a missing
+file). A ledger that cannot be read (permissions, a lost volume, an I/O error)
+is left untouched and the row is not recorded. One that opens but cannot be parsed is archived as
 `runs.unreadable-<UTC microseconds>.parquet` (a hard link that never replaces an
 earlier archive; a taken name gets a `-1`, `-2` ... suffix), so its rows are
 kept for inspection. The new ledger then replaces it atomically, so
 `runs.parquet` is never missing; the row starts that new ledger, and stderr says
-`run ledger recorded with a warning ...`. If the replacement fails, the
-unparseable ledger stays in place and the reason names the archive.
+`run ledger recorded with a warning ...: ... archived it as <path> and started
+a new one`. If the replacement fails, the unparseable ledger stays in place and
+the reason names the archive and says the old ledger was left in place.
 Readers stay lenient and read an unreadable ledger as empty. Each invocation first writes a `started` row (`record_kind =
 "started"`, null `ended_at`, `exit_code` and `duration_ms`), which its terminal
 row replaces under the same lock. A surviving `started` row is a run with no
 recorded end: `run_health.py::open_runs` calls it *running* until it is older
 than 6 hours (24 hours for `backfill`, `backtest`, `maintain`, `recover` and
-`report`), then *abandoned*. Once a later run of the same work has recorded
-its end, the row is superseded and no longer listed. The same work is the same
-command with the same recorded arguments, apart from
+`report`), then *abandoned*. Once a later run of the same work has done it,
+exiting 0 or 3 (a backtest with no fold to score yet), the row is superseded
+and no longer listed (`run_health.py::_WORK_DONE_EXITS`). A failed retry, such
+as a storage failure, or a crash leaves it open, and so does a lock-contention
+exit (75), since the run holding the lock is still going. The same work is the
+same command with the same recorded arguments, apart from
 `skip_if_truth_unchanged` (`run_health.py::work_key`): a synthetic backtest
-does not supersede a live one. A run that exited on lock contention (75)
-supersedes nothing, since the run holding the lock is still going. The
+does not supersede a live one. Each `maintain` stage records the arguments its
+standalone command records (`cli.py::_maintain_stage_args`; truth-qc takes
+`--truth-qc-days` as its `days`), so a stage and a standalone run of the same
+work supersede each other. The newest matching finish is aggregated per
+command and work before it is joined to the starts, so a failure storm costs
+one row per start. The
 maintenance job log lists open runs from a strict read of the ledger and prints
 `open runs unavailable: <reason>` when the ledger cannot be read. Outcome readers ignore `started` rows. Public warnings use fixed explanations rather than raw diagnostic prose.
 Field validation follows cached declared annotations, accepts supported primitive

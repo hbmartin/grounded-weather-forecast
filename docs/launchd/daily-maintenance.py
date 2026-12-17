@@ -130,16 +130,20 @@ def maintenance_steps(*, restore: bool) -> list[list[str]]:
     return steps
 
 
-# A restore exists to evaluate the dataset the current code and config
-# describe. When either stage that builds it failed, the retained matrix is
-# the old one, and scoring it would record (and may promote) evidence under
-# the new config fingerprint.
+# A backtest must evaluate the dataset the current code and config describe.
+# When build-dataset failed, the retained matrix is the old one, and scoring
+# it would record (and may promote) evidence under the current config
+# fingerprint. A restore exists to re-establish evidence, so it also needs
+# the alignment rebuild; a scheduled run keeps scoring after a failed
+# alignment, which only stales the alignment report.
 _DATASET_STAGES = frozenset({"build-dataset", "alignment"})
+_SCHEDULED_DATASET_STAGES = frozenset({"build-dataset"})
 
 
 def stale_dataset_stages(*, restore: bool, failed_stages: set[str]) -> list[str]:
-    """Dataset stages whose failure makes a restore's backtest unsafe."""
-    return sorted(failed_stages & _DATASET_STAGES) if restore else []
+    """Dataset stages whose failure makes this run's backtest unsafe."""
+    stages = _DATASET_STAGES if restore else _SCHEDULED_DATASET_STAGES
+    return sorted(failed_stages & stages)
 
 
 def report_open_runs(paths: RuntimePaths) -> None:
@@ -236,6 +240,15 @@ def synthetic_enabled(mode: str, directory: Path) -> bool:
     return True
 
 
+def prune_skip_reason(failed_stages: set[str], *, stale_skip: bool) -> str | None:
+    """Why ``prune-scores`` must not run this time, or ``None``."""
+    if "report" in failed_stages:
+        return "report failed this run"  # the catalog was not refreshed
+    if stale_skip:
+        return "the backtest was skipped this run"  # nothing was re-scored
+    return None
+
+
 def run_stage(
     step: list[str], paths: RuntimePaths, *, env: dict[str, str] | None = None
 ) -> int:
@@ -282,10 +295,18 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
     scratch = Path(runtime) / "scratch" if runtime else None
     try:
         directory = TemporaryDirectory(prefix="gwf-stage-", dir=scratch)
-    except (OSError,) as error:  # noqa: B013 -- classify scratch setup before the child starts
-        detail = f"create backtest scratch stage in {scratch or 'the configured temp directory'}: {error}"
-        print(detail, file=sys.stderr, flush=True)
-        return CommandOutcome(1, "backtest_storage", detail)
+    except (OSError,) as error:  # noqa: B013 -- a full scratch must not block reclamation
+        # The child is what reclaims stale score temporaries, so a full
+        # scratch still runs it: without an outcome file, the exit code alone
+        # classifies the stage (no continuation exemption).
+        print(
+            f"create backtest scratch stage in "
+            f"{scratch or 'the configured temp directory'}: {error}; "
+            "running the stage without an outcome file",
+            file=sys.stderr,
+            flush=True,
+        )
+        return CommandOutcome(run_stage(step, paths))
     try:
         path = Path(directory.name) / "outcome.json"
         if "GWF_RUNTIME_ROOT" in os.environ:
@@ -380,6 +401,7 @@ def maintain(
         failures: list[str] = []
         failed_stages: set[str] = set()
         pending: list[str] = []
+        stale_skip = False
         for step in maintenance_steps(restore=restore):
             name = step[0]
             label = " ".join(step)
@@ -398,14 +420,20 @@ def maintain(
                 )
             ):
                 print(
-                    f"restore backtest skipped: {', '.join(stale)} failed", flush=True
+                    f"{'restore' if restore else 'scheduled'} backtest skipped: "
+                    f"{', '.join(stale)} failed",
+                    flush=True,
                 )
                 failures.append(label)
                 failed_stages.add(name)
+                stale_skip = True
                 continue
-            # Do not prune against a catalog that report failed to refresh.
-            if name == "prune-scores" and "report" in failed_stages:
-                print("== prune-scores skipped: report failed this run ==", flush=True)
+            # Do not prune against a catalog that report failed to refresh, or
+            # after a run that left scores and approvals as they were.
+            if name == "prune-scores" and (
+                reason := prune_skip_reason(failed_stages, stale_skip=stale_skip)
+            ):
+                print(f"== prune-scores skipped: {reason} ==", flush=True)
                 continue
             outcome = CommandOutcome.normalize(
                 backtest_stage(step, paths)

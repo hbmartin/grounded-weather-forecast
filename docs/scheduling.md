@@ -160,6 +160,10 @@ promote unless coordination or promotion validation prevents publication.
 The standalone wrapper uses a private temporary child-outcome file, checked
 against the process exit code, to apply the same continuation boundary. Missing
 or invalid metadata never exempts a failed evaluation; logs remain diagnostic text.
+When the wrapper cannot create that file's directory under
+`$GWF_RUNTIME_ROOT/scratch` (a full scratch volume), it still runs the backtest,
+without the file, because the child is what reclaims stale score temporaries;
+the exit code alone then classifies the stage.
 Promotion evidence conflicts and missing required
 contexts record `promotion_evidence_conflict` or `promotion_evidence_invalid`,
 publish no approval changes, and preserve `last-maintenance`. An insufficient-history
@@ -291,7 +295,10 @@ code and configuration describe, performs only live evaluation, and leaves the
 success stamp untouched. If either rebuild stage fails, the retained matrix is
 the old one, so restore skips the backtest (`restore backtest skipped: <stage>
 failed`) and fails, leaving scores and approvals as they were; truth-QC and the
-report still run. A scheduled run keeps scoring after a failed alignment.
+report still run, and `prune-scores` is skipped. A scheduled run skips its
+backtests after a failed `build-dataset` the same way (`scheduled backtest
+skipped: build-dataset failed`), but keeps scoring after a failed alignment,
+which only stales the alignment report.
 The hourly job's standalone `--restore` child returns 3 after diagnostics when
 evaluation is pending, retaining the incomplete recovery status.
 

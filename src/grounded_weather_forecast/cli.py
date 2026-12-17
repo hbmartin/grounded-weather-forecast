@@ -2823,20 +2823,37 @@ def _run_pipeline_steps(
     return first_failure or CommandOutcome(0, "no_folds" if pending else None)
 
 
+def _maintain_stage_args(args: argparse.Namespace) -> dict[str, argparse.Namespace]:
+    """Each maintain stage's arguments, as its standalone command records them.
+
+    A stage row then has the same work key (``run_health.work_key``) as a
+    standalone run of the same work, so either can supersede the other's
+    crashed start. Maintain's own ``truth_qc_days`` belongs to truth-qc
+    alone.
+    """
+    public = {key: value for key, value in vars(args).items() if key != "truth_qc_days"}
+    return {
+        "build-dataset": argparse.Namespace(),
+        "backtest --source live": argparse.Namespace(**public),
+        "truth-qc": argparse.Namespace(days=args.truth_qc_days),
+        "report": argparse.Namespace(semantics=args.semantics),
+    }
+
+
 def _cmd_maintain(config: Config, args: argparse.Namespace) -> CommandOutcome:
-    truth_args = argparse.Namespace(days=args.truth_qc_days)
+    stage_args = _maintain_stage_args(args)
     return _run_pipeline_steps(
         config,
         args,
         (
             ("build-dataset", lambda: _cmd_build_dataset(config)),
             ("backtest --source live", lambda: _cmd_backtest(config, args)),
-            ("truth-qc", lambda: _cmd_truth_qc(config, truth_args)),
+            ("truth-qc", lambda: _cmd_truth_qc(config, stage_args["truth-qc"])),
             ("report", lambda: _cmd_report(config, semantics_flag=args.semantics)),
         ),
         continue_on_failure=frozenset({"truth-qc"}),
         continue_on_failure_kinds=PROMOTION_ONLY_FAILURE_KINDS,
-        stage_args={"truth-qc": truth_args},
+        stage_args=stage_args,
         tolerate_pending=True,
     )
 

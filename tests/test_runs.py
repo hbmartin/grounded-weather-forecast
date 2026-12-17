@@ -1,5 +1,7 @@
+import errno
 import json
 from dataclasses import replace
+from pathlib import Path
 from datetime import UTC, datetime, timedelta
 
 import polars as pl
@@ -135,6 +137,41 @@ class TestStrictRewrite:
         assert path.read_bytes() == before
         assert load_runs(path)["command"].to_list() == ["qc"]
 
+    def test_an_io_error_reported_as_missing_leaves_the_ledger(
+        self, tmp_path, monkeypatch
+    ):
+        # Python 3.14's Path.exists() reports a stat EIO as a missing file.
+        path = tmp_path / "runs.parquet"
+        append_run(_record(command="qc"), path, now=TEST_NOW)
+        before = path.read_bytes()
+        exists, read_bytes = Path.exists, Path.read_bytes
+
+        def failing(self):
+            if self == path:
+                raise OSError(errno.EIO, "Input/output error")
+            return read_bytes(self)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                Path, "exists", lambda self, **kw: self != path and exists(self, **kw)
+            )
+            patched.setattr(Path, "read_bytes", failing)
+            issue = append_run(_record(command="report"), path, now=TEST_NOW)
+        assert issue is not None
+        assert not issue.recorded
+        assert issue.reason.startswith("OSError")
+        assert path.read_bytes() == before
+        assert not list(tmp_path.glob("runs.unreadable-*"))
+
+    def test_a_directory_at_the_ledger_path_is_left_alone(self, tmp_path):
+        path = tmp_path / "runs.parquet"
+        path.mkdir()
+        issue = append_run(_record(), path, now=TEST_NOW)
+        assert issue is not None
+        assert not issue.recorded
+        assert path.is_dir()
+        assert not list(tmp_path.glob("runs.unreadable-*"))
+
     def test_an_unparseable_ledger_is_archived(self, tmp_path):
         path = tmp_path / "runs.parquet"
         path.write_bytes(b"not a parquet file")
@@ -143,6 +180,7 @@ class TestStrictRewrite:
         assert issue is not None
         assert issue.recorded
         assert str(aside) in issue.reason
+        assert issue.reason.endswith("and started a new one")
         assert aside.read_bytes() == b"not a parquet file"
         assert load_runs(path).height == 1
 
@@ -176,6 +214,8 @@ class TestStrictRewrite:
         assert issue is not None
         assert not issue.recorded
         assert str(aside) in issue.reason
+        assert "the old ledger was left in place" in issue.reason
+        assert "started a new one" not in issue.reason
 
 
 def test_load_normalization_failure_returns_empty_schema_frame(tmp_path, monkeypatch):
@@ -189,7 +229,7 @@ def test_load_normalization_failure_returns_empty_schema_frame(tmp_path, monkeyp
     path = tmp_path / "runs.parquet"
     path.touch()
     monkeypatch.setattr(
-        runs_module.pl, "read_parquet", lambda _path, *, glob: BrokenFrame()
+        runs_module.pl, "read_parquet", lambda _source, **_kwargs: BrokenFrame()
     )
 
     frame = load_runs(path)
@@ -562,6 +602,42 @@ class TestOpenRuns:
         assert open_runs(frame, TEST_NOW).select("command", "state").rows() == [
             ("backtest", "running")
         ]
+
+    def test_a_failed_retry_leaves_the_crash_open(self):
+        live = '{"source": "live"}'
+        frame = self.work_frame(
+            ("backtest", 40, "started", None, live, None),
+            ("backtest", 30, "invocation", 29, live, 1),
+            ("backtest", 20, "stage", 19, live, 70),
+        )
+        assert open_runs(frame, TEST_NOW).select("command", "state").rows() == [
+            ("backtest", "abandoned")
+        ]
+
+    def test_a_backtest_with_no_folds_yet_did_its_work(self):
+        live = '{"source": "live"}'
+        frame = self.work_frame(
+            ("backtest", 40, "started", None, live, None),
+            ("backtest", 30, "stage", 29, live, 3),
+        )
+        assert open_runs(frame, TEST_NOW).is_empty()
+
+    def test_a_failure_storm_is_judged_without_a_product_join(self):
+        # 6,000 crashed starts and 6,000 failed retries of one command: the
+        # old join built their 36 million-row product before filtering.
+        live = '{"source": "live"}'
+        storm = [
+            row
+            for minute in range(6_000)
+            for row in (
+                ("backtest", 30 + minute / 600, "started", None, live, None),
+                ("backtest", 30 + minute / 600 - 0.01, "stage", 29, live, 1),
+            )
+        ]
+        frame = self.work_frame(*storm, ("backtest", 1, "invocation", 0.5, live, 0))
+        assert open_runs(frame, TEST_NOW).is_empty()
+        crashed = self.work_frame(*storm)
+        assert open_runs(crashed, TEST_NOW).height == 6_000
 
     def test_rows_without_arguments_match_on_the_command(self):
         frame = self.work_frame(

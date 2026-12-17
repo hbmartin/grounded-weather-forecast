@@ -38,7 +38,10 @@ metadata mean not recorded, never verified clean.
 The standalone wrapper supplies an invocation-local private outcome file to its
 backtest child. It checks the recorded classification against the process exit;
 missing or invalid metadata cannot exempt an evaluation failure. The file is
-removed after the stage and does not replace the durable run journal.
+removed after the stage and does not replace the durable run journal. If its
+scratch directory cannot be created, the backtest runs without it and the exit
+code alone classifies the stage, so a full scratch volume never blocks the
+child that reclaims it.
 
 ---
 

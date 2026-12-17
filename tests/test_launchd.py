@@ -351,10 +351,12 @@ def run_maintenance(
     sunday=False,
     failure_kind=None,
     failed_products=(),
+    prepare=None,
 ):
     directory = tmp_path / "Library/Application Support/grounded-weather-forecast"
     directory.mkdir(parents=True, exist_ok=True)
     commands = []
+    environments = []
     if old_stamp:
         stamp = directory / "last-maintenance"
         stamp.touch()
@@ -362,6 +364,7 @@ def run_maintenance(
 
     def run(command, **_kwargs):
         commands.append(command)
+        environments.append(_kwargs.get("env"))
         argv = tuple(command[command.index("--config") + 2 :])
         step = argv[0]
         code = (failures or {}).get(argv, failure_code if step == failure else 0)
@@ -393,8 +396,36 @@ def run_maintenance(
         monkeypatch.setattr(module, "datetime", Clock)
         if steps is not None:
             monkeypatch.setattr(module, "maintenance_steps", lambda **_: steps)
+        if prepare is not None:
+            prepare(module, environments)
         code = module.main(["--restore"] if restore else [])
     return code, commands, directory
+
+
+def test_a_full_scratch_still_runs_the_backtest_that_reclaims_it(
+    monkeypatch, tmp_path, capsys
+):
+    seen = {}
+
+    def full_scratch(module, environments):
+        def refuse(**_kwargs):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(module, "TemporaryDirectory", refuse)
+        seen["environments"] = environments
+
+    code, commands, _directory = run_maintenance(
+        monkeypatch, tmp_path, steps=[["backtest"]], prepare=full_scratch
+    )
+    assert code == 0
+    backtests = [
+        env
+        for command, env in zip(commands, seen["environments"], strict=True)
+        if "backtest" in command
+    ]
+    assert len(backtests) == 1
+    assert "_GWF_COMMAND_OUTCOME_PATH" not in (backtests[0] or {})
+    assert "running the stage without an outcome file" in capsys.readouterr().err
 
 
 def load_script(path):
@@ -779,9 +810,25 @@ def test_restore_never_scores_a_stale_dataset(monkeypatch, tmp_path, capsys, sta
     assert code == 1
     assert "backtest" not in names  # no scores written, nothing promoted
     assert {"truth-qc", "report"} <= set(names)
+    assert "prune-scores" not in names  # scores and approvals stay as they were
     out = capsys.readouterr().out
     assert f"restore backtest skipped: {stage} failed" in out
+    assert "prune-scores skipped: the backtest was skipped this run" in out
     assert "backtest --source live" in out.split("maintenance failed stages:")[1]
+
+
+def test_a_scheduled_run_never_scores_after_a_failed_build(
+    monkeypatch, tmp_path, capsys
+):
+    code, commands, _ = run_maintenance(
+        monkeypatch, tmp_path, failure="build-dataset", failure_code=1, sunday=True
+    )
+    names = [command[command.index("--config") + 2] for command in commands]
+    assert code == 1
+    assert "backtest" not in names  # live and synthetic alike
+    assert {"truth-qc", "report"} <= set(names)
+    assert "prune-scores" not in names
+    assert "scheduled backtest skipped: build-dataset failed" in capsys.readouterr().out
 
 
 def test_a_scheduled_run_keeps_scoring_after_a_failed_alignment(monkeypatch, tmp_path):
@@ -1425,24 +1472,37 @@ def test_a_stopped_chain_lists_open_runs_in_the_job_log(monkeypatch, tmp_path, c
     )
 
 
-@pytest.mark.parametrize("corrupt", [False, True])
+@pytest.mark.parametrize("damage", [None, "corrupt", "eio"])
 def test_an_unreadable_ledger_is_unavailable_not_empty(
-    monkeypatch, tmp_path, capsys, corrupt
+    monkeypatch, tmp_path, capsys, damage
 ):
     module = load_script(SCRIPT)
     directory = tmp_path / "Library/Application Support/grounded-weather-forecast"
     directory.mkdir(parents=True)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    if corrupt:
-        ledger = tmp_path / "weather projects/forecast checkout/data/runs.parquet"
+    ledger = tmp_path / "weather projects/forecast checkout/data/runs.parquet"
+    if damage is not None:
         ledger.parent.mkdir(parents=True, exist_ok=True)
         ledger.write_bytes(b"not a parquet file")
+    if damage == "eio":
+        # Python 3.14's Path.exists() reports a stat EIO as a missing file.
+        exists, read_bytes = Path.exists, Path.read_bytes
+
+        def failing(self):
+            if self == ledger:
+                raise OSError(5, "Input/output error")
+            return read_bytes(self)
+
+        monkeypatch.setattr(
+            Path, "exists", lambda self, **kw: self != ledger and exists(self, **kw)
+        )
+        monkeypatch.setattr(Path, "read_bytes", failing)
     monkeypatch.setattr(module, "maintenance_steps", lambda **_: [["report"]])
     monkeypatch.setattr(module, "run_stage", lambda _step, _paths: 1)
     assert module.main([]) == 1
     output = capsys.readouterr().out
-    assert ("open runs unavailable:" in output) is corrupt
-    assert ("open runs: none" in output) is not corrupt
+    assert ("open runs unavailable:" in output) is (damage is not None)
+    assert ("open runs: none" in output) is (damage is None)
 
 
 def test_publication_oserror_is_runtime_failure(monkeypatch, capsys):
