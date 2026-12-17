@@ -169,46 +169,71 @@ below had 568 hourly and 464 daily zero-base cases with wet truth.
 Fitting the served expression instead was replayed on the live dataset on
 2026-12-16, scoring every candidate for `precip_mm` and `precip_sum_mm`. It
 made the damped blend better at 12–96 h hourly but worse at 0–1 h and in four
-of the five daily buckets. Rerunning the `mcs` elections with the live
-references, it moved four elections. The agreed rule was to keep the residual
-fit if the change moved any election toward a worse method, and hourly 48–96 h
-did: it went from `equal_weight` (0.2052 mm) to the damped fallback
-(0.2154 mm) on the same board. The residual fit was kept on that election.
-On that data it gave exactly the predictions it had given before the zero
-rule existed.
+of the five daily buckets. Rerunning the elections under `mcs`, the planned
+cutover rule (the host still runs `seq_mcs`), with the live references, it
+moved four:
 
-That argument is specific to `mcs`, the rule the deploy switches to. Under
-`seq_mcs`, the rule the host ran when it was made, the same boards elect the
-other way at 48–96 h when each arm bets fresh wealth: the residual fit elects
-the damped fallback (0.2594 mm) and the served-expression fit `equal_weight`
-(0.2052 mm). Daily D2 moves as it does under `mcs` (4.1601 → 4.1679 mm), and
-no other slice changes. That replay tests the rule's sensitivity only. A
-production `seq_mcs` election also carries the historical wealth and the
-approvals in force, which it did not reproduce.
+| Slice | Residual fit elects (MAE, mm) | Served-expression fit elects (MAE, mm) |
+|---|---|---|
+| hourly 12–24 h | `grounded_equal_weight` (0.2394) | damped fallback (0.2374) |
+| hourly 24–48 h | `grounded_equal_weight` (0.2785) | damped fallback (0.2517) |
+| hourly 48–96 h | `equal_weight` (0.2052) | damped fallback (0.2154) |
+| daily D2, raw | damped fallback (4.1601) | `grounded_equal_weight` (4.1679) |
 
-Daily D2 also moved, from the damped blend (4.1601 mm) to
-`grounded_equal_weight` (4.1679 mm), but those are raw daily scores, and
-readers receive a daily amount reconciled with the hourly path
+The agreed rule was to keep the residual fit if the change moved any election
+to a method with higher MAE on this replay, and hourly 48–96 h did: 0.2052 mm
+became 0.2154 mm on the same board. The residual fit was kept on that rule.
+The margin is narrow. The damped fallback had the lower MAE on the 3,636 wet
+hours (2.1226 mm against 2.2711 mm), and dropping 2026-12-04 alone reverses
+the aggregate ranking (0.2027 mm against 0.2043 mm). On that data the
+residual fit gave exactly the predictions it had given before the zero rule
+existed.
+
+That argument is specific to `mcs`. Under `seq_mcs`, the rule the host still
+runs, the same boards elect the other way at 48–96 h when each arm bets fresh
+wealth: the residual fit elects the damped fallback (0.2594 mm) and the
+served-expression fit `equal_weight` (0.2052 mm). Daily D2 moves as it does
+under `mcs` (4.1601 → 4.1679 mm), and no other slice changes. That replay
+tests the rule's sensitivity only. A production `seq_mcs` election also
+carries the historical wealth and the approvals in force, which it did not
+reproduce.
+
+The D2 scores are raw daily scores, but readers receive a daily amount
+reconciled with the hourly path
 ([rainfall coherence](precipitation.md#6-coherence)). A retrospective replay
-with the elections fixed as above reconciled the 745 retained D2 backtest
-predictions that have truth, each with the hourly predictions of the same
-fold and issue from that fit's elected hourly path
-(`serve/rainfall.py::reconcile_daily_rain`, empty minute path). The backtest
-predicts only hours that have a station observation, so the replay's hourly
-paths are the scored hours, not what serving forecasts. The 745 are
-issue/date forecasts, not days: repeated issues for one target date share one
-verifying total. Among scored hours, 628 are complete under both fits and 117
-are not, across five target dates (2026-08-07, 08-17, 10-08, 12-02 and
-12-13). The live matrix has full timestamp coverage for all 117 (24 hourly
-starts each). The 423 starts missing from the replay all lacked station truth
-and all had finite provider rainfall inputs, so the backtest dropped them
-before predicting. Over the scored hours, reconciliation reverses the
-ranking: 4.6389 mm for the residual fit against 4.5502 mm for the
-served-expression fit. Serving sums a day exactly only when every start has a
-finite emitted amount, which the replay cannot show, so this is not a
-measurement of what readers receive, and D2 does not support the decision
-either way. Elections that score daily rain
-after reconciliation are planned work.
+reconciled the 745 retained D2 backtest predictions that have truth, with
+each fit's `mcs` elections held fixed. Each was reconciled with the hourly
+predictions of the same fold and issue from that fit's elected hourly path
+(`serve/rainfall.py::reconcile_daily_rain`, empty minute path). The 745 are
+issue/date forecasts across 34 target dates, eight of them wet: repeated
+issues for one target date share one verifying total.
+
+The backtest predicts only hours with finite hourly precipitation truth. On
+those scored hours, 117 of the forecasts are incomplete, across five target
+dates (2026-08-07, 08-17, 10-08, 12-02 and 12-13). The 423 starts they lack
+all had finite provider rainfall inputs and no finite hourly precipitation
+truth; 332 had some rain-channel coverage, not enough for hourly truth.
+Refitting the six affected folds reproduced every recorded prediction exactly
+and predicted all 423 starts, so both fits have a complete hourly path for
+all 745 forecasts. Reconciled D2 MAE:
+
+| Hourly path | Residual fit (mm) | Served-expression fit (mm) |
+|---|---|---|
+| raw daily election, either rule | 4.1601 | 4.1679 |
+| `mcs` elections, scored hours | 4.6389 | 4.5502 |
+| `mcs` elections, all hours | 4.6651 | 4.5819 |
+| `mcs` elections, all hours, without 2026-12-01 | 2.9443 | 3.1824 |
+| fresh-wealth `seq_mcs` elections, all hours | 3.2216 | 5.0025 |
+
+Under `mcs`, reconciliation reverses the raw ranking whether or not the
+missing hours are filled, so missing-hour coverage does not explain it. The
+reversal rests on one storm: without the 24 forecasts for 2026-12-01, the
+residual fit is ahead again. Under the fresh-wealth `seq_mcs` elections, the
+residual fit is far ahead. All of these hold retrospective elections fixed
+against one daily truth. Production approvals, accumulated wealth and the
+live serving safeguards are outside them, so D2 does not decide between the
+fits, and the decision rests on the 48–96 h rule above. Elections that score
+daily rain after reconciliation are planned work.
 
 ---
 

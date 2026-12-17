@@ -372,27 +372,32 @@ steps. Minute intervals use `(start, end]`; hourly day membership uses
   0.25–95.25 h.
   - The lead shortcuts below hold only when the station's UTC offset is a
     whole number of hours and stays the same from the issue to the day's end.
-  - Hourly points form one grid of non-overlapping one-hour intervals that
-    start on whole UTC hours. Every exact sum and every lower bound here
-    rests on this: two contained intervals from different grids (5 mm each,
-    say) would give a 10 mm floor though both may describe the same rain.
-    It is an assumption about the upstream archive, not a check. The hourly
-    reader (`dataset/providers.py`) converts each row's Unix timestamp as
-    given, and the matrix can combine starts from different providers.
-    Every hourly valid time in the live matrix on 2026-12-17 (927,499 rows)
-    and in the last 200 served documents (19,201 points) is on a whole UTC
-    hour.
-  - Two kinds of day are lower bounds under that grid, for different
-    reasons:
+  - Every exact sum and every lower bound needs the day's hourly intervals
+    to be unique and not to overlap. Two contained intervals from different
+    grids (5 mm each, say) would give a 10 mm floor though both may describe
+    the same rain. Non-overlap is an assumption about the upstream archive,
+    not a check: the hourly reader (`dataset/providers.py`) converts each
+    row's Unix timestamp as given, and the matrix can combine starts from
+    different providers. A repeated start is refused: that day gets neither
+    an exact sum nor a floor, since summing both rows could count one hour's
+    rain twice. Its daily probability is a maximum, which a repeat cannot
+    inflate.
+  - Alignment is a separate property. The archive's hourly intervals start
+    on whole UTC hours: every valid time in the live matrix on 2026-12-17
+    (927,499 rows) and every hourly point in the 2,473 retained served
+    documents (230,021), with no start off a whole hour and none repeated.
+    Alignment decides which local midnights the intervals can tile, not
+    whether a partial sum is a floor. Two kinds of day are lower bounds:
     - An ordinary 24-hour day in a zone whose offset has a fractional hour,
       such as Asia/Kolkata (+05:30), Asia/Kathmandu (+05:45) or
-      Australia/Lord_Howe at its +10:30 standard offset. A grid shifted to
-      the offset could tile such a day, but the whole-UTC-hour grid never
-      starts at its local midnight. (Lord Howe at its +11:00 summer offset
-      behaves like a whole-hour zone.)
+      Australia/Lord_Howe at its +10:30 standard offset. Whole-UTC-hour
+      intervals never start at its local midnight. Intervals aligned to the
+      offset would tile it exactly, and would floor its partial days just as
+      validly. (Lord Howe at its +11:00 summer offset behaves like a
+      whole-hour zone.)
     - Lord Howe's change days: 24.5 hours in April and 23.5 in October. No
-      one-hour grid tiles a day that is not a whole number of hours, so
-      these are lower bounds whatever the grid.
+      one-hour intervals tile a day that is not a whole number of hours, so
+      these are lower bounds whatever the alignment.
   - On days with no DST change before D+4 ends, an issue after 23:00 local
     completes D+4. At 23:45 local, D+4's last hour starts at lead 95.25, so
     D+4 is summed exactly; at any other :45, the day holding lead 96 is

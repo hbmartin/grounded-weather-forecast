@@ -310,6 +310,22 @@ def test_current_day_includes_observed_rain_and_partial_hour_once():
     assert parent.values["precip_sum_mm"] == 12.0
 
 
+@pytest.mark.parametrize("complete", [True, False])
+def test_a_repeated_hourly_start_gives_no_sum_and_no_floor(complete):
+    """The completeness check compared sets of starts, so a repeated start
+    passed and both of its rows were summed (2026-12-17 review)."""
+    day = utc(2026, 4, 2).date()
+    start = local_day_start_utc(day, "America/Los_Angeles")
+    hours = 24 if complete else 12
+    points = [hour(start + timedelta(hours=i), 1.0, 0.6) for i in range(hours)]
+    points.append(hour(start, 5.0, 0.9))
+    parent = daily(day, amount=2.0)
+    reconcile([parent], points, issue=start - timedelta(days=1))
+    assert parent.values["precip_sum_mm"] == 2.0
+    assert "precip_sum_mm" not in parent.methods
+    assert parent.values["pop"] == 0.9
+
+
 def test_missing_hours_do_not_become_a_complete_zero_day():
     tomorrow = (NOW + timedelta(days=1)).date()
     parent = daily(tomorrow, amount=5.0)

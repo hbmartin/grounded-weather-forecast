@@ -91,11 +91,13 @@ class RainfallTimeline:
         of midnight, so counting it toward one day would break that day's
         lower bound.
 
-        A sum of these hours is a lower bound only if they do not overlap:
-        two contained intervals from different grids may describe the same
-        rain. The hourly points are assumed to form one grid of whole UTC
-        hours. That is an upstream assumption, not a check; it holds in all
-        live data.
+        A sum of these hours is a lower bound only if the intervals are
+        unique and do not overlap: two contained intervals from different
+        grids may describe the same rain. Non-overlap is an upstream
+        assumption, not a check; a repeated start is refused by
+        ``reconcile_daily_rain``. Alignment to whole UTC hours, which the
+        archive shows, is a separate matter: it decides which local
+        midnights the hours can tile, not whether a partial sum is a floor.
         """
         return tuple(
             i
@@ -339,18 +341,21 @@ def _complete_day(
 ) -> bool:
     """Whether hourly intervals tile the local day, each with an amount.
 
-    The day must last a whole number of hours. An ordinary 24-hour day in a
-    fractional-offset zone could be tiled by a grid shifted to its offset,
-    but the whole-UTC-hour grid never starts at its midnight. Lord Howe's
-    change days (24.5 hours in April, 23.5 in October) cannot be tiled by any
-    one-hour grid, so they are lower bounds however many hours are served.
+    The day must last a whole number of hours, and each start appear once.
+    An ordinary 24-hour day in a fractional-offset zone is tiled by hours
+    aligned to its offset, never by whole-UTC-hour ones, which are what the
+    archive holds. Lord Howe's change days (24.5 hours in April, 23.5 in
+    October) cannot be tiled by any one-hour intervals, so they are lower
+    bounds however many hours are served.
     """
     span, remainder = divmod(end - start, _HOUR)
     if remainder:
         return False
     expected = {start + _HOUR * i for i in range(span)}
-    return set(starts) == expected and all(
-        _finite(h.values.get("precip_mm")) is not None for h in hours
+    return (
+        len(starts) == span
+        and set(starts) == expected
+        and all(_finite(h.values.get("precip_mm")) is not None for h in hours)
     )
 
 
@@ -415,8 +420,11 @@ def reconcile_daily_rain(
 ) -> None:
     """Exact sums for complete local days; explicit lower bounds otherwise.
 
-    A partial day's sum is a lower bound on the assumption that the hourly
-    points form one non-overlapping grid (``RainfallTimeline.hours_between``).
+    A partial day's sum is a lower bound on the assumption that its hourly
+    intervals are unique and do not overlap
+    (``RainfallTimeline.hours_between``). A day whose hourly starts repeat
+    gets neither: summing both rows could count one hour's rain twice. Its
+    daily probability is a maximum, which a repeat cannot inflate.
     """
     zone = ZoneInfo(timezone)
     today = issue_time.astimezone(zone).date()
@@ -432,7 +440,8 @@ def reconcile_daily_rain(
         hours = [hourly[index] for index in indices]
         starts = tuple(timeline.hour_starts[index] for index in indices)
         amounts = [_finite(h.values.get("precip_mm")) for h in hours]
-        complete = _complete_day(hours, starts, start, end)
+        repeated = len(set(starts)) < len(starts)
+        complete = not repeated and _complete_day(hours, starts, start, end)
         total = sum(v for v in amounts if v is not None)
         if day == today:
             total += observed_today_mm or 0.0
@@ -440,7 +449,7 @@ def reconcile_daily_rain(
                 minutely, min(starts, default=end), issue_time, end, timeline
             )
         old = _finite(point.values.get("precip_sum_mm"))
-        if complete or total > (old or 0.0) + 1e-12:
+        if not repeated and (complete or total > (old or 0.0) + 1e-12):
             _set_rain(
                 point,
                 "precip_sum_mm",

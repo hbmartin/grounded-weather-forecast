@@ -215,10 +215,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   neither. A local day that is not a whole number of hours long (Lord Howe's
   24.5-hour 2026-04-05) is a lower bound: it was summed exactly from 24 hours,
   leaving its last half-hour out. The precipitation docs now say what every
-  sum and floor assumes: the hourly points form one non-overlapping grid on
-  whole UTC hours, which holds in all live data but is not checked. They
-  also separate a fractional-offset day (a lower bound under that grid) from
-  a Lord Howe change day (a lower bound under any one-hour grid).
+  sum and floor assumes: the day's hourly intervals are unique and do not
+  overlap, which holds in all live data but is not checked. Alignment to
+  whole UTC hours is separate: it decides which local midnights the hours
+  can tile, so a fractional-offset day is a lower bound under it (intervals
+  aligned to the offset would tile it), and a Lord Howe change day under any
+  one-hour intervals. A day whose hourly starts repeat now gets neither an
+  exact sum nor a floor: the completeness check compared sets of starts, so
+  a repeat passed and both rows were summed.
 - Evidence identity covers only the code that writes scores. `code_identity()`
   digests the static import closure of the backtest engines, blenders and
   dataset build, instead of every package file, so serving, report, dashboard
@@ -491,20 +495,24 @@ adheres to [Semantic Versioning](https://semver.org/).
   0.0 mm. Its damping mixed the positive amount climatology into a dry
   ratio-grounded consensus, so any fitted α below 1 turned it back into rain
   (0.26 mm hourly in a low-skill reproduction). A row with no provider still
-  falls back to climatology. The α fit is unchanged for every target: fitting
-  the served expression instead moved the hourly 48–96 h `mcs` election toward
-  a worse method in a replay, so amounts keep the residual fit. The argument
-  is specific to `mcs`, the rule the deploy switches to. Under `seq_mcs` with
-  fresh wealth, 48–96 h moved the other way (the residual fit elected the
-  damped fallback at 0.2594 mm, the served-expression fit `equal_weight` at
-  0.2052 mm). (The replay's raw daily D2 change pointed the same way under
-  both rules. A retrospective replay that reconciled D2 with the scored
-  hourly path, with elections fixed, favoured the served-expression fit:
-  4.5502 mm against 4.6389 mm over 745 retained issue/date forecasts with
-  truth. The backtest predicts only hours with an observation, so 117 of
-  them, across five target dates, lacked 423 hourly starts. The matrix held
-  those starts with finite provider inputs and no truth, so the replay does
-  not measure what readers receive.)
+  falls back to climatology. The α fit is unchanged for every target. Under
+  `mcs`, the planned cutover rule, fitting the served expression instead moved
+  four elections in a replay (hourly 12–24, 24–48 and 48–96 h, and raw daily
+  D2). At 48–96 h it chose a method with higher MAE on that replay (0.2052 →
+  0.2154 mm), so amounts keep the residual fit. The margin is narrow: the
+  damped fallback had the lower wet-hour MAE, and dropping 2026-12-04 alone
+  reverses the ranking. Under `seq_mcs`, which the host still runs, with fresh
+  wealth, 48–96 h moved the other way (the residual fit elected the damped
+  fallback at 0.2594 mm, the served-expression fit `equal_weight` at 0.2052
+  mm). (A retrospective replay that reconciled D2 with each fit's elected
+  hourly path, holding the `mcs` elections fixed, favoured the
+  served-expression fit: 4.5819 mm against 4.6651 mm over 745 retained
+  issue/date forecasts on 34 target dates. The backtest predicts only hours
+  with finite hourly precipitation truth, so refits supplied 423 missing
+  starts; the scored hours alone gave 4.5502 against 4.6389 mm. Without
+  2026-12-01 the residual fit leads, 2.9443 against 3.1824 mm, and under the
+  fresh-wealth `seq_mcs` elections it leads by far, 3.2216 against 5.0025
+  mm.)
 - `grounded_median_equal_weight` is no longer offered for precipitation
   amounts. Ratio grounding ignores its median intercept, so it duplicated
   `grounded_equal_weight` bit for bit.
