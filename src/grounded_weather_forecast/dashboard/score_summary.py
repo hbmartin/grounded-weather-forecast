@@ -13,6 +13,7 @@ from grounded_weather_forecast.metrics.probabilistic import (
 )
 from grounded_weather_forecast.reports.eprocess import (
     EProcessStore,
+    evidence_matches,
     product_eprocess_store,
 )
 from grounded_weather_forecast.reports.leaderboard import (
@@ -43,13 +44,20 @@ class ScoreSummary:
 
 
 def _eprocess_store(
-    config: Config, stem: str, cache: dict[str, EProcessStore]
+    config: Config, stem: str, cache: dict[str, EProcessStore], scores: pl.DataFrame
 ) -> EProcessStore | None:
-    """Read-only wealth for the seq_mcs rule; ``report`` is the only writer."""
+    """Read-only wealth for the seq_mcs rule; ``report`` is the only writer.
+
+    One store per product is shared across that product's boards, as in
+    ``report``. A board scored under another evidence identity (an obsolete
+    file kept beside the current one) bets on a detached copy, so it cannot
+    advance the wealth a current board is then judged with.
+    """
     if config.promotion.rule != "seq_mcs" or "_live" not in stem:
         return None
     product = stem.split("_")[1] if "_" in stem else stem
-    return product_eprocess_store(config, product, cache)
+    store = product_eprocess_store(config, product, cache)
+    return store if evidence_matches(config, scores) else store.detached()
 
 
 def pit_values(scores: pl.DataFrame) -> np.ndarray:
@@ -159,7 +167,7 @@ def summarize_scores(
                     rule=config.promotion.rule,
                     alpha=config.promotion.alpha,
                     promotion=config.promotion,
-                    eprocess_store=_eprocess_store(config, stem, stores),
+                    eprocess_store=_eprocess_store(config, stem, stores, scores),
                 ),
                 scores,
                 promotion=config.promotion,

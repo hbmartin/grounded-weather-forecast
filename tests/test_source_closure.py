@@ -1,3 +1,4 @@
+import inspect
 import re
 from pathlib import Path
 
@@ -194,6 +195,47 @@ def test_score_input_preparation_is_hashed_outside_the_cli():
     cli_source = (package / "cli.py").read_text(encoding="utf-8")
     for preparation in ("truth_minute_grid(", "BacktestRequest(", "MinutelyRequest("):
         assert preparation not in cli_source
+
+
+def test_the_minute_truth_the_backtest_reads_is_named_inside_the_closure():
+    """The minute truth path was spelled out in cli.py and backtest/skip.py,
+    outside the evidence closure (2026-12-16 review)."""
+    from grounded_weather_forecast.backtest.inputs import (  # noqa: PLC0415
+        minute_truth_path,
+    )
+    from grounded_weather_forecast.dataset.matrix import DatasetPaths  # noqa: PLC0415
+
+    package = Path(evaluation.__file__).parent
+    for module in ("cli.py", "backtest/skip.py"):
+        assert "truth_minute.parquet" not in (package / module).read_text(
+            encoding="utf-8"
+        )
+    directory = Path("dataset")
+    assert minute_truth_path(directory) == DatasetPaths.in_dir(directory).truth_minute
+
+
+def test_document_assembly_is_part_of_the_serving_identity():
+    """The glue between approvals and predict (the request time, truth
+    semantics, selections and snapshot) lived in cli.py, outside every
+    identity (2026-12-16 review)."""
+    from grounded_weather_forecast.evaluation import SERVING_ROOTS  # noqa: PLC0415
+
+    package = Path(evaluation.__file__).parent
+    serving = set(
+        import_closure(module_files(package), SERVING_ROOTS, EVIDENCE_BOUNDARY)
+    )
+    assert "grounded_weather_forecast.serve.assemble" in serving
+    assert "grounded_weather_forecast.dataset.alignment" in serving
+    from grounded_weather_forecast import cli  # noqa: PLC0415
+
+    seam = inspect.getsource(cli._forecast_document)
+    for glue in (
+        "load_approved_selections(",
+        "load_live_snapshot(",
+        "approved_release_loaded=",
+        "tzinfo",
+    ):
+        assert glue not in seam
 
 
 def test_serving_and_election_identities_cover_their_own_code():

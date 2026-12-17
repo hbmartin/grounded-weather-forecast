@@ -28,7 +28,8 @@ Neither of these changes what a score row contains.
 1. **Code identity is a static import closure.**
    - `code_identity()` hashes the first-party modules reachable from
      `EVIDENCE_ROOTS`: the backtest engines, the input preparation that picks
-     their matrix, truth grid and request (`backtest/inputs.py`), the score
+     their matrix, truth file, truth grid and request (`backtest/inputs.py`,
+     including `minute_truth_path`, which the CLI and the skip both read), the score
      frame, the blender registry, and the dataset build that computes truth.
    - The build is included because approvals carry forward across datasets.
      The dataset fingerprint does change with a truth formula: the manifest
@@ -47,7 +48,10 @@ Neither of these changes what a score row contains.
      promise is the live gate's job (`live_gap_factor`), not the identity's.
      Each served document and history row records its serving build
      (`serving_identity()`, the closure of the evidence roots,
-     `serve.selection`, `serve.predict` and `serve.publish`), so the gate can
+     `serve.selection`, `serve.assemble`, `serve.predict` and `serve.publish`).
+     `serve.assemble` holds the glue the CLI used to own: the request time,
+     the truth semantics, and the approved selections with their dataset
+     snapshot. The gate can
      also judge the current build alone:
      once that build has `min_live_n` cases, it can demote a method that
      the pooled evidence still keeps. It can never rescue one.

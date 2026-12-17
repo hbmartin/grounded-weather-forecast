@@ -665,8 +665,10 @@ Notes that matter:
       scores last elected under. When
       that has changed, the match first prints `promotion policy or selection
       code changed …; electing them again` and promotes from the retained
-      scores, on the dataset fingerprint stamped in them, so a `[promotion]`
-      edit applies without another fit. A record without the field elects
+      scores, on the dataset fingerprint stamped in them and only from the
+      evaluation IDs the record verified (a newer evaluation with the same
+      identity, such as another window, is not considered), so a
+      `[promotion]` edit applies without another fit. A record without the field elects
       once. A miss clears the record and evaluates. Legacy records also trigger
       evaluation, as do missing or invalid receipts. An I/O error reading the
       score or receipt returns a failure and retains the skip record for retry.
@@ -1522,7 +1524,9 @@ apply. See [Rainfall coherence](../methods/precipitation.md#6-coherence).
 document when one exists. Timestamp spellings with different UTC offsets can
 refer to the same issue. Replay checks the archived forecast's point data,
 timestamps, history conversion, and JSON serialization, including with
-`--no-history`. A damaged, unreadable, or non-regular archive makes `predict`
+`--no-history`. A replay never appends to the history: the archived document
+was recorded when it was served, so `predict` prints `replayed the archived
+forecast for …; … unchanged` instead. A damaged, unreadable, or non-regular archive makes `predict`
 print its path to stderr and exit 1 before writing forecast output, changing
 the active-release pointer, or appending history.
 Conflicting documents for the same instant are reported with both paths.

@@ -12,6 +12,7 @@ from conftest import write_config
 
 from grounded_weather_forecast.config import PromotionConfig
 from grounded_weather_forecast.dashboard import score_summary
+from grounded_weather_forecast.evaluation import code_identity, config_fingerprint
 from grounded_weather_forecast.reports.eprocess import (
     EProcessStore,
     pair_key,
@@ -51,18 +52,34 @@ def test_product_store_cache_is_policy_neutral_and_readers_keep_their_guards(
     assert daily is not hourly
     assert len(paths) == 2
     assert not any(path.exists() for path in paths)
+    current = pl.DataFrame(
+        {
+            "code_version": [code_identity()],
+            "config_fingerprint": [config_fingerprint(config)],
+        }
+    )
+    obsolete = current.with_columns(pl.lit("old-code").alias("code_version"))
     assert (
-        score_summary._eprocess_store(config, "scores_hourly_synthetic", cache) is None
+        score_summary._eprocess_store(config, "scores_hourly_synthetic", cache, current)
+        is None
     )
     if rule == "seq_mcs":
         assert selection._eprocess_store_for(config, "hourly", cache) is hourly
         assert (
-            score_summary._eprocess_store(config, "scores_hourly_live", cache) is hourly
+            score_summary._eprocess_store(config, "scores_hourly_live", cache, current)
+            is hourly
         )
+        # An obsolete board bets on a copy, never the shared wealth.
+        detached = score_summary._eprocess_store(
+            config, "scores_hourly_live", cache, obsolete
+        )
+        assert detached is not None
+        assert detached is not hourly
     else:
         assert selection._eprocess_store_for(config, "hourly", cache) is None
         assert (
-            score_summary._eprocess_store(config, "scores_hourly_live", cache) is None
+            score_summary._eprocess_store(config, "scores_hourly_live", cache, current)
+            is None
         )
     assert len(paths) == 2
 

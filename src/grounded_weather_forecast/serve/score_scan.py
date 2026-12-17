@@ -60,13 +60,20 @@ class ScoreIdentity:
     code: str
     as_of: datetime | None = None
     semantics: Mapping[str, TruthSemantics] | None = None
+    # Only these evaluations, when set: a re-election from retained scores
+    # elects exactly what the skip verified, never a newer evaluation that
+    # shares the identity (another window, or a file without a receipt).
+    evaluations: frozenset[str] | None = None
 
     def fingerprint_predicate(self) -> pl.Expr:
-        return (
+        predicate = (
             (pl.col("dataset_fingerprint") == self.dataset)
             & (pl.col("config_fingerprint") == self.configuration)
             & (pl.col("code_version") == self.code)
         )
+        if self.evaluations is not None:
+            predicate &= pl.col("evaluation_id").is_in(sorted(self.evaluations))
+        return predicate
 
     def predicate(self) -> pl.Expr:
         predicate = self.fingerprint_predicate()

@@ -3,7 +3,11 @@ from datetime import datetime, timedelta
 import numpy as np
 import polars as pl
 import pytest
+from conftest import write_config
 
+import grounded_weather_forecast.serve.selection as selection_module
+from grounded_weather_forecast.dataset import matrix
+from grounded_weather_forecast.reports import verification
 from grounded_weather_forecast.reports.eprocess import EProcessStore
 from grounded_weather_forecast.reports.leaderboard import (
     _ReferenceAvailability,
@@ -329,6 +333,97 @@ class TestLiveGate:
                 "live_bias": [0.0],
             }
         )
+
+    def test_short_release_cohorts_still_reach_the_gate(self, tmp_path, monkeypatch):
+        """The report's five-row cohort floor ran before pooling, so six
+        day-long releases of four failing cases each never demoted
+        (2026-12-16 review)."""
+        now = utc(2026, 12, 16, 12)
+        scored = pl.DataFrame(
+            [
+                {
+                    "product": "hourly",
+                    "variable": "temp_c",
+                    "truth_semantics": "inst",
+                    "lead_bucket": "24-48h",
+                    "method_id": "gbm",
+                    "dataset_fingerprint": "dataset-a",
+                    "release_id": f"release-{release}",
+                    "serving_build": "earlier-build",
+                    "issued_at": now - timedelta(days=release + 2),
+                    "valid_time": now - timedelta(days=release + 1, hours=case),
+                    "valid_day": (now - timedelta(days=release + 1)).date(),
+                    "lead_hours": 30.0,
+                    "y_pred": 22.0,
+                    "y_true": 20.0,
+                    "q05": None,
+                    "q95": None,
+                }
+                for release in range(6)
+                for case in range(4)
+            ],
+            schema=verification.SCORED_SCHEMA,
+        )
+        config = write_config(tmp_path)
+        config.predict.history_path.parent.mkdir(parents=True, exist_ok=True)
+        config.predict.history_path.touch()
+        monkeypatch.setattr(matrix, "build_truth", lambda _config: (None, None, None))
+        monkeypatch.setattr(verification, "scored_history", lambda *_a, **_k: scored)
+        live = selection_module._live_verification(config, now)
+        assert live.pooled.height == 6
+        gated = apply_live_gate(
+            self.make_selection(mae=1.0),
+            live.pooled,
+            factor=1.5,
+            min_n=24,
+            fallbacks=self.fallback(),
+        )
+        assert gated[("hourly", "temp_c", "24-48h")].method_id == "equal_weight"
+        # The report keeps its floor.
+        assert verification.cohort_quality(scored).is_empty()
+
+    @pytest.mark.parametrize(
+        ("pooled_loss", "current_loss", "replaced"),
+        [
+            (1.2, 1.2, True),  # healthy in both cohorts
+            (1.2, 1.9, False),  # the current build already fails it
+            (1.9, 1.2, False),  # the pooled evidence fails it
+        ],
+    )
+    def test_a_replacement_is_judged_on_both_cohorts(
+        self, pooled_loss, current_loss, replaced
+    ):
+        """A winner demoted by the current build was replaced by a reference
+        judged only on pooled evidence, which the current build was already
+        failing as well (2026-12-16 review)."""
+
+        def rows(method, loss, n, release):
+            return self.live_frame(live_mae=loss, n=n, release=release).with_columns(
+                pl.lit(method).alias("method_id")
+            )
+
+        pooled = pl.concat(
+            [
+                rows("gbm", 1.0, 300, "release-a"),
+                rows("gbm", 2.0, 30, "release-b"),
+                rows("equal_weight", pooled_loss, 300, "release-a"),
+            ]
+        )
+        current = pl.concat(
+            [
+                rows("gbm", 2.0, 30, "release-b"),
+                rows("equal_weight", current_loss, 30, "release-b"),
+            ]
+        )
+        gated = apply_live_gate(
+            self.make_selection(mae=1.0),
+            pooled,
+            current_build=current,
+            factor=1.5,
+            min_n=24,
+            fallbacks=self.fallback(),
+        )[("hourly", "temp_c", "24-48h")]
+        assert gated.method_id == ("equal_weight" if replaced else "gbm")
 
     def test_materially_worse_live_mae_demotes(self):
         gated = apply_live_gate(

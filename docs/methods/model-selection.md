@@ -486,16 +486,28 @@ The current build can only add a demotion, never keep a method the pooled
 evidence fails. Rows written before the column existed, or rebuilt from an
 archived document, have no build and count only in the pool.
 
+The gate counts every release cohort, however short. Reports keep a cohort
+only from five scored rows (`reports/verification.py::cohort_quality`), but
+`_live_verification` passes `min_rows=1` and applies `min_live_n` after
+pooling: six day-long releases of four cases are 24 cases. History records a
+served document once. `serve/history.py::append_history` adds nothing when
+every row of a document is already recorded, and `predict --now` never
+appends the archived document it replays, so reissuing a forecast cannot add
+cases or restamp them with the running build.
+
 Replacement candidates are eligible members of `gate_references`, including
 per-variable overrides and the minutely interpolation/persistence references.
 References themselves are monitored. The current method cannot replace itself.
 A candidate must have finite nonnegative backtest MAE **strictly below** the
-failing method's live MAE (pooled, or the current build's when that failed). When the reference also has at least
-`min_live_n` compatible live cases, its live MAE must be strictly lower and
-must not exceed `live_gap_factor` times its own backtest MAE.
+failing method's live MAE (pooled, or the current build's when that failed).
+Its own live evidence is read in the same two cohorts, pooled and the current
+build (`_replacement_rank`). In each cohort where it has at least `min_live_n`
+compatible cases, its live MAE must be strictly lower and must not exceed
+`live_gap_factor` times its own backtest MAE. A mature failure in either
+cohort disqualifies it, since either would demote it once it served.
 
-Rank qualifying candidates by the larger of backtest and mature live MAE;
-without mature live evidence use backtest MAE. Exact ties prefer `equal_weight`,
+Rank qualifying candidates by the largest of backtest MAE and each mature live
+MAE; without mature live evidence use backtest MAE. Exact ties prefer `equal_weight`,
 then configured reference order. Backtest qualification is an operational
 **proxy**, not a guarantee of better realized accuracy: methods can have
 served different recent cases. If none qualifies, keep the current method and

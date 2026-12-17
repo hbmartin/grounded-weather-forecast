@@ -37,6 +37,9 @@ from grounded_weather_forecast.metrics.probabilistic import empirical_coverage
 from grounded_weather_forecast.metrics.selection_loss import BRIER, MAE
 from grounded_weather_forecast.serve.history import load_history, station_history
 
+# A report's floor per release cohort. The live gate passes ``min_rows=1``
+# instead: it pools cohorts first, and a release lives about a day, so a
+# per-cohort floor would drop most long-lead evidence before pooling.
 _MIN_SCORED = 5
 # The published band: the 5th and 95th percentiles of each served row.
 INTERVAL_LOWER_LEVEL = "0.05"
@@ -395,14 +398,16 @@ def verify_history(
     return cohort_quality(scored)
 
 
-def cohort_quality(scored: pl.DataFrame) -> pl.DataFrame:
-    """Aggregate ``scored_history`` rows into release cohorts of five or more."""
+def cohort_quality(
+    scored: pl.DataFrame, *, min_rows: int = _MIN_SCORED
+) -> pl.DataFrame:
+    """Aggregate ``scored_history`` rows into release cohorts of ``min_rows`` or more."""
     rows = [
         _cohort_row(identity, cohort)
         for identity, cohort in scored.partition_by(
             list(_COHORT_COLUMNS), as_dict=True
         ).items()
-        if cohort.height >= _MIN_SCORED
+        if cohort.height >= min_rows
     ]
     return pl.DataFrame(rows, schema=_VERIFICATION_SCHEMA).sort(
         "product", "variable", "truth_semantics", "lead_bucket", "live_mae"

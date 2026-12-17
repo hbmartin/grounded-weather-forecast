@@ -473,6 +473,11 @@ def append_history(
 
     ``serving_build`` is the serving identity of the process that produced
     ``forecast``, so the live gate can judge a serving change on its own.
+    A document whose every row is already recorded, identical in everything
+    the document carries (``_DOCUMENT_COLUMNS``), is a reissue and adds
+    nothing, so it cannot add cases or restamp their build. Any other
+    document, including a different one for the same instant, is recorded
+    whole.
     """
     fresh = forecast_to_rows(forecast, serving_build=serving_build)
     if fresh.is_empty():
@@ -480,6 +485,14 @@ def append_history(
     path.parent.mkdir(parents=True, exist_ok=True)
     with locked_path(path):
         existing = load_history(path)
+        unrecorded = fresh.join(
+            existing.select(_DOCUMENT_COLUMNS).unique(),
+            on=list(_DOCUMENT_COLUMNS),
+            how="anti",
+            nulls_equal=True,
+        )
+        if unrecorded.is_empty():
+            return 0
         _record_surrogate_issue(path, existing, forecast)
         combined = pl.concat([existing, fresh])
         atomic_write_parquet(combined, path)
