@@ -329,6 +329,8 @@ def test_zone_f_verification_labels_include_lead_bucket(tmp_path):
             "variable": ["temp_c", "temp_c"],
             "lead_bucket": ["0-1h", "1-6h"],
             "method_id": ["boa", "boa"],
+            "release_id": ["r1", "r2"],
+            "truth_semantics": ["inst", "mean"],
             "n": [10, 10],
             "live_mae": [1.0, 1.1],
             "backtest_mae": [0.9, 1.0],
@@ -349,6 +351,10 @@ def test_zone_f_verification_labels_include_lead_bucket(tmp_path):
         "hourly.temp_c.1-6h.boa",
     ]
     assert [row[0] for row in panel.table.rows] == labels
+    # Each promise names the release that made it and its truth target
+    # (2026-12-17 review).
+    assert panel.table.columns[:3] == ("slice", "release", "truth")
+    assert [row[1:3] for row in panel.table.rows] == [("r1", "inst"), ("r2", "mean")]
 
 
 def test_zone_f_reasons_use_total_frequency_then_name(tmp_path):

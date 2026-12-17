@@ -104,14 +104,16 @@ def approval_gate_review(
     snapshot: ApprovalSnapshot,
     *,
     now: datetime,
-    truth: Truth,
+    truth: Truth | None = None,
     semantics_flag: str = "auto",
 ) -> LiveGateReview:
-    """The live gate's reading of the approvals ``approval_report`` resolves.
+    """The live gate's verdict on the approvals ``approval_report`` resolves.
 
     Resolves truth semantics and the dataset identity the same way, then
-    runs ``serve.selection.live_gate_review`` on the given truth tables.
-    Raises what reading the alignment, manifest or history raises.
+    runs ``serve.selection.live_gate_review``. Without ``truth`` it rebuilds
+    truth from the station database, as promotion's gate does; the
+    dataset's saved truth tables can lag or differ from it. Raises what
+    reading the alignment, manifest, history or station database raises.
     """
     semantics = semantics_by_variable(
         config.artifacts_dir / "alignment.json", semantics_flag, HOURLY_VARIABLES

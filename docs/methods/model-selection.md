@@ -456,22 +456,32 @@ the same loss. The live-gate ledger's `live_mae` and `backtest_mae` stay MAE;
 its `metric`, `live_loss` and `backtest_loss` columns record the comparison the
 gate made (null on rows recorded before them, which were all MAE).
 
-The dashboard's `serving diverged` alert is the gate itself
-(`serve/selection.py::live_gate_review`). It runs `apply_live_gate` over the
-approvals serving resolves now, with each approval's eligible releases and the
-gate's evidence (`live_evidence`: station-anchored cohorts from the last 14
-days, every cohort however short, pooled, then the current serving build).
-Promotion makes the same calls, so a slice is red exactly when the next
-promotion would demote it or record it as blocked, in the gate's words. No
-replacement is offered: whether a reference replaces it is promotion's call.
-An approved probability slice with live evidence but no recorded Brier is
-reported as not evaluable, and `[predict.methods]` pins, which the gate never
-judges, are listed. The served-vs-realized panel stays broad: every release
-cohort in the history with at least five scored rows, each beside the promise
-its own release recorded for the method it served
+The dashboard's `serving diverged` alert is the live gate's verdict on the
+current approvals (`serve/selection.py::live_gate_review`). It runs
+`apply_live_gate` over the approvals serving resolves now, with each
+approval's eligible releases and the gate's evidence (`live_evidence`: truth
+rebuilt from the station database, station-anchored cohorts from the last 14
+days, every cohort however short, pooled, then the current serving build). A
+slice is red when that gate fails it now, in the gate's words. It is not a
+forecast of the next promotion, which first elects from the newest scores and
+may replace the slice before gating it. No replacement is offered: whether a
+reference replaces it is promotion's call. A slice whose `(product, variable)`
+has a valid `[predict.methods]` pin is never gated, whatever method its
+approval holds, in promotion and in the alert; the pins are listed. With no
+compatible approval the alert is not evaluable, and likewise when no approval
+has `min_live_n` pooled eligible cases; approvals still below that floor are
+listed with their counts. An approved probability slice with live evidence but
+no recorded Brier is reported as not evaluable. The served-vs-realized panel
+stays broad: every release cohort in the history with at least five scored
+rows, from the dataset's saved truth tables, each beside the promise its own
+release recorded for the method it served
 (`reports/verification.py::compare_to_release_promises`), in the same
-`live_loss` and `backtest_loss`. A cohort of a method its release did not
-approve, such as a pin or a fallback, has no promise.
+`live_loss` and `backtest_loss`, with the release and truth target shown. The
+release's truth target is resolved as serving resolves it
+(`serve/provenance.py::selection_truth_semantics`, which reads a legacy
+release's evaluation context). A cohort of a method its release did not
+approve, such as a pin or a fallback, or of another truth target, or of a
+release with no resolvable target, has no promise.
 
 `live_gap_factor = 1.5`, `min_live_n = 24`, evidence window
 `_LIVE_EVIDENCE_WINDOW = 14 days`.

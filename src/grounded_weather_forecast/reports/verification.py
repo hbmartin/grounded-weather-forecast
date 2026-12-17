@@ -14,6 +14,7 @@ since consecutive issues predicting the same hour share that hour's weather.
 from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import polars as pl
@@ -37,6 +38,7 @@ from grounded_weather_forecast.metrics.deterministic import bias, mae, rmse
 from grounded_weather_forecast.metrics.probabilistic import empirical_coverage
 from grounded_weather_forecast.metrics.selection_loss import BRIER, MAE
 from grounded_weather_forecast.serve.history import load_history, station_history
+from grounded_weather_forecast.serve.provenance import selection_truth_semantics
 
 # A report's floor per release cohort. The live gate passes ``min_rows=1``
 # instead: it pools cohorts first, and a release lives about a day, so a
@@ -502,15 +504,19 @@ def release_promises(releases: Iterable[Mapping[str, object]]) -> pl.DataFrame:
             if len(parts) != 3 or not isinstance(selected, Mapping):
                 continue
             method_id = selected.get("method_id")
-            semantics = selected.get("truth_semantics")
             if not isinstance(method_id, str):
                 continue
+            # A legacy release records the truth target only in its
+            # evaluation context; the shared resolver reads it from there.
+            semantics = selection_truth_semantics(
+                release, cast("Mapping[str, object]", selected), parts[1]
+            )
             rows.append(
                 (
                     release_id,
                     *parts,
                     method_id,
-                    semantics if isinstance(semantics, str) else None,
+                    semantics,
                     _finite_or_none(selected.get("mae")),
                     _finite_or_none(selected.get("loss")),
                 )
@@ -528,8 +534,9 @@ def compare_to_release_promises(
     A cohort is one release serving one slice, so its promise is that
     release's recorded loss for the method it served, not a blend of every
     board on disk, which mixed archived evaluations into the promise. A row
-    whose method the release did not approve (a pin or a fallback), or
-    whose truth target differs from the approved one, has no promise.
+    whose method the release did not approve (a pin or a fallback), whose
+    truth target differs from the approved one, or whose release recorded no
+    truth target at all, has no promise.
     """
     if live.is_empty():
         return live
@@ -540,9 +547,13 @@ def compare_to_release_promises(
         pl.col("mae").alias("backtest_mae"),
         _selection_promise(pl.col("loss")).alias("backtest_loss"),
     )
-    matched = pl.col("promised_semantics").is_null()
-    if "truth_semantics" in live.columns:
-        matched = matched | (pl.col("promised_semantics") == pl.col("truth_semantics"))
+    matched = (
+        (pl.col("promised_semantics") == pl.col("truth_semantics")).fill_null(
+            value=False
+        )
+        if "truth_semantics" in live.columns
+        else pl.lit(value=True)
+    )
     compared = live.join(promises, on=keys, how="left").with_columns(
         pl.when(matched).then(pl.col(column)).alias(column)
         for column in ("backtest_mae", "backtest_loss")

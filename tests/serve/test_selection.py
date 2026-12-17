@@ -56,7 +56,10 @@ from grounded_weather_forecast.serve.selection import (
     select_methods,
     selection_report,
 )
-from grounded_weather_forecast.serve.score_scan import VerifiedScoresChangedError
+from grounded_weather_forecast.serve.score_scan import (
+    ScoreScanResult,
+    VerifiedScoresChangedError,
+)
 from grounded_weather_forecast.storage import regular_signature
 
 
@@ -4206,7 +4209,10 @@ class TestLiveGateReview:
             evidence=selection_module.LiveEvidence(live, pl.DataFrame()),
         )
         assert review.failures == ()
-        assert review.evaluated
+        # Judged on its own release's 30 cases; the other release's 300 do
+        # not count toward its floor.
+        assert review.judged == 1
+        assert (*self.KEY, selected.method_id) not in dict(review.pending)
 
     @pytest.mark.parametrize(
         ("ages_days", "rows_per_cohort", "fails"),
@@ -4246,16 +4252,29 @@ class TestLiveGateReview:
         review = selection_module.live_gate_review(config, now, evidence=evidence)
         assert bool(review.failures) is fails
 
-    def test_a_pin_is_listed_and_never_gated(self, approved_archive, monkeypatch):
-        config, _, _, _, initial = approved_archive
-        config = replace(
+    @staticmethod
+    def pinned(config, selected, pin):
+        """``config`` pinning hourly temp_c to the approval's method or another."""
+        if pin == "other":
+            pin = next(
+                method
+                for method in ("equal_weight", "grounded_equal_weight")
+                if method != selected.method_id
+            )
+        else:
+            pin = selected.method_id
+        return replace(
             config,
-            predict=replace(
-                config.predict,
-                methods={"hourly.temp_c": initial.selections[self.KEY].method_id},
-            ),
+            predict=replace(config.predict, methods={"hourly.temp_c": pin}),
         )
+
+    @pytest.mark.parametrize("pin", ["approved", "other"])
+    def test_a_pin_is_listed_and_never_gated(self, approved_archive, monkeypatch, pin):
+        """A valid pin over another method serves the pin, yet the approval
+        under it was gated and shown red (2026-12-17 review)."""
+        config, _, _, _, initial = approved_archive
         selected = initial.selections[self.KEY]
+        config = self.pinned(config, selected, pin)
         live = self.cohorts(selected, (selected.release_id, 30, 20.0))
         review = selection_module.live_gate_review(
             config,
@@ -4264,3 +4283,32 @@ class TestLiveGateReview:
         )
         assert review.failures == ()  # a pin is never gated
         assert review.pins == (("hourly", "temp_c"),)
+        # Only the fixture's daily approval is left to gate.
+        assert review.approved == 1
+        assert all(key[:2] != self.KEY[:2] for key, _ in review.pending)
+
+    def test_promotion_never_gates_an_approval_carried_under_a_pin(
+        self, approved_archive, monkeypatch
+    ):
+        config, _, _, _, initial = approved_archive
+        selected = initial.selections[self.KEY]
+        config = self.pinned(config, selected, "other")
+        evidence = selection_module.LiveEvidence(
+            self.cohorts(selected, (selected.release_id, 30, 20.0)), pl.DataFrame()
+        )
+        monkeypatch.setattr(
+            selection_module, "live_evidence", lambda *_a, **_k: evidence
+        )
+        # No new evidence: the approval is carried forward, not re-elected.
+        monkeypatch.setattr(
+            selection_module, "_load_evidence", lambda *_a, **_k: ScoreScanResult()
+        )
+        promoted = selection_module.promote_methods(
+            config, config.dataset.dir / "scores", products=frozenset({"hourly"})
+        )
+        assert promoted.gate_verdicts == ()
+        kept = promoted.selections[self.KEY]
+        assert (kept.method_id, kept.evaluation_id) == (
+            selected.method_id,
+            selected.evaluation_id,
+        )

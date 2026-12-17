@@ -121,3 +121,53 @@ def test_an_archived_board_does_not_move_the_promise(tmp_path, monkeypatch):
     }
     verification = verified(releases, live, monkeypatch, tmp_path, boards)
     assert verification["backtest_loss"].to_list() == [0.1]
+
+
+def test_a_legacy_release_promises_only_its_own_truth_target(tmp_path, monkeypatch):
+    """A legacy release records the truth target only in its evaluation
+    context; the join took the missing per-selection field as a wildcard and
+    gave a mean promise to an inst cohort (2026-12-17 review)."""
+    legacy = release("r1", **{"hourly__pop__1-3h": ("equal_weight", 0.1)})
+    selected = legacy["selections"]["hourly.pop.1-3h"]
+    del selected["truth_semantics"]
+    selected["evaluation_id"] = "e1"
+    legacy["evaluation_contexts"] = [
+        {"evaluation_id": "e1", "semantics": {"pop": "mean"}}
+    ]
+    live = live_rows(("hourly", "pop", "1-3h", "equal_weight", "r1"))
+    as_mean = live.with_columns(pl.lit("mean").alias("truth_semantics"))
+    assert verified((legacy,), live, monkeypatch, tmp_path, {})[
+        "backtest_loss"
+    ].to_list() == [None]
+    assert verified((legacy,), as_mean, monkeypatch, tmp_path, {})[
+        "backtest_loss"
+    ].to_list() == [0.1]
+
+
+def test_the_gate_alert_reads_station_truth(tmp_path, monkeypatch):
+    """The alert judged the dataset's saved truth while promotion rebuilt it
+    from the station: 10 failures against 13 on one cutoff (2026-12-17
+    review)."""
+    from grounded_weather_forecast.reports import approval_report  # noqa: PLC0415
+    from grounded_weather_forecast.serve import selection  # noqa: PLC0415
+
+    seen = []
+
+    def evidence(_config, _now, *, truth=None):
+        seen.append(truth)
+        return selection.LiveEvidence(pl.DataFrame(), pl.DataFrame())
+
+    monkeypatch.setattr(approval_report, "live_evidence", evidence)
+    saved = pl.DataFrame({"timestamp": [NOW]})
+    ctx = DashboardContext(
+        config=write_config(tmp_path),
+        now=NOW,
+        truth_minute=saved,
+        truth_hourly=saved,
+        truth_daily=saved,
+        approval_snapshot=selection.read_approval_snapshot(tmp_path / "releases"),
+    )
+    review, fault = derive_module._live_gate(ctx)
+    assert fault is None
+    assert review is not None
+    assert seen == [None]
