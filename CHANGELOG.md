@@ -75,6 +75,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Under `seq_mcs`, that re-election bets on fresh wealth over exactly its
   rows. The stored wealth, advanced by later boards, had a cursor past every
   retained row, so the retained scores could only fall back to a reference.
+- The scratch store for that re-election is built in `serve/selection.py`.
+  Built in `reports/eprocess.py`, whose source keys the persisted store, it
+  would have reset every product's wealth. A test pins that module's digest.
+- A skip's re-election evaluates afresh when any variable its verified files
+  hold has nothing electable, for example a gate reference set in
+  `[promotion.references]` that the retained run never scored. It used to
+  elect the rest and record the new election while that variable's old
+  approval kept serving. A read error on a verified file that changed while
+  being read is likewise a change, not a crash. `backtest` warns on every run
+  when `--methods` lacks a requested variable's gate references.
+- An archive write retires the issue's legacy-spelling aliases when they hold
+  the same document. A reissue used to replace only the canonical file, so
+  the aliases disagreed with it and the issue became an archive conflict.
+  The unchanged-document shortcut reads only a regular file, so a link in its
+  place is replaced rather than followed.
 - `append_history` leaves the issue's archive holding the document it was
   given, even when it adds no rows. After A, B, then A again at one instant,
   the archive kept B, so the live gate scored B's rows. A `status_reason`

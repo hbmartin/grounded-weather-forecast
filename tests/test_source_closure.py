@@ -1,3 +1,4 @@
+import hashlib
 import inspect
 import re
 from pathlib import Path
@@ -144,6 +145,41 @@ def test_code_identity_is_deterministic():
 def test_eprocess_identity_also_covers_its_betting_rule():
     rule = "grounded_weather_forecast.reports.eprocess"
     assert code_identity(rule) != code_identity()
+
+
+def test_the_betting_rule_source_is_pinned():
+    """Any byte of ``reports/eprocess.py`` keys every product's persisted
+    wealth, so an edit there resets it all: a scratch-store helper added
+    there did (2026-12-17 review). Update this digest only for a change that
+    is meant to reset the wealth, and say so in the changelog."""
+    source = Path(evaluation.__file__).parent / "reports" / "eprocess.py"
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    assert digest == (
+        "15847bba559825086438a10a0d7d7a5030d23308ad3f8399d22b90a26c366a8f"
+    ), "editing reports/eprocess.py resets every product's e-process wealth"
+
+
+def test_election_plumbing_never_resets_eprocess_wealth():
+    """The persisted wealth is keyed on this closure, so code a scoped
+    election needs lives outside it: a scratch-store constructor added to
+    ``reports/eprocess.py`` reset every product's wealth (2026-12-17
+    review)."""
+    package = Path(evaluation.__file__).parent
+    closure = set(
+        import_closure(
+            module_files(package),
+            (*EVIDENCE_ROOTS, "grounded_weather_forecast.reports.eprocess"),
+            EVIDENCE_BOUNDARY,
+        )
+    )
+    prefix = "grounded_weather_forecast."
+    assert (
+        not {
+            f"{prefix}{name}"
+            for name in ("cli", "serve.history", "serve.score_scan", "serve.selection")
+        }
+        & closure
+    )
 
 
 MINIMAL = """

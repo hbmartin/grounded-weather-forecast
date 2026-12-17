@@ -34,6 +34,7 @@ from grounded_weather_forecast.reports.leaderboard import (
     slice_winners,
 )
 from grounded_weather_forecast.reports.mcs import MIN_BLOCKS
+from grounded_weather_forecast.serve import score_scan
 from grounded_weather_forecast.serve.evidence import (
     UnservableConfigError,
 )
@@ -1672,6 +1673,68 @@ class TestIncumbentRetention:
             selection_module.promote_methods(
                 config, scores_dir, evaluations=frozenset({"recorded"}), files=verified
             )
+
+    def test_a_variable_left_without_its_gate_references_is_not_elected(
+        self, tmp_path, monkeypatch
+    ):
+        """Verified files whose variable lost its configured reference elected
+        nothing for it, so its old approval kept serving under the new
+        election identity (2026-12-17 review)."""
+        self._pin_fingerprints(monkeypatch)
+        config = write_config(tmp_path)
+        recorded = self.recorded_scores(tmp_path)
+        frame = pl.read_parquet(recorded)
+        write_scores(frame.filter(pl.col("method_id") != "equal_weight"), recorded)
+        with pytest.raises(VerifiedScoresChangedError) as raised:
+            selection_module.promote_methods(
+                config,
+                tmp_path / "scores",
+                evaluations=frozenset({"recorded"}),
+                files={recorded: regular_signature(recorded)},
+            )
+        assert "elect nothing for hourly.temp_c" in str(raised.value)
+        assert "equal_weight" in str(raised.value)
+
+    @pytest.mark.parametrize("swapped", [True, False])
+    def test_a_read_error_is_a_change_only_when_the_file_changed(
+        self, tmp_path, monkeypatch, swapped
+    ):
+        """A file truncated after the first signature check raised polars'
+        own error out of the scoped scan (2026-12-17 review)."""
+        self._pin_fingerprints(monkeypatch)
+        config = write_config(tmp_path)
+        recorded = self.recorded_scores(tmp_path)
+        verified = {recorded: regular_signature(recorded)}
+        read = score_scan._catalog_file
+
+        def catalog_after_a_swap(catalog, path, identity):
+            if swapped:
+                recorded.write_bytes(recorded.read_bytes()[:64])
+                return read(catalog, path, identity)
+            raise pl.exceptions.ComputeError("disk fault")
+
+        monkeypatch.setattr(score_scan, "_catalog_file", catalog_after_a_swap)
+        expected = VerifiedScoresChangedError if swapped else pl.exceptions.ComputeError
+        with pytest.raises(expected):
+            selection_module.promote_methods(
+                config,
+                tmp_path / "scores",
+                evaluations=frozenset({"recorded"}),
+                files=verified,
+            )
+
+    @staticmethod
+    def recorded_scores(tmp_path):
+        recorded = scores_path(
+            tmp_path / "scores", "hourly", "live", "expanding", "recorded"
+        )
+        write_scores(
+            near_tie_scores(
+                utc(2026, 8, 1), "recorded", "inverse_mse", rival_offset=2.0
+            ),
+            recorded,
+        )
+        return recorded
 
     def _pin_fingerprints(self, monkeypatch):
         monkeypatch.setattr(

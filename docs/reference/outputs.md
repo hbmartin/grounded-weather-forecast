@@ -39,7 +39,7 @@ Written by `build-dataset` unless noted.
 | `predict_history.surrogate-issues.json` | durable index of issues that used a neighbour stand-in, retained across history rewrites by older publishers |
 | `runs.parquet` | parsed command invocations, their `started` rows until each ends, and maintenance/recovery child stages (`record_kind`, `parent_run_id`, `failure_kind`, nullable `failure_details_json` component diagnostics); older ledgers remain readable; pruned to 90 days / 50k rows |
 | `scores/` | written by `backtest` |
-| `served_forecasts/` | archived served documents, one per issue instant: the latest document appended for it, rewritten only when it differs (a reissue that adds no history rows still replaces a different archive, and a retry repairs a failed archive write) |
+| `served_forecasts/` | archived served documents, one per issue instant: the latest document appended for it, rewritten only when it differs (a reissue that adds no history rows still replaces a different archive, and a retry repairs a failed archive write). Only a regular file counts as unchanged: a link in its place is replaced. When an issue's archives under legacy spellings all hold one document, the write leaves only the canonical name. Archives that disagree, or cannot be read, are left for the reader to reject as a conflict |
 
 !!! danger "`predict_history.parquet` is not regenerable"
     It is the record of what the system actually served, and it is the only input

@@ -116,7 +116,6 @@ from grounded_weather_forecast.storage import FileSignature, locked_path
 from grounded_weather_forecast.serve.score_scan import (  # isort: skip
     ScoreIdentity,
     ScoreScanResult,
-    VerifiedScoresChangedError,
     compatible_slices,
     live_identity_sets as _live_identity_sets,
 )
@@ -535,7 +534,25 @@ def _eprocess_store_for(
     """
     if config.promotion.rule != "seq_mcs":
         return None
-    return product_eprocess_store(config, product, cache, scratch=scoped)
+    if scoped:
+        return cache.setdefault(product, _scratch_store(config, product))
+    return product_eprocess_store(config, product, cache)
+
+
+def _scratch_store(config: Config, product: str) -> EProcessStore:
+    """Empty wealth for a scoped election, never saved or loaded.
+
+    Built here rather than in ``reports/eprocess.py``: the persisted store is
+    keyed by that module's source, so adding a constructor there would reset
+    every product's wealth. Only ``save`` reads the identity fields, and a
+    read-only store refuses to save.
+    """
+    return EProcessStore(
+        path=config.artifacts_dir / "eprocess" / f"{product}_live.json",
+        config_fingerprint=config_fingerprint(config),
+        code_version="scratch",
+        writable=False,
+    )
 
 
 def _selection_payload(
@@ -999,8 +1016,9 @@ def promote_methods(
     ``evaluations`` limits the evidence to those evaluation ids, and
     ``files`` to those score files at those signatures: a skip's re-election
     passes the ones it verified. Either scope bets ``seq_mcs`` wealth on an
-    empty scratch store. A file scope that changed or yields no evidence
-    raises ``VerifiedScoresChangedError``.
+    empty scratch store. A file scope that changed, cannot be read because it
+    changed, or leaves any variable it holds with nothing electable raises
+    ``VerifiedScoresChangedError``.
     """
     from grounded_weather_forecast.reports.evidence import (  # noqa: PLC0415
         record_live_gate,
@@ -1238,10 +1256,6 @@ def _promote_methods(
     scanned = _load_evidence(
         config, scores_dir, None, semantics, dataset, evaluations, files
     )
-    if files is not None and not scanned.slices:
-        raise VerifiedScoresChangedError(
-            "the verified retained scores hold no compatible evidence"
-        )
     slices = {
         key: frame
         for key, frame in scanned.slices.items()

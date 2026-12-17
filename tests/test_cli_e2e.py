@@ -1267,6 +1267,35 @@ class TestBacktestSkip:
         assert "backtest skipped" not in out
         assert "score rows" in out
 
+    def test_a_reference_the_retained_run_never_scored_evaluates_afresh(
+        self, e2e_config, capsys
+    ):
+        """Changing a gate reference to a method outside --methods left the
+        variable with nothing electable; the skip recorded the new election
+        and its old approval kept serving (2026-12-17 review)."""
+        assert main(["--config", str(e2e_config / "config.toml"), "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        with (e2e_config / "config.toml").open("a", encoding="utf-8") as handle:
+            handle.write('\n[promotion.references]\ntemp_c = ["climatology"]\n')
+        capsys.readouterr()
+
+        assert self.run(e2e_config) == 0
+        captured = capsys.readouterr()
+        assert (
+            "retained scores cannot be elected again: the verified retained "
+            "scores elect nothing for hourly.temp_c (gate references: climatology)"
+        ) in captured.out
+        assert "backtest skipped" not in captured.out
+        assert "score rows" in captured.out
+        assert (
+            "promotion cannot elect hourly.temp_c from this run: --methods lacks"
+            " its gate references climatology"
+        ) in captured.err
+        # Rescoring the same methods cannot help, so a later run may skip, but
+        # never silently.
+        assert self.run(e2e_config) == 0
+        assert "--methods lacks its gate references" in capsys.readouterr().err
+
     def test_a_record_without_an_election_elects_once(self, e2e_config, capsys):
         from grounded_weather_forecast.backtest.skip import skip_record_path
         from grounded_weather_forecast.config import load_config

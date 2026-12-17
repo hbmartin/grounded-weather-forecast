@@ -218,14 +218,44 @@ def _archive_document(forecast: Forecast, history_path: Path) -> None:
     keeps the rows that match the archive, so it must be the latest served.
     """
     directory = history_path.parent / "served_forecasts"
-    target = directory / _archive_name(_issue_key(forecast.issued_at))
+    issue = _issue_key(forecast.issued_at)
+    target = directory / _archive_name(issue)
     document = forecast.to_json()
+    aliases = _equivalent_aliases(history_path, issue, target)
+    if _regular_text(target) != document:
+        atomic_write_text(document, target)
+    # Only once the canonical file holds this document: a failed write
+    # leaves the aliases agreeing with the archive they duplicate.
+    for alias in aliases:
+        alias.unlink(missing_ok=True)
+
+
+def _regular_text(path: Path) -> str | None:
+    """A regular file's text; ``None`` for a missing file, link or other kind."""
     try:
-        if target.read_text(encoding="utf-8") == document:
-            return
-    except (FileNotFoundError, UnicodeDecodeError):
-        pass
-    atomic_write_text(document, target)
+        if (signature := regular_signature(path)) is None:
+            return None
+        return read_regular_bytes(path, signature).decode("utf-8")
+    except (OSError, ValueError):
+        return None
+
+
+def _equivalent_aliases(history_path: Path, issue: str, target: Path) -> list[Path]:
+    """Legacy spellings of this issue's archive that all hold one document.
+
+    Replacing only the canonical file would leave them disagreeing with it,
+    and the reader rejects an issue whose archives disagree. Archives that
+    already disagree, or cannot be read, are a genuine conflict: they are
+    left for the reader to reject, never resolved here.
+    """
+    try:
+        paths = _archive_paths(history_path)
+        aliases = [path for path in paths.get(issue, ()) if path != target]
+        if aliases:
+            _archived_forecast(paths, issue)
+    except (OSError, ValueError):
+        return []
+    return aliases
 
 
 def _surrogate_index(path: Path) -> Path:
