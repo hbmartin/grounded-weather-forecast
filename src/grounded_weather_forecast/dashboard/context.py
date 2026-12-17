@@ -234,7 +234,8 @@ def _qc_summary(config: Config, failures: list[str]) -> pl.DataFrame | None:
     """Station QC flags, or ``None``; an unreadable database is named.
 
     A malformed database raised ``sqlite3.DatabaseError`` out of collection,
-    so the previous dashboard stayed in place (2026-12-17 review).
+    so the previous dashboard stayed in place, and one that would not open
+    was left unnamed (2026-12-17 reviews).
     """
     from grounded_weather_forecast.dataset.qc import (  # noqa: PLC0415
         QC_FLATLINE,
@@ -271,7 +272,13 @@ def _qc_summary(config: Config, failures: list[str]) -> pl.DataFrame | None:
     except (sqlite3.Error,):  # noqa: B013 -- project style requires tuple clauses
         failures.append(f"station/{config.station.db_path.name}")
         return None
-    except (OSError, ValueError, pl.exceptions.PolarsError):
+    except (OSError,):  # noqa: B013 -- project style requires tuple clauses
+        # ``read_observations`` reports an open failure as ``OSError``; it is
+        # as unreadable as a malformed database. A missing one is not named.
+        if config.station.db_path.exists():
+            failures.append(f"station/{config.station.db_path.name}")
+        return None
+    except (ValueError, pl.exceptions.PolarsError):
         return None
 
 

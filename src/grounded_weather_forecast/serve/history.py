@@ -541,7 +541,8 @@ def append_history(
     the document carries (``_DOCUMENT_COLUMNS``), is a reissue and adds
     nothing, so it cannot add cases or restamp their build. Any other
     document, including a different one for the same instant, is recorded
-    whole. Either way the issue's archive ends up holding this document
+    whole, each of its rows once: a row it shares with an earlier document
+    of the issue replaces that copy, stamped with this build. Either way the issue's archive ends up holding this document
     (``_archive_document``), so a reissue after another document repairs it,
     as does a retry after a failed archive write. Only rows of the same
     issue are compared, so the check does not grow with the history.
@@ -564,10 +565,26 @@ def append_history(
         added = 0
         if not unrecorded.is_empty():
             _record_surrogate_issue(path, existing, forecast)
-            atomic_write_parquet(pl.concat([existing, fresh]), path)
+            atomic_write_parquet(pl.concat([_without(existing, fresh), fresh]), path)
             added = fresh.height
         _archive_document(forecast, path)
     return added
+
+
+def _without(existing: pl.DataFrame, fresh: pl.DataFrame) -> pl.DataFrame:
+    """``existing`` less the rows ``fresh`` records again.
+
+    A revision of an issue repeats its unchanged rows. Kept twice, both
+    copies matched the archive, so one row counted as two cases in the live
+    gate's pools (2026-12-17 review). The copy kept carries the build that
+    last served it.
+    """
+    return existing.join(
+        fresh.select(_DOCUMENT_COLUMNS),
+        on=list(_DOCUMENT_COLUMNS),
+        how="anti",
+        nulls_equal=True,
+    )
 
 
 def load_history(path: Path) -> pl.DataFrame:

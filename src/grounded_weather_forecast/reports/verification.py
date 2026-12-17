@@ -432,9 +432,10 @@ def compare_to_backtest(live: pl.DataFrame, board: pl.DataFrame) -> pl.DataFrame
     ``metric`` names the slice's selection loss: ``mae``, or ``brier`` for a
     probability target. ``live_loss`` (live Brier is ``live_rmse`` squared)
     and ``backtest_loss`` are in it, and ``loss_gap`` is their difference: the
-    comparison the live gate makes. The MAE columns stay for readers. A board
-    from before the ``loss`` column falls back to its MAE for MAE slices and
-    leaves a Brier slice without a promise.
+    comparison the live gate makes. The MAE columns stay for readers. An MAE
+    slice's promise is its MAE, as in the gate, so a board from before the
+    ``loss`` column still promises MAE slices and leaves a Brier slice
+    without a promise.
     """
     if live.is_empty() or board.is_empty():
         return live
@@ -450,9 +451,14 @@ def compare_to_backtest(live: pl.DataFrame, board: pl.DataFrame) -> pl.DataFrame
 
 
 def _selection_promise(promised: pl.Expr) -> pl.Expr:
-    """A slice's promise in its selection loss: Brier, else MAE as a fallback."""
+    """A slice's promise as the live gate reads it (``selection._backtest_loss``).
+
+    Brier for a probability target, MAE otherwise. Preferring the recorded
+    loss over MAE let a release with ``mae: null`` and a finite loss compare
+    on the dashboard while the gate could not judge it (2026-12-17 review).
+    """
     brier = pl.col("variable").is_in(sorted(PROBABILITY_VARIABLES))
-    return pl.when(brier).then(promised).otherwise(pl.coalesce(promised, "mae"))
+    return pl.when(brier).then(promised).otherwise(pl.col("mae"))
 
 
 def _with_loss_gap(compared: pl.DataFrame) -> pl.DataFrame:

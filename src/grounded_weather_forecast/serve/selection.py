@@ -1844,6 +1844,7 @@ def live_gate_review(
     dataset_id: str | None = None,
     snapshot: ApprovalSnapshot | None = None,
     evidence: LiveEvidence | None = None,
+    truth: Truth | None = None,
 ) -> LiveGateReview:
     """The live gate's verdict on the approvals serving resolves now.
 
@@ -1854,11 +1855,15 @@ def live_gate_review(
     before gating it; this review does not predict that election. No
     replacement candidates are offered: a failing slice is reported, and
     whether a reference replaces it is promotion's decision.
+
+    The evidence (``evidence``, else ``live_evidence`` over ``truth``) is
+    read only when an unpinned approval remains, as in promotion: reading it
+    first reported an evidence fault for a review with nothing to judge
+    instead of listing its pins (2026-12-17 review).
     """
     snapshot = snapshot or read_approval_snapshot(
         config.artifacts_dir / "releases", as_of=now
     )
-    evidence = evidence if evidence is not None else live_evidence(config, now)
     pins = _pins(config)
     approved = {
         key: choice
@@ -1867,6 +1872,10 @@ def live_gate_review(
         ).items()
         if key[:2] not in pins
     }
+    if not approved:
+        return LiveGateReview((), (), tuple(sorted(pins)), 0, 0, ())
+    if evidence is None:
+        evidence = live_evidence(config, now, truth=truth)
     selections = {key: choice.selection for key, choice in approved.items()}
     eligible = _eligible_release_ids(
         config,

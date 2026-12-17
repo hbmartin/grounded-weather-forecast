@@ -16,7 +16,6 @@ from grounded_weather_forecast.serve.selection import (
     LiveGateReview,
     SelectionMap,
     Truth,
-    live_evidence,
     live_gate_review,
     load_approved_selections,
 )
@@ -124,7 +123,7 @@ def approval_gate_review(
         semantics=semantics,
         dataset_id=dataset_fingerprint(config),
         snapshot=snapshot,
-        evidence=live_evidence(config, now, truth=truth),
+        truth=truth,
     )
 
 
