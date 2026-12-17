@@ -326,6 +326,19 @@ def test_a_repeated_hourly_start_gives_no_sum_and_no_floor(complete):
     assert parent.values["pop"] == 0.9
 
 
+def test_a_repeated_start_keeps_the_rain_observed_today():
+    """Refusing every floor on a repeated start dropped today's observed rain:
+    8 mm had fallen, yet the day kept its 2 mm forecast while its PoP said
+    rain was certain (2026-12-17 review)."""
+    today = NOW.astimezone(ZoneInfo("America/Los_Angeles")).date()
+    later = NOW.replace(minute=0) + timedelta(hours=3)
+    parent = daily(today, amount=2.0)
+    reconcile([parent], [hour(later, 0.0), hour(later, 0.0)], observed=8.0)
+    assert parent.values["precip_sum_mm"] == 8.0
+    assert parent.methods["precip_sum_mm"] == ACCUMULATION_FLOOR
+    assert parent.values["pop"] == 1.0
+
+
 def test_missing_hours_do_not_become_a_complete_zero_day():
     tomorrow = (NOW + timedelta(days=1)).date()
     parent = daily(tomorrow, amount=5.0)

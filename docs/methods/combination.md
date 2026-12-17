@@ -184,10 +184,21 @@ The agreed rule was to keep the residual fit if the change moved any election
 to a method with higher MAE on this replay, and hourly 48–96 h did: 0.2052 mm
 became 0.2154 mm on the same board. The residual fit was kept on that rule.
 The margin is narrow. The damped fallback had the lower MAE on the 3,636 wet
-hours (2.1226 mm against 2.2711 mm), and dropping 2026-12-04 alone reverses
-the aggregate ranking (0.2027 mm against 0.2043 mm). On that data the
-residual fit gave exactly the predictions it had given before the zero rule
-existed.
+forecast rows (2.1226 mm against 2.2711 mm). Those rows are 92 distinct wet
+hours on 10 local dates, each forecast from many issues. Dropping 2026-12-04
+alone reverses the aggregate ranking (0.2027 mm against 0.2043 mm). On that
+data the residual fit gave exactly the predictions it had given before the
+zero rule existed.
+
+These boards were scored with the pre-cutover providers. The planned cutover
+drops WeatherAPI and Weatherbit, and WeatherAPI rain was finite in 10,502 of
+the 42,802 scored 48–96 h rows (987 of the 3,636 wet ones). A read-only refit
+of the three methods on one common set of 43,738 rows at 48–96 h keeps their
+order without the two providers. `equal_weight` scored 0.2012 mm and the
+served-expression damped fallback 0.2129 mm, against 0.2008 and 0.2108 mm
+with them. That is a fixed-method comparison, not an election. The `mcs`
+election is re-run on the cutover dataset before the switch, and a reversal
+at 48–96 h stops it.
 
 That argument is specific to `mcs`. Under `seq_mcs`, the rule the host still
 runs, the same boards elect the other way at 48–96 h when each arm bets fresh
@@ -213,9 +224,11 @@ those scored hours, 117 of the forecasts are incomplete, across five target
 dates (2026-08-07, 08-17, 10-08, 12-02 and 12-13). The 423 starts they lack
 all had finite provider rainfall inputs and no finite hourly precipitation
 truth; 332 had some rain-channel coverage, not enough for hourly truth.
-Refitting the six affected folds reproduced every recorded prediction exactly
-and predicted all 423 starts, so both fits have a complete hourly path for
-all 745 forecasts. Reconciled D2 MAE:
+Refitting the six affected folds matched every overlapping recorded
+prediction checked (2,385 per fit and method, largest difference zero). It
+also predicted all 423 starts, so both fits have a complete hourly path for
+all 745 forecasts. This replay ran on 2026-12-17, over the 2026-12-16 score
+files and that day's matrix and truth. Reconciled D2 MAE:
 
 | Hourly path | Residual fit (mm) | Served-expression fit (mm) |
 |---|---|---|
