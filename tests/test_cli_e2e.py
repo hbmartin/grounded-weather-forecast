@@ -1285,7 +1285,8 @@ class TestBacktestSkip:
         capsys.readouterr()
         undecided = (
             "warning: the current promotion policy decided nothing for "
-            "hourly.temp_c (gate references not scored: climatology); their "
+            "hourly.temp_c 1-3h, 3-6h, 6-12h, 12-24h, 24-48h (gate "
+            "references not scored: climatology); their "
             "previous approvals keep serving"
         )
         missing_reference = (
@@ -1352,7 +1353,9 @@ class TestBacktestSkip:
         assert self.run(e2e_config) == 0
         assert "backtest skipped" in capsys.readouterr().out
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+    @pytest.mark.skipif(
+        os.name != "posix" or os.geteuid() == 0, reason="POSIX permissions"
+    )
     def test_a_retained_file_unreadable_at_reverification_keeps_the_record(
         self, e2e_config, capsys, monkeypatch
     ):
@@ -1388,6 +1391,60 @@ class TestBacktestSkip:
         assert "could not verify retained backtest scores" in captured.err
         assert "score rows" not in captured.out
         assert read_record(config) == record
+
+    @pytest.mark.parametrize("damage", ["truncated", "unreadable"])
+    def test_a_file_damaged_before_its_dataset_read_is_classified_first(
+        self, e2e_config, capsys, monkeypatch, damage
+    ):
+        """The re-election's dataset-fingerprint read turned a read error into
+        "no dataset", which cleared the record before any re-verification: a
+        truncated file escaped quarantine and an unreadable one lost its
+        retry record, each after a full fresh fit (2026-12-17 review)."""
+        if damage == "unreadable" and (os.name != "posix" or os.geteuid() == 0):
+            pytest.skip("POSIX permissions")
+        from grounded_weather_forecast.backtest import skip
+        from grounded_weather_forecast.config import load_config
+
+        command = ["--config", str(e2e_config / "config.toml")]
+        assert main([*command, "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        config = load_config(e2e_config / "config.toml")
+        record = skip.read_record(config)
+        assert record is not None
+        damaged = config.dataset.dir / "scores" / record.scores[0].filename
+        read_datasets = skip.retained_datasets
+
+        def damage_then_read(config, record):
+            if damage == "truncated":
+                damaged.write_bytes(damaged.read_bytes()[:64])
+            else:
+                damaged.chmod(0)
+            return read_datasets(config, record)
+
+        monkeypatch.setattr(skip, "retained_datasets", damage_then_read)
+        with (e2e_config / "config.toml").open("a", encoding="utf-8") as handle:
+            handle.write('\n[promotion]\nrule = "legacy"\n')
+        capsys.readouterr()
+        try:
+            code = self.run(e2e_config)
+        finally:
+            if damaged.exists():
+                damaged.chmod(0o600)
+        captured = capsys.readouterr()
+        assert "retained scores cannot be elected again" in captured.out
+        if damage == "unreadable":
+            assert code == 1
+            assert "could not verify retained backtest scores" in captured.err
+            assert "score rows" not in captured.out
+            assert skip.read_record(config) == record
+            return
+        assert code == 0
+        assert "score rows" in captured.out
+        quarantine = config.dataset.dir / "scores" / "quarantine"
+        assert list(quarantine.glob("corrupt-*/*.parquet"))
+        monkeypatch.setattr(skip, "retained_datasets", read_datasets)
+        assert self.run(e2e_config) == 0
+        assert "backtest skipped" in capsys.readouterr().out
 
     def test_a_record_without_an_election_elects_once(self, e2e_config, capsys):
         from grounded_weather_forecast.backtest.skip import skip_record_path

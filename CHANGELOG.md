@@ -89,27 +89,35 @@ adheres to [Semantic Versioning](https://semver.org/).
   Built in `reports/eprocess.py`, whose source keys the persisted store, it
   would have reset every product's wealth. A test pins that module's digest.
 - Every promotion records what the current policy decided nothing for. That
-  is a slice no method wins, or a variable whose gate references the
-  evaluation never scored, such as a `[promotion.references]` entry outside
-  `--methods`. The list is kept in the skip record, and every run, skips
+  is a slice no method wins, or a slice whose gate references the evaluation
+  never scored, such as a `[promotion.references]` entry outside
+  `--methods`. Missing references are judged per lead bucket: judged per
+  variable, one electable bucket hid another's missing reference. The list is kept in the skip record, and every run, skips
   included, warns about it on stderr until a policy decides it. Such a
   re-election used to pass silently while the old approvals kept serving. A
   first fix sent it to a fresh fit, but the same inputs elect nothing
-  either, so the re-election now proceeds and warns. A read error on a
-  verified file that changed while being read is a change, not a crash.
+  either, so the re-election now proceeds and warns. Verified files whose
+  evaluation the catalog rejects for conflicting context metadata are
+  evaluated afresh; they used to pass as an empty election and record the
+  new election identity. A read error on a verified file that changed while
+  being read is a change, not a crash.
   `backtest` warns on every run when `--methods` lacks a requested variable's
   gate references.
 - A re-election whose verified files changed verifies them again before the
   fresh fit, while the skip record still holds their digests. A truncated
   file is quarantined then. It used to send the run into hours of fitting
   with the record deleted, and promotion's scan then reopened the file and
-  crashed.
+  crashed. The re-election's first read, each file's dataset fingerprint, is
+  classified the same way; it used to treat a read error as a legacy file
+  with no fingerprint, clearing the record before any check.
 - An archive write retires the issue's legacy-spelling aliases when they hold
   the same document. A reissue used to replace only the canonical file, so
   the aliases disagreed with it and the issue became an archive conflict.
   The aliases go before the new document is written, so a failed unlink
   leaves archives that agree, and the next append finishes the job; writing
-  first left a disagreement that no later append would resolve. The
+  first left a disagreement that no later append would resolve. A canonical
+  name missing its document is given the one the aliases were validated to
+  hold, not a second read that could fail on its own. The
   unchanged-document shortcut reads only a regular file, so a link in its
   place is replaced rather than followed.
 - `append_history` leaves the issue's archive holding the document it was

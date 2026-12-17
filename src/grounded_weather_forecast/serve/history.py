@@ -236,13 +236,14 @@ def _retire_equivalent_aliases(history_path: Path, issue: str, target: Path) -> 
     first left an interrupted alias disagreeing with the new canonical file,
     a conflict no later append would resolve (2026-12-17 review).
     """
-    aliases = _equivalent_aliases(history_path, issue, target)
-    if not aliases:
+    if (equivalent := _equivalent_aliases(history_path, issue, target)) is None:
         return
+    aliases, held = equivalent
     if _regular_text(target) is None:
-        if (held := _regular_text(aliases[0])) is None:
-            return
-        atomic_write_text(held, target)
+        # The document the aliases were just validated to hold: reading an
+        # alias again could fail where validation did not, and returning then
+        # left the alias beside a replaced canonical file (2026-12-17 review).
+        atomic_write_text(held.to_json(), target)
     for alias in aliases:
         alias.unlink(missing_ok=True)
 
@@ -257,8 +258,10 @@ def _regular_text(path: Path) -> str | None:
         return None
 
 
-def _equivalent_aliases(history_path: Path, issue: str, target: Path) -> list[Path]:
-    """Legacy spellings of this issue's archive that all hold one document.
+def _equivalent_aliases(
+    history_path: Path, issue: str, target: Path
+) -> tuple[list[Path], Forecast] | None:
+    """Legacy spellings of this issue's archive, and the one document all hold.
 
     Replacing only the canonical file would leave them disagreeing with it,
     and the reader rejects an issue whose archives disagree. Archives that
@@ -268,11 +271,11 @@ def _equivalent_aliases(history_path: Path, issue: str, target: Path) -> list[Pa
     try:
         paths = _archive_paths(history_path)
         aliases = [path for path in paths.get(issue, ()) if path != target]
-        if aliases:
-            _archived_forecast(paths, issue)
+        if not aliases or (archived := _archived_forecast(paths, issue)) is None:
+            return None
     except (OSError, ValueError):
-        return []
-    return aliases
+        return None
+    return aliases, archived[1]
 
 
 def _surrogate_index(path: Path) -> Path:

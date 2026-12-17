@@ -695,19 +695,25 @@ Notes that matter:
       - a verified file changes before it is read;
       - a read fails on a file whose signature changed (a read error on an
         unchanged file is a failure, not a change);
-      - the files hold no compatible evidence at all.
+      - the files hold no compatible evidence at all, or evidence the
+        catalog rejects for conflicting context metadata.
 
       Before evaluating afresh, it verifies the retained files again while
       the skip record still holds their digests. A proven-corrupt file is
       quarantined then, before the fit, rather than crashing the fresh run's
       promotion. A file that cannot be read fails the run with the record
-      kept for the retry.
+      kept for the retry. A read error at the re-election's first read, the
+      dataset fingerprint stamped in each file, is classified the same way;
+      a file that verifies unchanged but still cannot be read is a failure.
     - Every promotion, a re-election or a fresh one, records what the current
       policy decided nothing for, in the skip record:
       - a slice no method wins (a reference present with no predictions,
         say);
-      - a variable whose gate references the evaluation never scored, such
-        as a `[promotion.references]` entry outside the run's `--methods`.
+      - a slice whose gate references the evaluation never scored there,
+        such as a `[promotion.references]` entry outside the run's
+        `--methods`. This is judged per lead bucket, and buckets that lack
+        the same references share one label, such as `hourly.temp_c 12-24h
+        (gate references not scored: equal_weight)`.
 
       Their previous approvals keep serving. Each run, skips included, then
       prints `warning: the current promotion policy decided nothing for …;
