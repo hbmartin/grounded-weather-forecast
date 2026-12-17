@@ -297,13 +297,33 @@ Beyond the sensor, the *pipeline* can drift.
     residuals against truth.
   - **Truth-free peer evidence** (`peer_standouts`). For each pair of
     sources, Page–Hinkley runs on their per-issue difference, on the issues
-    both forecast, per lead bucket. Each excursion is divided by its own alarm
-    threshold $\lambda = \max(25, 4\sqrt{n})$, so pairs with more shared
-    issues do not look more separated. A source's *separation* is its weakest
-    pair's value, over at least `_MIN_PEERS = 2` comparable peers. The source
-    stands out when its separation exceeds 1 (it separated from every peer)
-    and is at least `_STANDOUT_RATIO = 3` times the median separation of the
-    other sources in that bucket.
+    both forecast, per lead bucket. Each row's difference is first centred by
+    the pair's median at that lead hour over the window, and only then
+    averaged over the bucket, so a stable lead-dependent offset contributes
+    nothing and the mean does not move when a lead goes missing. Each
+    excursion is divided by its own alarm threshold
+    $\lambda = \max(25, 4\sqrt{n})$, so pairs with more shared issues do not
+    look more separated. A source's *separation* is its weakest pair's value,
+    over at least `_MIN_PEERS = 2` comparable peers. The source stands out
+    when its separation exceeds 1 (it separated from every peer) and is at
+    least `_STANDOUT_RATIO = 3` times the median separation of the other
+    sources in that bucket. There must be other sources to compare with: a
+    source whose peers never share an issue with each other cannot stand out.
+    - Only a constant difference (two sources serving one model) has
+      separation 0. A difference that is mostly constant, such as an identical
+      baseline before a step, is standardized by at least
+      `_SCALE_IQR_FRACTION = 0.1` of the interquartile range of the variable's
+      forecasts in that bucket, so the step counts and rounding blips do not.
+    - The evidence must belong to the alarm. A residual alarm's *event* runs
+      from the estimated start of its shift (the single-change CUSUM estimator
+      of Hinkley 1970, up to the excursion's peak) to the peak. A pair's
+      largest split counts for that alarm only if at least
+      `_PERSISTENCE_SHARE = 0.5` of it remained over at least
+      `_MIN_EVENT_ROWS = 12` of the event's issues. Otherwise the pair is
+      measured on the event alone: from one event length before its start to
+      its peak, and at least `_MIN_ROWS = 48` issues. A split that recovered
+      long before cannot corroborate a later station-only alarm, while a
+      provider that broke earlier and stayed broken still does.
     - A station shift moves every residual but no difference.
     - Unequal issue counts and noise scales cannot create a standout, because
       each difference uses only shared rows.
@@ -318,11 +338,22 @@ Beyond the sensor, the *pipeline* can drift.
   - **When truth is in doubt, a red page needs that evidence.** Truth is in
     doubt when at least ⅔ of at least 3 sources raise slow-tier alarms on one
     variable together (a common-mode wall), or when a fresh truth-QC verdict
-    says the station drifted (latched `station_drift`, no more than
-    `_VERDICT_MAX_AGE` = 2 days older than the newest issue).
+    says the station drifted (latched `station_drift`).
+    - The verdict judges the station's temperature sensor, so it only puts
+      truth in doubt for variables whose truth reads it: `temp_c`, `temp_max_c`,
+      `temp_min_c` and `dew_point_c`, which is computed from temperature
+      (`_STATION_TEMPERATURE_VARIABLES`). A wind or rain alarm is judged on its
+      own, and a wall on those variables is reported as one the cross-check
+      cannot attribute.
+    - The verdict must carry a valid refresh time, read as the health check
+      reads it (`health_policy.truth_qc_refresh_time`: an aware `generated_at`,
+      or a date-only `drift_verdict.as_of_date`, never in the future). It must
+      be no more than `_VERDICT_MAX_AGE` = 2 days older than the newest issue.
+      An undated, malformed or future-dated verdict changes no severity.
     - A residual alarm with evidence in its own bucket stays `residual` (red).
       Its detail gives the separation and its ratio to the other sources, and
-      repeats the station verdict when one applies.
+      repeats the station verdict when one applies: station error can then
+      overstate or mask the provider's own break in the residual size.
     - Inside a wall, a row without evidence folds into one `common_mode`
       headline (amber), which the neighbour verdict attributes.
     - Outside a wall, under a station verdict, a row without evidence drops
