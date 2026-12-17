@@ -903,7 +903,7 @@ def test_a_reclamation_that_cannot_delete_says_why(
     assert "Operation not permitted" in out
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root lists any directory")
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="POSIX permissions")
 def test_a_reclamation_that_cannot_list_says_why(tmp_path, monkeypatch, orphan, capsys):
     """``Path.glob`` swallowed EACCES, so a score directory that allowed
     traversal but denied listing looked empty: nothing was reclaimed and
@@ -923,6 +923,26 @@ def test_a_reclamation_that_cannot_list_says_why(tmp_path, monkeypatch, orphan, 
     assert "Permission denied" in out
     _build_on_a_full_volume(tmp_path, monkeypatch)
     assert not stuck.exists()
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="POSIX permissions")
+def test_a_score_directory_behind_a_closed_parent_is_not_missing(tmp_path):
+    """On Python 3.14 ``Path.exists`` returns False when a parent denies
+    traversal, so cleanup took the score directory for missing and reported
+    nothing; 3.13 raised the permission error (2026-12-17 review)."""
+    parent = tmp_path / "dataset"
+    scores = parent / "scores"
+    scores.mkdir(parents=True)
+    parent.chmod(0o600)
+    try:
+        result = cleanup_score_temporaries(scores)
+    finally:
+        parent.chmod(0o700)
+    assert any(
+        "temporary discovery failed" in note and "Permission denied" in note
+        for note in result.skipped
+    )
+    assert cleanup_score_temporaries(tmp_path / "absent").skipped == ()
 
 
 def test_a_reclamation_cut_short_reports_what_it_deleted(

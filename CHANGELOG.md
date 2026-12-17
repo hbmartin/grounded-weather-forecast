@@ -41,11 +41,18 @@ adheres to [Semantic Versioning](https://semver.org/).
   failed guard release. The score directory is listed with `os.scandir`, so a
   directory that denies listing reports `temporary discovery failed: …
   Permission denied`. `Path.glob` swallowed that error, so such a directory
-  looked empty and reclamation printed nothing.
+  looked empty and reclamation printed nothing. The existence check is a
+  `stat`, not `Path.exists`, which on Python 3.14 read a directory behind a
+  parent that denies traversal as missing.
 - The cutover runbook ties fresh approvals to the evidence identity and
   approval compatibility, not to reporting or dashboard code, which the
   evidence identity does not cover. It also says which projects keep the
-  per-fold probes when the wrapper cannot stage an outcome file.
+  per-fold probes when the wrapper cannot stage an outcome file:
+  outcome-path-only projects run from #191, which added the probe, up to
+  #210. Its rehearsal checks release attribution per product, variable and
+  lead with a `jq` summary, since one surviving approval makes the forecast's
+  top-level `release_ids` non-empty, and checks that new history rows carry
+  a `serving_build`.
 - A retry that raised or was cancelled (a null exit code) no longer
   supersedes the abandoned run it retried; only a success or a backtest with
   no fold yet does.

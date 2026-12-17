@@ -307,10 +307,11 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
         # classifies the stage (no continuation exemption). A project that
         # reads MANAGED_BACKTEST stays managed, so its progress and per-fold
         # storage probes still run. One that reads only the outcome path (main
-        # between the per-fold probe, #198, and the marker, #210; never
+        # from the per-fold probe, #191, up to the marker, #210; never
         # deployed) runs unmanaged here, and the score writer's own probe is
-        # its last check. The deployed project before them has no per-fold
-        # probe, and the wrapper ships with its project.
+        # its last check. The deployed project predates #191; its wrapper,
+        # like the older installed one, stops the stage instead of launching
+        # the child when staging fails.
         print(
             f"create backtest scratch stage in "
             f"{scratch or 'the configured temp directory'}: {error}; "
