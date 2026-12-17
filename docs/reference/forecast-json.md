@@ -241,13 +241,18 @@ Automatic daily rainfall equals the hourly sum for a complete future local day.
 For partial days it is at least the known hourly accumulation, plus today's
 observed rain and the native minute prefix before the first future hour. Its method and
 reason distinguish an exact sum from a lower bound. Hourly points stop below
-96 hours, so a future local day is complete only when its last hour starts
-before lead 96. An issue after 23:00 local, such as the scheduled 23:45 one,
-completes D+4 (its last hour starts at lead 95.25) and sums it exactly; an
-earlier issue leaves the day holding lead 96 partial. A manual issue exactly at
-23:00 has 23 of D+4's hours, so
-D+4 gets a lower bound, which keeps a higher daily forecast (23 mm cannot
-lower 30 mm). Daily PoP is at least the
+96 hours, so a future local day is complete only when every one of its local
+hours (23, 24 or 25) starts before lead 96, that is, when the day ends less
+than 97 elapsed hours after the issue, and every hourly amount is finite. On
+ordinary days this means an issue after 23:00 local completes D+4: the
+scheduled 23:45 issue reaches D+4's last hour at lead 95.25 and sums it
+exactly, while an earlier issue leaves the day holding lead 96 partial. A
+manual issue exactly at 23:00 has 23 of D+4's hours, so D+4 gets a lower
+bound, which keeps a higher daily forecast (23 mm cannot lower 30 mm). A DST
+change between the issue and D+4's end moves that end by an hour. At 23:45
+PDT on 2026-10-28, the 25-hour 2026-11-01 ends 97.25 hours later, so it gets
+24 of its hours and a lower bound. At 23:00 PST on 2026-03-04, the 23-hour
+2026-03-08 ends 96 hours later and is summed exactly. Daily PoP is at least the
 largest contained native minute or hourly PoP; measurable rain already observed today sets its
 occurrence to 100%. See [Rainfall coherence](../methods/precipitation.md#6-coherence).
 Changed reconciled fields clear inherited uncertainty and release attribution;

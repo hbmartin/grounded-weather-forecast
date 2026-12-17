@@ -157,19 +157,34 @@ ratio-grounded dry consensus back into rain. A row with no base value at all
 The $\alpha$ search scores the residual form
 $\operatorname{mean}|\alpha(\text{base} - y) + (1 - \alpha)(\text{climatology} - y)|$
 for every target (`damped.py::_residual_losses`), amounts included. For an
-amount this is not exactly what is served: dry-base rows, served as zero at any
-$\alpha$, still pull the fit toward $\alpha = 1$.
+amount this is not exactly what is served. A zero-base row is served as zero
+at any $\alpha$, but its residual $|(1 - \alpha)\,\text{climatology} - y|$
+still shapes the fit. With dry truth ($y = 0$) it pulls $\alpha$ toward 1;
+with wet truth it pulls toward climatology, reaching its minimum at
+$\alpha = 1 - y/\text{climatology}$ when $y$ is below climatology. The
+2026-12-16 replay below held 568 hourly and 464 daily zero-base rows with wet
+truth.
 
 Fitting the served expression instead was replayed on the live dataset on
 2026-12-16, scoring every candidate for `precip_mm` and `precip_sum_mm`. It
 made the damped blend better at 12–96 h hourly but worse at 0–1 h and in four
 of the five daily buckets. Rerunning the `mcs` elections with the live
-references, it moved four elections, two of them toward a worse method by MAE
-on the same board: hourly 48–96 h went from `equal_weight` (0.2052 mm) to the
-damped fallback (0.2154 mm), and daily D2 went from the damped blend
-(4.1601 mm) to `grounded_equal_weight` (4.1679 mm). The residual fit was kept.
-On that data it gave exactly the predictions it had given before the zero rule
-existed.
+references, it moved four elections. The agreed rule was to keep the residual
+fit if the change moved any election toward a worse method, and hourly 48–96 h
+did: it went from `equal_weight` (0.2052 mm) to the damped fallback
+(0.2154 mm) on the same board. The residual fit was kept on that election.
+On that data it gave exactly the predictions it had given before the zero
+rule existed.
+
+Daily D2 also moved, from the damped blend (4.1601 mm) to
+`grounded_equal_weight` (4.1679 mm), but those are raw daily scores, and
+readers receive a daily amount reconciled with the hourly path
+([rainfall coherence](precipitation.md#6-coherence)). Reconciling all 745 D2
+cases with each fit's elected hourly path (`serve/rainfall.py::reconcile_daily_rain`,
+empty minute path) reverses the ranking: 4.6389 mm for the residual fit
+against 4.5502 mm for the served-expression fit. D2 does not support the
+decision; elections that score daily rain after reconciliation are planned
+work.
 
 ---
 

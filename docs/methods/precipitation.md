@@ -358,15 +358,25 @@ steps. Minute intervals use `(start, end]`; hourly day membership uses
   with **23, 24, or 25 hours** according to the station timezone. Partial days
   receive a lower bound rather than treating absent hours as dry.
 - Hourly points stop below the served horizon (lead < 96 h), so a future
-  local day is complete only when its last hour starts before lead 96. A
-  scheduled :45 issue has leads 0.25–95.25 h: at 23:45 local, D+4's last hour
-  starts at lead 95.25, so D+4 is complete and summed exactly (as it is for
-  any issue after 23:00 local); at any other :45, the day holding lead 96 is
-  partial. A manual issue exactly at 23:00
-  local loses lead 96 as the last hour of D+4: that day's amount becomes the
-  `rainfall_accumulation_floor` lower bound over 23 hours, and its PoP a floor
-  over the same hours. A lower bound only raises a daily amount, so a higher
-  daily forecast (30 mm against 23 served hours of 1 mm) is kept.
+  local day is complete only when its last hour starts before lead 96: the
+  day must end less than 97 elapsed hours after the issue
+  (`serve/rainfall.py::_complete_day` compares the day's present hour starts
+  with every elapsed hour of the local day). A scheduled :45 issue has leads
+  0.25–95.25 h.
+  - On days with no DST change before D+4 ends, an issue after 23:00 local
+    completes D+4. At 23:45 local, D+4's last hour starts at lead 95.25, so
+    D+4 is summed exactly; at any other :45, the day holding lead 96 is
+    partial.
+  - A manual issue exactly at 23:00 local loses lead 96 as the last hour of
+    D+4: that day's amount becomes the `rainfall_accumulation_floor` lower
+    bound over 23 hours, and its PoP a floor over the same hours. A lower
+    bound only raises a daily amount, so a higher daily forecast (30 mm
+    against 23 served hours of 1 mm) is kept.
+  - A DST change moves D+4's end by an hour. From 23:45 PDT on 2026-10-28,
+    the 25-hour 2026-11-01 ends at elapsed hour 97.25, and its last hour
+    starts at lead 96.25, so it gets 24 of 25 hours and a lower bound. From
+    23:00 PST on 2026-03-04, the 23-hour 2026-03-08's last hour starts at
+    lead 95, so it is summed exactly.
 - Today's lower bound includes causal, QC-clean station counter increments
   since local midnight, the native minute prefix before the first future hour, and
   remaining hourly rain. The event counter is not itself today's rain. Gaps

@@ -64,11 +64,12 @@ def _residual_losses(
     """MAE per alpha of the weighted residual sum, for every target.
 
     For an amount this is not what is served (a zero consensus is served as
-    zero), so dry-base rows still pull alpha toward 1. Scoring the served
-    expression instead was replayed on the live data on 2026-12-16 and moved
-    two elections toward worse methods (docs/methods/combination.md), so the
-    fit stays the pre-guard one. The arithmetic is kept as is: rounding
-    decides exact ties.
+    zero at every alpha), yet zero-base rows still shape the fit: with dry
+    truth their residual pulls alpha toward 1, and with wet truth toward
+    climatology. Scoring the served expression instead was replayed on the
+    live data on 2026-12-16 and moved hourly 48-96h toward a worse method
+    (docs/methods/combination.md), so the fit stays the pre-guard one. The
+    arithmetic is kept as is: rounding decides exact ties.
     """
     base_residual = base - truth
     climatology_residual = climatology - truth
