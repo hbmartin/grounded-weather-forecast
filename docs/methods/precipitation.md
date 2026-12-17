@@ -357,10 +357,16 @@ steps. Minute intervals use `(start, end]`; hourly day membership uses
 - A complete future local day uses the exact sum of its hourly accumulations,
   with **23, 24, or 25 hours** according to the station timezone. Partial days
   receive a lower bound rather than treating absent hours as dry.
+- A day counts only the hours that lie wholly inside it
+  (`serve/rainfall.py::RainfallTimeline.hours_between`), for its amount and
+  its probability floor. An hour that spans local midnight, as in a
+  fractional-offset zone, counts toward neither date: its rain may fall on
+  either side, so counting it would break the earlier date's lower bound.
 - Completeness is judged by timestamps (`serve/rainfall.py::_complete_day`).
-  A future local day is complete when its hourly points start at local
-  midnight and at every whole hour after it, up to the next local midnight
-  (23, 24 or 25 starts), and each carries a finite amount. Hourly points stop
+  A future local day is complete when it lasts a whole number of hours, its
+  hourly points start at local midnight and at every whole hour after it, up
+  to the next local midnight (23, 24 or 25 starts), and each carries a finite
+  amount. Hourly points stop
   below the served horizon (lead < 96 h), so the day must also end less than
   97 elapsed hours after the issue. A scheduled :45 issue has leads
   0.25–95.25 h.
@@ -375,7 +381,9 @@ steps. Minute intervals use `(start, end]`; hourly day membership uses
     (+05:30) or Asia/Kathmandu (+05:45), local midnight therefore never falls
     on an hourly start, so every future day is a lower bound. Australia/Lord_Howe
     is the same at its +10:30 standard offset, and behaves like a whole-hour
-    zone at its +11:00 summer offset. A provider that served hourly points at
+    zone at its +11:00 summer offset, except on its two change days: the
+    24.5-hour day in April and the 23.5-hour day in October are not a whole
+    number of hours, so they are always lower bounds. A provider that served hourly points at
     :30 or :45 past the UTC hour could complete such a day; nothing rejects
     those rows.
   - On days with no DST change before D+4 ends, an issue after 23:00 local

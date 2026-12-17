@@ -1,5 +1,5 @@
 from copy import deepcopy
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -710,24 +710,17 @@ def test_dst_moves_the_issue_that_completes_the_day_holding_lead_96(
     assert parent.values["precip_sum_mm"] == pytest.approx(float(served_hours))
 
 
-@pytest.mark.parametrize(
-    ("zone", "issue", "exact"),
-    [
-        ("Asia/Kolkata", utc(2026, 7, 1, 6, 45), 0),
-        ("Asia/Kathmandu", utc(2026, 7, 1, 6, 45), 0),
-        ("Australia/Lord_Howe", utc(2026, 7, 1, 6, 45), 0),  # +10:30
-        ("Australia/Lord_Howe", utc(2026, 1, 10, 6, 45), 3),  # +11:00
-        ("America/Los_Angeles", utc(2026, 7, 1, 6, 45), 3),
-    ],
-    ids=["kolkata", "kathmandu", "lord-howe-standard", "lord-howe-summer", "la"],
-)
-def test_a_fractional_offset_never_sums_a_future_day_exactly(zone, issue, exact):
-    """Hourly points start on whole UTC hours, so where local midnight is not
-    one, every future day is a lower bound (2026-12-17 review)."""
-    first = issue.replace(minute=0) + timedelta(hours=1)
-    hours = [hour(first + timedelta(hours=i)) for i in range(95)]
-    today = issue.astimezone(ZoneInfo(zone)).date()
-    days = [daily(today + timedelta(days=offset)) for offset in range(1, 5)]
+def served_path(issue, amount=1.0, pop=0.6):
+    """Hourly points on whole UTC hours, from the issue to below lead 96."""
+    first = issue.replace(minute=0)
+    return [
+        hour(t, amount, pop)
+        for t in (first + timedelta(hours=i) for i in range(HOURLY_HORIZON_HOURS + 2))
+        if 0.0 <= (t - issue).total_seconds() / 3600 < HOURLY_HORIZON_HOURS
+    ]
+
+
+def reconcile_in(zone, days, hours, issue):
     reconcile_daily_rain(
         days,
         hours,
@@ -737,9 +730,74 @@ def test_a_fractional_offset_never_sums_a_future_day_exactly(zone, issue, exact)
         observed_today_mm=None,
         threshold_mm=0.254,
     )
-    methods = [day.methods["precip_sum_mm"] for day in days]
-    assert methods.count(HOURLY_SUM) == exact
-    assert methods.count(ACCUMULATION_FLOOR) == len(days) - exact
+
+
+@pytest.mark.parametrize(
+    ("zone", "issue", "expected"),
+    [
+        ("Asia/Kolkata", utc(2026, 7, 1, 6, 45), [ACCUMULATION_FLOOR] * 4),
+        ("Asia/Kathmandu", utc(2026, 7, 1, 6, 45), [ACCUMULATION_FLOOR] * 4),
+        # +10:30 standard offset.
+        ("Australia/Lord_Howe", utc(2026, 7, 1, 6, 45), [ACCUMULATION_FLOOR] * 4),
+        # +11:00 summer offset, issued 17:45 local: D+4 ends past lead 96.
+        (
+            "Australia/Lord_Howe",
+            utc(2026, 1, 10, 6, 45),
+            [HOURLY_SUM, HOURLY_SUM, HOURLY_SUM, ACCUMULATION_FLOOR],
+        ),
+        # 23:45 PDT: D+4's last hour starts at lead 95.25, inside the horizon.
+        ("America/Los_Angeles", utc(2026, 7, 1, 6, 45), [HOURLY_SUM] * 4),
+    ],
+    ids=["kolkata", "kathmandu", "lord-howe-standard", "lord-howe-summer", "la"],
+)
+def test_a_fractional_offset_never_sums_a_future_day_exactly(zone, issue, expected):
+    """Hourly points start on whole UTC hours, so where local midnight is not
+    one, every future day is a lower bound (2026-12-17 review). The served
+    path runs to lead 95.25 h, as serving does (2026-12-17 second review)."""
+    today = issue.astimezone(ZoneInfo(zone)).date()
+    days = [daily(today + timedelta(days=offset)) for offset in range(1, 5)]
+    reconcile_in(zone, days, served_path(issue), issue)
+    assert [day.methods["precip_sum_mm"] for day in days] == expected
+
+
+@pytest.mark.parametrize(
+    ("day", "hours_long"),
+    [(date(2026, 4, 5), 24.5), (date(2026, 10, 4), 23.5)],
+    ids=["dst-ends", "dst-starts"],
+)
+def test_a_lord_howe_half_hour_change_day_is_a_lower_bound(day, hours_long):
+    """The 24.5-hour day was summed from 24 hours with its last half-hour
+    uncovered, replacing 30 mm with 24 mm (2026-12-17 review)."""
+    zone = "Australia/Lord_Howe"
+    span = local_day_start_utc(day + timedelta(days=1), zone) - local_day_start_utc(
+        day, zone
+    )
+    assert span == timedelta(hours=hours_long)
+    # 23:15 local, four days before.
+    issue = datetime.combine(
+        day - timedelta(days=4), time(23, 15), ZoneInfo(zone)
+    ).astimezone(UTC)
+    parent = daily(day, amount=30.0)
+    reconcile_in(zone, [parent], served_path(issue), issue)
+    assert parent.methods.get("precip_sum_mm") != HOURLY_SUM
+    assert parent.values["precip_sum_mm"] == 30.0
+
+
+def test_an_hour_across_local_midnight_raises_neither_date():
+    """Kolkata midnight is 18:30 UTC: rain forecast for 18:00-19:00 UTC was
+    all assigned to the earlier date as a guaranteed floor, though all of it
+    could fall after midnight (2026-12-17 review)."""
+    zone = "Asia/Kolkata"
+    issue = utc(2026, 7, 1, 6, 45)
+    path = served_path(issue, amount=0.0, pop=0.0)
+    straddling = next(
+        point for point in path if point.valid_time == utc(2026, 7, 2, 18).isoformat()
+    )
+    straddling.values.update(precip_mm=10.0, pop=0.9)
+    days = [daily(date(2026, 7, 2)), daily(date(2026, 7, 3))]
+    reconcile_in(zone, days, path, issue)
+    assert [day.values["precip_sum_mm"] for day in days] == [0.0, 0.0]
+    assert [day.values["pop"] for day in days] == [0.0, 0.0]
 
 
 def test_a_2300_lower_bound_keeps_a_higher_daily_forecast():

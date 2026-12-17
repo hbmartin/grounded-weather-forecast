@@ -147,6 +147,12 @@ adheres to [Semantic Versioning](https://semver.org/).
   November change leaves the 25-hour Sunday a lower bound (24 of its hours).
   In a zone with a fractional offset, such as Asia/Kolkata, local midnight is
   never an hourly start, so every future day is a lower bound.
+- A day's rain counts only hours that lie wholly inside it. In Kolkata the
+  18:00–19:00 UTC hour spans local midnight, and its rain used to raise the
+  earlier date's floor though it could all fall after midnight; it now raises
+  neither. A local day that is not a whole number of hours long (Lord Howe's
+  24.5-hour 2026-04-05) is a lower bound: it was summed exactly from 24 hours,
+  leaving its last half-hour out.
 - Evidence identity covers only the code that writes scores. `code_identity()`
   digests the static import closure of the backtest engines, blenders and
   dataset build, instead of every package file, so serving, report, dashboard
@@ -422,10 +428,12 @@ adheres to [Semantic Versioning](https://semver.org/).
   falls back to climatology. The α fit is unchanged for every target: fitting
   the served expression instead moved the hourly 48–96 h election toward a
   worse method in a replay, so amounts keep the residual fit. (The replay's
-  raw daily D2 change pointed the same way, but reconciled with the hourly
-  path, as readers receive it, D2 favoured the served-expression fit:
-  4.5502 mm against 4.6389 mm, over 745 retained backtest days with truth,
-  628 of them complete under both fits.)
+  raw daily D2 change pointed the same way. A retrospective replay that
+  reconciled D2 with the scored hourly path, with elections fixed, favoured
+  the served-expression fit: 4.5502 mm against 4.6389 mm over 745 retained
+  backtest days with truth. The backtest predicts only hours with an
+  observation, so 117 of those days missed 423 hours that serving would
+  have forecast; it does not measure what readers receive.)
 - `grounded_median_equal_weight` is no longer offered for precipitation
   amounts. Ratio grounding ignores its median intercept, so it duplicated
   `grounded_equal_weight` bit for bit.
