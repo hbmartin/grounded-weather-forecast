@@ -9,7 +9,7 @@ from typing import Any
 import polars as pl
 
 from grounded_weather_forecast.clocks import aware_utc
-from grounded_weather_forecast.status import EXIT_CONTENTION
+from grounded_weather_forecast.status import EXIT_NO_FOLDS
 
 STARTED_KIND = "started"
 # A started row older than this, with no terminal row, is abandoned. Backtest,
@@ -171,26 +171,34 @@ def _with_work(frame: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def _terminal_runs(frame: pl.DataFrame, cutoff: datetime) -> pl.DataFrame:
-    """Runs that recorded their end by ``cutoff`` and could supersede a start.
+# Exits that mean the work was done: success, or a backtest with no fold
+# to score yet. A failure, a crash or a lock-contention exit (75) did not do
+# it, so the run it follows stays open.
+_WORK_DONE_EXITS = (0, EXIT_NO_FOLDS)
 
-    A run that exited on lock contention never started its work, so it
-    supersedes nothing: the run holding the lock is still going.
+
+def _terminal_runs(frame: pl.DataFrame, cutoff: datetime) -> pl.DataFrame:
+    """Runs that finished their work by ``cutoff`` and so supersede a start.
+
+    Only a run that did the work counts (``_WORK_DONE_EXITS``). A failed
+    retry of a crashed run, such as a storage failure, leaves the crash
+    open; so does a run that exited on lock contention, which never started.
+    A row without an exit code predates exit codes and counts as done.
     """
     ended = (
         pl.col("ended_at").is_not_null() & (pl.col("ended_at") <= cutoff)
         if "ended_at" in frame.columns
         else pl.lit(value=True)
     )
-    contended = (
-        pl.col("exit_code").fill_null(0) == EXIT_CONTENTION
+    done = (
+        pl.col("exit_code").fill_null(0).is_in(_WORK_DONE_EXITS)
         if "exit_code" in frame.columns
-        else pl.lit(value=False)
+        else pl.lit(value=True)
     )
     return frame.filter(
         (pl.col("record_kind").is_null() | (pl.col("record_kind") != STARTED_KIND))
         & ended
-        & ~contended
+        & done
     ).select(
         "command",
         pl.col("started_at").alias("_terminal_started"),
@@ -204,17 +212,39 @@ def _superseded(starts: pl.DataFrame, terminal: pl.DataFrame) -> pl.DataFrame:
     The same work is the same command with the same work-selecting arguments
     (``work_key``); a row without recorded arguments matches on the command
     alone, as every row did before arguments were compared.
+
+    Each start is compared with the newest matching finish, aggregated
+    before the join: per command the newest finish of any work and the
+    newest without arguments, and per (command, work) the newest. Joining
+    every start to every finish of its command first grew as their product,
+    which a failure storm (thousands of retries) turned into millions of
+    rows.
     """
-    same_work = (
-        pl.col("_work").is_null()
-        | pl.col("_terminal_work").is_null()
-        | (pl.col("_work") == pl.col("_terminal_work"))
+    finished = pl.col("_terminal_started")
+    by_command = terminal.group_by("command").agg(
+        finished.max().alias("_any_work"),
+        finished.filter(pl.col("_terminal_work").is_null()).max().alias("_no_work"),
+    )
+    by_work = (
+        terminal.filter(pl.col("_terminal_work").is_not_null())
+        .group_by("command", "_terminal_work")
+        .agg(finished.max().alias("_same_work"))
+    )
+    newest = (
+        pl.when(pl.col("_work").is_null())
+        .then(pl.col("_any_work"))
+        .otherwise(pl.max_horizontal("_no_work", "_same_work"))
     )
     return (
-        starts.join(terminal, on="command", how="inner")
-        .filter((pl.col("_terminal_started") > pl.col("started_at")) & same_work)
+        starts.join(by_command, on="command", how="left")
+        .join(
+            by_work,
+            left_on=["command", "_work"],
+            right_on=["command", "_terminal_work"],
+            how="left",
+        )
+        .filter((newest > pl.col("started_at")).fill_null(value=False))
         .select("_row")
-        .unique()
     )
 
 
@@ -225,8 +255,8 @@ def open_runs(frame: pl.DataFrame, now: datetime) -> pl.DataFrame:
     lock, so any ``started`` row left is a run with no recorded end. Once a
     later run of the same work (``_superseded``) has recorded its end, the
     old row is superseded and no longer listed: the failure it records has
-    been followed by a run that finished. A lock-contention exit is not such
-    a run.
+    been followed by a run that did the work. A failed retry or a
+    lock-contention exit is not such a run.
     """
     if frame.is_empty() or not {"record_kind", "started_at", "command"}.issubset(
         frame.columns

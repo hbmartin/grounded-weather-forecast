@@ -168,15 +168,18 @@ shared storage probe stops promotion. Use the maintenance log and the
 [runtime backtest snapshot](../reference/outputs.md#scheduled-backtest-progress)
 to correlate failures with the product and fold. A run killed before it could
 record its end keeps its `started` row in `data/runs.parquet` until a later run
-of the same command finishes. When a maintenance chain fails, the job log lists
+of the same work (the same command and work-selecting arguments) succeeds; a
+failed retry leaves it open. When a maintenance chain fails, the job log lists
 every such run (`open run: <command> started <time> (running|abandoned)`).
 That listing and `read-daily-report` are authoritative. The dashboard's
 *runs abandoned* alert is only as fresh as the last `report`, which a stopped
 chain never reached. When the ledger itself cannot be written, the job log
 carries `run ledger not updated ...` with the reason, and the file is left
-untouched. A ledger that cannot be parsed is moved aside to
-`runs.unreadable-<UTC>.parquet` and a new one started
-(`run ledger recorded with a warning ...`). For a macOS access error,
+untouched. A ledger that cannot be parsed is archived as a hard link,
+`runs.unreadable-<UTC microseconds>.parquet`, and then replaced atomically by a
+new ledger that starts with this row (`run ledger recorded with a warning ...`).
+`runs.parquet` is never missing: if the replacement fails, the old ledger stays
+in place and the reason names the archive. For a macOS access error,
 use a disposable LaunchAgent with the same launcher and interpreter to probe
 both directories and read the affected inputs. Compare its result with the
 job log and system diagnostics at the time of the failure.

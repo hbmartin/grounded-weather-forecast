@@ -318,14 +318,19 @@ adheres to [Semantic Versioning](https://semver.org/).
   lead bucket up to 96 h, so a lower cap would approve a method for leads it
   was never scored on.
 - A ledger write no longer replaces rows it could not read. A ledger that
-  cannot be opened is left untouched and the row is reported as not
-  recorded; one that cannot be parsed is moved aside to
-  `runs.unreadable-<UTC>.parquet` before a new one is started.
+  cannot be read is left untouched and the row is reported as not recorded;
+  one that cannot be parsed is archived as `runs.unreadable-<UTC>.parquet`
+  before a new one is started. The ledger is read without an `exists()`
+  check, which on Python 3.14 reported an I/O error as a missing file and let
+  the write replace the ledger with one row. A failed replacement now says
+  the old ledger was left in place instead of claiming a new one was started.
 - `recover` and `backfill` get the 24 h abandonment limit, since both rerun
   a backtest; at 6 h a healthy recover was reported abandoned. A killed run
-  stops being listed once a later run of the same command finishes, instead
-  of alarming until the 90-day retention dropped it. The alert threshold
-  text is built from the constants.
+  stops being listed once a later run of the same work succeeds (exit 0, or
+  3 with no folds yet), instead of alarming until the 90-day retention
+  dropped it; a failed retry leaves it listed. `maintain` stages record the
+  arguments their standalone commands do, so either supersedes the other.
+  The alert threshold text is built from the constants.
 - The backtest's free-space check runs after abandoned score stages are
   reclaimed and after a verified skip, so a disk filled by a killed run's
   stage no longer blocks the run that would reclaim it, and a skip that
@@ -337,17 +342,23 @@ adheres to [Semantic Versioning](https://semver.org/).
 - A restore (`daily-maintenance.py --restore`) rebuilds the dataset and
   alignment before its backtest, so it evaluates the matrix the current code
   and configuration describe. If either rebuild fails, it skips the backtest
-  and fails instead of scoring the old matrix under the new configuration.
-  Installed wrappers pick this up at the next bundle cutover.
+  and `prune-scores` and fails instead of scoring the old matrix under the new
+  configuration. A scheduled run skips its backtests after a failed
+  `build-dataset` too. When the backtest's scratch outcome directory cannot
+  be created, the backtest still runs without it, so a full scratch volume no
+  longer blocks the run that reclaims it. Installed wrappers pick this up at
+  the next bundle cutover.
 - The run ledger no longer loses runs silently. Each invocation writes a
   `started` row that its terminal row replaces, so a run killed before it can
   record an end stays visible: `read-daily-report` lists it under `open_runs`,
   and the dashboard raises *runs abandoned* once it is too old to be running.
   A busy ledger lock is retried with backoff, and a row that still cannot be
   written is reported on stderr instead of dropped. The Dec 14 backtest
-  failure left no row at all. Only a later finished run of the same work
-  clears an open run: a lock-contention exit or a synthetic backtest no
-  longer hides a live one. An unparseable ledger is archived under a unique
+  failure left no row at all. Only a later successful run of the same work
+  clears an open run: a lock-contention exit, a failed retry or a synthetic
+  backtest no longer hides a live one. Matching finishes are aggregated
+  before the join, so a failure storm no longer builds a starts × finishes
+  product. An unparseable ledger is archived under a unique
   name that never overwrites an earlier archive, and `runs.parquet` is
   replaced atomically, so it is never missing.
 - Managed backtests re-probe shared storage at every fold and refuse to start

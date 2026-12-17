@@ -282,6 +282,36 @@ def test_qc_stage_records_child_arguments_and_parent_keeps_invocation(
     assert qc["parent_run_id"] == parent["run_id"]
 
 
+def test_each_maintain_stage_shares_its_standalone_work_key(tmp_path, monkeypatch):
+    """A stage row and a standalone run of the same work supersede each other."""
+    from grounded_weather_forecast.run_health import work_key
+
+    config = write_config(tmp_path)
+    for name in ("_cmd_build_dataset", "_cmd_backtest", "_cmd_truth_qc"):
+        monkeypatch.setattr(cli_module, name, lambda *_args: 0)
+    monkeypatch.setattr(cli_module, "_cmd_report", lambda *_args, **_kwargs: 0)
+    shared = ["--window", "rolling", "--methods", "equal_weight"]
+    argv = ["--config", str(tmp_path / "config.toml")]
+    assert main([*argv, "maintain", "--truth-qc-days", "17", *shared]) == 0
+    stages = {
+        row["command"]: work_key(row["args_json"])
+        for row in load_runs(runs_path(config))
+        .filter(pl.col("record_kind") == "stage")
+        .iter_rows(named=True)
+    }
+    parser = cli_module.build_parser()
+    standalone = {
+        "build-dataset": ["build-dataset"],
+        "backtest": ["backtest", "--source", "live", *shared],
+        "truth-qc": ["truth-qc", "--days", "17"],
+        "report": ["report"],
+    }
+    assert stages == {
+        command: work_key(cli_module._args_summary(parser.parse_args([*argv, *rest])))
+        for command, rest in standalone.items()
+    }
+
+
 def test_pipeline_child_records_do_not_inherit_parent_failure_kind(tmp_path):
     import argparse
 

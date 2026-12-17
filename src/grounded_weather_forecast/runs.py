@@ -11,6 +11,7 @@ apart by age.
 """
 
 import hashlib
+import io
 import os
 import time
 from dataclasses import dataclass
@@ -176,7 +177,7 @@ def _rewrite(
 ) -> str | None:
     """Rewrite the ledger with ``fresh`` added; return a note if one was moved."""
     with locked_path(path, timeout=_LOCK_TIMEOUT_SECONDS):
-        existing, note = _existing_rows(path, now)
+        existing, archived = _existing_rows(path, now)
         if record.record_kind != STARTED_KIND:
             existing = existing.filter(
                 (pl.col("run_id") != record.run_id)
@@ -193,10 +194,10 @@ def _rewrite(
         try:
             atomic_write_parquet(prune_runs(combined, now=now), path)
         except (OSError, ValueError, pl.exceptions.PolarsError) as error:
-            if note is not None:
-                error.add_note(note)
+            if archived is not None:
+                error.add_note(f"{archived}; the old ledger was left in place")
             raise
-    return note
+    return None if archived is None else f"{archived} and started a new one"
 
 
 def _archive_unreadable(path: Path, now: datetime) -> Path:
@@ -222,28 +223,36 @@ def _archive_unreadable(path: Path, now: datetime) -> Path:
 def _existing_rows(path: Path, now: datetime) -> tuple[pl.DataFrame, str | None]:
     """The ledger's rows, read strictly; call under the ledger lock.
 
-    An absent ledger is empty. An ``OSError`` (permissions, a lost volume)
-    propagates so the file is left as it is. A file that opens but does not
-    parse is archived under a unique name before it is replaced, and the
-    note says where.
+    An absent ledger is empty. An ``OSError`` (permissions, a lost volume,
+    an I/O error) propagates so the file is left as it is. A file that reads
+    but does not parse is archived under a unique name before it is
+    replaced, and the second value says where; the caller says whether the
+    replacement was written.
     """
     try:
         return read_runs(path), None
-    except (FileNotFoundError,):  # noqa: B013 -- removed since the check
-        return pl.DataFrame(schema=RUNS_SCHEMA), None
     except (pl.exceptions.PolarsError,) as error:  # noqa: B013 -- unparseable
         aside = _archive_unreadable(path, now)
         return pl.DataFrame(schema=RUNS_SCHEMA), (
             f"could not parse the ledger ({type(error).__name__}: {error}); "
-            f"archived it as {aside} and started a new one with this row"
+            f"archived it as {aside}"
         )
 
 
 def read_runs(path: Path) -> pl.DataFrame:
-    """Read and normalize the ledger, raising when an existing file is unusable."""
-    if not path.exists():
+    """Read and normalize the ledger, raising when an existing file is unusable.
+
+    Only a missing file reads as empty. The bytes are read before they are
+    parsed, so an I/O error raises ``OSError`` and only a file that reads
+    but does not parse raises ``PolarsError``: the writer leaves the first
+    alone and archives the second. No ``exists()`` check: on Python 3.14 it
+    reports any ``stat`` error, such as EIO, as a missing file.
+    """
+    try:
+        data = path.read_bytes()
+    except (FileNotFoundError,):  # noqa: B013 -- project exception style
         return pl.DataFrame(schema=RUNS_SCHEMA)
-    frame = pl.read_parquet(path, glob=False)
+    frame = pl.read_parquet(io.BytesIO(data))
     missing = [
         pl.lit(None, dtype=dtype).alias(column)
         for column, dtype in RUNS_SCHEMA.items()
