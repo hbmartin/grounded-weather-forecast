@@ -81,17 +81,29 @@ adheres to [Semantic Versioning](https://semver.org/).
 - The scratch store for that re-election is built in `serve/selection.py`.
   Built in `reports/eprocess.py`, whose source keys the persisted store, it
   would have reset every product's wealth. A test pins that module's digest.
-- A skip's re-election evaluates afresh when any variable its verified files
-  hold has nothing electable, for example a gate reference set in
-  `[promotion.references]` that the retained run never scored. It used to
-  elect the rest and record the new election while that variable's old
-  approval kept serving. A read error on a verified file that changed while
-  being read is likewise a change, not a crash. `backtest` warns on every run
-  when `--methods` lacks a requested variable's gate references.
+- Every promotion records what the current policy decided nothing for. That
+  is a slice no method wins, or a variable whose gate references the
+  evaluation never scored, such as a `[promotion.references]` entry outside
+  `--methods`. The list is kept in the skip record, and every run, skips
+  included, warns about it on stderr until a policy decides it. Such a
+  re-election used to pass silently while the old approvals kept serving. A
+  first fix sent it to a fresh fit, but the same inputs elect nothing
+  either, so the re-election now proceeds and warns. A read error on a
+  verified file that changed while being read is a change, not a crash.
+  `backtest` warns on every run when `--methods` lacks a requested variable's
+  gate references.
+- A re-election whose verified files changed verifies them again before the
+  fresh fit, while the skip record still holds their digests. A truncated
+  file is quarantined then. It used to send the run into hours of fitting
+  with the record deleted, and promotion's scan then reopened the file and
+  crashed.
 - An archive write retires the issue's legacy-spelling aliases when they hold
   the same document. A reissue used to replace only the canonical file, so
   the aliases disagreed with it and the issue became an archive conflict.
-  The unchanged-document shortcut reads only a regular file, so a link in its
+  The aliases go before the new document is written, so a failed unlink
+  leaves archives that agree, and the next append finishes the job; writing
+  first left a disagreement that no later append would resolve. The
+  unchanged-document shortcut reads only a regular file, so a link in its
   place is replaced rather than followed.
 - `append_history` leaves the issue's archive holding the document it was
   given, even when it adds no rows. After A, B, then A again at one instant,

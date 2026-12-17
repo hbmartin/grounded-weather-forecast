@@ -695,12 +695,26 @@ Notes that matter:
       - a verified file changes before it is read;
       - a read fails on a file whose signature changed (a read error on an
         unchanged file is a failure, not a change);
-      - any `(product, variable)` the files hold has nothing electable, which
-        names the variable and its gate references. This happens, for
-        example, when a gate reference set in `[promotion.references]` was
-        not among the retained run's methods. Electing the rest would record
-        the new election while that variable's old approval kept serving. A record without the
-      field elects once. A miss clears the record and evaluates. Legacy records also trigger
+      - the files hold no compatible evidence at all.
+
+      Before evaluating afresh, it verifies the retained files again while
+      the skip record still holds their digests. A proven-corrupt file is
+      quarantined then, before the fit, rather than crashing the fresh run's
+      promotion. A file that cannot be read fails the run with the record
+      kept for the retry.
+    - Every promotion, a re-election or a fresh one, records what the current
+      policy decided nothing for, in the skip record:
+      - a slice no method wins (a reference present with no predictions,
+        say);
+      - a variable whose gate references the evaluation never scored, such
+        as a `[promotion.references]` entry outside the run's `--methods`.
+
+      Their previous approvals keep serving. Each run, skips included, then
+      prints `warning: the current promotion policy decided nothing for …;
+      their previous approvals keep serving` on stderr, until a policy
+      decides them. A fresh fit of the same inputs would elect nothing
+      either, so this is a warning, not a refit.
+    - A record without the election field elects once. A miss clears the record and evaluates. Legacy records also trigger
       evaluation, as do missing or invalid receipts. An I/O error reading the
       score or receipt returns a failure and retains the skip record for retry.
       Persistent permission errors and receipt paths that are already nonregular

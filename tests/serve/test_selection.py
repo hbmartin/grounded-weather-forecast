@@ -1674,26 +1674,51 @@ class TestIncumbentRetention:
                 config, scores_dir, evaluations=frozenset({"recorded"}), files=verified
             )
 
-    def test_a_variable_left_without_its_gate_references_is_not_elected(
+    def test_a_variable_left_without_its_gate_references_is_reported(
         self, tmp_path, monkeypatch
     ):
         """Verified files whose variable lost its configured reference elected
-        nothing for it, so its old approval kept serving under the new
-        election identity (2026-12-17 review)."""
+        nothing for it, silently, while its old approval kept serving
+        (2026-12-17 review). A refit of the same inputs cannot change that,
+        so the election reports it instead of refusing."""
         self._pin_fingerprints(monkeypatch)
         config = write_config(tmp_path)
         recorded = self.recorded_scores(tmp_path)
         frame = pl.read_parquet(recorded)
         write_scores(frame.filter(pl.col("method_id") != "equal_weight"), recorded)
-        with pytest.raises(VerifiedScoresChangedError) as raised:
-            selection_module.promote_methods(
-                config,
-                tmp_path / "scores",
-                evaluations=frozenset({"recorded"}),
-                files={recorded: regular_signature(recorded)},
-            )
-        assert "elect nothing for hourly.temp_c" in str(raised.value)
-        assert "equal_weight" in str(raised.value)
+        promoted = selection_module.promote_methods(
+            config,
+            tmp_path / "scores",
+            evaluations=frozenset({"recorded"}),
+            files={recorded: regular_signature(recorded)},
+        )
+        assert promoted.undecided == (
+            "hourly.temp_c (gate references not scored: equal_weight)",
+        )
+
+    def test_a_reference_with_no_predictions_leaves_its_slice_undecided(
+        self, tmp_path, monkeypatch
+    ):
+        """A reference present in the scores but never predicting passed the
+        method-id check and elected nothing, silently (2026-12-17 review)."""
+        self._pin_fingerprints(monkeypatch)
+        config = write_config(
+            tmp_path, extra_toml='\n[promotion.references]\ntemp_c = ["climatology"]\n'
+        )
+        recorded = self.recorded_scores(tmp_path)
+        frame = pl.read_parquet(recorded)
+        silent = frame.filter(pl.col("method_id") == "equal_weight").with_columns(
+            pl.lit("climatology").alias("method_id"),
+            pl.lit(None, dtype=pl.Float64).alias("y_pred"),
+        )
+        write_scores(pl.concat([frame, silent]), recorded)
+        promoted = selection_module.promote_methods(
+            config,
+            tmp_path / "scores",
+            evaluations=frozenset({"recorded"}),
+            files={recorded: regular_signature(recorded)},
+        )
+        assert promoted.undecided == ("hourly.temp_c 24-48h (no eligible winner)",)
 
     @pytest.mark.parametrize("swapped", [True, False])
     def test_a_read_error_is_a_change_only_when_the_file_changed(

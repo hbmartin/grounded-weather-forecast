@@ -2,6 +2,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from threading import Barrier
 
 import polars as pl
@@ -863,3 +864,48 @@ def test_a_linked_archive_is_replaced_not_followed(tmp_path):
     assert not canonical.is_symlink()
     assert archived(path) == make_forecast()
     assert elsewhere.read_text() == make_forecast().to_json()
+
+
+def test_an_interrupted_alias_retirement_is_finished_by_the_next_append(
+    tmp_path, monkeypatch
+):
+    """The new document was written before the aliases were removed, so a
+    failed unlink left a disagreeing alias that every later append treated
+    as a genuine conflict (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    alias = offset_alias(path, make_forecast())
+    explained = replace(make_forecast(), status_reason="provider outage")
+    unlink = Path.unlink
+    seen = []
+
+    def interrupted(target, *args, **kwargs):
+        seen.append(load_archived_forecast(path, ISSUED.isoformat()))
+        if target == alias and len(seen) == 1:
+            raise PermissionError(1, "Operation not permitted")
+        return unlink(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", interrupted)
+    with pytest.raises(PermissionError):
+        append_history(explained, path)
+    # Interrupted mid-cleanup, the issue still reads, as the old document.
+    assert seen == [make_forecast()]
+    assert load_archived_forecast(path, ISSUED.isoformat()) == make_forecast()
+    stored = load_history(path)
+    assert station_history(stored, path).height == stored.height
+
+    assert append_history(explained, path) == 0
+    assert not alias.exists()
+    assert load_archived_forecast(path, ISSUED.isoformat()) == explained
+
+
+def test_a_legacy_only_archive_moves_to_its_canonical_name(tmp_path):
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    (canonical,) = (tmp_path / "served_forecasts").glob("*.json")
+    canonical.unlink()
+    alias = offset_alias(path, make_forecast())
+    explained = replace(make_forecast(), status_reason="provider outage")
+    assert append_history(explained, path) == 0
+    assert not alias.exists()
+    assert archived(path) == explained

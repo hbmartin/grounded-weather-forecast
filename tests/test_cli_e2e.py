@@ -1267,34 +1267,127 @@ class TestBacktestSkip:
         assert "backtest skipped" not in out
         assert "score rows" in out
 
-    def test_a_reference_the_retained_run_never_scored_evaluates_afresh(
+    def test_a_reference_the_retained_run_never_scored_is_warned_every_run(
         self, e2e_config, capsys
     ):
         """Changing a gate reference to a method outside --methods left the
-        variable with nothing electable; the skip recorded the new election
-        and its old approval kept serving (2026-12-17 review)."""
+        variable with nothing electable, and the skip passed silently while
+        its old approval kept serving (2026-12-17 reviews). A fresh fit of
+        the same inputs elects nothing either, so each run says so instead."""
         assert main(["--config", str(e2e_config / "config.toml"), "build-dataset"]) == 0
         assert self.run(e2e_config) == 0
-        with (e2e_config / "config.toml").open("a", encoding="utf-8") as handle:
-            handle.write('\n[promotion.references]\ntemp_c = ["climatology"]\n')
+        config_path = e2e_config / "config.toml"
+        original = config_path.read_text(encoding="utf-8")
+        config_path.write_text(
+            original + '\n[promotion.references]\ntemp_c = ["climatology"]\n',
+            encoding="utf-8",
+        )
         capsys.readouterr()
+        undecided = (
+            "warning: the current promotion policy decided nothing for "
+            "hourly.temp_c (gate references not scored: climatology); their "
+            "previous approvals keep serving"
+        )
+        missing_reference = (
+            "promotion cannot elect hourly.temp_c from this run: --methods lacks"
+            " its gate references climatology"
+        )
 
         assert self.run(e2e_config) == 0
         captured = capsys.readouterr()
-        assert (
-            "retained scores cannot be elected again: the verified retained "
-            "scores elect nothing for hourly.temp_c (gate references: climatology)"
-        ) in captured.out
-        assert "backtest skipped" not in captured.out
-        assert "score rows" in captured.out
-        assert (
-            "promotion cannot elect hourly.temp_c from this run: --methods lacks"
-            " its gate references climatology"
-        ) in captured.err
-        # Rescoring the same methods cannot help, so a later run may skip, but
-        # never silently.
+        assert "electing them again" in captured.out
+        assert "backtest skipped" in captured.out
+        assert "score rows" not in captured.out
+        assert undecided in captured.err
+        assert missing_reference in captured.err
+
+        # The record keeps the outcome, so the next skip warns again.
         assert self.run(e2e_config) == 0
-        assert "--methods lacks its gate references" in capsys.readouterr().err
+        captured = capsys.readouterr()
+        assert "backtest skipped" in captured.out
+        assert "electing them again" not in captured.out
+        assert undecided in captured.err
+
+        # A policy that decides it again clears the warning.
+        config_path.write_text(original, encoding="utf-8")
+        assert self.run(e2e_config) == 0
+        captured = capsys.readouterr()
+        assert "electing them again" in captured.out
+        assert "decided nothing" not in captured.err
+
+    def test_a_retained_file_damaged_before_its_election_is_quarantined_first(
+        self, e2e_config, capsys, monkeypatch
+    ):
+        """A truncated retained file sent the run to a fresh fit with the skip
+        record already deleted; promotion then reopened it and crashed after
+        hours of work (2026-12-17 review)."""
+        from grounded_weather_forecast.backtest.skip import read_record
+        from grounded_weather_forecast.config import load_config
+        from grounded_weather_forecast.serve import selection
+
+        command = ["--config", str(e2e_config / "config.toml")]
+        assert main([*command, "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        config = load_config(e2e_config / "config.toml")
+        promote = selection.promote_methods
+
+        def truncate_then_promote(config, scores_dir, **options):
+            if (files := options.get("files")) is not None:
+                damaged = sorted(files)[0]
+                damaged.write_bytes(damaged.read_bytes()[:64])
+            return promote(config, scores_dir, **options)
+
+        monkeypatch.setattr(selection, "promote_methods", truncate_then_promote)
+        with (e2e_config / "config.toml").open("a", encoding="utf-8") as handle:
+            handle.write('\n[promotion]\nrule = "legacy"\n')
+        capsys.readouterr()
+
+        assert self.run(e2e_config) == 0
+        out = capsys.readouterr().out
+        assert "retained scores cannot be elected again" in out
+        assert "score rows" in out
+        quarantine = config.dataset.dir / "scores" / "quarantine"
+        assert list(quarantine.glob("corrupt-*/*.parquet"))
+        assert read_record(config) is not None
+        assert self.run(e2e_config) == 0
+        assert "backtest skipped" in capsys.readouterr().out
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+    def test_a_retained_file_unreadable_at_reverification_keeps_the_record(
+        self, e2e_config, capsys, monkeypatch
+    ):
+        from grounded_weather_forecast.backtest.skip import read_record
+        from grounded_weather_forecast.config import load_config
+        from grounded_weather_forecast.serve import selection
+        from grounded_weather_forecast.serve.score_scan import (
+            VerifiedScoresChangedError,
+        )
+
+        command = ["--config", str(e2e_config / "config.toml")]
+        assert main([*command, "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        config = load_config(e2e_config / "config.toml")
+        record = read_record(config)
+        locked: list[Path] = []
+
+        def unreadable(_config, _scores_dir, **options):
+            locked.append(sorted(options["files"])[0])
+            locked[0].chmod(0)
+            raise VerifiedScoresChangedError("verified score changed: test")
+
+        monkeypatch.setattr(selection, "promote_methods", unreadable)
+        with (e2e_config / "config.toml").open("a", encoding="utf-8") as handle:
+            handle.write('\n[promotion]\nrule = "legacy"\n')
+        capsys.readouterr()
+        try:
+            assert self.run(e2e_config) == 1
+        finally:
+            for path in locked:
+                path.chmod(0o600)
+        captured = capsys.readouterr()
+        assert "could not verify retained backtest scores" in captured.err
+        assert "score rows" not in captured.out
+        assert read_record(config) == record
 
     def test_a_record_without_an_election_elects_once(self, e2e_config, capsys):
         from grounded_weather_forecast.backtest.skip import skip_record_path
@@ -1305,7 +1398,9 @@ class TestBacktestSkip:
         assert self.run(e2e_config) == 0
         path = skip_record_path(config)
         record = json.loads(path.read_text())
+        # A record from before either field was kept.
         del record["election"]
+        del record["undecided"]
         path.write_text(json.dumps(record))
         capsys.readouterr()
 

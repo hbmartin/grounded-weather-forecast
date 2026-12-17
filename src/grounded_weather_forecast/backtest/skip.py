@@ -78,6 +78,9 @@ class SkipRecord:
     # ``evaluation.election_identity`` of the approvals these scores last
     # elected; ``None`` for a record written before it was tracked.
     election: str | None = None
+    # What that election decided nothing for (``PromotionResult.undecided``),
+    # warned about on every skip; empty for a record written before it.
+    undecided: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,8 +236,14 @@ def read_record(config: Config) -> SkipRecord | None:
         ):
             return None
         election = raw.get("election")
+        undecided = raw.get("undecided")
         return SkipRecord(
-            raw["inputs"], scores, election if isinstance(election, str) else None
+            raw["inputs"],
+            scores,
+            election if isinstance(election, str) else None,
+            tuple(str(label) for label in undecided)
+            if isinstance(undecided, list)
+            else (),
         )
     except (FileNotFoundError, KeyError, TypeError, ValueError):
         return None
@@ -441,6 +450,7 @@ def record_evaluated_run(
     score_files: Mapping[str, Path],
     *,
     election: str,
+    undecided: tuple[str, ...] = (),
 ) -> None:
     scores = tuple(
         RetainedScore(
@@ -448,12 +458,17 @@ def record_evaluated_run(
         )
         for product, file in sorted(score_files.items())
     )
-    _write_record(config, SkipRecord(inputs, scores, election))
+    _write_record(config, SkipRecord(inputs, scores, election, undecided))
 
 
-def record_election(config: Config, record: SkipRecord, election: str) -> None:
+def record_election(
+    config: Config,
+    record: SkipRecord,
+    election: str,
+    undecided: tuple[str, ...] = (),
+) -> None:
     """Note that the retained scores have elected under ``election``."""
-    _write_record(config, replace(record, election=election))
+    _write_record(config, replace(record, election=election, undecided=undecided))
 
 
 def _write_record(config: Config, record: SkipRecord) -> None:
@@ -465,6 +480,7 @@ def _write_record(config: Config, record: SkipRecord) -> None:
         "inputs": record.inputs,
         "score_files": [asdict(score) for score in record.scores],
         "election": record.election,
+        "undecided": list(record.undecided),
     }
     atomic_write_text(json.dumps(payload, indent=2, sort_keys=True), path)
 

@@ -221,11 +221,28 @@ def _archive_document(forecast: Forecast, history_path: Path) -> None:
     issue = _issue_key(forecast.issued_at)
     target = directory / _archive_name(issue)
     document = forecast.to_json()
-    aliases = _equivalent_aliases(history_path, issue, target)
+    _retire_equivalent_aliases(history_path, issue, target)
     if _regular_text(target) != document:
         atomic_write_text(document, target)
-    # Only once the canonical file holds this document: a failed write
-    # leaves the aliases agreeing with the archive they duplicate.
+
+
+def _retire_equivalent_aliases(history_path: Path, issue: str, target: Path) -> None:
+    """Leave the canonical name alone holding the document its aliases hold.
+
+    Every step keeps the issue's archives agreeing, so an interruption at
+    any point leaves a readable issue that the next append finishes: first
+    the canonical name gets the old document if it lacks one, then the
+    aliases go, and only then may the caller replace the document. Replacing
+    first left an interrupted alias disagreeing with the new canonical file,
+    a conflict no later append would resolve (2026-12-17 review).
+    """
+    aliases = _equivalent_aliases(history_path, issue, target)
+    if not aliases:
+        return
+    if _regular_text(target) is None:
+        if (held := _regular_text(aliases[0])) is None:
+            return
+        atomic_write_text(held, target)
     for alias in aliases:
         alias.unlink(missing_ok=True)
 
