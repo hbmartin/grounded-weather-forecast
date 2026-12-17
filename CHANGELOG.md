@@ -80,11 +80,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   selected nothing that is served. Training rows, fold origins and the daily
   aggregates are unchanged. Serving now stops strictly below 96 h, so every
   served lead falls in a scored bucket. D+4's rainfall is an exact sum only
-  when every hour of that local day starts before lead 96. Without a DST change
-  in between, that holds for an issue after 23:00 local, such as the
+  when every hour of that local day starts before lead 96. With a whole-hour
+  UTC offset and no DST change in between, that holds for an issue after
+  23:00 local, such as the
   scheduled 23:45 one, while at 23:00 exactly D+4 has 23 hours and gets a
   lower bound. The scheduled 23:45 issue on the Wednesday before the
   November change leaves the 25-hour Sunday a lower bound (24 of its hours).
+  In a zone with a fractional offset, such as Asia/Kolkata, local midnight is
+  never an hourly start, so every future day is a lower bound.
 - Evidence identity covers only the code that writes scores. `code_identity()`
   digests the static import closure of the backtest engines, blenders and
   dataset build, instead of every package file, so serving, report, dashboard
@@ -362,7 +365,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   worse method in a replay, so amounts keep the residual fit. (The replay's
   raw daily D2 change pointed the same way, but reconciled with the hourly
   path, as readers receive it, D2 favoured the served-expression fit:
-  4.5502 mm against 4.6389 mm.)
+  4.5502 mm against 4.6389 mm, over 745 retained backtest days with truth,
+  628 of them complete under both fits.)
 - `grounded_median_equal_weight` is no longer offered for precipitation
   amounts. Ratio grounding ignores its median intercept, so it duplicated
   `grounded_equal_weight` bit for bit.

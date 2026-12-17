@@ -1,5 +1,6 @@
 from copy import deepcopy
 from datetime import date, timedelta
+from zoneinfo import ZoneInfo
 
 import polars as pl
 import pytest
@@ -707,6 +708,38 @@ def test_dst_moves_the_issue_that_completes_the_day_holding_lead_96(
     reconcile([parent], hours, issue=issue)
     assert parent.methods["precip_sum_mm"] == method
     assert parent.values["precip_sum_mm"] == pytest.approx(float(served_hours))
+
+
+@pytest.mark.parametrize(
+    ("zone", "issue", "exact"),
+    [
+        ("Asia/Kolkata", utc(2026, 7, 1, 6, 45), 0),
+        ("Asia/Kathmandu", utc(2026, 7, 1, 6, 45), 0),
+        ("Australia/Lord_Howe", utc(2026, 7, 1, 6, 45), 0),  # +10:30
+        ("Australia/Lord_Howe", utc(2026, 1, 10, 6, 45), 3),  # +11:00
+        ("America/Los_Angeles", utc(2026, 7, 1, 6, 45), 3),
+    ],
+    ids=["kolkata", "kathmandu", "lord-howe-standard", "lord-howe-summer", "la"],
+)
+def test_a_fractional_offset_never_sums_a_future_day_exactly(zone, issue, exact):
+    """Hourly points start on whole UTC hours, so where local midnight is not
+    one, every future day is a lower bound (2026-12-17 review)."""
+    first = issue.replace(minute=0) + timedelta(hours=1)
+    hours = [hour(first + timedelta(hours=i)) for i in range(95)]
+    today = issue.astimezone(ZoneInfo(zone)).date()
+    days = [daily(today + timedelta(days=offset)) for offset in range(1, 5)]
+    reconcile_daily_rain(
+        days,
+        hours,
+        [],
+        issue_time=issue,
+        timezone=zone,
+        observed_today_mm=None,
+        threshold_mm=0.254,
+    )
+    methods = [day.methods["precip_sum_mm"] for day in days]
+    assert methods.count(HOURLY_SUM) == exact
+    assert methods.count(ACCUMULATION_FLOOR) == len(days) - exact
 
 
 def test_a_2300_lower_bound_keeps_a_higher_daily_forecast():

@@ -95,3 +95,9 @@ Neither of these changes what a score row contains.
 - **Boundaries need upkeep.** A module added to the boundary must truly never
   set a number. A new first-party import inside the closure is picked up
   automatically.
+- **Any byte rotates it.** `source_closure.py::source_digest` hashes each
+  closure module's exact bytes, prefixed by the package `__version__`. A
+  comment, docstring or formatting edit in a closure module rotates the
+  identity as surely as a formula change, and costs the same full re-backtest
+  and live-gate reset. Such edits should ride with a change that needs a
+  rebuild anyway.

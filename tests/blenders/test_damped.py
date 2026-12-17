@@ -211,7 +211,8 @@ class TestAlphaFitLoss:
     """Every target keeps the residual-sum fit; amounts only serve zero as zero.
 
     The served-expression fit for amounts was replayed on live data and moved
-    two elections toward worse methods (2026-12-16), so it was not shipped.
+    the hourly 48-96 h election toward a worse method (2026-12-16), so it was
+    not shipped.
     """
 
     @pytest.mark.parametrize(
