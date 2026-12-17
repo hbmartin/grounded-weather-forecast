@@ -177,6 +177,15 @@ did: it went from `equal_weight` (0.2052 mm) to the damped fallback
 On that data it gave exactly the predictions it had given before the zero
 rule existed.
 
+That argument is specific to `mcs`, the rule the deploy switches to. Under
+`seq_mcs`, the rule the host ran when it was made, the same boards elect the
+other way at 48–96 h when each arm bets fresh wealth: the residual fit elects
+the damped fallback (0.2594 mm) and the served-expression fit `equal_weight`
+(0.2052 mm). Daily D2 moves as it does under `mcs` (4.1601 → 4.1679 mm), and
+no other slice changes. That replay tests the rule's sensitivity only. A
+production `seq_mcs` election also carries the historical wealth and the
+approvals in force, which it did not reproduce.
+
 Daily D2 also moved, from the damped blend (4.1601 mm) to
 `grounded_equal_weight` (4.1679 mm), but those are raw daily scores, and
 readers receive a daily amount reconciled with the hourly path
@@ -186,14 +195,19 @@ predictions that have truth, each with the hourly predictions of the same
 fold and issue from that fit's elected hourly path
 (`serve/rainfall.py::reconcile_daily_rain`, empty minute path). The backtest
 predicts only hours that have a station observation, so the replay's hourly
-paths are the scored hours, not what serving forecasts. Among scored hours,
-628 of the days are complete under both fits and 117 are not. The live
-matrix holds every hour of all 117 (24 each); 423 of those hours lacked an
-observation and were never predicted. Over the scored hours, reconciliation
-reverses the ranking: 4.6389 mm for the residual fit against 4.5502 mm for
-the served-expression fit. That is not a measurement of what readers receive,
-where every one of those days would be summed from 24 forecast hours, so D2
-does not support the decision either way. Elections that score daily rain
+paths are the scored hours, not what serving forecasts. The 745 are
+issue/date forecasts, not days: repeated issues for one target date share one
+verifying total. Among scored hours, 628 are complete under both fits and 117
+are not, across five target dates (2026-08-07, 08-17, 10-08, 12-02 and
+12-13). The live matrix has full timestamp coverage for all 117 (24 hourly
+starts each). The 423 starts missing from the replay all lacked station truth
+and all had finite provider rainfall inputs, so the backtest dropped them
+before predicting. Over the scored hours, reconciliation reverses the
+ranking: 4.6389 mm for the residual fit against 4.5502 mm for the
+served-expression fit. Serving sums a day exactly only when every start has a
+finite emitted amount, which the replay cannot show, so this is not a
+measurement of what readers receive, and D2 does not support the decision
+either way. Elections that score daily rain
 after reconciliation are planned work.
 
 ---
