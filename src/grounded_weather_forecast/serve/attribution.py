@@ -13,6 +13,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 import polars as pl
 
@@ -40,6 +41,15 @@ from grounded_weather_forecast.serve.schema import Forecast
 from grounded_weather_forecast.serve.selection import _selections_from_release
 
 type SliceKey = tuple[str, str, str]
+
+
+class ApprovedSlices(NamedTuple):
+    """The newest readable approval, its servable slices, and ledger faults."""
+
+    release_id: str | None
+    slices: dict[SliceKey, str]
+    issues: tuple[str, ...] = ()
+
 
 # Values reconciliation sets after selection; each drops the release it
 # replaced (``rainfall._set_rain``), so their points carry none.
@@ -132,10 +142,13 @@ class AttributionReport:
     release_id: str | None
     slices: tuple[SliceAttribution, ...]
     history: HistoryAttribution | None = None
+    approval_issues: tuple[str, ...] = ()
 
     @property
     def problems(self) -> tuple[str, ...]:
-        found = [] if self.release_id is not None else ["no approved release"]
+        found = [f"approval ledger: {issue}" for issue in self.approval_issues]
+        if self.release_id is None:
+            found.append("no approved release")
         found += [
             f"{'.'.join(item.key)}: {problem}"
             for item in self.slices
@@ -169,23 +182,28 @@ def servable(key: SliceKey, method_id: str) -> bool:
             return False
 
 
-def approved_slices(config: Config) -> tuple[str | None, dict[SliceKey, str]]:
+def approved_slices(config: Config) -> ApprovedSlices:
     """The newest approval's release ID, and its servable slices' release IDs.
 
     Compatibility is not filtered here: an approval the candidate cannot
-    honour shows up as its slices serving something else.
+    honour shows up as its slices serving something else. Ledger entries
+    that could not be read are returned as issues: the snapshot leaves them
+    out of its records, so the newest approval may be among them, and the
+    check passed against an older one (2026-12-17 review).
     """
-    records = read_approval_snapshot(config.artifacts_dir / "releases").records()
-    if not records:
-        return None, {}
+    snapshot = read_approval_snapshot(config.artifacts_dir / "releases")
+    issues = tuple(issue.diagnostic() for issue in snapshot.diagnostics)
+    if not (records := snapshot.records()):
+        return ApprovedSlices(None, {}, issues)
     release = records[0].release
     release_id = str(release["release_id"])
     selections = _selections_from_release(release) or {}
-    return release_id, {
+    slices = {
         key: choice.release_id or release_id
         for key, choice in selections.items()
         if servable(key, choice.method_id)
     }
+    return ApprovedSlices(release_id, slices, issues)
 
 
 def served_values(forecast: Forecast) -> Iterator[ServedValue]:
@@ -271,6 +289,8 @@ def attribution_report(
     release_id: str | None,
     approved: Mapping[SliceKey, str],
     history: HistoryAttribution | None = None,
+    *,
+    approval_issues: tuple[str, ...] = (),
 ) -> AttributionReport:
     """Every approved slice, served or not, then every other served slice."""
     served: dict[SliceKey, list[ServedValue]] = {}
@@ -281,6 +301,7 @@ def attribution_report(
         release_id,
         tuple(_attribute(key, approved.get(key), served.get(key, [])) for key in keys),
         history,
+        approval_issues,
     )
 
 

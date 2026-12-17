@@ -109,12 +109,36 @@ def test_the_inventory_is_the_newest_approval_within_the_horizon(tmp_path, monke
             "hourly.temp_c.96-168h": {"method_id": "equal_weight", "reason": "mcs"},
         },
     }
-    snapshot = SimpleNamespace(records=lambda: [SimpleNamespace(release=release)])
+    snapshot = SimpleNamespace(
+        records=lambda: [SimpleNamespace(release=release)], diagnostics=()
+    )
     monkeypatch.setattr(attribution, "read_approval_snapshot", lambda _: snapshot)
     assert approved_slices(write_config(tmp_path)) == (
         RELEASE,
         {("hourly", "temp_c", "0-1h"): RELEASE},
+        (),
     )
+
+
+def test_an_unreadable_approval_ledger_entry_fails(tmp_path):
+    """The snapshot leaves unreadable entries out of its records, so the
+    newest approval could be among them and the check passed against an
+    older one (2026-12-17 review)."""
+    config = write_config(tmp_path)
+    releases = config.artifacts_dir / "releases"
+    releases.mkdir(parents=True)
+    (releases / "newest.json").write_text("{", encoding="utf-8")
+    inventory = approved_slices(config)
+    assert inventory.release_id is None
+    assert len(inventory.issues) == 1
+    assert "newest.json" in inventory.issues[0]
+    report = attribution_report(
+        forecast(hourly=[hour(0.5)]),
+        RELEASE,
+        {("hourly", "temp_c", "0-1h"): RELEASE},
+        approval_issues=inventory.issues,
+    )
+    assert report.problems == (f"approval ledger: {inventory.issues[0]}",)
 
 
 def test_an_approved_product_that_is_not_served_fails():
@@ -279,7 +303,9 @@ def test_the_command_exits_nonzero_on_a_problem(tmp_path, monkeypatch, capsys):
             "hourly.temp_c.0-1h": {"method_id": "equal_weight", "reason": "mcs"}
         },
     }
-    snapshot = SimpleNamespace(records=lambda: [SimpleNamespace(release=release)])
+    snapshot = SimpleNamespace(
+        records=lambda: [SimpleNamespace(release=release)], diagnostics=()
+    )
     monkeypatch.setattr(attribution, "read_approval_snapshot", lambda _: snapshot)
     monkeypatch.setattr(
         "grounded_weather_forecast.evaluation.serving_identity", lambda: "b1"

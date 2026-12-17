@@ -15,7 +15,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   accepts an unattributed value only as a named override: rainfall
   reconciliation or safeguard, row fallback, pin, or a minutely construction
   that did not apply. It also requires the issue's history rows to carry
-  this build's `serving_identity()`, and exits 1 on any problem.
+  this build's `serving_identity()`, and fails when any approval ledger
+  entry cannot be read, since the newest approval may be the one left out.
+  It exits 1 on any problem.
 - `launch-grounded` accepts a `neighbors` mode for a runtime-root
   `ingest-neighbors` agent, logging to `logs/neighbors.log`.
 - Research note: [assessment of the comprehensive review](docs/research/review-assessment-2026-12-16.md).

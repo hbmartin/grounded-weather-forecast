@@ -2201,7 +2201,7 @@ def _cmd_verify_attribution(config: Config, forecast_path: Path) -> int:
 
     try:
         forecast = Forecast.from_json(forecast_path.read_text(encoding="utf-8"))
-        release_id, approved = approved_slices(config)
+        inventory = approved_slices(config)
         history = history_attribution(
             config.predict.history_path, forecast, serving_identity()
         )
@@ -2218,7 +2218,13 @@ def _cmd_verify_attribution(config: Config, forecast_path: Path) -> int:
             file=sys.stderr,
         )
         return 1
-    report = attribution_report(forecast, release_id, approved, history)
+    report = attribution_report(
+        forecast,
+        inventory.release_id,
+        inventory.slices,
+        history,
+        approval_issues=inventory.issues,
+    )
     for line in report_lines(report):
         print(line)
     if problems := report.problems:

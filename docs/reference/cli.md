@@ -1076,10 +1076,13 @@ their approval. This command reads only; it writes nothing.
   - in a minutely slice, `anchored_hourly_blend` or `minutely_interp`, where
     the approved construction did not apply (the hourly path was already
     anchored, or no observation was fresh enough).
-- **Problems.** No approved release; an expected slice with no served value
-  (a null value does not count); a value carrying any other release ID; or an
-  unattributed value in an expected slice that is none of the overrides above,
-  such as the whole-slice fallback `no backtest evidence for this slice`.
+- **Problems.** An approval ledger entry that cannot be read or is invalid
+  (the newest approval may be the one left out, so the check would compare
+  against an older one); no approved release; an expected slice with no
+  served value (a null value does not count); a value carrying any other
+  release ID; or an unattributed value in an expected slice that is none of
+  the overrides above, such as the whole-slice fallback `no backtest evidence
+  for this slice`.
   Slices outside the approval are listed with the methods that served them,
   and fail only when they carry a release ID.
 - **History.** `[predict] history_path` must hold rows for the document's
