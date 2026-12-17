@@ -111,11 +111,12 @@ from grounded_weather_forecast.serve.provenance import (
 from grounded_weather_forecast.serve.provenance import (
     selection_truth_semantics as _release_selection_truth_semantics,
 )
-from grounded_weather_forecast.storage import locked_path
+from grounded_weather_forecast.storage import FileSignature, locked_path
 
 from grounded_weather_forecast.serve.score_scan import (  # isort: skip
     ScoreIdentity,
     ScoreScanResult,
+    VerifiedScoresChangedError,
     compatible_slices,
     live_identity_sets as _live_identity_sets,
 )
@@ -477,6 +478,7 @@ def _load_evidence(
     semantics: Mapping[str, TruthSemantics] | None,
     dataset_id: str | None = None,
     evaluations: frozenset[str] | None = None,
+    files: Mapping[Path, FileSignature] | None = None,
 ) -> ScoreScanResult:
     identity = ScoreIdentity(
         dataset_id or dataset_fingerprint(config),
@@ -486,7 +488,7 @@ def _load_evidence(
         semantics,
         evaluations,
     )
-    return compatible_slices(scores_dir, identity, config.promotion)
+    return compatible_slices(scores_dir, identity, config.promotion, files=files)
 
 
 def _pool_sibling_scores(
@@ -516,17 +518,24 @@ def _pool_sibling_scores(
 
 
 def _eprocess_store_for(
-    config: Config, product: str, cache: dict[str, EProcessStore]
+    config: Config,
+    product: str,
+    cache: dict[str, EProcessStore],
+    *,
+    scoped: bool = False,
 ) -> EProcessStore | None:
     """Read-only e-process wealth for the ``seq_mcs`` rule.
 
     Only ``report`` persists the store; selection's in-memory updates are
     cursor-deduped and deterministic, so a reader that runs before the
-    nightly writer reaches the same wealth the writer will record.
+    nightly writer reaches the same wealth the writer will record. A
+    ``scoped`` election bets on an empty scratch store instead: the
+    persisted one banks every live board, including evaluations the scope
+    leaves out, and its cursor would skip the scoped rows.
     """
     if config.promotion.rule != "seq_mcs":
         return None
-    return product_eprocess_store(config, product, cache)
+    return product_eprocess_store(config, product, cache, scratch=scoped)
 
 
 def _selection_payload(
@@ -983,11 +992,15 @@ def promote_methods(
     dataset_id: str | None = None,
     products: frozenset[str] | None = None,
     evaluations: frozenset[str] | None = None,
+    files: Mapping[Path, FileSignature] | None = None,
 ) -> PromotionResult:
     """Serialize elections and approval commits against the same incumbent state.
 
-    ``evaluations`` limits the evidence to those evaluation ids: a skip's
-    re-election passes the ones it verified.
+    ``evaluations`` limits the evidence to those evaluation ids, and
+    ``files`` to those score files at those signatures: a skip's re-election
+    passes the ones it verified. Either scope bets ``seq_mcs`` wealth on an
+    empty scratch store. A file scope that changed or yields no evidence
+    raises ``VerifiedScoresChangedError``.
     """
     from grounded_weather_forecast.reports.evidence import (  # noqa: PLC0415
         record_live_gate,
@@ -1004,6 +1017,7 @@ def promote_methods(
                 products,
                 telemetry,
                 evaluations,
+                files,
             )
     finally:
         if telemetry.provenance is not None:
@@ -1039,6 +1053,8 @@ def _elect_slices(
     cutoffs: Mapping[SliceKey, datetime | None],
     snapshot: ApprovalSnapshot,
     carried: Mapping[SliceKey, Selection],
+    *,
+    scoped: bool = False,
 ) -> tuple[dict[SliceKey, Selection], dict[SliceKey, tuple[Selection, ...]]]:
     pinned = _pins(config)
     incumbents = _incumbent_methods(config, snapshot=snapshot)
@@ -1070,7 +1086,7 @@ def _elect_slices(
             rule=config.promotion.rule,
             alpha=config.promotion.alpha,
             promotion=config.promotion,
-            eprocess_store=_eprocess_store_for(config, key[0], stores),
+            eprocess_store=_eprocess_store_for(config, key[0], stores, scoped=scoped),
         )
         if winners.is_empty():
             continue
@@ -1206,6 +1222,7 @@ def _promote_methods(
     products: frozenset[str] | None,
     telemetry: _PromotionTelemetry,
     evaluations: frozenset[str] | None = None,
+    files: Mapping[Path, FileSignature] | None = None,
 ) -> PromotionResult:
     _require_servable_config(config)
     snapshot = read_approval_snapshot(config.artifacts_dir / "releases")
@@ -1214,7 +1231,13 @@ def _promote_methods(
         snapshot.cutoff, dataset, config_fingerprint(config), code_identity()
     )
     telemetry.provenance = provenance
-    scanned = _load_evidence(config, scores_dir, None, semantics, dataset, evaluations)
+    scanned = _load_evidence(
+        config, scores_dir, None, semantics, dataset, evaluations, files
+    )
+    if files is not None and not scanned.slices:
+        raise VerifiedScoresChangedError(
+            "the verified retained scores hold no compatible evidence"
+        )
     slices = {
         key: frame
         for key, frame in scanned.slices.items()
@@ -1223,7 +1246,13 @@ def _promote_methods(
     approved = _approved_choices(config, semantics, dataset, snapshot=snapshot)
     carried = {key: value.selection for key, value in approved.items()}
     elected, candidates = _elect_slices(
-        config, slices, dataset, scanned.cutoffs, snapshot, carried
+        config,
+        slices,
+        dataset,
+        scanned.cutoffs,
+        snapshot,
+        carried,
+        scoped=evaluations is not None or files is not None,
     )
     selections = carried | elected
     contexts: dict[SliceKey, Mapping[str, object] | None] = {

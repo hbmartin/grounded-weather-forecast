@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from grounded_weather_forecast.reports.served_comparison import (
         ServedComparisonCatalog,
     )
+    from grounded_weather_forecast.storage import FileSignature
 
 HOURLY_DEFAULT_VARIABLES = (
     "temp_c,humidity_pct,dew_point_c,wind_speed_ms,wind_gust_ms,"
@@ -1668,11 +1669,11 @@ def _skipped_unchanged(
     record = read_record(config)
     if (
         record is not None
-        and verify_retained_scores(config, record)
+        and (verified := verify_retained_scores(config, record)) is not None
         and inputs is not None
         and record.inputs == inputs
         and {score.product for score in record.scores} == scope.keys()
-        and _elected_under_current_policy(config, record, semantics)
+        and _elected_under_current_policy(config, record, semantics, verified)
         and _compatible_approvals(config, scope, semantics)
     ):
         if problems := servable_config_problems(config):
@@ -1687,12 +1688,18 @@ def _skipped_unchanged(
 
 
 def _elected_under_current_policy(
-    config: Config, record: "SkipRecord", semantics: Mapping[str, TruthSemantics]
+    config: Config,
+    record: "SkipRecord",
+    semantics: Mapping[str, TruthSemantics],
+    files: Mapping[Path, "FileSignature"],
 ) -> bool:
     """Re-elect from verified retained scores when the election identity changed.
 
-    False when the scores do not name the dataset they were evaluated on: the
-    caller then evaluates afresh, which also promotes.
+    The election reads exactly ``files``, the score files verification
+    checked, at their signatures. False when the scores do not name the
+    dataset they were evaluated on, or changed or held no evidence by the
+    time they were read: the caller then evaluates afresh, which also
+    promotes.
     """
     from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
         record_election,
@@ -1700,6 +1707,9 @@ def _elected_under_current_policy(
     )
     from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
         election_identity,
+    )
+    from grounded_weather_forecast.serve.score_scan import (  # noqa: PLC0415
+        VerifiedScoresChangedError,
     )
 
     election = election_identity(config)
@@ -1714,14 +1724,19 @@ def _elected_under_current_policy(
     # Exactly the verified scores: a newer evaluation with the same identity
     # (another window, or a file without a receipt) is not what was skipped to.
     verified = frozenset(score.evaluation_id for score in record.scores)
-    for dataset, products in sorted(datasets.items()):
-        _promote_products(
-            config,
-            frozenset(products),
-            dict(semantics),
-            dataset_id=dataset,
-            evaluations=verified,
-        )
+    try:
+        for dataset, products in sorted(datasets.items()):
+            _promote_products(
+                config,
+                frozenset(products),
+                dict(semantics),
+                dataset_id=dataset,
+                evaluations=verified,
+                files=files,
+            )
+    except (VerifiedScoresChangedError,) as error:  # noqa: B013 -- evaluate afresh
+        print(f"retained scores cannot be elected again: {error}")
+        return False
     record_election(config, record, election)
     return True
 
@@ -1765,6 +1780,7 @@ def _promote_products(
     *,
     dataset_id: str | None = None,
     evaluations: frozenset[str] | None = None,
+    files: Mapping[Path, "FileSignature"] | None = None,
 ) -> None:
     from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
         promote_methods,
@@ -1777,6 +1793,7 @@ def _promote_products(
         dataset_id=dataset_id,
         products=products,
         evaluations=evaluations,
+        files=files,
     )
     for verdict in promoted.gate_verdicts:
         print(

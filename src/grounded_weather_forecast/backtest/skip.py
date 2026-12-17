@@ -33,6 +33,7 @@ from grounded_weather_forecast.dataset.matrix import matrix_path
 from grounded_weather_forecast.dataset.truth import truth_minute_grid
 from grounded_weather_forecast.storage import (
     FileChangedError,
+    FileSignature,
     atomic_write_text,
     open_file_signature,
     open_regular_file,
@@ -349,12 +350,13 @@ def _inspect_score(
         ) from error
 
 
-def _verify_score(directory: Path, score: RetainedScore) -> bool:
+def _verify_score(directory: Path, score: RetainedScore) -> FileSignature | None:
+    """The file's signature when it is the recorded score, else ``None``."""
     path = directory / score.filename
     try:
         signature = regular_signature(path)
         if signature is None:
-            return False
+            return None
         with open_regular_file(path, signature) as stream:
             digest = None
             same_digest = False
@@ -367,18 +369,18 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
                 open_file_signature(stream) != signature
                 or regular_signature(path) != signature
             ):
-                return False
+                return None
         if not isinstance(inspection, _ScoreArchive):
             valid, token = inspection
             if not valid or not same_digest:
-                return False
+                return None
             if score.product in ("hourly", "daily") and not _verified_receipt(
                 path, score, token
             ):
-                return False
-            return regular_signature(path) == signature
+                return None
+            return signature if regular_signature(path) == signature else None
     except (FileNotFoundError, FileChangedError):
-        return False
+        return None
     quarantine_score(
         path,
         signature,
@@ -386,7 +388,7 @@ def _verify_score(directory: Path, score: RetainedScore) -> bool:
         detail=inspection.detail,
         verified_digest=digest,
     )
-    return False
+    return None
 
 
 def _verified_receipt(path: Path, score: RetainedScore, token: bytes | None) -> bool:
@@ -400,14 +402,24 @@ def _verified_receipt(path: Path, score: RetainedScore, token: bytes | None) -> 
     )
 
 
-def verify_retained_scores(config: Config, record: SkipRecord) -> bool:
+def verify_retained_scores(
+    config: Config, record: SkipRecord
+) -> dict[Path, FileSignature] | None:
+    """Each retained score file's signature, or ``None`` if any is not verified.
+
+    A re-election scans exactly these files at these signatures, so a later
+    file sharing an evaluation id, or a stray one, never enters it.
+    """
     directory = config.dataset.dir / "scores"
-    verified = True
+    verified: dict[Path, FileSignature] | None = {}
     failures: list[str] = []
     for score in record.scores:
         try:
-            if not _verify_score(directory, score):
-                verified = False
+            signature = _verify_score(directory, score)
+            if signature is None:
+                verified = None
+            elif verified is not None:
+                verified[directory / score.filename] = signature
         except (_RetainedScoreDecodeError,) as error:  # noqa: B013 -- check the remaining scores
             failures.append(str(error))
         except (

@@ -17,6 +17,7 @@ from grounded_weather_forecast.serve.evidence import (
     ContextAccumulator,
     EvaluationContext,
 )
+from grounded_weather_forecast.storage import FileSignature, regular_signature
 
 type SliceKey = tuple[str, str, str]
 _SLICE_COLUMNS = ("product", "variable", "lead_bucket")
@@ -43,6 +44,22 @@ _SCORE_COLUMNS = (
     "y_true",
     "prediction_overflow",
 )
+
+
+class VerifiedScoresChangedError(RuntimeError):
+    """A file-scoped scan cannot rely on its verified score files.
+
+    One changed after verification, or they yielded no compatible evidence.
+    A re-election from retained scores then gives way to a fresh evaluation.
+    """
+
+
+def _require_signatures(files: Mapping[Path, FileSignature]) -> None:
+    for path, signature in files.items():
+        if regular_signature(path) != signature:
+            raise VerifiedScoresChangedError(
+                f"verified score changed since it was checked: {path}"
+            )
 
 
 class EvidenceChangedError(RuntimeError):
@@ -331,20 +348,34 @@ def _scan_once(
     promotion: PromotionConfig,
     *,
     excluded: frozenset[str] = frozenset(),
+    files: Mapping[Path, FileSignature] | None = None,
 ) -> ScoreScanResult:
     catalog = EvaluationCatalog()
     catalog.contexts.invalid.update(excluded)
-    for path in sorted(scores_dir.glob("scores_*.parquet")):
+    if files is not None:
+        _require_signatures(files)
+    paths = (
+        sorted(files)
+        if files is not None
+        else sorted(scores_dir.glob("scores_*.parquet"))
+    )
+    for path in paths:
         try:
             _catalog_file(catalog, path, identity)
         except (FileNotFoundError,) as error:  # noqa: B013 -- project convention
+            if files is not None:
+                raise VerifiedScoresChangedError(str(error)) from error
             raise EvidenceChangedError(
                 str(error), catalog.path_evaluations.get(path, frozenset())
             ) from error
     while selected := catalog.newest(promotion):
         try:
             frames = _materialize(catalog, selected, identity)
+            if files is not None:
+                _require_signatures(files)
         except (EvidenceChangedError,) as error:  # noqa: B013 -- project convention
+            if files is not None:
+                raise VerifiedScoresChangedError(str(error)) from error
             newly_invalid = error.evaluations - catalog.contexts.invalid
             if not newly_invalid:
                 raise EvidenceChangedError(
@@ -370,12 +401,24 @@ def _scan_once(
 
 
 def compatible_slices(
-    scores_dir: Path, identity: ScoreIdentity, promotion: PromotionConfig
+    scores_dir: Path,
+    identity: ScoreIdentity,
+    promotion: PromotionConfig,
+    *,
+    files: Mapping[Path, FileSignature] | None = None,
 ) -> ScoreScanResult:
+    """The newest complete compatible evidence per slice.
+
+    ``files`` scans only those verified score files, never the rest of the
+    directory, and checks each signature before cataloguing and after
+    materializing; a change raises ``VerifiedScoresChangedError``.
+    """
     excluded: frozenset[str] = frozenset()
     for _ in range(MAX_SCORE_SCAN_ATTEMPTS):
         try:
-            return _scan_once(scores_dir, identity, promotion, excluded=excluded)
+            return _scan_once(
+                scores_dir, identity, promotion, excluded=excluded, files=files
+            )
         except (EvidenceChangedError,) as error:  # noqa: B013 -- project convention
             excluded |= error.evaluations
     return ScoreScanResult()

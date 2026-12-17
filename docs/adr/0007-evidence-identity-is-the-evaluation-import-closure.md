@@ -62,6 +62,10 @@ Neither of these changes what a score row contains.
    - Only a score board under the current evidence identity (code and config)
      advances the store. `report` still compares older boards, on a detached
      copy that is never saved, so obsolete evidence cannot seed a reset store.
+   - A scoped election (a skip's re-election from its verified scores) bets
+     on an empty scratch store (`EProcessStore.scratch`), never saved. The
+     stored wealth banks every live board, so its cursor would skip the
+     scoped rows and its wealth would carry evaluations the scope excludes.
 4. **The config fingerprint drops the selection and output settings.**
    - `Config.promotion`, `reports_dir`, `artifacts_dir` and the
      `[predict.methods]` pins (`PredictConfig.methods`) are `repr=False`,

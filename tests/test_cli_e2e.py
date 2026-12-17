@@ -1201,11 +1201,13 @@ class TestBacktestSkip:
         promote = selection.promote_methods
 
         def spy(config, scores_dir, **options):
+            files = options.get("files")
             elections.append(
                 (
                     config.promotion.rule,
                     options.get("dataset_id"),
                     options.get("evaluations"),
+                    None if files is None else sorted(path.name for path in files),
                 )
             )
             return promote(config, scores_dir, **options)
@@ -1226,7 +1228,9 @@ class TestBacktestSkip:
         # Exactly the verified evaluations, never a newer one with the same
         # identity (2026-12-16 review).
         verified = frozenset(score.evaluation_id for score in record.scores)
-        assert elections == [("legacy", evaluated_on, verified)]
+        # ...read from exactly the files the skip verified (2026-12-17 review).
+        files = sorted(score.filename for score in record.scores)
+        assert elections == [("legacy", evaluated_on, verified, files)]
         assert record.election == election_identity(config)
 
         assert self.run(e2e_config) == 0
@@ -1234,6 +1238,34 @@ class TestBacktestSkip:
         assert "backtest skipped" in out
         assert "electing them again" not in out
         assert len(elections) == 1
+
+    def test_retained_scores_that_change_before_their_election_rerun(
+        self, e2e_config, capsys, monkeypatch
+    ):
+        from grounded_weather_forecast.serve import selection
+        from grounded_weather_forecast.serve.score_scan import (
+            VerifiedScoresChangedError,
+        )
+
+        assert main(["--config", str(e2e_config / "config.toml"), "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        promote = selection.promote_methods
+
+        def changed(config, scores_dir, **options):
+            if options.get("files") is not None:
+                raise VerifiedScoresChangedError("verified score changed: test")
+            return promote(config, scores_dir, **options)
+
+        monkeypatch.setattr(selection, "promote_methods", changed)
+        with (e2e_config / "config.toml").open("a", encoding="utf-8") as handle:
+            handle.write('\n[promotion]\nrule = "legacy"\n')
+        capsys.readouterr()
+
+        assert self.run(e2e_config) == 0
+        out = capsys.readouterr().out
+        assert "retained scores cannot be elected again" in out
+        assert "backtest skipped" not in out
+        assert "score rows" in out
 
     def test_a_record_without_an_election_elects_once(self, e2e_config, capsys):
         from grounded_weather_forecast.backtest.skip import skip_record_path

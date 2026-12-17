@@ -322,7 +322,7 @@ os.open = checked_open
 if reader == "retained":
     skip.regular_signature = replace_after_stat
     score = skip.RetainedScore("hourly", path.name, path.stem[-16:], None)
-    assert skip._verify_score(path.parent, score) is False
+    assert skip._verify_score(path.parent, score) is None
 else:
     signature = replace_after_stat(path)
     assert quarantine._archived_token(path, signature) is None

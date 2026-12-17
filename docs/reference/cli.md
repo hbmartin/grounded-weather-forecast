@@ -668,11 +668,17 @@ Notes that matter:
       scores last elected under. When
       that has changed, the match first prints `promotion policy or selection
       code changed …; electing them again` and promotes from the retained
-      scores, on the dataset fingerprint stamped in them and only from the
-      evaluation IDs the record verified (a newer evaluation with the same
-      identity, such as another window, is not considered), so a
-      `[promotion]` edit applies without another fit. A record without the field elects
-      once. A miss clears the record and evaluates. Legacy records also trigger
+      scores, on the dataset fingerprint stamped in them, so a `[promotion]`
+      edit applies without another fit. The election reads only the score
+      files the skip verified, at the signatures verification saw, and only
+      their evaluation IDs. Another file in `scores/`, even one sharing an
+      evaluation ID (another window, or one without a receipt), is not
+      considered. Under `seq_mcs` it bets on fresh, unsaved wealth over
+      exactly those rows, not on the stored `eprocess/` wealth that later
+      boards advanced. If a verified file changes before it is read, or the
+      files hold no compatible evidence, the run prints `retained scores
+      cannot be elected again: …` and evaluates afresh. A record without the
+      field elects once. A miss clears the record and evaluates. Legacy records also trigger
       evaluation, as do missing or invalid receipts. An I/O error reading the
       score or receipt returns a failure and retains the skip record for retry.
       Persistent permission errors and receipt paths that are already nonregular

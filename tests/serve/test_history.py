@@ -14,6 +14,7 @@ from grounded_weather_forecast.reports.verification import (
     compare_to_backtest,
     verify_history,
 )
+from grounded_weather_forecast.serve import history as history_module
 from grounded_weather_forecast.serve.history import (
     HISTORY_SCHEMA,
     append_history,
@@ -124,6 +125,68 @@ def test_appending_a_recorded_document_adds_nothing(tmp_path):
     assert load_history(path)["serving_build"].to_list() == ["first", "first"]
     # A different document for the same instant is still recorded whole.
     assert append_history(make_forecast(21.0), path, serving_build="second") == 2
+
+
+def archived(path):
+    (archive,) = (path.parent / "served_forecasts").glob("*.json")
+    return Forecast.from_json(archive.read_text())
+
+
+def test_the_archive_holds_the_latest_document_after_a_reissue(tmp_path):
+    """A reissue of an earlier document added no rows and left the archive
+    holding the one between, so the live gate kept that one's rows
+    (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    first, second = make_forecast(), make_forecast(21.0)
+    assert append_history(first, path) == 2
+    assert append_history(second, path) == 2
+    assert append_history(first, path) == 0
+    assert archived(path) == first
+    assert load_history(path).height == 4
+    kept = station_history(load_history(path), path)
+    assert kept.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [20.0]
+
+
+def test_a_document_differing_outside_its_rows_is_archived(tmp_path):
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    explained = replace(make_forecast(), status_reason="provider outage")
+    assert append_history(explained, path) == 0
+    assert archived(path) == explained
+
+
+def test_an_identical_retry_repairs_a_failed_archive_write(tmp_path, monkeypatch):
+    path = tmp_path / "history.parquet"
+    real_write = history_module.atomic_write_text
+
+    def full_disk(text, target, **options):
+        if target.parent.name == "served_forecasts":
+            raise OSError(28, "No space left on device")
+        real_write(text, target, **options)
+
+    monkeypatch.setattr(history_module, "atomic_write_text", full_disk)
+    with pytest.raises(OSError, match="No space"):
+        append_history(make_forecast(), path)
+    assert load_history(path).height == 2
+    assert not list((tmp_path / "served_forecasts").glob("*.json"))
+    monkeypatch.setattr(history_module, "atomic_write_text", real_write)
+    assert append_history(make_forecast(), path) == 0
+    assert archived(path) == make_forecast()
+    assert station_history(load_history(path), path).height == 2
+
+
+def test_a_reissue_of_the_archived_document_writes_nothing(tmp_path, monkeypatch):
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    writes = []
+    monkeypatch.setattr(
+        history_module, "atomic_write_text", lambda *args, **_: writes.append(args)
+    )
+    monkeypatch.setattr(
+        history_module, "atomic_write_parquet", lambda *args, **_: writes.append(args)
+    )
+    assert append_history(make_forecast(), path) == 0
+    assert writes == []
 
 
 def test_predict_now_reports_conflicting_archive_paths(tmp_path, capsys):

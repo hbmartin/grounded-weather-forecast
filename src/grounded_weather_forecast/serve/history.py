@@ -209,9 +209,23 @@ def _archive_name(issue: str) -> str:
 
 
 def _archive_document(forecast: Forecast, history_path: Path) -> None:
+    """Make the canonical archive for this issue hold exactly ``forecast``.
+
+    Written only when it is missing or differs, so a reissue of the
+    document already archived writes nothing, while one that differs only
+    outside the history rows (its status reason, say), or that follows a
+    different document for the same instant, replaces it: ``station_history``
+    keeps the rows that match the archive, so it must be the latest served.
+    """
     directory = history_path.parent / "served_forecasts"
-    name = _archive_name(_issue_key(forecast.issued_at))
-    atomic_write_text(forecast.to_json(), directory / name)
+    target = directory / _archive_name(_issue_key(forecast.issued_at))
+    document = forecast.to_json()
+    try:
+        if target.read_text(encoding="utf-8") == document:
+            return
+    except (FileNotFoundError, UnicodeDecodeError):
+        pass
+    atomic_write_text(document, target)
 
 
 def _surrogate_index(path: Path) -> Path:
@@ -477,7 +491,10 @@ def append_history(
     the document carries (``_DOCUMENT_COLUMNS``), is a reissue and adds
     nothing, so it cannot add cases or restamp their build. Any other
     document, including a different one for the same instant, is recorded
-    whole.
+    whole. Either way the issue's archive ends up holding this document
+    (``_archive_document``), so a reissue after another document repairs it,
+    as does a retry after a failed archive write. Only rows of the same
+    issue are compared, so the check does not grow with the history.
     """
     fresh = forecast_to_rows(forecast, serving_build=serving_build)
     if fresh.is_empty():
@@ -485,19 +502,22 @@ def append_history(
     path.parent.mkdir(parents=True, exist_ok=True)
     with locked_path(path):
         existing = load_history(path)
+        same_issue = existing.join(
+            fresh.select("issued_at").unique(), on="issued_at", how="semi"
+        )
         unrecorded = fresh.join(
-            existing.select(_DOCUMENT_COLUMNS).unique(),
+            same_issue.select(_DOCUMENT_COLUMNS).unique(),
             on=list(_DOCUMENT_COLUMNS),
             how="anti",
             nulls_equal=True,
         )
-        if unrecorded.is_empty():
-            return 0
-        _record_surrogate_issue(path, existing, forecast)
-        combined = pl.concat([existing, fresh])
-        atomic_write_parquet(combined, path)
+        added = 0
+        if not unrecorded.is_empty():
+            _record_surrogate_issue(path, existing, forecast)
+            atomic_write_parquet(pl.concat([existing, fresh]), path)
+            added = fresh.height
         _archive_document(forecast, path)
-    return fresh.height
+    return added
 
 
 def load_history(path: Path) -> pl.DataFrame:
