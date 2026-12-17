@@ -2291,7 +2291,12 @@ def _report_matrix_evidence(config: Config, written: list[Path]) -> None:
                     )
                 except (OSError, ValueError):
                     truth_qc_payload = None
-            alarms = drift_report(matrix, HOURLY_VARIABLES, truth_qc_payload)
+            alarms = drift_report(
+                matrix,
+                HOURLY_VARIABLES,
+                truth_qc_payload,
+                timezone=config.station.timezone,
+            )
             write_drift_artifact(alarms, config.artifacts_dir / "drift.json")
             if alarms.is_empty():
                 print("drift: no alarms")
