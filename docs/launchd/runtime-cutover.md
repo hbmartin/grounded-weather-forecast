@@ -117,11 +117,38 @@ could not execute the launcher or its system-disk interpreter.
      `uv run python -c "from grounded_weather_forecast.evaluation import code_identity; print(code_identity())"`
      and compare it with the `code_version` that each selection of the live
      approval records.
-   - If they differ, or the workspace's `predict` serves with no
-     `release_ids`, backtest all live products in the workspace and predict
+   - If they differ, backtest all live products in the workspace and predict
      again.
+   - The top-level `release_ids` is the union over every emitted point, so a
+     single surviving hourly approval makes it non-empty while whole products
+     serve unattributed. Check attribution per slice instead. This lists each
+     product, variable and lead bucket (daily points without one by
+     `lead_days`), how many of its emitted points carry a release ID, and the
+     methods that served it:
+
+     ```bash
+     jq -r '
+       [ (.hourly[]?   | {p: "hourly",   b: .lead_bucket, m: .methods, r: .release_ids}),
+         (.daily[]?    | {p: "daily",    b: (.lead_bucket // "lead_days=\(.lead_days)"),
+                          m: .methods, r: .release_ids}),
+         (.minutely[]? | {p: "minutely", b: "0-60m", m: .methods, r: .release_ids}) ]
+       | map(. as $pt | ($pt.m // {} | keys[]) as $v
+             | {slice: "\($pt.p).\($v).\($pt.b)", method: $pt.m[$v],
+                attributed: (($pt.r // {})[$v] != null)})
+       | group_by(.slice)[]
+       | "\(.[0].slice)\t\(map(select(.attributed)) | length)/\(length)\t\(map(.method) | unique | join(","))"
+     ' forecast.json | column -t
+     ```
+
+     Every slice the approvals cover must be attributed on every point. Account
+     for each other one by name before switching: a `[predict.methods]` pin, a
+     `degraded fallback`, a rainfall reconciliation (`hourly_rainfall_sum`,
+     `hourly_rainfall_probability_floor`), or a minutely path without its own
+     promotion. If any approved product, variable or lead is missing, backtest
+     again; do not switch on a partial set.
    - Check that the ready forecast has hourly temperature and humidity
-     intervals. Exercise an hourly write error
+     intervals, and that the rows its `predict` appended to
+     `predict_history.parquet` carry a `serving_build`. Exercise an hourly write error
    and the missing-mount and required-log refusals before installing the agents.
 4. Rehearse the rollback `ProgramArguments` and `GWF_JOB_LOG_VIA_UV` pairs with
    the migrated runtime settings. For an original `/bin/sh` command, use shell
@@ -162,11 +189,13 @@ writing, syncing, renaming and removing a disposable file in each directory.
 The wrapper marks its child as managed with `_GWF_MANAGED_BACKTEST` whether or
 not it could stage the child's outcome file. A project from #210 on reads that
 marker, so the probes below also run when a full scratch volume left the child
-without one. A project that reads only the outcome path is `main` between the
-per-fold probe (#198) and the marker (#210), and was never deployed. Such a
-project runs unmanaged when scratch staging fails, and the score writer's own
-probe is its last check. The project deployed before #198 has no per-fold
-probe, and the wrapper ships with its project.
+without one. A project that reads only the outcome path is `main` from the
+per-fold probe (#191) up to the marker (#210), and was never deployed: #198
+only moved reclamation ahead of the probe. Such a project runs unmanaged under
+this wrapper when scratch staging fails, and the score writer's own probe is
+its last check. The deployed project predates #191 and has no per-fold probe.
+Its wrapper, and the older installed one, stop the stage when scratch staging
+fails and never launch the child, so neither pairing runs unmanaged.
 At launch the backtest first creates and lists the score directory without
 writing, then reclaims abandoned score stages, then probes: on a volume too
 full for the probe's own file, the reclaimed stages are the space it needs.

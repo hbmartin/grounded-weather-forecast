@@ -205,6 +205,7 @@ def test_observed_directory_disappearance_stops_without_recreation(
     monkeypatch.setattr(storage, "_stage_payloads", lambda _directory: stages)
     guard = storage.score_write_lock
     exists = Path.exists
+    probe = storage._directory_mode
     probes = 0
 
     def disappear(path):
@@ -216,9 +217,9 @@ def test_observed_directory_disappearance_stops_without_recreation(
                 for child in directory.iterdir():
                     child.unlink()
                 directory.rmdir()
-        return exists(path)
+        return probe(path)
 
-    monkeypatch.setattr(Path, "exists", disappear)
+    monkeypatch.setattr(storage, "_directory_mode", disappear)
     result = storage.cleanup_score_temporaries(directory, dry_run=dry_run)
     assert not exists(directory)
     assert result.deleted == tuple(stages[:completed])

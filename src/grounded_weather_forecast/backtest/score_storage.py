@@ -468,6 +468,20 @@ def _reclaim_stage(path: Path, *, dry_run: bool, progress: _RecoveryProgress) ->
                     progress.diagnostic(note, primary)
 
 
+def _directory_mode(directory: Path) -> int | None:
+    """``directory``'s mode, or ``None`` when nothing is there.
+
+    ``Path.exists`` swallows every ``OSError`` on Python 3.14, so a parent
+    that denied traversal read as a missing score directory and cleanup said
+    nothing (2026-12-17 review). Only a missing path is ``None``; any other
+    failure raises into the caller's diagnostic.
+    """
+    try:
+        return directory.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
 def _recover_candidates(
     directory: Path,
     candidates: list[Path],
@@ -477,7 +491,7 @@ def _recover_candidates(
 ) -> None:
     for path in candidates:
         try:
-            if not directory.exists():
+            if _directory_mode(directory) is None:
                 progress.diagnostic(
                     f"temporary cleanup stopped: score directory disappeared: {directory}"
                 )
@@ -521,9 +535,9 @@ def cleanup_score_temporaries(
     progress = _RecoveryProgress()
     try:
         try:
-            if not directory.exists():
+            if (mode := _directory_mode(directory)) is None:
                 return progress.result()
-            if not directory.is_dir():
+            if not stat.S_ISDIR(mode):
                 progress.diagnostic(
                     f"temporary cleanup failed: not a directory: {directory}"
                 )
