@@ -22,6 +22,7 @@ from grounded_weather_forecast.dashboard import (
 from grounded_weather_forecast.dashboard.derive import derive
 from grounded_weather_forecast.dashboard.zones import data_trust, evaluation, readiness
 from grounded_weather_forecast.dataset.matrix import matrix_path
+from grounded_weather_forecast.evaluation import code_identity, config_fingerprint
 from grounded_weather_forecast.reports import render, score_quantiles
 
 
@@ -519,8 +520,14 @@ def test_sequential_report_dashboard_uses_final_persisted_wealth(tmp_path, monke
             for index in range(8)
         ]
     )
-    write_scores(old, paths[0])
-    write_scores(newer, paths[1])
+    # Only current evidence advances wealth, so the boards carry this build's
+    # evidence and config identity.
+    current = (
+        pl.lit(code_identity()).alias("code_version"),
+        pl.lit(config_fingerprint(config)).alias("config_fingerprint"),
+    )
+    write_scores(old.with_columns(current), paths[0])
+    write_scores(newer.with_columns(current), paths[1])
     report_winners, snapshots, calls = {}, [], []
     real_report = render.write_markdown_report
 
