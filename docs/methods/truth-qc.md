@@ -321,8 +321,11 @@ Beyond the sensor, the *pipeline* can drift.
       pair's issues inside the event, and as many issues just before it. Each
       side needs at least `_MIN_EVENT_ROWS = 12` shared issues, or the pair is
       not comparable for this alarm. The robust scale still comes from the
-      pair's whole history (at least `_MIN_ROWS = 48` issues), and the
-      Page-Hinkley threshold is the window's own.
+      pair's whole history (at least `_MIN_ROWS = 48` issues), but the window
+      is centred on its own median before the ±8 clip
+      (`drift.py::_standardized`), so a pair already far from its usual level
+      still shows a further change. The Page-Hinkley threshold is the
+      window's own.
     - So only a change across the event's window corroborates it. A change up
       to one event length before the alarm's start counts as the same event,
       because both starts are estimates. A split that recovered earlier, or
