@@ -146,6 +146,9 @@ rewinding the public issue time.
 
 Managed backtests probe the configured scratch and score directories by
 writing, syncing, renaming and removing a disposable file in each directory.
+At launch the backtest first creates and lists the score directory without
+writing, then reclaims abandoned score stages, then probes: on a volume too
+full for the probe's own file, the reclaimed stages are the space it needs.
 The probe runs at launch and again at the start of every fold, so storage that
 goes away mid-run stops the backtest within one fold. On 2026-12-14 it only
 surfaced at the end of the hourly product, after 6.4 hours. Before the first

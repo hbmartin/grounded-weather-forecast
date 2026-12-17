@@ -769,6 +769,29 @@ def test_failed_report_with_arguments_blocks_pruning(monkeypatch, tmp_path):
     assert not any("prune-scores" in command for command in commands)
 
 
+@pytest.mark.parametrize("stage", ["build-dataset", "alignment"])
+def test_restore_never_scores_a_stale_dataset(monkeypatch, tmp_path, capsys, stage):
+    """A failed rebuild leaves the old matrix; the backtest must not score it."""
+    code, commands, _ = run_maintenance(
+        monkeypatch, tmp_path, restore=True, failure=stage, failure_code=1
+    )
+    names = [command[command.index("--config") + 2] for command in commands]
+    assert code == 1
+    assert "backtest" not in names  # no scores written, nothing promoted
+    assert {"truth-qc", "report"} <= set(names)
+    out = capsys.readouterr().out
+    assert f"restore backtest skipped: {stage} failed" in out
+    assert "backtest --source live" in out.split("maintenance failed stages:")[1]
+
+
+def test_a_scheduled_run_keeps_scoring_after_a_failed_alignment(monkeypatch, tmp_path):
+    _, commands, _ = run_maintenance(
+        monkeypatch, tmp_path, failure="alignment", failure_code=1
+    )
+    names = [command[command.index("--config") + 2] for command in commands]
+    assert "backtest" in names
+
+
 def test_pending_automatic_restore_stays_incomplete(monkeypatch, tmp_path):
     code, commands, directory = run_maintenance(
         monkeypatch,
@@ -1400,6 +1423,26 @@ def test_a_stopped_chain_lists_open_runs_in_the_job_log(monkeypatch, tmp_path, c
     assert f"open run: backtest started {started:%Y-%m-%d %H:%MZ} (abandoned)" in (
         output
     )
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_an_unreadable_ledger_is_unavailable_not_empty(
+    monkeypatch, tmp_path, capsys, corrupt
+):
+    module = load_script(SCRIPT)
+    directory = tmp_path / "Library/Application Support/grounded-weather-forecast"
+    directory.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    if corrupt:
+        ledger = tmp_path / "weather projects/forecast checkout/data/runs.parquet"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_bytes(b"not a parquet file")
+    monkeypatch.setattr(module, "maintenance_steps", lambda **_: [["report"]])
+    monkeypatch.setattr(module, "run_stage", lambda _step, _paths: 1)
+    assert module.main([]) == 1
+    output = capsys.readouterr().out
+    assert ("open runs unavailable:" in output) is corrupt
+    assert ("open runs: none" in output) is not corrupt
 
 
 def test_publication_oserror_is_runtime_failure(monkeypatch, capsys):

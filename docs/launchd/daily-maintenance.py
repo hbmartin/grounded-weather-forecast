@@ -130,6 +130,18 @@ def maintenance_steps(*, restore: bool) -> list[list[str]]:
     return steps
 
 
+# A restore exists to evaluate the dataset the current code and config
+# describe. When either stage that builds it failed, the retained matrix is
+# the old one, and scoring it would record (and may promote) evidence under
+# the new config fingerprint.
+_DATASET_STAGES = frozenset({"build-dataset", "alignment"})
+
+
+def stale_dataset_stages(*, restore: bool, failed_stages: set[str]) -> list[str]:
+    """Dataset stages whose failure makes a restore's backtest unsafe."""
+    return sorted(failed_stages & _DATASET_STAGES) if restore else []
+
+
 def report_open_runs(paths: RuntimePaths) -> None:
     """List runs with no recorded end in the job log; never raises.
 
@@ -144,10 +156,11 @@ def report_open_runs(paths: RuntimePaths) -> None:
         from grounded_weather_forecast.run_health import (  # noqa: PLC0415
             open_runs,
         )
-        from grounded_weather_forecast.runs import load_runs  # noqa: PLC0415
+        from grounded_weather_forecast.runs import read_runs  # noqa: PLC0415
 
         ledger = paths.project / dataset_config(paths.raw_config).dir / "runs.parquet"
-        unfinished = open_runs(load_runs(ledger), datetime.now(UTC))
+        # Strict: an unreadable ledger is "unavailable", never "none".
+        unfinished = open_runs(read_runs(ledger), datetime.now(UTC))
     except (Exception,) as exc:  # noqa: B013 -- diagnostics never fail the job
         print(f"open runs unavailable: {exc}", flush=True)
         return
@@ -379,6 +392,17 @@ def maintain(
                     failures.append(label)
                     failed_stages.add(name)
                     continue
+            if name == "backtest" and (
+                stale := stale_dataset_stages(
+                    restore=restore, failed_stages=failed_stages
+                )
+            ):
+                print(
+                    f"restore backtest skipped: {', '.join(stale)} failed", flush=True
+                )
+                failures.append(label)
+                failed_stages.add(name)
+                continue
             # Do not prune against a catalog that report failed to refresh.
             if name == "prune-scores" and "report" in failed_stages:
                 print("== prune-scores skipped: report failed this run ==", flush=True)

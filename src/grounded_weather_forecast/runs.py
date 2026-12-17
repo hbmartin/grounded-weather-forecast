@@ -26,6 +26,8 @@ from grounded_weather_forecast.storage import atomic_write_parquet, locked_path
 
 _LOCK_TIMEOUT_SECONDS = 5.0
 _LOCK_ATTEMPTS = 3
+# Suffixes tried for an unreadable-ledger archive before giving up.
+_ARCHIVE_ATTEMPTS = 100
 _LOCK_BACKOFF_SECONDS = 0.5
 _RETENTION_DAYS = 90
 _MAX_ROWS = 50_000
@@ -157,7 +159,14 @@ def append_run(
         except (Timeout,):  # noqa: B013 -- retried below
             continue
         except (OSError, ValueError, pl.exceptions.PolarsError) as error:
-            return LedgerIssue(f"{type(error).__name__}: {error}")
+            return LedgerIssue(
+                " ".join(
+                    (
+                        f"{type(error).__name__}: {error}",
+                        *getattr(error, "__notes__", ()),
+                    )
+                )
+            )
         return None if note is None else LedgerIssue(note, recorded=True)
     return LedgerIssue(f"ledger lock busy after {_LOCK_ATTEMPTS} attempts")
 
@@ -181,8 +190,33 @@ def _rewrite(
         # the wall clock, never from `record`: one row carrying a skewed
         # future timestamp would otherwise set a horizon in the future and
         # delete every genuinely recent row along with it.
-        atomic_write_parquet(prune_runs(combined, now=now), path)
+        try:
+            atomic_write_parquet(prune_runs(combined, now=now), path)
+        except (OSError, ValueError, pl.exceptions.PolarsError) as error:
+            if note is not None:
+                error.add_note(note)
+            raise
     return note
+
+
+def _archive_unreadable(path: Path, now: datetime) -> Path:
+    """Hard-link the ledger to a name no earlier archive holds.
+
+    ``os.link`` never replaces an existing file, so two quarantines in the
+    same microsecond take the next suffix instead of overwriting each
+    other. The ledger itself stays in place until its replacement is
+    written atomically, so the canonical path is never missing.
+    """
+    stamp = _as_utc(now).strftime("%Y%m%dT%H%M%S%fZ")
+    for attempt in range(_ARCHIVE_ATTEMPTS):
+        suffix = f"-{attempt}" if attempt else ""
+        aside = path.with_name(f"{path.stem}.unreadable-{stamp}{suffix}{path.suffix}")
+        try:
+            os.link(path, aside)
+        except (FileExistsError,):  # noqa: B013 -- name taken: try the next
+            continue
+        return aside
+    raise FileExistsError(f"no free archive name for {path} after {_ARCHIVE_ATTEMPTS}")
 
 
 def _existing_rows(path: Path, now: datetime) -> tuple[pl.DataFrame, str | None]:
@@ -190,19 +224,18 @@ def _existing_rows(path: Path, now: datetime) -> tuple[pl.DataFrame, str | None]
 
     An absent ledger is empty. An ``OSError`` (permissions, a lost volume)
     propagates so the file is left as it is. A file that opens but does not
-    parse is moved aside rather than overwritten, and the note says where.
+    parse is archived under a unique name before it is replaced, and the
+    note says where.
     """
     try:
         return read_runs(path), None
     except (FileNotFoundError,):  # noqa: B013 -- removed since the check
         return pl.DataFrame(schema=RUNS_SCHEMA), None
     except (pl.exceptions.PolarsError,) as error:  # noqa: B013 -- unparseable
-        stamp = _as_utc(now).strftime("%Y%m%dT%H%M%SZ")
-        aside = path.with_name(f"{path.stem}.unreadable-{stamp}{path.suffix}")
-        path.rename(aside)
+        aside = _archive_unreadable(path, now)
         return pl.DataFrame(schema=RUNS_SCHEMA), (
             f"could not parse the ledger ({type(error).__name__}: {error}); "
-            f"moved it to {aside} and started a new one with this row"
+            f"archived it as {aside} and started a new one with this row"
         )
 
 

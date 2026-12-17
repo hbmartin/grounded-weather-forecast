@@ -288,7 +288,10 @@ Routine scheduling settings are validated after the lock is acquired and before
 the success-stamp check. Restore ignores synthetic settings, rebuilds the
 dataset and alignment (not ensembles) so it evaluates the matrix the current
 code and configuration describe, performs only live evaluation, and leaves the
-success stamp untouched.
+success stamp untouched. If either rebuild stage fails, the retained matrix is
+the old one, so restore skips the backtest (`restore backtest skipped: <stage>
+failed`) and fails, leaving scores and approvals as they were; truth-QC and the
+report still run. A scheduled run keeps scoring after a failed alignment.
 The hourly job's standalone `--restore` child returns 3 after diagnostics when
 evaluation is pending, retaining the incomplete recovery status.
 

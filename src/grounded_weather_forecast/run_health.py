@@ -1,5 +1,6 @@
 """Pure eligibility, chronology, and uncertainty rules for CLI run evidence."""
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -8,6 +9,7 @@ from typing import Any
 import polars as pl
 
 from grounded_weather_forecast.clocks import aware_utc
+from grounded_weather_forecast.status import EXIT_CONTENTION
 
 STARTED_KIND = "started"
 # A started row older than this, with no terminal row, is abandoned. Backtest,
@@ -16,6 +18,10 @@ STARTED_KIND = "started"
 _LONG_COMMANDS = frozenset({"backfill", "backtest", "maintain", "recover", "report"})
 _LONG_RUN_LIMIT = timedelta(hours=24)
 _RUN_LIMIT = timedelta(hours=6)
+# Arguments that decide whether a run does its work, not which work it is: a
+# scheduled backtest that may skip unchanged truth and a restore that always
+# evaluates do the same work.
+_NON_WORK_ARGS = frozenset({"skip_if_truth_unchanged"})
 _OPEN_RUNS_SCHEMA = pl.Schema(
     {
         "command": pl.String(),
@@ -139,20 +145,76 @@ def open_run_limits() -> str:
     return f"{hours} h; {long_hours} h for {', '.join(sorted(_LONG_COMMANDS))}"
 
 
-def _terminal_starts(frame: pl.DataFrame, cutoff: datetime) -> pl.DataFrame:
-    """Per command, the latest start of a run that recorded its end by ``cutoff``."""
+def work_key(args_json: object) -> str | None:
+    """What a run evaluated, from its recorded arguments; ``None`` if unknown."""
+    if not isinstance(args_json, str):
+        return None
+    try:
+        arguments = json.loads(args_json)
+    except ValueError:
+        return None
+    if not isinstance(arguments, dict):
+        return None
+    return json.dumps(
+        {key: value for key, value in arguments.items() if key not in _NON_WORK_ARGS},
+        sort_keys=True,
+    )
+
+
+def _with_work(frame: pl.DataFrame) -> pl.DataFrame:
+    if "args_json" not in frame.columns:
+        return frame.with_columns(pl.lit(None, dtype=pl.String).alias("_work"))
+    return frame.with_columns(
+        pl.col("args_json")
+        .map_elements(work_key, return_dtype=pl.String, skip_nulls=False)
+        .alias("_work")
+    )
+
+
+def _terminal_runs(frame: pl.DataFrame, cutoff: datetime) -> pl.DataFrame:
+    """Runs that recorded their end by ``cutoff`` and could supersede a start.
+
+    A run that exited on lock contention never started its work, so it
+    supersedes nothing: the run holding the lock is still going.
+    """
     ended = (
         pl.col("ended_at").is_not_null() & (pl.col("ended_at") <= cutoff)
         if "ended_at" in frame.columns
         else pl.lit(value=True)
     )
+    contended = (
+        pl.col("exit_code").fill_null(0) == EXIT_CONTENTION
+        if "exit_code" in frame.columns
+        else pl.lit(value=False)
+    )
+    return frame.filter(
+        (pl.col("record_kind").is_null() | (pl.col("record_kind") != STARTED_KIND))
+        & ended
+        & ~contended
+    ).select(
+        "command",
+        pl.col("started_at").alias("_terminal_started"),
+        pl.col("_work").alias("_terminal_work"),
+    )
+
+
+def _superseded(starts: pl.DataFrame, terminal: pl.DataFrame) -> pl.DataFrame:
+    """Row ids of starts a later finished run of the same work replaced.
+
+    The same work is the same command with the same work-selecting arguments
+    (``work_key``); a row without recorded arguments matches on the command
+    alone, as every row did before arguments were compared.
+    """
+    same_work = (
+        pl.col("_work").is_null()
+        | pl.col("_terminal_work").is_null()
+        | (pl.col("_work") == pl.col("_terminal_work"))
+    )
     return (
-        frame.filter(
-            (pl.col("record_kind").is_null() | (pl.col("record_kind") != STARTED_KIND))
-            & ended
-        )
-        .group_by("command")
-        .agg(pl.col("started_at").max().alias("_superseded_before"))
+        starts.join(terminal, on="command", how="inner")
+        .filter((pl.col("_terminal_started") > pl.col("started_at")) & same_work)
+        .select("_row")
+        .unique()
     )
 
 
@@ -161,9 +223,10 @@ def open_runs(frame: pl.DataFrame, now: datetime) -> pl.DataFrame:
 
     The ledger replaces a ``started`` row with its terminal row under one
     lock, so any ``started`` row left is a run with no recorded end. Once a
-    later run of the same command has recorded its end, the old row is
-    superseded and no longer listed: the failure it records has been
-    followed by a run that finished.
+    later run of the same work (``_superseded``) has recorded its end, the
+    old row is superseded and no longer listed: the failure it records has
+    been followed by a run that finished. A lock-contention exit is not such
+    a run.
     """
     if frame.is_empty() or not {"record_kind", "started_at", "command"}.issubset(
         frame.columns
@@ -177,13 +240,13 @@ def open_runs(frame: pl.DataFrame, now: datetime) -> pl.DataFrame:
         .then(pl.lit(_LONG_RUN_LIMIT))
         .otherwise(pl.lit(_RUN_LIMIT))
     )
-    superseded_before = pl.col("_superseded_before")
+    with_work = _with_work(frame)
+    starts = with_work.filter(pl.col("record_kind") == STARTED_KIND).with_row_index(
+        "_row"
+    )
+    superseded = _superseded(starts, _terminal_runs(with_work, cutoff))
     return (
-        frame.filter(pl.col("record_kind") == STARTED_KIND)
-        .join(_terminal_starts(frame, cutoff), on="command", how="left")
-        .filter(
-            superseded_before.is_null() | (superseded_before <= pl.col("started_at"))
-        )
+        starts.join(superseded, on="_row", how="anti")
         .select(
             "command",
             "started_at",
