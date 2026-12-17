@@ -17,6 +17,9 @@ from grounded_weather_forecast.reports.drift import (
     CONSENSUS_SKIPPED_TIER,
     RESIDUAL_SKIPPED_TIER,
     _event_evidence,
+    _event_window,
+    _pair_differences,
+    _pair_scale,
     _pair_series,
     consensus_alarms,
     drift_report,
@@ -600,6 +603,57 @@ class TestVerdictScope:
         latched = provider_alerts(matrix, station_drift(matrix), tmp_path, (PRESSURE,))
         assert red_sources(latched) == set()
 
+    @staticmethod
+    def station_shift_weeks_ago(name):
+        """A lone alarm verified by truth that shifted 50 to 42 days ago."""
+        base = synthetic_hourly_matrix(
+            days=100,
+            sources=("a", "b", "c"),
+            noise_sd={"a": 0.3, "b": 3.0, "c": 3.0},
+            seed=4,
+            max_lead=24,
+        )
+        newest = base["valid_time"].max()
+        shifted_truth = pl.col("valid_time").is_between(
+            newest - timedelta(days=50), newest - timedelta(days=42)
+        )
+        matrix = base.with_columns(
+            pl.when(shifted_truth)
+            .then(pl.col("t__temp_c__inst") + 1.0)
+            .otherwise(pl.col("t__temp_c__inst"))
+            .alias("t__temp_c__inst")
+        )
+        return as_variable(matrix, name) if name != "temp_c" else matrix
+
+    @pytest.mark.parametrize(
+        ("name", "variable"),
+        [("pressure_sea_hpa", PRESSURE), ("temp_c", TEMP)],
+        ids=["pressure", "temperature"],
+    )
+    @pytest.mark.parametrize(
+        ("break_days_ago", "red"),
+        [(20, {"a"}), (55, set())],
+        ids=["break-after-the-alarm", "break-before-the-alarm"],
+    )
+    def test_a_latch_speaks_only_for_alarms_verified_after_its_break(
+        self, tmp_path, name, variable, break_days_ago, red
+    ):
+        """A fresh latch demoted an alarm whose verifying observations all
+        preceded the station's break (2026-12-17 review)."""
+        matrix = self.station_shift_weeks_ago(name)
+        assert red_sources(provider_alerts(matrix, None, tmp_path, (variable,))) == {
+            "a"
+        }
+        broke = matrix["issue_time"].max() - timedelta(days=break_days_ago)
+        verdict = dated_verdict(
+            matrix,
+            latched=True,
+            attribution="station_drift",
+            break_date=broke.date().isoformat(),
+        )
+        alerts = provider_alerts(matrix, verdict, tmp_path, (variable,))
+        assert red_sources(alerts) == red
+
     def test_a_wind_wall_is_not_blamed_on_the_temperature_sensor(self):
         matrix = as_wind(truth_shift_matrix())
         report = drift_report(matrix, (WIND,), station_drift(matrix))
@@ -641,6 +695,31 @@ class TestStableLeadSupport:
             .otherwise(pl.col("lead_hours"))
             .alias("lead_hours")
         )
+
+    def test_a_lead_bin_on_a_bucket_edge_is_centred_within_each_bucket(self):
+        """57 and 63 minutes share a 10-minute bin but not a bucket: a stable
+        offset at 63 minutes moved the 1-3h mean when the peer stopped
+        forecasting that lead (2026-12-17 review)."""
+        issues = [
+            datetime(2026, 9, 1, tzinfo=UTC) + timedelta(hours=i) for i in range(80)
+        ]
+        leads = (57 / 60, 63 / 60, 2.0)
+        rows = [(issue, lead) for issue in issues for lead in leads]
+        offset = {57 / 60: 0.0, 63 / 60: 2.0, 2.0: 0.0}
+        matrix = pl.DataFrame(
+            {
+                "issue_time": [issue for issue, _ in rows],
+                "lead_hours": [lead for _, lead in rows],
+                "fx__a__temp_c": [offset[lead] for _, lead in rows],
+                "fx__b__temp_c": [
+                    None if lead == 63 / 60 and issue >= issues[40] else 0.0
+                    for issue, lead in rows
+                ],
+            }
+        )
+        differences = _pair_differences(matrix, "temp_c", ["a", "b"])
+        one_to_three = differences.filter(pl.col("lead_bucket") == "1-3h")["a|b"]
+        assert float(one_to_three.max() - one_to_three.min()) == pytest.approx(0.0)
 
     @pytest.mark.parametrize("second_lead", [2.0, 1.5], ids=["whole", "fractional"])
     def test_a_dropped_lead_is_not_peer_evidence(self, second_lead):
@@ -806,6 +885,51 @@ class TestEventWindow:
         separation = self.separation(present, self.span(present, 180, 199))
         assert separation is not None
         assert separation > 1.0
+
+    def test_a_spike_that_recovered_at_onset_is_not_evidence(self):
+        """Settled at +1 over an older 0, a brief +9 spike ends as the event
+        begins: the event sits at its local level, not a change from it, even
+        though it differs from the long-run median (2026-12-17 review)."""
+        present = self.pair([0.0] * 100 + [1.0] * 76 + [9.0] * 4 + [1.0] * 20)
+        assert self.separation(present, self.span(present, 180, 199)) == 0.0
+
+    def test_a_change_back_to_an_older_level_at_onset_is_evidence(self):
+        """Settled at +3 for 80 issues, back to the pair's older 0 as the event
+        begins: a change at the event, though 0 is its long-run median
+        (2026-12-17 review)."""
+        present = self.pair([0.0] * 100 + [3.0] * 80 + [0.0] * 20)
+        separation = self.separation(present, self.span(present, 180, 199))
+        assert separation is not None
+        assert separation > 1.0
+
+    def test_twelve_rows_at_one_cadence_make_a_baseline(self):
+        """Twelve inclusive event issues span eleven steps; a baseline of that
+        length held only eleven issues at the same cadence (2026-12-17
+        review)."""
+        present = self.pair([0.0] * _MIN_EVENT_ROWS + [-8.0] * _MIN_EVENT_ROWS)
+        issue_us = present["issue_time"].dt.epoch("us").to_numpy()
+        event = self.span(present, _MIN_EVENT_ROWS, 2 * _MIN_EVENT_ROWS - 1)
+        window = _event_window(issue_us, event)
+        assert window is not None
+        assert (window.baseline, window.event) == (0, _MIN_EVENT_ROWS)
+
+    @pytest.mark.parametrize(
+        ("before", "after", "constant"),
+        [
+            (20.0, 20.1, True),
+            (10.0, 10.1, True),
+            (1013.2, 1013.3, True),
+            (20.0, 20.2, False),
+        ],
+    )
+    def test_one_published_step_is_rounding_at_any_magnitude(
+        self, before, after, constant
+    ):
+        """20.1 - 20.0 is 0.10000000000000142, just over a 0.1 step
+        (2026-12-17 review)."""
+        series = np.array([before - before, after - before] * 30)
+        scale = _pair_scale(series, spread_floor=0.0, resolution=0.1)
+        assert (scale is None) is constant
 
     def test_every_variable_has_a_published_resolution(self):
         names = {spec.name for spec in (*HOURLY_VARIABLES, *DAILY_VARIABLES)}

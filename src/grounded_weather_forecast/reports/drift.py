@@ -26,11 +26,12 @@ import math
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from itertools import combinations
 from pathlib import Path
 from types import MappingProxyType
 from typing import cast
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import numpy.typing as npt
@@ -43,6 +44,7 @@ from grounded_weather_forecast.contracts import (
     fx_col,
     truth_col,
 )
+from grounded_weather_forecast.dataset.truth_qc import quarantine_dates
 from grounded_weather_forecast.health_policy import truth_qc_refresh_time
 from grounded_weather_forecast.leads import hourly_bucket_expr
 
@@ -98,10 +100,17 @@ _STATION_TEMPERATURE_VARIABLES = frozenset(
 # needs at least this many shared issues during the event and as many in the
 # event length just before it.
 _MIN_EVENT_ROWS = 12
-# The event's rows must also sit away from the pair's level before the event
-# (the median of every earlier shared issue), so a split that came and went
-# before the event cannot count: by at least this many standard errors of the
-# difference of the two medians, ...
+# The change Page-Hinkley scores must begin in the event, or no earlier than
+# this share of the event length before its start (an early onset counts).
+_EVENT_ONSET_TOLERANCE = 0.25
+# The level before that change must be settled, not a transient: at least
+# this share of the event length before the change lies within this many
+# pair scales of its median.
+_SETTLED_SHARE = 0.75
+_SETTLED_SIGMA = 2.0
+# The event's rows must also sit away from that local level, so a split that
+# came and went before the event cannot count: by at least this many
+# standard errors of the difference of the two medians, ...
 _EVENT_LEVEL_SE = 3.0
 # ... and never less than this many pair scales. Issues are autocorrelated,
 # so the white-noise standard error is optimistic for a long event.
@@ -126,6 +135,9 @@ _PAIR_RESOLUTION: Mapping[str, float] = MappingProxyType(
         "pop": 0.01,
     }
 )
+# Differences are sums of rounded floats: 20.1 - 20.0 is 0.10000000000000142.
+# A change of one published step is still one step within this tolerance.
+_RESOLUTION_RTOL = 1e-9
 # Lead centring bins: collection snapshots fall on a 10-minute grid.
 _LEAD_BINS_PER_HOUR = 6
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -588,10 +600,13 @@ def _pair_differences(
     """Per issue and lead bucket, the mean lead-centred difference of each pair.
 
     Each pair's difference is first centred by its median at that lead, on
-    the 10-minute snapshot grid, over the whole window. An offset that is
-    stable within each 10-minute lead bin then contributes nothing, and a
-    bucket's mean does not move when one lead goes missing. An offset that
-    varies inside a bin (a steep lead curve) is only partly removed.
+    the 10-minute snapshot grid, within its bucket, over the whole window. An
+    offset that is stable within each 10-minute lead bin of a bucket then
+    contributes nothing, and a bucket's mean does not move when one lead goes
+    missing. A bin that straddles a bucket edge (57 and 63 minutes) is
+    centred separately on each side, so one bucket's leads never set the
+    other's centre. An offset that varies inside a bin (a steep lead curve)
+    is only partly removed.
     """
     pairs = [f"{first}|{second}" for first, second in combinations(sources, 2)]
     return (
@@ -610,7 +625,8 @@ def _pair_differences(
         )
         .fill_nan(None)
         .with_columns(
-            pl.col(pair) - pl.col(pair).median().over("_lead") for pair in pairs
+            pl.col(pair) - pl.col(pair).median().over("lead_bucket", "_lead")
+            for pair in pairs
         )
         .group_by("issue_time", "lead_bucket")
         .agg(pl.col(pairs).mean())
@@ -648,7 +664,7 @@ def _pair_scale(
     one, such as an identical baseline before a step, is scaled by at least
     ``spread_floor``, so the step counts and rounding blips do not.
     """
-    if float(np.ptp(series)) <= resolution:
+    if float(np.ptp(series)) <= resolution * (1 + _RESOLUTION_RTOL):
         return None
     robust = _residual_scale(series)
     scale = max(robust.scale, spread_floor) if robust.degenerate else robust.scale
@@ -665,14 +681,18 @@ def _standardized(values: FloatArray, scale: float) -> FloatArray:
     return np.clip(centred, -_PH_CLIP_SIGMA, _PH_CLIP_SIGMA)
 
 
-def _separation(standardized: FloatArray) -> float:
-    """Page-Hinkley excursion over its own alarm threshold.
+def _scored_excursion(standardized: FloatArray) -> tuple[float, _Excursion]:
+    """Page-Hinkley excursion over its own alarm threshold, and the excursion.
 
     Dividing by the threshold, which grows with the series length, keeps
     pairs with more shared issues from looking more separated.
     """
     _, excursion = _page_hinkley_event(standardized)
-    return excursion.size / _ph_lambda(standardized.shape[0])
+    return excursion.size / _ph_lambda(standardized.shape[0]), excursion
+
+
+def _separation(standardized: FloatArray) -> float:
+    return _scored_excursion(standardized)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -707,11 +727,13 @@ def _epoch_us(moment: datetime) -> int:
 @dataclass(frozen=True, slots=True)
 class _EventWindow:
     """Row positions in a pair: baseline ``[baseline, event)``, event
-    ``[event, stop)``."""
+    ``[event, stop)``; the event's start and its length, in microseconds."""
 
     baseline: int
     event: int
     stop: int
+    start_us: int
+    span_us: int
 
 
 def _event_window(
@@ -721,31 +743,60 @@ def _event_window(
 
     The event's own rows, and the baseline: the pair's rows in the event
     length just before it, bounded in time so a forecast gap cannot reach
-    back weeks. Each side needs at least ``_MIN_EVENT_ROWS``.
+    back weeks. Each side needs at least ``_MIN_EVENT_ROWS``. The event's
+    issues are inclusive at both ends, so twelve issues at one cadence span
+    eleven steps; the length adds one step (the median spacing of the
+    event's issues), and a baseline at the same cadence also holds twelve.
     """
     start, end = (_epoch_us(moment) for moment in event)
-    baseline = int(np.searchsorted(issue_us, start - (end - start), side="left"))
     first = int(np.searchsorted(issue_us, start, side="left"))
     stop = int(np.searchsorted(issue_us, end, side="right"))
-    if stop - first < _MIN_EVENT_ROWS or first - baseline < _MIN_EVENT_ROWS:
+    if stop - first < _MIN_EVENT_ROWS:
         return None
-    return _EventWindow(baseline=baseline, event=first, stop=stop)
+    step = int(np.median(np.diff(issue_us[first:stop])))
+    span = end - start + step
+    baseline = int(np.searchsorted(issue_us, start - span, side="left"))
+    if first - baseline < _MIN_EVENT_ROWS:
+        return None
+    return _EventWindow(
+        baseline=baseline, event=first, stop=stop, start_us=start, span_us=span
+    )
 
 
-def _left_usual_level(pair: _PairSeries, window: _EventWindow, scale: float) -> bool:
-    """Whether the event's rows sit away from the pair's level before the event.
+def _carried_change(
+    pair: _PairSeries, window: _EventWindow, change: int, scale: float
+) -> bool:
+    """Whether the change Page-Hinkley scored is the event's, and held.
 
-    That level is the median of every shared issue before the event, the
-    baseline included (so at least ``_MIN_EVENT_ROWS``). A split that came
-    and went in the baseline leaves a Page-Hinkley excursion in the window,
-    but the event itself is back at the pair's usual level, so its gap is
-    noise: it must exceed ``_EVENT_LEVEL_SE`` standard errors of the
-    difference of the two medians, and ``_EVENT_LEVEL_FLOOR_SIGMA``. A small
-    shift held through a long event counts; a short event needs a large one.
+    ``change`` is the row where the scored excursion began. It must lie in
+    the event, or at most ``_EVENT_ONSET_TOLERANCE`` of the event's length
+    before it: a change well before the event (a split that came and went)
+    cannot corroborate it. A residual event's start is itself an estimate,
+    so a change inside a long event still counts. The level just before the
+    change, over one event length of the pair's history, must be settled
+    (``_SETTLED_SHARE`` of its rows within ``_SETTLED_SIGMA`` scales of its
+    median): the end of a transient is not a change from a level. The
+    event's rows from the change on (at least ``_MIN_EVENT_ROWS``) must then
+    sit away from that level by ``_EVENT_LEVEL_SE`` standard errors of the
+    difference of the two medians, and at least ``_EVENT_LEVEL_FLOOR_SIGMA``.
+    A change back to an older level at the event counts; a spike that came
+    and went before it does not.
     """
-    before = pair.values[: window.event]
-    during = pair.values[window.event : window.stop]
-    gap = abs(float(np.median(during)) - float(np.median(before)))
+    changed_at = int(pair.issue_us[change])
+    if changed_at < window.start_us - _EVENT_ONSET_TOLERANCE * window.span_us:
+        return False
+    first = int(np.searchsorted(pair.issue_us, changed_at - window.span_us, "left"))
+    before = pair.values[first:change]
+    if before.shape[0] < _MIN_EVENT_ROWS:
+        return False
+    level = float(np.median(before))
+    settled = float(np.mean(np.abs(before - level) <= _SETTLED_SIGMA * scale))
+    if settled < _SETTLED_SHARE:
+        return False
+    during = pair.values[max(change, window.event) : window.stop]
+    if during.shape[0] < _MIN_EVENT_ROWS:
+        return False
+    gap = abs(float(np.median(during)) - level)
     noise = _MEDIAN_SE_FACTOR * math.sqrt(1 / during.shape[0] + 1 / before.shape[0])
     return gap >= max(_EVENT_LEVEL_FLOOR_SIGMA, _EVENT_LEVEL_SE * noise) * scale
 
@@ -764,10 +815,11 @@ def _event_evidence(pair: _PairSeries, event: IssueSpan | None) -> _PairEvidence
     The scale comes from the pair's whole history (at least ``_MIN_ROWS``
     shared issues); the tested rows are centred on their own median. For an
     event, the separation is the change across the event's window, and it is
-    *carried* only if the event's own rows left the pair's usual level: a
-    split that recovered before the event cannot corroborate it, nor can one
-    the pair never forecast into (``None``), nor one that broke well before
-    the window and stayed broken (no change across it).
+    *carried* only if that same change began at the event and moved the pair
+    off a settled level (``_carried_change``): a split that recovered
+    before the event cannot corroborate it, nor can one the pair never
+    forecast into (``None``), nor one that broke well before the window and
+    stayed broken (no change across it).
     """
     if event is None:
         if pair.scale is None:
@@ -779,9 +831,11 @@ def _event_evidence(pair: _PairSeries, event: IssueSpan | None) -> _PairEvidence
     if pair.scale is None:
         return _PairEvidence(separation=0.0, carried=True)
     tested = pair.values[window.baseline : window.stop]
+    separation, excursion = _scored_excursion(_standardized(tested, pair.scale))
+    change = window.baseline + excursion.start
     return _PairEvidence(
-        separation=_separation(_standardized(tested, pair.scale)),
-        carried=_left_usual_level(pair, window, pair.scale),
+        separation=separation,
+        carried=_carried_change(pair, window, change, pair.scale),
     )
 
 
@@ -950,21 +1004,73 @@ def _evidence_detail(
     return detail
 
 
+def _break_start(
+    truth_qc: Mapping[str, object] | None, timezone: str
+) -> datetime | None:
+    """When the latched station break began, at local midnight of its date.
+
+    ``None`` when the verdict names no usable break window: a latch then
+    covers every alarm, as before break dates were read.
+    """
+    if not isinstance(truth_qc, Mapping) or not (dates := quarantine_dates(truth_qc)):
+        return None
+    return datetime.combine(dates[0], time(), tzinfo=ZoneInfo(timezone))
+
+
+def _verified_until(matrix: pl.DataFrame, row: Mapping[str, object]) -> datetime | None:
+    """The latest valid time verifying a residual alarm's event, if known."""
+    event = row.get("event")
+    if event is None or "valid_time" not in matrix.columns:
+        return None
+    start, end = cast(IssueSpan, event)
+    latest = (
+        _with_lead_bucket(matrix.select("issue_time", "lead_hours", "valid_time"))
+        .filter(
+            pl.col("issue_time").is_between(start, end)
+            & (pl.col("lead_bucket") == str(row["lead_bucket"]))
+        )["valid_time"]
+        .max()
+    )
+    return latest if isinstance(latest, datetime) else None
+
+
+def _latch_covers(
+    matrix: pl.DataFrame, row: Mapping[str, object], break_start: datetime | None
+) -> bool:
+    """Whether a station break can explain this alarm's residuals.
+
+    Truth is quarantined from the break date (``quarantine_dates``). An alarm
+    whose verifying observations all precede it was verified against good
+    truth, so the latch says nothing about it.
+    """
+    if break_start is None:
+        return True
+    verified = _verified_until(matrix, row)
+    return verified is None or verified >= break_start
+
+
 def _judge_residuals(
     rows: list[dict[str, object]],
     standouts: Mapping[tuple[str, str], tuple[float, float]],
     verdict: Mapping[str, object] | None,
     *,
     common: bool,
+    covered: frozenset[tuple[str, str]],
 ) -> None:
-    """Keep a residual alarm pageable only with truth-free peer evidence."""
+    """Keep a residual alarm pageable only with truth-free peer evidence.
+
+    ``covered`` names the (source, bucket) alarms a latched station break
+    can explain; outside a wall, an alarm it cannot explain stays red.
+    """
     for row in rows:
         key = (str(row["source"]), str(row["lead_bucket"]))
         if (standout := standouts.get(key)) is not None:
-            row["detail"] = _evidence_detail(row, standout, verdict)
+            row["detail"] = _evidence_detail(
+                row, standout, verdict if key in covered else None
+            )
         elif common:
             row["tier"] = RESIDUAL_COMMON_TIER
-        else:
+        elif key in covered:
             row["tier"] = RESIDUAL_SUSPECT_TIER
             row["detail"] = (
                 f"{row['detail']}; station truth is suspect (latched "
@@ -978,6 +1084,7 @@ def _collapse_common_mode(
     matrix: pl.DataFrame,
     truth_qc: Mapping[str, object] | None,
     now: datetime,
+    timezone: str = "UTC",
 ) -> list[dict[str, object]]:
     """Ask residual alarms for truth-free evidence when truth is in doubt.
 
@@ -988,12 +1095,14 @@ def _collapse_common_mode(
     ``peer_standouts`` in the same lead bucket. Without it, a wall row
     folds into one attributed headline per variable (future-work #24's
     cross-method invariant) and a lone alarm under a station verdict drops
-    to the amber ``residual_suspect`` tier.
+    to the amber ``residual_suspect`` tier, if its verifying observations
+    reach the verdict's break date (``timezone`` is the station's).
     """
     newest = matrix["issue_time"].max() if "issue_time" in matrix.columns else None
     verdict = _fresh_drift_verdict(
         truth_qc, newest if isinstance(newest, datetime) else None, now
     )
+    break_start = _break_start(truth_qc, timezone) if verdict is not None else None
     by_variable: dict[str, set[str]] = {}
     for row in rows:
         if row["tier"] == "residual":
@@ -1018,11 +1127,17 @@ def _collapse_common_mode(
             for row in alarmed_rows
             if row.get("event") is not None
         }
+        latched = _station_drift_latched(scoped)
         _judge_residuals(
             alarmed_rows,
             peer_standouts(matrix, variable_name, events),
             scoped,
             common=common,
+            covered=frozenset(
+                (str(row["source"]), str(row["lead_bucket"]))
+                for row in alarmed_rows
+                if latched and _latch_covers(matrix, row, break_start)
+            ),
         )
         if not common:
             continue
@@ -1049,6 +1164,7 @@ def drift_report(
     truth_qc: Mapping[str, object] | None = None,
     *,
     now: datetime | None = None,
+    timezone: str = "UTC",
 ) -> pl.DataFrame:
     """All alarms and skip notes across both tiers, one row each.
 
@@ -1074,7 +1190,9 @@ def drift_report(
             *residual_alarms(matrix, variable),
         )
     ]
-    rows = _collapse_common_mode(rows, matrix, truth_qc, now or datetime.now(UTC))
+    rows = _collapse_common_mode(
+        rows, matrix, truth_qc, now or datetime.now(UTC), timezone
+    )
     return pl.DataFrame(
         [{key: value for key, value in row.items() if key != "event"} for row in rows],
         schema={
