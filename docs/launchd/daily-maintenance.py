@@ -308,10 +308,12 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
         # reads MANAGED_BACKTEST stays managed, so its progress and per-fold
         # storage probes still run. One that reads only the outcome path (main
         # from the per-fold probe, #191, up to the marker, #210; never
-        # deployed) runs unmanaged here, and the score writer's own probe is
-        # its last check. The deployed project predates #191; its wrapper,
-        # like the older installed one, stops the stage instead of launching
-        # the child when staging fails.
+        # deployed) runs unmanaged here: its per-fold probes are off, but with
+        # GWF_RUNTIME_ROOT set it still probes at startup and before
+        # promotion, and the score writer's own probe is the final check
+        # before a score file is replaced. The deployed project predates #191;
+        # its wrapper, like the older installed one, stops the stage instead
+        # of launching the child when staging fails.
         print(
             f"create backtest scratch stage in "
             f"{scratch or 'the configured temp directory'}: {error}; "

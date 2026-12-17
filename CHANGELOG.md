@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `verify-attribution --forecast PATH` checks a served forecast slice by
+  slice against the newest approval. It expects each slice serving can emit
+  (hourly below 96 h, daily below lead day 10, minutely `minutely_*`
+  constructions), joins values to it through the canonical lead buckets, and
+  accepts an unattributed value only as a named override: rainfall
+  reconciliation or safeguard, row fallback, pin, or a minutely construction
+  that did not apply. It also requires the issue's history rows to carry
+  this build's `serving_identity()`, and exits 1 on any problem.
 - `launch-grounded` accepts a `neighbors` mode for a runtime-root
   `ingest-neighbors` agent, logging to `logs/neighbors.log`.
 - Research note: [assessment of the comprehensive review](docs/research/review-assessment-2026-12-16.md).
@@ -49,10 +57,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   evidence identity does not cover. It also says which projects keep the
   per-fold probes when the wrapper cannot stage an outcome file:
   outcome-path-only projects run from #191, which added the probe, up to
-  #210. Its rehearsal checks release attribution per product, variable and
-  lead with a `jq` summary, since one surviving approval makes the forecast's
-  top-level `release_ids` non-empty, and checks that new history rows carry
-  a `serving_build`.
+  #210, and still probe at startup and before promotion; the score writer's
+  probe is the final check before a file is replaced. Its rehearsal runs
+  `verify-attribution` on a fresh issue's forecast, since one surviving
+  approval makes the top-level `release_ids` non-empty. A `jq` summary it
+  first used keyed daily points by `lead_days` and minutely by one merged
+  bucket, missed absent slices, counted any release ID and null values, and
+  failed reconciled values inside approved slices.
 - A retry that raised or was cancelled (a null exit code) no longer
   supersedes the abandoned run it retried; only a success or a backtest with
   no fold yet does.
