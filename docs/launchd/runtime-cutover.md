@@ -105,11 +105,23 @@ could not execute the launcher or its system-disk interpreter.
    database. SQLite recreates its WAL and SHM files.
 3. Validate copied plists with `plutil -lint`. In an isolated on-volume workspace,
    pin the final deployment commit and use its source and config to build a
-   dataset, run alignment, backtest all live products and predict. Because
-   the evidence identity includes reporting and dashboard Python code,
-   qualify the exact deployed commit even for an operations-only change.
-   Check that the ready forecast has
-   hourly temperature and humidity intervals. Exercise an hourly write error
+   dataset, run alignment and predict, so the exact revision is exercised even
+   for an operations-only change.
+   - Approvals carry over only while they stay compatible with the candidate's
+     evidence identity, config fingerprint and dataset signatures. The
+     evidence identity, `evaluation.code_identity()`, covers the backtest,
+     blender, input-preparation and truth code (`EVIDENCE_ROOTS`). It does not
+     cover selection, serving, reporting or dashboard code, whose own
+     identities only re-elect or attribute.
+   - Print the candidate's identity with
+     `uv run python -c "from grounded_weather_forecast.evaluation import code_identity; print(code_identity())"`
+     and compare it with the `code_version` that each selection of the live
+     approval records.
+   - If they differ, or the workspace's `predict` serves with no
+     `release_ids`, backtest all live products in the workspace and predict
+     again.
+   - Check that the ready forecast has hourly temperature and humidity
+     intervals. Exercise an hourly write error
    and the missing-mount and required-log refusals before installing the agents.
 4. Rehearse the rollback `ProgramArguments` and `GWF_JOB_LOG_VIA_UV` pairs with
    the migrated runtime settings. For an original `/bin/sh` command, use shell
@@ -148,8 +160,13 @@ Managed backtests, the ones the maintenance wrapper runs under
 `GWF_RUNTIME_ROOT`, probe the configured scratch and score directories by
 writing, syncing, renaming and removing a disposable file in each directory.
 The wrapper marks its child as managed with `_GWF_MANAGED_BACKTEST` whether or
-not it could stage the child's outcome file, so the probes below also run when
-a full scratch volume left the child without one.
+not it could stage the child's outcome file. A project from #210 on reads that
+marker, so the probes below also run when a full scratch volume left the child
+without one. A project that reads only the outcome path is `main` between the
+per-fold probe (#198) and the marker (#210), and was never deployed. Such a
+project runs unmanaged when scratch staging fails, and the score writer's own
+probe is its last check. The project deployed before #198 has no per-fold
+probe, and the wrapper ships with its project.
 At launch the backtest first creates and lists the score directory without
 writing, then reclaims abandoned score stages, then probes: on a volume too
 full for the probe's own file, the reclaimed stages are the space it needs.

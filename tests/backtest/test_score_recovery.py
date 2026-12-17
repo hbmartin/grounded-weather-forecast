@@ -903,6 +903,28 @@ def test_a_reclamation_that_cannot_delete_says_why(
     assert "Operation not permitted" in out
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists any directory")
+def test_a_reclamation_that_cannot_list_says_why(tmp_path, monkeypatch, orphan, capsys):
+    """``Path.glob`` swallowed EACCES, so a score directory that allowed
+    traversal but denied listing looked empty: nothing was reclaimed and
+    nothing was printed (2026-12-17 review)."""
+    config = write_config(tmp_path)
+    scores = config.dataset.dir / "scores"
+    scores.mkdir(parents=True)
+    stuck = orphan(scores, "stuck")
+    scores.chmod(0o300)
+    try:
+        _build_on_a_full_volume(tmp_path, monkeypatch)
+        out = capsys.readouterr().out
+    finally:
+        scores.chmod(0o700)
+    assert stuck.exists()
+    assert "skipped temporary discovery failed" in out
+    assert "Permission denied" in out
+    _build_on_a_full_volume(tmp_path, monkeypatch)
+    assert not stuck.exists()
+
+
 def test_a_reclamation_cut_short_reports_what_it_deleted(
     tmp_path, monkeypatch, orphan, capsys
 ):

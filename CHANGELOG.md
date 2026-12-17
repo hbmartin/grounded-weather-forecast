@@ -38,7 +38,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   they write. A full shared volume used to fail the build first, so the
   scheduled run skipped the backtest that reclaims and failed again every day.
   They print every stage left behind and why, and the stages deleted before a
-  failed guard release.
+  failed guard release. The score directory is listed with `os.scandir`, so a
+  directory that denies listing reports `temporary discovery failed: …
+  Permission denied`. `Path.glob` swallowed that error, so such a directory
+  looked empty and reclamation printed nothing.
+- The cutover runbook ties fresh approvals to the evidence identity and
+  approval compatibility, not to reporting or dashboard code, which the
+  evidence identity does not cover. It also says which projects keep the
+  per-fold probes when the wrapper cannot stage an outcome file.
 - A retry that raised or was cancelled (a null exit code) no longer
   supersedes the abandoned run it retried; only a success or a backtest with
   no fold yet does.
