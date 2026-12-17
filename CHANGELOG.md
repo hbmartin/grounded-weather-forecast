@@ -56,7 +56,15 @@ adheres to [Semantic Versioning](https://semver.org/).
   (20.1 − 20.0 is 0.10000000000000142).
 - A residual event's length includes one issue step, so twelve event issues
   at one cadence have a twelve-issue baseline.
-
+- A `[predict.methods]` minutely pin now serves. Minutely read its approvals
+  directly, so a pin was ignored with or without one; it now goes through
+  `method_for` like hourly and daily, and serves with no release attribution.
+- A live-gate replacement is compared with the failing method cohort by
+  cohort. One failing loss, pooled first, was the bar in both cohorts, so a
+  candidate better in each cohort could be blocked, and one the running build
+  serves worse could be chosen when the pooled evidence failed.
+- The automatic-recovery signature includes the election identity, so fixing
+  a pin or `[promotion]` during the six-hour cooldown retries at once.
 - A skip's re-election promotes only from the evaluation IDs its record
   verified. It used to elect the newest evaluation sharing the identity,
   which could be another window or a file without a receipt.
@@ -97,11 +105,16 @@ adheres to [Semantic Versioning](https://semver.org/).
     refused;
   - `orographic_equal_weight`, as a pin or a gate reference, needs
     `[precipitation.orographic_prior]`.
-- The dashboard compares served forecasts against every product's live board,
-  not only the first one found, so hourly rows get their promises when a daily
-  board exists. The `serving diverged` alert pools release cohorts as the live
-  gate does before applying `min_live_n`. It reports a probability slice with
-  no recorded Brier as not evaluable.
+- The dashboard's `serving diverged` alert is the live gate's own verdict on
+  the current approvals (`serve/selection.py::live_gate_review`): the same
+  14-day station-anchored evidence, each approval's eligible releases (so
+  another truth target's cohorts never count), short cohorts and the current
+  serving build. It used to pool every served cohort in the history, under a
+  five-row floor, against a promise blended from every board. An approved
+  probability slice without a recorded Brier is not evaluable, and pins are
+  listed as never gated. The served-vs-realized panel compares each cohort
+  with the promise its own release recorded, instead of n-weighting every
+  live board on disk, archived evaluations included.
 
 - The backtest scores hourly leads below 96 h only, the horizon the hourly
   product serves (`[backtest] max_scored_lead_hours`, default 96). The

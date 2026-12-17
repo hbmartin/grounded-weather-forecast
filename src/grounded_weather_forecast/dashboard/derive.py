@@ -16,12 +16,14 @@ from grounded_weather_forecast.contracts import (
 )
 from grounded_weather_forecast.dashboard.context import DashboardContext
 from grounded_weather_forecast.dashboard.truth_qc import truth_qc_freshness
+from grounded_weather_forecast.reports.approval_report import approval_gate_review
 from grounded_weather_forecast.reports.correlation import error_correlation
 from grounded_weather_forecast.reports.truth_qc import TruthQCFreshness
 from grounded_weather_forecast.reports.verification import (
-    compare_to_backtest,
+    compare_to_release_promises,
     verify_history,
 )
+from grounded_weather_forecast.serve.selection import LiveGateReview
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +37,10 @@ class Derived:
     live_scores_unusable: bool = False
     """A live score file exists but could not be read or scored."""
     truth_qc_freshness: TruthQCFreshness | None = None
+    live_gate: LiveGateReview | None = None
+    """The live gate's own reading of the current approvals."""
+    live_gate_fault: str | None = None
+    """Why ``live_gate`` could not be computed, when it could not."""
 
 
 def _k_eff(correlation: pl.DataFrame) -> float | None:
@@ -63,6 +69,25 @@ def _k_eff(correlation: pl.DataFrame) -> float | None:
     return n / (1.0 + (n - 1) * mean_r)
 
 
+def _live_gate(ctx: DashboardContext) -> tuple[LiveGateReview | None, str | None]:
+    """The gate's review of the current approvals, or why there is none."""
+    if ctx.approval_snapshot is None or ctx.truth_hourly is None:
+        return None, None
+    if ctx.approval_fault is not None:
+        return None, ctx.approval_fault.message()
+    try:
+        review = approval_gate_review(
+            ctx.config,
+            ctx.approval_snapshot,
+            now=ctx.now,
+            truth=(ctx.truth_minute, ctx.truth_hourly, ctx.truth_daily),
+            semantics_flag=ctx.approval_semantics,
+        )
+    except (OSError, ValueError, pl.exceptions.PolarsError) as error:
+        return None, f"{type(error).__name__}: {error}"
+    return review, None
+
+
 def derive(ctx: DashboardContext) -> Derived:
     boards = {
         stem: summary.board
@@ -83,11 +108,7 @@ def derive(ctx: DashboardContext) -> Derived:
     )
 
     verification = pl.DataFrame()
-    if (
-        live_stem is not None
-        and ctx.history is not None
-        and ctx.truth_hourly is not None
-    ):
+    if ctx.history is not None and ctx.truth_hourly is not None:
         try:
             live = verify_history(
                 ctx.config.predict.history_path,
@@ -96,17 +117,13 @@ def derive(ctx: DashboardContext) -> Derived:
                 truth_daily=ctx.truth_daily,
                 timezone=ctx.config.station.timezone,
             )
-            if not live.is_empty():
-                # Every product's live board: each holds only its own
-                # product's promises, so one board left the others blank.
-                promises = pl.concat(
-                    [board for stem, board in boards.items() if "_live" in stem],
-                    how="diagonal_relaxed",
-                )
-                verification = compare_to_backtest(live, promises)
+            # Each cohort beside its own release's promise: blending every
+            # board on disk mixed archived evaluations into it.
+            verification = compare_to_release_promises(live, ctx.releases)
         except (OSError, ValueError, pl.exceptions.PolarsError):
             verification = pl.DataFrame()
             live_unusable = True
+    live_gate, live_gate_fault = _live_gate(ctx)
 
     correlation: pl.DataFrame | None = None
     k_eff: float | None = None
@@ -123,6 +140,8 @@ def derive(ctx: DashboardContext) -> Derived:
             correlation = None
 
     return Derived(
+        live_gate=live_gate,
+        live_gate_fault=live_gate_fault,
         boards=boards,
         winners=winners,
         live_stem=live_stem,

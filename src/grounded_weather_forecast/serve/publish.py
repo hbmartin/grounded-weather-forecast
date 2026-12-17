@@ -13,6 +13,7 @@ from grounded_weather_forecast.config import Config
 from grounded_weather_forecast.evaluation import (
     code_identity,
     config_fingerprint,
+    election_identity,
     serving_identity,
 )
 from grounded_weather_forecast.serve.history import append_history
@@ -105,9 +106,13 @@ def publish_document(
 def _recovery_signature(
     config: Config, reason: str | None, semantics: str, methods: str, window: str
 ) -> str:
+    # ``config_fingerprint`` leaves out ``[promotion]`` and the pins (ADR
+    # 0007), so the election identity carries them: fixing a pin during the
+    # cooldown must retry.
     payload = {
         "reason": reason,
         "config": config_fingerprint(config),
+        "election": election_identity(config),
         "code": code_identity(),
         "semantics": semantics,
         "methods": methods,

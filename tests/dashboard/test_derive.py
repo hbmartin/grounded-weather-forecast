@@ -26,21 +26,23 @@ def board(product: str, variable: str, bucket: str, loss: float) -> pl.DataFrame
     )
 
 
-def test_every_product_is_compared_to_its_own_live_board(tmp_path, monkeypatch):
-    """The daily board used to be the only promise when both boards existed,
-    leaving every hourly row (hourly PoP included) without one."""
-    live = pl.DataFrame(
-        {
-            "product": ["hourly", "daily"],
-            "variable": ["pop", "temp_max_c"],
-            "lead_bucket": ["1-3h", "D1"],
-            "method_id": ["equal_weight", "equal_weight"],
-            "release_id": ["r1", "r1"],
-            "n": [30, 30],
-            "live_mae": [0.3, 1.2],
-            "live_rmse": [0.4, 1.5],
-        }
-    )
+def release(release_id: str, **selections: tuple[str, float]) -> dict[str, object]:
+    """A release record: slice key -> (method, promised loss)."""
+    return {
+        "release_id": release_id,
+        "selections": {
+            key.replace("__", "."): {
+                "method_id": method,
+                "mae": loss,
+                "loss": loss,
+                "truth_semantics": "inst",
+            }
+            for key, (method, loss) in selections.items()
+        },
+    }
+
+
+def verified(ctx_releases, live, monkeypatch, tmp_path, boards):
     monkeypatch.setattr(derive_module, "verify_history", lambda *_a, **_k: live)
     ctx = DashboardContext(
         config=write_config(tmp_path),
@@ -48,20 +50,74 @@ def test_every_product_is_compared_to_its_own_live_board(tmp_path, monkeypatch):
         history=pl.DataFrame({"issued_at": [NOW]}),
         truth_hourly=pl.DataFrame({"timestamp": [NOW]}),
         score_summaries={
-            "scores_daily_live": ScoreSummary(
-                frozenset({"live"}),
-                frozenset(),
-                board=board("daily", "temp_max_c", "D1", 1.0),
-            ),
-            "scores_hourly_live": ScoreSummary(
-                frozenset({"live"}),
-                frozenset(),
-                board=board("hourly", "pop", "1-3h", 0.1),
-            ),
+            stem: ScoreSummary(frozenset({"live"}), frozenset(), board=frame)
+            for stem, frame in boards.items()
         },
+        releases=ctx_releases,
     )
-    verification = derive_module.derive(ctx).verification
-    promised = dict(
-        zip(verification["product"], verification["backtest_loss"], strict=True)
+    return derive_module.derive(ctx).verification
+
+
+def live_rows(*rows: tuple[str, str, str, str, str]) -> pl.DataFrame:
+    """Rows of (product, variable, bucket, method, release)."""
+    return pl.DataFrame(
+        [
+            {
+                "product": product,
+                "variable": variable,
+                "truth_semantics": "inst",
+                "lead_bucket": bucket,
+                "method_id": method,
+                "release_id": release_id,
+                "n": 30,
+                "live_mae": 0.3,
+                "live_rmse": 0.4,
+            }
+            for product, variable, bucket, method, release_id in rows
+        ]
     )
-    assert promised == {"hourly": 0.1, "daily": 1.0}
+
+
+def test_each_cohort_is_compared_to_its_own_release(tmp_path, monkeypatch):
+    """Every product's cohorts get their promise, from the release that served
+    them rather than from whichever boards are on disk."""
+    live = live_rows(
+        ("hourly", "pop", "1-3h", "equal_weight", "r1"),
+        ("daily", "temp_max_c", "D1", "equal_weight", "r1"),
+        ("hourly", "pop", "1-3h", "equal_weight", "r2"),
+        ("hourly", "pop", "1-3h", "gbm", "r1"),  # served, not approved
+    )
+    releases = (
+        release(
+            "r1",
+            **{
+                "hourly__pop__1-3h": ("equal_weight", 0.1),
+                "daily__temp_max_c__D1": ("equal_weight", 1.0),
+            },
+        ),
+        release("r2", **{"hourly__pop__1-3h": ("equal_weight", 0.12)}),
+    )
+    verification = verified(releases, live, monkeypatch, tmp_path, {})
+    promised = {
+        (row["product"], row["method_id"], row["release_id"]): row["backtest_loss"]
+        for row in verification.iter_rows(named=True)
+    }
+    assert promised == {
+        ("hourly", "equal_weight", "r1"): 0.1,
+        ("daily", "equal_weight", "r1"): 1.0,
+        ("hourly", "equal_weight", "r2"): 0.12,
+        ("hourly", "gbm", "r1"): None,
+    }
+
+
+def test_an_archived_board_does_not_move_the_promise(tmp_path, monkeypatch):
+    """32 archived live boards were n-weighted into every promise
+    (2026-12-17 review)."""
+    live = live_rows(("hourly", "pop", "1-3h", "equal_weight", "r1"))
+    releases = (release("r1", **{"hourly__pop__1-3h": ("equal_weight", 0.1)}),)
+    boards = {
+        "scores_hourly_live": board("hourly", "pop", "1-3h", 0.1),
+        "scores_hourly_live_archived": board("hourly", "pop", "1-3h", 0.30),
+    }
+    verification = verified(releases, live, monkeypatch, tmp_path, boards)
+    assert verification["backtest_loss"].to_list() == [0.1]

@@ -1909,7 +1909,8 @@ Every attempt writes `artifacts/latest_publish_attempt.json`, including the
 candidate status, reason, hold decision, and served document. This makes a
 degraded candidate visible to alerts even while the last ready output is held.
 Every degraded candidate derives a recovery signature from its reason and the
-configuration, code, and recovery-profile identities. `publish` starts a detached
+configuration, election (`[promotion]` and `[predict.methods]` pins), code, and
+recovery-profile identities, so fixing a pin during the cooldown retries. `publish` starts a detached
 `recover` unless that unchanged signature was attempted during the previous six
 hours. A changed signature is immediately eligible. Recovery state and logs are
 written to `artifacts/auto-restore.json` and

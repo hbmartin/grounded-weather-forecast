@@ -1171,7 +1171,7 @@ def _gate_completed(
                 for c in refs
             }
         )
-        live = _live_verification(config, snapshot.cutoff)
+        live = live_evidence(config, snapshot.cutoff)
         gated = apply_live_gate(
             in_scope,
             live.pooled,
@@ -1306,24 +1306,39 @@ def _project_context(
     }
 
 
-class _LiveEvidence(NamedTuple):
+class LiveEvidence(NamedTuple):
     """Release cohorts of served skill: all builds, and the running one alone."""
 
     pooled: pl.DataFrame
     current_build: pl.DataFrame
 
 
-def _live_verification(config: Config, now: datetime) -> _LiveEvidence:
-    """Realized served-forecast skill, empty until history and truth exist."""
+type Truth = tuple[pl.DataFrame | None, pl.DataFrame, pl.DataFrame | None]
+
+
+def live_evidence(
+    config: Config, now: datetime, *, truth: Truth | None = None
+) -> LiveEvidence:
+    """Realized served-forecast skill the live gate reads.
+
+    Empty until history and truth exist. ``truth`` is (minute, hourly,
+    daily); without it the truth is rebuilt from the station database, as
+    promotion does. The dashboard passes the dataset's truth tables.
+    """
     if not config.predict.history_path.exists():
-        return _LiveEvidence(pl.DataFrame(), pl.DataFrame())
-    from grounded_weather_forecast.dataset.matrix import build_truth  # noqa: PLC0415
+        return LiveEvidence(pl.DataFrame(), pl.DataFrame())
     from grounded_weather_forecast.reports.verification import (  # noqa: PLC0415
         cohort_quality,
         scored_history,
     )
 
-    minute, hourly, daily = build_truth(config)
+    if truth is None:
+        from grounded_weather_forecast.dataset.matrix import (  # noqa: PLC0415
+            build_truth,
+        )
+
+        truth = build_truth(config)
+    minute, hourly, daily = truth
     scored = scored_history(
         config.predict.history_path,
         hourly,
@@ -1336,7 +1351,7 @@ def _live_verification(config: Config, now: datetime) -> _LiveEvidence:
     )
     # Every cohort counts: the gate pools them and applies ``min_live_n`` to
     # the pooled count, so the report's per-cohort floor does not apply.
-    return _LiveEvidence(
+    return LiveEvidence(
         cohort_quality(scored, min_rows=1),
         cohort_quality(
             scored.filter(pl.col("serving_build") == serving_identity()), min_rows=1
@@ -1454,48 +1469,93 @@ def _live_verdict(
     )
 
 
+# Live evidence cohorts, in the order the gate reads them.
+_POOLED, _CURRENT_BUILD = 0, 1
+_COHORT_SUFFIXES = ("", " in the current serving build")
+
+
+class _GateFailure(NamedTuple):
+    """Why a winner fails the gate, cohort by cohort.
+
+    ``verdict`` and ``measured`` come from the first failing cohort, pooled
+    first. ``failing`` marks each cohort of ``(pooled, current build)`` that
+    fails on its own.
+    """
+
+    verdict: str
+    measured: _LiveSkill
+    failing: tuple[bool, ...]
+
+
 def _gate_failure(
-    pooled: Mapping[LiveKey, _LiveSkill],
-    current: Mapping[LiveKey, _LiveSkill],
+    evidence: tuple[Mapping[LiveKey, _LiveSkill], ...],
     key: SliceKey,
     selected: Selection,
     *,
     factor: float,
     min_n: int,
-) -> tuple[str, _LiveSkill] | None:
-    """The demotion reason and the evidence behind it, pooled first."""
-    live_key = (*key, selected.method_id)
-    if verdict := _live_verdict(pooled, key, selected, factor=factor, min_n=min_n):
-        return verdict, pooled[live_key]
-    if verdict := _live_verdict(current, key, selected, factor=factor, min_n=min_n):
-        return f"{verdict} in the current serving build", current[live_key]
-    return None
+) -> _GateFailure | None:
+    """Every cohort the winner fails, or ``None`` when it passes them all."""
+    verdicts = tuple(
+        _live_verdict(cohort, key, selected, factor=factor, min_n=min_n)
+        for cohort in evidence
+    )
+    first = next((index for index, found in enumerate(verdicts) if found), None)
+    if first is None:
+        return None
+    return _GateFailure(
+        f"{verdicts[first]}{_COHORT_SUFFIXES[first]}",
+        evidence[first][(*key, selected.method_id)],
+        tuple(found is not None for found in verdicts),
+    )
 
 
 def _replacement_rank(
     key: SliceKey,
     candidate: Selection,
+    winner: Selection,
     evidence: tuple[Mapping[LiveKey, _LiveSkill], ...],
-    winner_live_loss: float,
+    failure: _GateFailure,
+    *,
     factor: float,
     min_n: int,
     order: int,
 ) -> tuple[float, int, int] | None:
-    """Rank a candidate on its promise and every mature cohort of evidence.
+    """Rank a candidate on its promise and each cohort against the winner there.
 
-    A mature failure in any cohort (pooled, or the current serving build)
-    disqualifies it, as either would demote it once it served; the rank is
-    the worst of its promise and its mature live losses.
+    The candidate's promise must beat the winner's live loss in every cohort
+    the winner fails. In each cohort where the candidate is mature it must
+    keep its own promise, as either cohort would demote it once it served,
+    and beat the winner's loss in that same cohort when the winner fails
+    there, or, in the current build, whenever the winner is mature there:
+    a pooled failure must not swap in a method the running build already
+    serves worse. Each cohort is compared with itself, never with another
+    cohort's loss. The rank is the worst of the promise and the mature
+    losses.
     """
     promised = _backtest_loss(candidate, key[1])
-    if promised is None or promised < 0 or promised >= winner_live_loss:
+    winner_key = (*key, winner.method_id)
+    failed = [
+        cohort[winner_key].loss
+        for cohort, fails in zip(evidence, failure.failing, strict=True)
+        if fails
+    ]
+    if promised is None or promised < 0 or promised >= min(failed):
         return None
     score = promised
-    for cohort in evidence:
+    for index, (cohort, fails) in enumerate(
+        zip(evidence, failure.failing, strict=True)
+    ):
         measured = cohort.get((*key, candidate.method_id))
         if measured is None or measured.n < min_n:
             continue
-        if measured.loss >= winner_live_loss or measured.loss > factor * promised:
+        if measured.loss > factor * promised:
+            return None
+        rival = cohort.get(winner_key)
+        rival_mature = rival is not None and rival.n >= min_n
+        if (fails or (index == _CURRENT_BUILD and rival_mature)) and (
+            rival is not None and measured.loss >= rival.loss
+        ):
             return None
         score = max(score, measured.loss)
     return score, 0 if candidate.method_id == FALLBACK_METHOD else 1, order
@@ -1506,17 +1566,16 @@ def _gate_fallback(
     selected: Selection,
     choices: tuple[Selection, ...],
     evidence: tuple[Mapping[LiveKey, _LiveSkill], ...],
+    failure: _GateFailure,
     *,
     factor: float,
     min_n: int,
-    winner_live_loss: float,
 ) -> Selection | None:
     """The best eligible replacement for a failed winner.
 
-    ``winner_live_loss`` is the loss that failed the gate, pooled or from the
-    current serving build. Candidates are judged on the same cohorts
-    (``evidence``: pooled, then the current build), so a replacement the
-    current build already fails is never chosen.
+    Candidates are judged cohort by cohort (``evidence``: pooled, then the
+    current build) against the winner in the same cohort, so a replacement
+    the current build already fails, or serves worse, is never chosen.
     """
     ranked = [
         (rank, candidate)
@@ -1524,7 +1583,14 @@ def _gate_fallback(
         if candidate.method_id != selected.method_id
         and (
             rank := _replacement_rank(
-                key, candidate, evidence, winner_live_loss, factor, min_n, order
+                key,
+                candidate,
+                selected,
+                evidence,
+                failure,
+                factor=factor,
+                min_n=min_n,
+                order=order,
             )
         )
         is not None
@@ -1574,13 +1640,12 @@ def apply_live_gate(
         else {}
     )
     gated = dict(selections)
+    evidence = (pooled, current)
     for key, selected in selections.items():
-        failure = _gate_failure(
-            pooled, current, key, selected, factor=factor, min_n=min_n
-        )
+        failure = _gate_failure(evidence, key, selected, factor=factor, min_n=min_n)
         if failure is None:
             continue
-        verdict, measured = failure
+        verdict, measured = failure.verdict, failure.measured
         choices = (candidates or {}).get(key, ())
         if fallbacks is not None and key in fallbacks:
             choices = (*choices, fallbacks[key])
@@ -1588,10 +1653,10 @@ def apply_live_gate(
             key,
             selected,
             choices,
-            (pooled, current),
+            evidence,
+            failure,
             factor=factor,
             min_n=min_n,
-            winner_live_loss=measured.loss,
         )
         if diagnostics is not None:
             diagnostics.append(
@@ -1604,7 +1669,7 @@ def apply_live_gate(
                     verdict
                     if fallback is not None
                     else verdict.replace("demoted", "live gate failed for", 1)
-                    + "; replacement blocked: no reference passes quality guard",
+                    + _BLOCKED_DETAIL,
                     measured.mae,
                     float(selected.mae or 0.0),
                     measured.n,
@@ -1620,6 +1685,91 @@ def apply_live_gate(
             reason=verdict,
         )
     return gated
+
+
+_BLOCKED_DETAIL = "; replacement blocked: no reference passes quality guard"
+
+
+def gate_reason(verdict: GateVerdict) -> str:
+    """The gate's finding, without what promotion then did about it."""
+    return verdict.detail.removesuffix(_BLOCKED_DETAIL)
+
+
+class LiveGateReview(NamedTuple):
+    """The live gate's reading of the current approvals, without promoting.
+
+    ``failures`` are the approved slices the gate fails now, in its own
+    words (``gate_reason``). ``unpromised`` are approved probability slices
+    with live evidence but no recorded Brier, which the gate cannot judge.
+    ``pins`` are the ``[predict.methods]`` entries, which it never judges.
+    ``evaluated`` is whether any live evidence existed.
+    """
+
+    failures: tuple[GateVerdict, ...]
+    unpromised: tuple[LiveKey, ...]
+    pins: tuple[tuple[str, str], ...]
+    evaluated: bool
+
+
+def live_gate_review(
+    config: Config,
+    now: datetime,
+    *,
+    semantics: Mapping[str, TruthSemantics] | None = None,
+    dataset_id: str | None = None,
+    snapshot: ApprovalSnapshot | None = None,
+    evidence: LiveEvidence | None = None,
+) -> LiveGateReview:
+    """Run the live gate over the approvals serving resolves now.
+
+    The same functions promotion uses (``live_evidence``,
+    ``_eligible_release_ids``, ``apply_live_gate``), on the same approvals,
+    so a dashboard alert and the next promotion agree on which slices fail.
+    No replacement candidates are offered: a failing slice is reported, and
+    whether a reference replaces it is promotion's decision.
+    """
+    snapshot = snapshot or read_approval_snapshot(
+        config.artifacts_dir / "releases", as_of=now
+    )
+    evidence = evidence if evidence is not None else live_evidence(config, now)
+    approved = _approved_choices(config, semantics, dataset_id, snapshot=snapshot)
+    selections = {key: choice.selection for key, choice in approved.items()}
+    eligible = _eligible_release_ids(
+        config,
+        selections,
+        snapshot=snapshot,
+        choice_contexts={
+            (*key, choice.selection.method_id): choice.context
+            for key, choice in approved.items()
+        },
+    )
+    failures: list[GateVerdict] = []
+    apply_live_gate(
+        selections,
+        evidence.pooled,
+        current_build=evidence.current_build,
+        factor=config.promotion.live_gap_factor,
+        min_n=config.promotion.min_live_n,
+        eligible_releases=eligible,
+        diagnostics=failures,
+    )
+    pooled = pooled_live_skill(evidence.pooled, eligible)
+    unpromised = tuple(
+        sorted(
+            live_key
+            for key, selected in selections.items()
+            if not selected.pinned
+            and is_probability(key[1])
+            and _backtest_loss(selected, key[1]) is None
+            and (live_key := (*key, selected.method_id)) in pooled
+        )
+    )
+    return LiveGateReview(
+        tuple(failures),
+        unpromised,
+        tuple(sorted(_pins(config))),
+        not evidence.pooled.is_empty(),
+    )
 
 
 def no_evidence_reason(

@@ -369,7 +369,7 @@ class TestLiveGate:
         config.predict.history_path.touch()
         monkeypatch.setattr(matrix, "build_truth", lambda _config: (None, None, None))
         monkeypatch.setattr(verification, "scored_history", lambda *_a, **_k: scored)
-        live = selection_module._live_verification(config, now)
+        live = selection_module.live_evidence(config, now)
         assert live.pooled.height == 6
         gated = apply_live_gate(
             self.make_selection(mae=1.0),
@@ -424,6 +424,60 @@ class TestLiveGate:
             fallbacks=self.fallback(),
         )[("hourly", "temp_c", "24-48h")]
         assert gated.method_id == ("equal_weight" if replaced else "gbm")
+
+    @pytest.mark.parametrize(
+        ("winner", "candidate", "replaced"),
+        [
+            # Failing in both cohorts: each candidate loss beats the winner's
+            # loss in its own cohort, though 1.70 exceeds the pooled 1.60.
+            (((1.36, 300), (4.00, 30)), ((1.26, 300), (1.70, 30)), True),
+            # Failing pooled, healthy (1.40) in the current build: a candidate
+            # the running build serves worse (1.45) is not a replacement.
+            (((1.62, 300), (1.40, 30)), ((1.285, 300), (1.45, 30)), False),
+        ],
+        ids=["fails-both", "healthy-current-build"],
+    )
+    def test_a_replacement_beats_the_winner_cohort_by_cohort(
+        self, winner, candidate, replaced
+    ):
+        """One failing loss (pooled first) was the bar in every cohort, so a
+        candidate better in each cohort was blocked and one worse in the
+        current build was chosen (2026-12-17 review)."""
+
+        def rows(method, cohorts):
+            return [
+                self.live_frame(live_mae=loss, n=n, release=release).with_columns(
+                    pl.lit(method).alias("method_id")
+                )
+                for (loss, n), release in zip(
+                    cohorts, ("release-a", "release-b"), strict=True
+                )
+            ]
+
+        winner_rows, candidate_rows = (
+            rows("gbm", winner),
+            rows("equal_weight", candidate),
+        )
+        pooled = pl.concat([*winner_rows, *candidate_rows])
+        current = pl.concat([winner_rows[1], candidate_rows[1]])
+        skill = selection_module.pooled_live_skill(pooled, None)
+        key = ("hourly", "temp_c", "24-48h")
+        assert skill[(*key, "gbm")].loss == pytest.approx(1.60, abs=1e-9)
+        assert skill[(*key, "equal_weight")].loss == pytest.approx(1.30, abs=1e-9)
+        diagnostics = []
+        gated = apply_live_gate(
+            self.make_selection(mae=1.0),
+            pooled,
+            current_build=current,
+            factor=1.5,
+            min_n=24,
+            fallbacks=self.fallback(),
+            diagnostics=diagnostics,
+        )[key]
+        assert gated.method_id == ("equal_weight" if replaced else "gbm")
+        assert [verdict.verdict for verdict in diagnostics] == [
+            "replaced" if replaced else "blocked"
+        ]
 
     def test_materially_worse_live_mae_demotes(self):
         gated = apply_live_gate(

@@ -2525,6 +2525,44 @@ class TestMinutelyPromotedPlan:
         assert points[0].release_ids == {"temp_c": "minute-release"}
         assert not points[9].release_ids
 
+    @pytest.mark.parametrize("approved", [None, "minutely_persistence"])
+    def test_a_minutely_pin_serves_with_or_without_an_approval(
+        self, la_config, approved
+    ):
+        """Minutely read the approvals directly, so a pin never served: ADR
+        0007 applies pins at serve time (2026-12-17 review)."""
+        from dataclasses import replace
+
+        import polars as pl
+
+        from grounded_weather_forecast.leads import MINUTELY_BUCKETS
+        from grounded_weather_forecast.serve.predict import (
+            _minutely_plans,
+            minutely_product,
+        )
+
+        snapshot, blend, _ = self.setup_case()
+        config = replace(
+            la_config,
+            predict=replace(
+                la_config.predict, methods={"minutely.temp_c": "minutely_interp"}
+            ),
+        )
+        selections = (
+            {}
+            if approved is None
+            else {
+                ("minutely", "temp_c", bucket.label): Selection(
+                    approved, "promoted", release_id="minute-release"
+                )
+                for bucket in MINUTELY_BUCKETS
+            }
+        )
+        plans = _minutely_plans(config, selections, pl.DataFrame())
+        points = minutely_product(snapshot, {"temp_c": blend}, config, plans=plans)
+        assert {point.methods["temp_c"] for point in points} == {"minutely_interp"}
+        assert not any(point.release_ids for point in points)
+
     def test_failed_fit_has_no_selected_release(self, la_config, monkeypatch):
         import polars as pl
         import grounded_weather_forecast.serve.predict as module
@@ -2606,8 +2644,8 @@ class TestMinutelyPromotedPlan:
         )
         monkeypatch.setattr(
             selection_module,
-            "_live_verification",
-            lambda *_: selection_module._LiveEvidence(pl.DataFrame(), pl.DataFrame()),
+            "live_evidence",
+            lambda *_: selection_module.LiveEvidence(pl.DataFrame(), pl.DataFrame()),
         )
         selections = select_methods(la_config, scores_dir, dataset_id="dataset")
         selected = selections[key]
@@ -2651,8 +2689,8 @@ class TestMinutelyPromotedPlan:
         )
         monkeypatch.setattr(
             selection_module,
-            "_live_verification",
-            lambda *_: selection_module._LiveEvidence(live, pl.DataFrame()),
+            "live_evidence",
+            lambda *_: selection_module.LiveEvidence(live, pl.DataFrame()),
         )
         result = select_methods(la_config, scores_dir, dataset_id="dataset")[key]
         assert result.method_id == "minutely_interp"

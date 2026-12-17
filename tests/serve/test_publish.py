@@ -158,6 +158,34 @@ def test_publish_attempt_records_held_degradation(tmp_path):
     assert attempt["status_reason"] == "no evidence"
 
 
+def test_a_pin_fixed_during_the_cooldown_retries_recovery(tmp_path, monkeypatch):
+    """Pins left ``config_fingerprint`` (ADR 0007), so fixing an invalid one
+    waited out the six-hour cooldown (2026-12-17 review)."""
+    from types import SimpleNamespace
+
+    config = write_config(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        publish_module.subprocess,
+        "Popen",
+        lambda command, **_kwargs: calls.append(command) or SimpleNamespace(pid=1),
+    )
+    degraded = forecast(status="degraded", reason="config unservable")
+    broken = replace(
+        config,
+        predict=replace(config.predict, methods={"hourly.temp_c": "not_a_method"}),
+    )
+    fixed = replace(
+        config,
+        predict=replace(config.predict, methods={"hourly.temp_c": "equal_weight"}),
+    )
+    assert schedule_recovery(broken, tmp_path / "config.toml", degraded, now=NOW)
+    assert schedule_recovery(
+        fixed, tmp_path / "config.toml", degraded, now=NOW + timedelta(minutes=1)
+    )
+    assert len(calls) == 2
+
+
 def test_recovery_is_deduped_for_six_hours_and_resets_on_signature_change(
     tmp_path, monkeypatch
 ):
