@@ -57,6 +57,7 @@ from grounded_weather_forecast.status import (
 if TYPE_CHECKING:
     from grounded_weather_forecast.backtest.skip import SkipRecord
     from grounded_weather_forecast.reports.approval_report import ApprovalReport
+    from grounded_weather_forecast.reports.eprocess import EProcessStore
     from grounded_weather_forecast.reports.served_comparison import (
         ServedComparisonCatalog,
     )
@@ -2382,6 +2383,35 @@ def _report_approvals(
     return approvals
 
 
+def _report_eprocess_store(
+    config: Config,
+    product: str,
+    stores: "dict[str, EProcessStore]",
+    scores: pl.DataFrame,
+) -> "EProcessStore":
+    """A live board's e-process store, detached unless its evidence is current.
+
+    Compared, never banked: obsolete evidence must not seed the store kept
+    under the current identity.
+    """
+    from grounded_weather_forecast.reports.eprocess import (  # noqa: PLC0415
+        evidence_matches,
+        product_eprocess_store,
+    )
+
+    store = product_eprocess_store(config, product, stores)
+    return store if evidence_matches(config, scores) else store.detached()
+
+
+def _bank_eprocess_wealth(config: Config, product: str, store: "EProcessStore") -> None:
+    """Persist and record the wealth ``report`` just advanced, if it may."""
+    from grounded_weather_forecast.reports import evidence  # noqa: PLC0415
+
+    if store.writable:
+        store.save()
+        evidence.record_eprocess_wealth(config, product, store)
+
+
 def _cmd_report(config: Config, *, semantics_flag: str = "auto") -> int:
     from grounded_weather_forecast.dashboard import write_dashboard  # noqa: PLC0415
     from grounded_weather_forecast.dashboard.score_summary import (  # noqa: PLC0415
@@ -2393,9 +2423,6 @@ def _cmd_report(config: Config, *, semantics_flag: str = "auto") -> int:
         operations,
     )
     from grounded_weather_forecast.reports.eprocess import (  # noqa: PLC0415
-        EProcessStore,
-        evidence_matches,
-        product_eprocess_store,
         promotion_comparison,
     )
     from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
@@ -2430,7 +2457,7 @@ def _cmd_report(config: Config, *, semantics_flag: str = "auto") -> int:
     recalibration_failures: list[str] = []
     catalog_rows: list[dict[str, object]] = []
     references = union_references(config.promotion)
-    eprocess_stores: dict[str, EProcessStore] = {}
+    eprocess_stores: "dict[str, EProcessStore]" = {}
     comparisons = ServedComparisonCatalog()
     live: pl.DataFrame | None = None
     history_checked = False
@@ -2445,13 +2472,11 @@ def _cmd_report(config: Config, *, semantics_flag: str = "auto") -> int:
         catalog_rows.append(operations.evaluation_catalog_row(path, scores))
         board = bh_adjusted(raw_board)
         evidence.record_quality(config, scores, board, now=now)
-        eprocess_store: EProcessStore | None = None
-        if is_live:
-            eprocess_store = product_eprocess_store(config, product, eprocess_stores)
-            if not evidence_matches(config, scores):
-                # Compared, never banked: obsolete evidence must not seed the
-                # store kept under the current identity.
-                eprocess_store = eprocess_store.detached()
+        eprocess_store = (
+            _report_eprocess_store(config, product, eprocess_stores, scores)
+            if is_live
+            else None
+        )
         live_sections: list[tuple[str, pl.DataFrame]] = []
         if eprocess_store is not None:
             # Both promotion rules run every report so the operator can watch
@@ -2464,9 +2489,7 @@ def _cmd_report(config: Config, *, semantics_flag: str = "auto") -> int:
                 promotion=config.promotion,
                 store=eprocess_store,
             )
-            if eprocess_store.writable:
-                eprocess_store.save()
-                evidence.record_eprocess_wealth(config, product, eprocess_store)
+            _bank_eprocess_wealth(config, product, eprocess_store)
             # e-BH reads the wealth just banked: the mutually exclusive
             # multiplicity correction beside the DM p-value BH family.
             board = ebh_adjusted(board, eprocess_store, alpha=config.promotion.alpha)
