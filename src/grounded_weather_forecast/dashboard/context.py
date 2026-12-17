@@ -108,10 +108,33 @@ class DashboardContext:
             )
 
 
+def _absent(path: Path) -> bool:
+    """Whether nothing is at ``path``; ``False`` when that cannot be told.
+
+    ``Path.exists`` raised ``PermissionError`` before Python 3.14 when a
+    parent denied traversal, escaping collection so the previous dashboard
+    stayed in place, and from 3.14 calls such a path missing, so the input
+    went unnamed (2026-12-17 review). Only a missing entry is absent here.
+    """
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError,):  # noqa: B013 -- present or not, it cannot be read
+        return False
+    return False
+
+
+def _name_unless_absent(path: Path, label: str, failures: list[str]) -> None:
+    """Name an input that failed to load, unless there was nothing to load."""
+    if not _absent(path):
+        failures.append(label)
+
+
 def _try_parquet(
     path: Path, failures: list[str] | None = None, *, label: str | None = None
 ) -> pl.DataFrame | None:
-    if not path.exists():
+    if _absent(path):
         return None
     try:
         return pl.read_parquet(path, glob=False)
@@ -124,7 +147,7 @@ def _try_parquet(
 def _try_json(
     path: Path, failures: list[str] | None = None, *, label: str | None = None
 ) -> Mapping[str, object] | None:
-    if not path.exists():
+    if _absent(path):
         return None
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -164,7 +187,7 @@ def _score_summaries(
 
 def _latest_forecast(config: Config, failures: list[str]) -> Forecast | None:
     directory = config.predict.history_path.parent / "served_forecasts"
-    if not directory.exists():
+    if _absent(directory):
         return None
     documents = sorted(directory.glob("*.json"))
     if not documents:
@@ -275,15 +298,16 @@ def _qc_summary(config: Config, failures: list[str]) -> pl.DataFrame | None:
     except (OSError,):  # noqa: B013 -- project style requires tuple clauses
         # ``read_observations`` reports an open failure as ``OSError``; it is
         # as unreadable as a malformed database. A missing one is not named.
-        if config.station.db_path.exists():
-            failures.append(f"station/{config.station.db_path.name}")
+        _name_unless_absent(
+            config.station.db_path, f"station/{config.station.db_path.name}", failures
+        )
         return None
     except (ValueError, pl.exceptions.PolarsError):
         return None
 
 
 def _history(config: Config, failures: list[str]) -> pl.DataFrame | None:
-    if not config.predict.history_path.exists():
+    if _absent(config.predict.history_path):
         return None
     try:
         frame = load_history(config.predict.history_path)
@@ -317,8 +341,7 @@ def _observability_history(config: Config, failures: list[str]) -> pl.DataFrame:
     try:
         return load_observability_history(config.artifacts_dir)
     except (OSError, ValueError, pl.exceptions.PolarsError):
-        if path.exists():
-            failures.append("artifacts/observability/history.parquet")
+        _name_unless_absent(path, "artifacts/observability/history.parquet", failures)
         return pl.DataFrame(schema=OBSERVABILITY_HISTORY_SCHEMA)
 
 
@@ -327,8 +350,7 @@ def _runs(config: Config, failures: list[str]) -> pl.DataFrame:
     try:
         return read_runs(path)
     except (OSError, ValueError, pl.exceptions.PolarsError):
-        if path.exists():
-            failures.append("dataset/runs.parquet")
+        _name_unless_absent(path, "dataset/runs.parquet", failures)
         return pl.DataFrame(schema=RUNS_SCHEMA)
 
 
@@ -370,8 +392,9 @@ def _evidence_history(
                 else frame
             )
         except (OSError, ValueError, pl.exceptions.PolarsError):
-            if path.exists():
-                failures.append(f"artifacts/history/{spec.name}.parquet")
+            _name_unless_absent(
+                path, f"artifacts/history/{spec.name}.parquet", failures
+            )
             frames[name] = pl.DataFrame(schema=spec.schema)
     return frames
 

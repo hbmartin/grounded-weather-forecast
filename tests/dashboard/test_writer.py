@@ -1,6 +1,8 @@
+import os
 from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
+import pytest
 from conftest import synthetic_hourly_matrix, write_config
 
 from grounded_weather_forecast.backtest.engine import BacktestRequest, run_backtest
@@ -199,6 +201,44 @@ def test_a_malformed_station_database_still_writes_dashboard(tmp_path):
 
     assert text.encode("utf-8") != previous
     assert f"station/{config.station.db_path.name}" in text
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="needs POSIX permissions that apply to the current user",
+)
+@pytest.mark.parametrize("closed", ["station", "observability"])
+def test_an_input_behind_a_closed_directory_is_named(tmp_path, closed):
+    """With a parent that denies traversal, the handler's ``Path.exists``
+    raised ``PermissionError`` before Python 3.14, so the dashboard was not
+    written, and from 3.14 calls the input missing, so it goes unnamed
+    (2026-12-17 review)."""
+    import sqlite3  # noqa: PLC0415
+
+    config = write_config(tmp_path, station_db="closed/station.db")
+    config.station.db_path.parent.mkdir()
+    sqlite3.connect(config.station.db_path).close()
+    observability = config.artifacts_dir / "observability"
+    observability.mkdir(parents=True)
+    if closed == "observability":
+        # Never read: the closed directory makes any content unreadable.
+        pl.DataFrame({"captured_at": [NOW]}).write_parquet(
+            observability / "history.parquet"
+        )
+    directory, label = {
+        "station": (
+            config.station.db_path.parent,
+            f"station/{config.station.db_path.name}",
+        ),
+        "observability": (observability, "artifacts/observability/history.parquet"),
+    }[closed]
+    directory.chmod(0o000)
+    try:
+        text = write_dashboard(config, now=NOW).read_text(encoding="utf-8")
+    finally:
+        directory.chmod(0o700)
+
+    assert label in text
 
 
 def test_a_station_database_that_will_not_open_is_named(tmp_path, monkeypatch):

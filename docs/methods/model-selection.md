@@ -501,7 +501,10 @@ Pooling also dilutes a serving change: a serving-only commit keeps the score
 approvals, so up to 14 days of healthy cases from the previous build sit beside
 the new build's errors. Each history row records the `serving_build` that
 served it (`evaluation.serving_identity()`), and the gate applies the same test
-to the current build's cases alone. Once those reach `min_live_n`, a failure
+to the current build's cases alone. When an issue was served more than once,
+only the archived document's rows count, each once and under the build that
+served that document, so a restored earlier document is not charged to the
+build of the revision in between. Once those reach `min_live_n`, a failure
 there demotes even when the pooled evidence passes; the verdict ends "in the
 current serving build".
 The current build can only add a demotion, never keep a method the pooled

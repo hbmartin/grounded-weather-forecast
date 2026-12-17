@@ -180,13 +180,18 @@ def _read_history(path: Path) -> pl.DataFrame:
 
 
 def load_observability_history(artifacts_dir: Path) -> pl.DataFrame:
-    """Trajectory rows, deduped keep-last per (issue, method, slice)."""
+    """Trajectory rows, deduped keep-last per (issue, method, slice).
+
+    Only a missing file is empty; on Python 3.14 ``Path.exists`` also called
+    a file behind a directory that denies access missing.
+    """
     path = artifacts_dir / "observability" / "history.parquet"
-    if not path.exists():
+    try:
+        frame = _read_history(path)
+    except (FileNotFoundError,):  # noqa: B013 -- nothing captured yet
         return pl.DataFrame(schema=OBSERVABILITY_HISTORY_SCHEMA)
     return (
-        _read_history(path)
-        .sort("captured_at")
+        frame.sort("captured_at")
         .unique(subset=["issue_time", "method_id", "product", "variable"], keep="last")
         .sort("captured_at")
     )

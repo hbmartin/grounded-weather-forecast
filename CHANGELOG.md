@@ -221,17 +221,24 @@ adheres to [Semantic Versioning](https://semver.org/).
   collection did not catch `sqlite3.Error`, so the previous dashboard stayed
   in place; the database is now listed among the unreadable inputs, as is
   one that exists but will not open (reported as `OSError`), which used to
-  go unnamed.
+  go unnamed. An input behind a directory that denies access is named too:
+  before Python 3.14 the `Path.exists` check behind each name raised
+  `PermissionError`, so the dashboard was not written, and from 3.14 it calls
+  such an input missing. Only a missing entry is left unnamed now, and the
+  served-history and observability readers treat only a missing file as
+  empty.
 - The served-vs-realized panel is `info`, not green, when no scored cohort has
   a comparable promise.
 - The served-vs-realized panel reads an MAE slice's promise as the live gate
   does: its recorded MAE. It used to prefer the recorded loss, so an
   approval with `mae: null` and a finite loss compared there while the gate
   could not judge it.
-- A revised document for an issue records each of its rows once. Rows it
-  shares with the issue's earlier document replace their copies, stamped
-  with the build that served the revision; both copies used to match the
-  archive, so one case counted twice in the live gate's pools.
+- History rows record their document's `revision` for the issue, and live
+  evidence counts only the archived revision's rows, each once, under the
+  build that served it. A revision that repeated a row of the issue's
+  earlier document used to count it twice, since both copies matched the
+  archive. Keeping one copy instead stamped it with the revision's build, so
+  restoring the earlier document charged its rows to that build.
 
 - The backtest scores hourly leads below 96 h only, the horizon the hourly
   product serves (`[backtest] max_scored_lead_hours`, default 96). The

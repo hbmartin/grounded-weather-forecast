@@ -224,6 +224,7 @@ def test_zone_f_selection_reason_shares(tmp_path):
             "quantiles_json": [None, None],
             "observation_source": [None, None],
             "serving_build": [None, None],
+            "revision": [None, None],
         },
         schema=HISTORY_SCHEMA,
     )
@@ -260,6 +261,7 @@ def _degraded_history(healthy: int, degraded: int) -> pl.DataFrame:
             "quantiles_json": [None] * rows,
             "observation_source": [None] * rows,
             "serving_build": [None] * rows,
+            "revision": [None] * rows,
         },
         schema=HISTORY_SCHEMA,
     )
@@ -406,6 +408,7 @@ def test_zone_f_reasons_use_total_frequency_then_name(tmp_path):
             "quantiles_json": [None] * count,
             "observation_source": [None] * count,
             "serving_build": [None] * count,
+            "revision": [None] * count,
         },
         schema=HISTORY_SCHEMA,
     )
@@ -491,6 +494,7 @@ def _history_with_minutely(hourly_degraded: int, minutely: int) -> pl.DataFrame:
             "quantiles_json": [None] * rows,
             "observation_source": [None] * rows,
             "serving_build": [None] * rows,
+            "revision": [None] * rows,
         },
         schema=HISTORY_SCHEMA,
     )
