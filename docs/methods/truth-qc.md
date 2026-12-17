@@ -316,14 +316,22 @@ Beyond the sensor, the *pipeline* can drift.
       forecasts in that bucket, so the step counts and rounding blips do not.
     - The evidence must belong to the alarm. A residual alarm's *event* runs
       from the estimated start of its shift (the single-change CUSUM estimator
-      of Hinkley 1970, up to the excursion's peak) to the peak. A pair's
-      largest split counts for that alarm only if at least
-      `_PERSISTENCE_SHARE = 0.5` of it remained over at least
-      `_MIN_EVENT_ROWS = 12` of the event's issues. Otherwise the pair is
-      measured on the event alone: from one event length before its start to
-      its peak, and at least `_MIN_ROWS = 48` issues. A split that recovered
-      long before cannot corroborate a later station-only alarm, while a
-      provider that broke earlier and stayed broken still does.
+      of Hinkley 1970, up to the excursion's peak) to the peak. For that alarm
+      a pair is measured only on its window (`drift.py::_event_window`): the
+      pair's issues inside the event, and as many issues just before it. Each
+      side needs at least `_MIN_EVENT_ROWS = 12` shared issues, or the pair is
+      not comparable for this alarm. The robust scale still comes from the
+      pair's whole history (at least `_MIN_ROWS = 48` issues), and the
+      Page-Hinkley threshold is the window's own.
+    - So only a change across the event's window corroborates it. A change up
+      to one event length before the alarm's start counts as the same event,
+      because both starts are estimates. A split that recovered earlier, or
+      one the pair never forecast into, does not: on its own the pair's
+      history cannot tell a split from a recovery, because when a split
+      covers most of the window, its level is the pair's median. A provider
+      that broke well before the alarm and stayed broken shows no change
+      across it, so its break is evidence only for an alarm that starts with
+      it.
     - A station shift moves every residual but no difference.
     - Unequal issue counts and noise scales cannot create a standout, because
       each difference uses only shared rows.
