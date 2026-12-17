@@ -240,9 +240,14 @@ intentional ([ADR 0002](../adr/0002-anchored-nowcast-instead-of-temporal-disaggr
 Automatic daily rainfall equals the hourly sum for a complete future local day.
 For partial days it is at least the known hourly accumulation, plus today's
 observed rain and the native minute prefix before the first future hour. Its method and
-reason distinguish an exact sum from a lower bound. The local day holding lead
-96 is always partial, because hourly points stop below 96 hours; for a manual
-issue exactly on the hour that can be D+4. Daily PoP is at least the
+reason distinguish an exact sum from a lower bound. Hourly points stop below
+96 hours, so a future local day is complete only when its last hour starts
+before lead 96. An issue after 23:00 local, such as the scheduled 23:45 one,
+completes D+4 (its last hour starts at lead 95.25) and sums it exactly; an
+earlier issue leaves the day holding lead 96 partial. A manual issue exactly at
+23:00 has 23 of D+4's hours, so
+D+4 gets a lower bound, which keeps a higher daily forecast (23 mm cannot
+lower 30 mm). Daily PoP is at least the
 largest contained native minute or hourly PoP; measurable rain already observed today sets its
 occurrence to 100%. See [Rainfall coherence](../methods/precipitation.md#6-coherence).
 Changed reconciled fields clear inherited uncertainty and release attribution;
