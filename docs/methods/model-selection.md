@@ -467,11 +467,16 @@ forecast of the next promotion, which first elects from the newest scores and
 may replace the slice before gating it. No replacement is offered: whether a
 reference replaces it is promotion's call. A slice whose `(product, variable)`
 has a valid `[predict.methods]` pin is never gated, whatever method its
-approval holds, in promotion and in the alert; the pins are listed. With no
-compatible approval the alert is not evaluable, and likewise when no approval
-has `min_live_n` pooled eligible cases; approvals still below that floor are
-listed with their counts. An approved probability slice with live evidence but
-no recorded Brier is reported as not evaluable. The served-vs-realized panel
+approval holds, in promotion and in the alert; the pins are listed.
+Promotion reads no gate evidence when every slice in scope is pinned. A slice
+counts as judged only with `min_live_n` pooled eligible cases **and** a finite
+backtest promise in its selection loss (`_backtest_loss`: MAE, or Brier for a
+probability), because the gate skips one without. The alert is not evaluable
+with no compatible approval, or with none judged; it then says how many
+approvals are below the floor and how many have no promise. Approvals still
+below the floor are listed with their counts. An approved slice with live
+evidence but no promise is named as not evaluable, by its missing metric
+("no backtest MAE" or "no backtest Brier"). The served-vs-realized panel
 stays broad: every release cohort in the history with at least five scored
 rows, from the dataset's saved truth tables, each beside the promise its own
 release recorded for the method it served

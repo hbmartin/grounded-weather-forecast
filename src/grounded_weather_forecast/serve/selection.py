@@ -1187,15 +1187,23 @@ def _gate_completed(
     snapshot: ApprovalSnapshot,
 ) -> tuple[GateVerdict, ...]:
     pinned = _pins(config)
-    # A pinned slice serves its pin, so no approval under it is gated: a pin
-    # over a different method leaves that approval out, and one over the
-    # same method is marked pinned, which the gate skips.
-    in_scope = {
-        key: replace(choice, pinned=pinned.get(key[:2]) == choice.method_id)
+    # A pinned slice serves its pin, so no approval under it is gated, nor
+    # its evidence read: with only pinned slices in scope, promotion must not
+    # depend on the station database or the history. A pin over the
+    # approval's own method marks it pinned; one over another leaves it as is.
+    scoped = {
+        key: choice
         for key, choice in selections.items()
-        if (products is None or key[0] in products)
-        and pinned.get(key[:2]) in (None, choice.method_id)
+        if products is None or key[0] in products
     }
+    selections.update(
+        {
+            key: replace(choice, pinned=True)
+            for key, choice in scoped.items()
+            if pinned.get(key[:2]) == choice.method_id
+        }
+    )
+    in_scope = {key: choice for key, choice in scoped.items() if key[:2] not in pinned}
     diagnostics: list[GateVerdict] = []
     if in_scope:
         gate_contexts = {
@@ -1746,12 +1754,14 @@ class LiveGateReview(NamedTuple):
     """The live gate's reading of the current approvals, without promoting.
 
     ``failures`` are the approved slices the gate fails now, in its own
-    words (``gate_reason``). ``unpromised`` are approved probability slices
-    with live evidence but no recorded Brier, which the gate cannot judge.
-    ``pins`` are the ``[predict.methods]`` entries, which it never judges.
-    ``approved`` counts the gated approvals (pinned slices excluded);
-    ``judged`` those with ``min_live_n`` pooled eligible cases; ``pending``
-    the rest, each with its pooled eligible case count.
+    words (``gate_reason``). ``unpromised`` are approved slices with live
+    evidence but no finite backtest promise in their selection loss (MAE, or
+    Brier for a probability), which the gate cannot judge. ``pins`` are the
+    ``[predict.methods]`` entries, which it never judges. ``approved``
+    counts the gated approvals (pinned slices excluded); ``judged`` those
+    the gate can judge: ``min_live_n`` pooled eligible cases and a finite
+    promise. ``pending`` are those below the floor, each with its pooled
+    eligible case count.
     """
 
     failures: tuple[GateVerdict, ...]
@@ -1814,13 +1824,17 @@ def live_gate_review(
         diagnostics=failures,
     )
     pooled = pooled_live_skill(evidence.pooled, eligible)
+    promised = {
+        (*key, selected.method_id)
+        for key, selected in selections.items()
+        if _backtest_loss(selected, key[1]) is not None
+    }
     unpromised = tuple(
         sorted(
             live_key
             for key, selected in selections.items()
-            if is_probability(key[1])
-            and _backtest_loss(selected, key[1]) is None
-            and (live_key := (*key, selected.method_id)) in pooled
+            if (live_key := (*key, selected.method_id)) not in promised
+            and live_key in pooled
         )
     )
     counts = {
@@ -1831,12 +1845,13 @@ def live_gate_review(
     }
     floor = config.promotion.min_live_n
     pending = tuple(sorted((key, n) for key, n in counts.items() if n < floor))
+    judged = sum(1 for key, n in counts.items() if n >= floor and key in promised)
     return LiveGateReview(
         tuple(failures),
         unpromised,
         tuple(sorted(pins)),
         len(selections),
-        len(counts) - len(pending),
+        judged,
         pending,
     )
 

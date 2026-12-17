@@ -579,6 +579,27 @@ def test_an_unpromised_brier_slice_is_not_evaluable(tmp_path):
     assert "boa [hourly.pop 24-48h]" in alert.message
 
 
+def test_an_unpromised_mae_slice_is_named_with_its_metric(tmp_path):
+    """Only a missing Brier was reported; a missing MAE was silent
+    (2026-12-17 review)."""
+    review_ = review(
+        approved=2,
+        judged=0,
+        unpromised=[("hourly", "temp_c", "24-48h", "boa")],
+        pending=[(("hourly", "pop", "0-1h", "boa"), 3)],
+    )
+    alerts = by_panel(
+        evaluate_alerts(make_inputs(tmp_path, live_gate=review_)),
+        "serving-diverged",
+    )
+    messages = {alert.message for alert in alerts if not alert.evaluable}
+    assert messages == {
+        "not evaluable yet: none of 2 approved slices can be judged: 1 below 24 "
+        "eligible served cases, 1 without a finite backtest promise",
+        "not evaluable yet: no backtest MAE to compare: boa [hourly.temp_c 24-48h]",
+    }
+
+
 def test_pinned_slices_are_listed_as_never_gated(tmp_path):
     (alert,) = by_panel(
         evaluate_alerts(

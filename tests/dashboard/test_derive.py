@@ -171,3 +171,24 @@ def test_the_gate_alert_reads_station_truth(tmp_path, monkeypatch):
     assert fault is None
     assert review is not None
     assert seen == [None]
+
+
+def test_a_malformed_station_database_is_a_gate_fault(tmp_path, monkeypatch):
+    import sqlite3  # noqa: PLC0415
+
+    from grounded_weather_forecast.reports import approval_report  # noqa: PLC0415
+    from grounded_weather_forecast.serve import selection  # noqa: PLC0415
+
+    def malformed(*_args, **_kwargs):
+        raise sqlite3.DatabaseError("file is not a database")
+
+    monkeypatch.setattr(approval_report, "live_evidence", malformed)
+    ctx = DashboardContext(
+        config=write_config(tmp_path),
+        now=NOW,
+        approval_snapshot=selection.read_approval_snapshot(tmp_path / "releases"),
+    )
+    review, fault = derive_module._live_gate(ctx)
+    assert review is None
+    assert fault is not None
+    assert "file is not a database" in fault

@@ -65,6 +65,7 @@ def _verification_panel(ctx: DashboardContext, derived: Derived) -> Panel:
     rows: list[tuple[str, ...]] = []
     classes: list[tuple[str, ...]] = []
     worst = "ok"
+    comparable = 0
     for row in live.iter_rows(named=True):
         label = (
             f"{row['product']}.{row['variable']}."
@@ -89,6 +90,7 @@ def _verification_panel(ctx: DashboardContext, derived: Derived) -> Panel:
             gap_class = "cell-unknown"
             worst = "amber" if worst == "ok" else worst
         elif live_loss is not None and backtest_loss is not None and gap is not None:
+            comparable += 1
             if live_loss > factor * backtest_loss:
                 gap_class = "cell-bad"
                 worst = "red"
@@ -109,11 +111,21 @@ def _verification_panel(ctx: DashboardContext, derived: Derived) -> Panel:
             )
         )
         classes.append(("", "", "", "", "", "", "", gap_class, ""))
+    intro = None
+    if not comparable and worst == "ok":
+        # Every promise is null (another method, truth target or release
+        # without a resolvable target): nothing was compared, so not green.
+        worst = "info"
+        intro = (
+            f"none of {len(rows)} scored cohorts has a comparable promise from "
+            "the release that served it"
+        )
     return Panel(
         panel_id="f1",
         title="Served vs realized (loss_gap)",
         status=worst,
         copy=PANEL_COPY["f1"],
+        intro=intro,
         chart=bar_chart(
             labels,
             [("live loss", live_losses), ("backtest loss", backtest_losses)],

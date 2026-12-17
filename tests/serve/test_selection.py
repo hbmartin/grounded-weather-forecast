@@ -4206,6 +4206,60 @@ class TestLiveGateReview:
             schema=verification.SCORED_SCHEMA,
         )
 
+    def test_a_scope_of_pinned_slices_reads_no_gate_evidence(
+        self, approved_archive, monkeypatch
+    ):
+        """A same-method pin stayed in the gate's input, so a promotion with
+        only pinned slices in scope read the station database and failed when
+        it was unavailable (2026-12-17 review)."""
+        config, _, _, _, initial = approved_archive
+        selected = initial.selections[self.KEY]
+        config = self.pinned(config, selected, "approved")
+
+        def unavailable(*_args, **_kwargs):
+            raise OSError("station database unavailable")
+
+        monkeypatch.setattr(selection_module, "live_evidence", unavailable)
+        monkeypatch.setattr(
+            selection_module, "_load_evidence", lambda *_a, **_k: ScoreScanResult()
+        )
+        promoted = selection_module.promote_methods(
+            config, config.dataset.dir / "scores", products=frozenset({"hourly"})
+        )
+        assert promoted.gate_verdicts == ()
+        kept = promoted.selections[self.KEY]
+        assert (kept.method_id, kept.pinned) == (selected.method_id, True)
+
+    def test_a_mature_slice_without_a_promise_is_not_judged(
+        self, approved_archive, monkeypatch
+    ):
+        """A mature approval with no backtest MAE counted as judged, so the
+        alert said nothing though the gate skipped it (2026-12-17 review)."""
+        config, _, _, _, initial = approved_archive
+        selected = initial.selections[self.KEY]
+        approved = selection_module._approved_choices
+
+        def without_mae(*args, **kwargs):
+            return {
+                key: replace(choice, selection=replace(choice.selection, mae=None))
+                if key == self.KEY
+                else choice
+                for key, choice in approved(*args, **kwargs).items()
+            }
+
+        monkeypatch.setattr(selection_module, "_approved_choices", without_mae)
+        evidence = selection_module.LiveEvidence(
+            self.cohorts(selected, (selected.release_id, 30, 20.0)), pl.DataFrame()
+        )
+        review = selection_module.live_gate_review(
+            config, datetime.now(UTC), evidence=evidence
+        )
+        live_key = (*self.KEY, selected.method_id)
+        assert review.failures == ()
+        assert review.unpromised == (live_key,)
+        assert live_key not in dict(review.pending)
+        assert review.judged == 0
+
     def test_the_alert_fails_exactly_what_promotion_gates(
         self, approved_archive, monkeypatch
     ):
