@@ -69,7 +69,8 @@ def _alert_inputs(ctx: DashboardContext, derived: Derived) -> AlertInputs:
             ctx.hourly_matrix if ctx.hourly_matrix is not None else _empty()
         ),
         board=board,
-        live_vs_backtest=derived.verification,
+        live_gate=derived.live_gate,
+        live_gate_fault=derived.live_gate_fault,
         drift=ctx.drift,
         latest_status=(
             (forecast.status, forecast.status_reason) if forecast is not None else None

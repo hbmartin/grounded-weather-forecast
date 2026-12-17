@@ -1487,8 +1487,10 @@ def _minutely_plans(
     hourly_train: pl.DataFrame,
     minute_truth: pl.DataFrame | None = None,
 ) -> dict[str, dict[str, MinutelyPlan]] | None:
-    """Promoted minutely constructions per (variable, minutely bucket).
+    """Promoted or pinned minutely constructions per (variable, minutely bucket).
 
+    Each slice goes through ``method_for``, as hourly and daily do, so a
+    ``[predict.methods]`` pin applies at serve time over any approval.
     None (or a missing bucket entry) leaves the config-tau fallback path
     untouched — the closure is inert until minutely evidence exists.
     """
@@ -1497,8 +1499,8 @@ def _minutely_plans(
     for name in _MINUTELY_VARIABLES:
         per_bucket: dict[str, MinutelyPlan] = {}
         for bucket in MINUTELY_BUCKETS:
-            found = selections.get(("minutely", name, bucket.label))
-            if found is None or not found.method_id.startswith("minutely_"):
+            found = method_for(selections, "minutely", name, bucket.label, config)
+            if not found.method_id.startswith("minutely_"):
                 continue
             predictor: MinutelyPathMethod | None = None
             if found.method_id in ("minutely_ramp", "minutely_fitted_slope"):

@@ -92,6 +92,9 @@ class DashboardContext:
     approved_methods: pl.DataFrame = field(default_factory=pl.DataFrame)
     approval_semantics: str = "auto"
     approval_fault: ApprovalReportFault | None = None
+    # The ledger snapshot the approvals above were resolved from, so the
+    # live-gate review reads the same approvals.
+    approval_snapshot: ApprovalSnapshot | None = None
 
     def __post_init__(self) -> None:
         if self.compatibility_notices is not None:
@@ -482,4 +485,5 @@ def collect_context(
         approved_methods=approvals.methods,
         approval_semantics=approvals.semantics_flag,
         approval_fault=approvals.fault,
+        approval_snapshot=approval_snapshot,
     )

@@ -375,6 +375,10 @@ promotion stops with `UnservableConfigError` before committing an approval, and
 serving ignores the pin with a logged warning (`report` raises a red
 `config unservable` alert) until the pin is fixed.
 
+Every pin, minutely included, applies at serve time over any approval
+(`serve/selection.py::method_for`). A minutely pin serves its path method with
+no release attribution, whether or not a minutely approval exists.
+
 Pins are not part of the config fingerprint (`PredictConfig.methods` is
 `repr=False`), so editing one never voids approved evidence. They are part of
 the election identity (`evaluation.election_identity`), so the next live

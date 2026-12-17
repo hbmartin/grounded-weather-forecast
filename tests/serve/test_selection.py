@@ -11,6 +11,7 @@ import pytest
 from conftest import synthetic_hourly_matrix, utc, write_config
 
 import grounded_weather_forecast.serve.selection as selection_module
+from grounded_weather_forecast.reports import verification
 from grounded_weather_forecast.backtest.engine import BacktestRequest, run_backtest
 from grounded_weather_forecast.backtest.scores import (
     SCORES_SCHEMA,
@@ -2632,8 +2633,8 @@ class TestReferenceReplacementIntegration:
         )
         monkeypatch.setattr(
             selection_module,
-            "_live_verification",
-            lambda *_: selection_module._LiveEvidence(live, pl.DataFrame()),
+            "live_evidence",
+            lambda *_: selection_module.LiveEvidence(live, pl.DataFrame()),
         )
         replaced = select_methods(config, tmp_path / "scores")[key]
         assert replaced.method_id == reference
@@ -3257,8 +3258,8 @@ def test_carried_completed_choice_is_live_gated_without_new_winner(
     )
     monkeypatch.setattr(
         selection_module,
-        "_live_verification",
-        lambda *_a: selection_module._LiveEvidence(
+        "live_evidence",
+        lambda *_a: selection_module.LiveEvidence(
             pl.DataFrame(
                 {
                     "product": [key[0]],
@@ -3328,8 +3329,8 @@ def test_carried_pin_remains_exempt_from_live_gate(approved_archive, monkeypatch
     )
     monkeypatch.setattr(
         selection_module,
-        "_live_verification",
-        lambda *_a: selection_module._LiveEvidence(
+        "live_evidence",
+        lambda *_a: selection_module.LiveEvidence(
             pl.DataFrame(
                 {
                     "product": [key[0]],
@@ -3769,8 +3770,8 @@ def test_blocked_gate_measurements_do_not_rotate_approval(
     for live_mae, n in ((20.0, 30), (21.0, 31)):
         monkeypatch.setattr(
             selection_module,
-            "_live_verification",
-            lambda *_a: selection_module._LiveEvidence(
+            "live_evidence",
+            lambda *_a: selection_module.LiveEvidence(
                 pl.DataFrame(
                     {
                         "product": [key[0]],
@@ -3975,3 +3976,185 @@ def test_unknown_evaluation_context_cannot_enter_live_eligibility(tmp_path):
         config, {key: selected}, (context | {"evaluation_id": "eval"},)
     )
     assert not eligible[(*key, "equal_weight")]
+
+
+class TestLiveGateReview:
+    """The dashboard's serving-diverged alert is the live gate's own verdict
+    (2026-12-17 review: it pooled every release, semantics and window)."""
+
+    KEY = ("hourly", "temp_c", "24-48h")
+
+    @staticmethod
+    def cohorts(selected, *rows):
+        """Live cohorts of (release_id, n, live_mae) for the selected method."""
+        return pl.DataFrame(
+            [
+                {
+                    "product": "hourly",
+                    "variable": "temp_c",
+                    "truth_semantics": "inst",
+                    "lead_bucket": "24-48h",
+                    "method_id": selected.method_id,
+                    "release_id": release_id,
+                    "n": n,
+                    "live_mae": live_mae,
+                    "live_rmse": live_mae,
+                }
+                for release_id, n, live_mae in rows
+            ]
+        )
+
+    @staticmethod
+    def scored(selected, now, *, failing, ages_days, rows_per_cohort):
+        """``scored_history`` rows: one release cohort per age, all failing or not."""
+        error = 20.0 if failing else 0.0
+        return pl.DataFrame(
+            [
+                {
+                    "product": "hourly",
+                    "variable": "temp_c",
+                    "truth_semantics": "inst",
+                    "lead_bucket": "24-48h",
+                    "method_id": selected.method_id,
+                    "dataset_fingerprint": "dataset",
+                    "release_id": selected.release_id,
+                    "serving_build": "earlier-build",
+                    "issued_at": now - timedelta(days=age, hours=case),
+                    "valid_time": now - timedelta(days=age, hours=case - 30),
+                    "valid_day": (now - timedelta(days=age)).date(),
+                    "lead_hours": 30.0,
+                    "y_pred": 20.0 + error,
+                    "y_true": 20.0,
+                    "q05": None,
+                    "q95": None,
+                }
+                for age in ages_days
+                for case in range(rows_per_cohort)
+            ],
+            schema=verification.SCORED_SCHEMA,
+        )
+
+    def test_the_alert_fails_exactly_what_promotion_gates(
+        self, approved_archive, monkeypatch
+    ):
+        from grounded_weather_forecast.reports.alerts import (
+            AlertInputs,
+            evaluate_alerts,
+        )
+
+        config, _, _, _, initial = approved_archive
+        selected = initial.selections[self.KEY]
+        evidence = selection_module.LiveEvidence(
+            self.cohorts(selected, (selected.release_id, 30, 20.0)), pl.DataFrame()
+        )
+        monkeypatch.setattr(
+            selection_module, "live_evidence", lambda *_a, **_k: evidence
+        )
+        monkeypatch.setattr(
+            selection_module, "slice_winners", lambda *_a, **_k: pl.DataFrame()
+        )
+        monkeypatch.setattr(selection_module, "_reference_candidates", lambda *_a: ())
+        now = datetime.now(UTC)
+        review = selection_module.live_gate_review(config, now)
+        promoted = selection_module.promote_methods(
+            config, config.dataset.dir / "scores", products=frozenset({"hourly"})
+        )
+
+        def verdicts(found):
+            return [
+                (v.product, v.variable, v.lead_bucket, v.method_id, v.detail)
+                for v in found
+            ]
+
+        assert verdicts(review.failures) == verdicts(promoted.gate_verdicts)
+        assert len(review.failures) == 1
+        reds = [
+            alert
+            for alert in evaluate_alerts(
+                AlertInputs(config=config, now=now, live_gate=review)
+            )
+            if alert.panel_id == "serving-diverged" and alert.severity == "red"
+        ]
+        (gated,) = promoted.gate_verdicts
+        assert [alert.message for alert in reds] == [
+            f"[hourly.temp_c 24-48h] {selection_module.gate_reason(gated)} — the "
+            "serving path has diverged from what the backtest promised"
+        ]
+        assert "replacement blocked" not in reds[0].message
+
+    def test_cohorts_of_other_releases_are_not_its_evidence(
+        self, approved_archive, monkeypatch
+    ):
+        """A cohort from a release the gate does not pool for this approval,
+        such as one evaluated against another truth target, cannot fail it."""
+        config, _, _, _, initial = approved_archive
+        selected = initial.selections[self.KEY]
+        live = self.cohorts(
+            selected,
+            (selected.release_id, 30, float(selected.mae)),
+            ("release-of-another-target", 300, 20.0),
+        )
+        review = selection_module.live_gate_review(
+            config,
+            datetime.now(UTC),
+            evidence=selection_module.LiveEvidence(live, pl.DataFrame()),
+        )
+        assert review.failures == ()
+        assert review.evaluated
+
+    @pytest.mark.parametrize(
+        ("ages_days", "rows_per_cohort", "fails"),
+        [
+            (range(1, 7), 4, True),  # six cohorts below the report's 5-row floor
+            ((20,), 30, False),  # outside the gate's 14-day window
+            ((2,), 30, True),
+        ],
+        ids=["short-cohorts", "twenty-days-old", "recent"],
+    )
+    def test_the_review_reads_the_gates_window_and_floor(
+        self, approved_archive, monkeypatch, ages_days, rows_per_cohort, fails
+    ):
+        config, _, _, _, initial = approved_archive
+        selected = initial.selections[self.KEY]
+        now = datetime.now(UTC)
+        scored = self.scored(
+            selected,
+            now,
+            failing=True,
+            ages_days=ages_days,
+            rows_per_cohort=rows_per_cohort,
+        )
+
+        def windowed(*_args, issued_after, issued_before, **_kwargs):
+            return scored.filter(
+                (pl.col("issued_at") >= issued_after)
+                & (pl.col("issued_at") < issued_before)
+            )
+
+        config.predict.history_path.parent.mkdir(parents=True, exist_ok=True)
+        config.predict.history_path.touch()
+        monkeypatch.setattr(verification, "scored_history", windowed)
+        evidence = selection_module.live_evidence(
+            config, now, truth=(None, pl.DataFrame(), None)
+        )
+        review = selection_module.live_gate_review(config, now, evidence=evidence)
+        assert bool(review.failures) is fails
+
+    def test_a_pin_is_listed_and_never_gated(self, approved_archive, monkeypatch):
+        config, _, _, _, initial = approved_archive
+        config = replace(
+            config,
+            predict=replace(
+                config.predict,
+                methods={"hourly.temp_c": initial.selections[self.KEY].method_id},
+            ),
+        )
+        selected = initial.selections[self.KEY]
+        live = self.cohorts(selected, (selected.release_id, 30, 20.0))
+        review = selection_module.live_gate_review(
+            config,
+            datetime.now(UTC),
+            evidence=selection_module.LiveEvidence(live, pl.DataFrame()),
+        )
+        assert review.failures == ()  # a pin is never gated
+        assert review.pins == (("hourly", "temp_c"),)

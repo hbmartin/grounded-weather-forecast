@@ -11,6 +11,7 @@ was. Distinct valid times and local days are counted beside forecast pairs,
 since consecutive issues predicting the same hour share that hour's weather.
 """
 
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -438,19 +439,27 @@ def compare_to_backtest(live: pl.DataFrame, board: pl.DataFrame) -> pl.DataFrame
     identity = ["product", "variable", "lead_bucket", "method_id"]
     if "truth_semantics" in live.columns and "truth_semantics" in board.columns:
         identity.insert(2, "truth_semantics")
-    brier = pl.col("variable").is_in(sorted(PROBABILITY_VARIABLES))
     promised = pl.col("loss") if "loss" in board.columns else pl.lit(None)
     expected = board.group_by(*identity).agg(
         _n_weighted(pl.col("mae")).alias("backtest_mae"),
-        _n_weighted(
-            pl.when(brier).then(promised).otherwise(pl.coalesce(promised, "mae"))
-        ).alias("backtest_loss"),
+        _n_weighted(_selection_promise(promised)).alias("backtest_loss"),
     )
+    return _with_loss_gap(live.join(expected, on=identity, how="left"))
+
+
+def _selection_promise(promised: pl.Expr) -> pl.Expr:
+    """A slice's promise in its selection loss: Brier, else MAE as a fallback."""
+    brier = pl.col("variable").is_in(sorted(PROBABILITY_VARIABLES))
+    return pl.when(brier).then(promised).otherwise(pl.coalesce(promised, "mae"))
+
+
+def _with_loss_gap(compared: pl.DataFrame) -> pl.DataFrame:
+    """Add the gate's comparison to rows that carry their promise."""
+    brier = pl.col("variable").is_in(sorted(PROBABILITY_VARIABLES))
     metric = pl.when(brier).then(pl.lit(BRIER)).otherwise(pl.lit(MAE))
     live_loss = pl.when(brier).then(pl.col("live_rmse").pow(2)).otherwise("live_mae")
     return (
-        live.join(expected, on=identity, how="left")
-        .with_columns(
+        compared.with_columns(
             metric.alias("metric"),
             (pl.col("live_mae") - pl.col("backtest_mae")).alias("mae_gap"),
             live_loss.cast(pl.Float64).alias("live_loss"),
@@ -458,3 +467,84 @@ def compare_to_backtest(live: pl.DataFrame, board: pl.DataFrame) -> pl.DataFrame
         .with_columns((pl.col("live_loss") - pl.col("backtest_loss")).alias("loss_gap"))
         .sort("product", "variable", "lead_bucket", "live_mae")
     )
+
+
+_PROMISE_SCHEMA = pl.Schema(
+    {
+        "release_id": pl.String,
+        "product": pl.String,
+        "variable": pl.String,
+        "lead_bucket": pl.String,
+        "method_id": pl.String,
+        "promised_semantics": pl.String,
+        "mae": pl.Float64,
+        "loss": pl.Float64,
+    }
+)
+
+
+def _finite_or_none(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if np.isfinite(value) else None
+
+
+def release_promises(releases: Iterable[Mapping[str, object]]) -> pl.DataFrame:
+    """Each release's recorded promise per slice and approved method."""
+    rows = []
+    for release in releases:
+        release_id = release.get("release_id")
+        selections = release.get("selections")
+        if not isinstance(release_id, str) or not isinstance(selections, Mapping):
+            continue
+        for raw_key, selected in selections.items():
+            parts = str(raw_key).split(".", maxsplit=2)
+            if len(parts) != 3 or not isinstance(selected, Mapping):
+                continue
+            method_id = selected.get("method_id")
+            semantics = selected.get("truth_semantics")
+            if not isinstance(method_id, str):
+                continue
+            rows.append(
+                (
+                    release_id,
+                    *parts,
+                    method_id,
+                    semantics if isinstance(semantics, str) else None,
+                    _finite_or_none(selected.get("mae")),
+                    _finite_or_none(selected.get("loss")),
+                )
+            )
+    return pl.DataFrame(rows, schema=_PROMISE_SCHEMA, orient="row").unique(
+        ["release_id", "product", "variable", "lead_bucket", "method_id"], keep="first"
+    )
+
+
+def compare_to_release_promises(
+    live: pl.DataFrame, releases: Iterable[Mapping[str, object]]
+) -> pl.DataFrame:
+    """Live cohorts beside the promise their own release recorded.
+
+    A cohort is one release serving one slice, so its promise is that
+    release's recorded loss for the method it served, not a blend of every
+    board on disk, which mixed archived evaluations into the promise. A row
+    whose method the release did not approve (a pin or a fallback), or
+    whose truth target differs from the approved one, has no promise.
+    """
+    if live.is_empty():
+        return live
+    keys = ["release_id", "product", "variable", "lead_bucket", "method_id"]
+    promises = release_promises(releases).select(
+        *keys,
+        "promised_semantics",
+        pl.col("mae").alias("backtest_mae"),
+        _selection_promise(pl.col("loss")).alias("backtest_loss"),
+    )
+    matched = pl.col("promised_semantics").is_null()
+    if "truth_semantics" in live.columns:
+        matched = matched | (pl.col("promised_semantics") == pl.col("truth_semantics"))
+    compared = live.join(promises, on=keys, how="left").with_columns(
+        pl.when(matched).then(pl.col(column)).alias(column)
+        for column in ("backtest_mae", "backtest_loss")
+    )
+    return _with_loss_gap(compared.drop("promised_semantics"))

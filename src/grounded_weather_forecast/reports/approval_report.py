@@ -1,6 +1,7 @@
 """Current approvals and their scores on a particular evidence board."""
 
 from dataclasses import dataclass
+from datetime import datetime
 
 import polars as pl
 
@@ -12,7 +13,11 @@ from grounded_weather_forecast.evaluation import dataset_fingerprint
 from grounded_weather_forecast.selection_decisions import without_recorded_overflow
 from grounded_weather_forecast.serve.approvals import ApprovalSnapshot
 from grounded_weather_forecast.serve.selection import (
+    LiveGateReview,
     SelectionMap,
+    Truth,
+    live_evidence,
+    live_gate_review,
     load_approved_selections,
 )
 from grounded_weather_forecast.verification_text import (
@@ -92,6 +97,33 @@ def approval_report(
         orient="row",
     )
     return ApprovalReport(snapshot, methods, semantics_flag, fault)
+
+
+def approval_gate_review(
+    config: Config,
+    snapshot: ApprovalSnapshot,
+    *,
+    now: datetime,
+    truth: Truth,
+    semantics_flag: str = "auto",
+) -> LiveGateReview:
+    """The live gate's reading of the approvals ``approval_report`` resolves.
+
+    Resolves truth semantics and the dataset identity the same way, then
+    runs ``serve.selection.live_gate_review`` on the given truth tables.
+    Raises what reading the alignment, manifest or history raises.
+    """
+    semantics = semantics_by_variable(
+        config.artifacts_dir / "alignment.json", semantics_flag, HOURLY_VARIABLES
+    )
+    return live_gate_review(
+        config,
+        now,
+        semantics=semantics,
+        dataset_id=dataset_fingerprint(config),
+        snapshot=snapshot,
+        evidence=live_evidence(config, now, truth=truth),
+    )
 
 
 def approved_board_scores(board: pl.DataFrame, methods: pl.DataFrame) -> pl.DataFrame:

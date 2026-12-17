@@ -454,17 +454,24 @@ error. The backtest side is the `loss` recorded on the selection; a release
 without one leaves the slice standing. Replacement candidates are ranked in
 the same loss. The live-gate ledger's `live_mae` and `backtest_mae` stay MAE;
 its `metric`, `live_loss` and `backtest_loss` columns record the comparison the
-gate made (null on rows recorded before them, which were all MAE). The
-dashboard's served-vs-realized panel and its `serving diverged` alert compare
-the same `live_loss` and `backtest_loss` that
-`reports/verification.py::compare_to_backtest` adds, so a PoP slice that fails
-on Brier is flagged there too. The panel takes its promises from every
-product's live board. The alert first pools the release cohorts per (product,
-variable, bucket, method) through the gate's own `pooled_live_skill`, then
-applies `min_live_n` to the pooled count, as the gate does. A probability slice
-whose board has no recorded `loss` is reported as not evaluable instead of
-being skipped. The alert applies no approval-ledger filter: it watches every
-served cohort, while the gate counts only eligible ones.
+gate made (null on rows recorded before them, which were all MAE).
+
+The dashboard's `serving diverged` alert is the gate itself
+(`serve/selection.py::live_gate_review`). It runs `apply_live_gate` over the
+approvals serving resolves now, with each approval's eligible releases and the
+gate's evidence (`live_evidence`: station-anchored cohorts from the last 14
+days, every cohort however short, pooled, then the current serving build).
+Promotion makes the same calls, so a slice is red exactly when the next
+promotion would demote it or record it as blocked, in the gate's words. No
+replacement is offered: whether a reference replaces it is promotion's call.
+An approved probability slice with live evidence but no recorded Brier is
+reported as not evaluable, and `[predict.methods]` pins, which the gate never
+judges, are listed. The served-vs-realized panel stays broad: every release
+cohort in the history with at least five scored rows, each beside the promise
+its own release recorded for the method it served
+(`reports/verification.py::compare_to_release_promises`), in the same
+`live_loss` and `backtest_loss`. A cohort of a method its release did not
+approve, such as a pin or a fallback, has no promise.
 
 `live_gap_factor = 1.5`, `min_live_n = 24`, evidence window
 `_LIVE_EVIDENCE_WINDOW = 14 days`.
@@ -481,14 +488,14 @@ the new build's errors. Each history row records the `serving_build` that
 served it (`evaluation.serving_identity()`), and the gate applies the same test
 to the current build's cases alone. Once those reach `min_live_n`, a failure
 there demotes even when the pooled evidence passes; the verdict ends "in the
-current serving build", and replacements are judged against that failing loss.
+current serving build".
 The current build can only add a demotion, never keep a method the pooled
 evidence fails. Rows written before the column existed, or rebuilt from an
 archived document, have no build and count only in the pool.
 
 The gate counts every release cohort, however short. Reports keep a cohort
 only from five scored rows (`reports/verification.py::cohort_quality`), but
-`_live_verification` passes `min_rows=1` and applies `min_live_n` after
+`live_evidence` passes `min_rows=1` and applies `min_live_n` after
 pooling: six day-long releases of four cases are 24 cases. History records a
 served document once. `serve/history.py::append_history` adds nothing when
 every row of a document is already recorded, and `predict --now` never
@@ -499,12 +506,26 @@ Replacement candidates are eligible members of `gate_references`, including
 per-variable overrides and the minutely interpolation/persistence references.
 References themselves are monitored. The current method cannot replace itself.
 A candidate must have finite nonnegative backtest MAE **strictly below** the
-failing method's live MAE (pooled, or the current build's when that failed).
-Its own live evidence is read in the same two cohorts, pooled and the current
-build (`_replacement_rank`). In each cohort where it has at least `min_live_n`
-compatible cases, its live MAE must be strictly lower and must not exceed
-`live_gap_factor` times its own backtest MAE. A mature failure in either
-cohort disqualifies it, since either would demote it once it served.
+failing method's live MAE in every cohort that fails it (pooled, the current
+build, or both). Its own live evidence is then read cohort by cohort, pooled
+and the current build, and compared with the failing method's evidence in the
+same cohort, never with another cohort's (`_replacement_rank`). In each cohort
+where it has at least `min_live_n` compatible cases:
+
+- it must not exceed `live_gap_factor` times its own backtest MAE, since a
+  mature failure in either cohort would demote it once it served;
+- in a cohort that fails the incumbent, its live MAE must be strictly lower
+  than the incumbent's there;
+- in the current build, when the incumbent also has `min_live_n` cases there,
+  its live MAE must be strictly lower too, so a pooled failure never swaps in
+  a method the running build serves worse.
+
+Where the incumbent has too few cases in a cohort, only the candidate's own
+guard applies there. With promises of 1.0 (incumbent) and 1.2 (candidate) and
+the factor 1.5, an incumbent failing pooled at 1.60 and in the current build at
+4.00 is replaced by a candidate at 1.30 pooled and 1.70 in the current build.
+One failing pooled at 1.60 but healthy in the current build at 1.40 is not
+replaced by a candidate at 1.30 and 1.45.
 
 Rank qualifying candidates by the largest of backtest MAE and each mature live
 MAE; without mature live evidence use backtest MAE. Exact ties prefer `equal_weight`,

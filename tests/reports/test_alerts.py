@@ -462,109 +462,101 @@ def test_backend_swap_stable_window_has_no_alert(tmp_path):
     assert alerts == []
 
 
-def compared(
-    *,
-    method_id: list[str],
-    n: list[int],
-    live_mae: list[float],
-    live_rmse: list[float],
-    backtest_loss: list[float | None],
-    variable: str = "temp_c",
-    release_id: list[str] | None = None,
-) -> pl.DataFrame:
-    """``compare_to_backtest`` output: one row per release cohort."""
-    rows = len(method_id)
-    return pl.DataFrame(
-        {
-            "product": ["hourly"] * rows,
-            "variable": [variable] * rows,
-            "lead_bucket": ["24-48h"] * rows,
-            "method_id": method_id,
-            "release_id": release_id or [f"r-{m}" for m in method_id],
-            "n": n,
-            "live_mae": live_mae,
-            "live_rmse": live_rmse,
-            "live_loss": [
-                rmse**2 if variable == "pop" else mae
-                for mae, rmse in zip(live_mae, live_rmse, strict=True)
-            ],
-            "backtest_loss": backtest_loss,
-        },
-        schema_overrides={"backtest_loss": pl.Float64},
+def gate_failure(detail: str, variable: str = "temp_c"):
+    from grounded_weather_forecast.serve.evidence import GateVerdict
+
+    return GateVerdict(
+        "hourly",
+        variable,
+        "24-48h",
+        "boa",
+        "eval",
+        "release",
+        "blocked",
+        detail,
+        2.0,
+        1.0,
+        30,
     )
 
 
-def test_serving_diverged_uses_promotion_knobs(tmp_path):
-    live = compared(
-        method_id=["boa", "gbm"],
-        n=[30, 5],
-        live_mae=[2.0, 9.0],
-        live_rmse=[2.0, 9.0],
-        backtest_loss=[1.0, 1.0],
-    )
-    alerts = by_panel(
-        evaluate_alerts(make_inputs(tmp_path, live_vs_backtest=live)),
-        "serving-diverged",
-    )
-    assert len(alerts) == 1  # the n=5 row is below min_live_n
-    assert alerts[0].severity == "red"
-    assert "live_gap_factor" in alerts[0].threshold
+def review(failures=(), unpromised=(), pins=(), evaluated=True):
+    from grounded_weather_forecast.serve.selection import LiveGateReview
+
+    return LiveGateReview(tuple(failures), tuple(unpromised), tuple(pins), evaluated)
 
 
-def test_serving_diverged_judges_a_probability_by_brier(tmp_path):
-    # Row one fails on Brier with an unremarkable MAE; row two's MAE doubled
-    # but its Brier, the gate's measure, held.
-    live = compared(
+def test_serving_diverged_states_the_gates_own_verdict(tmp_path):
+    """The alert renders the live gate's verdicts on the current approvals
+    (``serve.selection.live_gate_review``), not a comparison of its own."""
+    failure = gate_failure(
+        "live gate failed for boa: live Brier 0.250 vs backtest 0.100 "
+        "(factor 1.5, n=30) in the current serving build; replacement "
+        "blocked: no reference passes quality guard",
         variable="pop",
-        method_id=["boa", "gbm"],
-        n=[30, 30],
-        live_mae=[0.31, 0.6],
-        live_rmse=[0.5, 0.11**0.5],
-        backtest_loss=[0.1, 0.1],
     )
     (alert,) = by_panel(
-        evaluate_alerts(make_inputs(tmp_path, live_vs_backtest=live)),
-        "serving-diverged",
-    )
-    assert alert.message.startswith(
-        "boa [hourly.pop 24-48h] live Brier 0.250 vs backtest 0.100"
-    )
-
-
-def test_serving_diverged_pools_cohorts_like_the_gate(tmp_path):
-    """Twelve day-long cohorts of 12 fail only once pooled (n=24 floor)."""
-    cohorts = 12
-    live = compared(
-        method_id=["boa"] * cohorts,
-        release_id=[f"r{i}" for i in range(cohorts)],
-        n=[12] * cohorts,
-        live_mae=[2.0] * cohorts,
-        live_rmse=[2.0] * cohorts,
-        backtest_loss=[1.0] * cohorts,
-    )
-    (alert,) = by_panel(
-        evaluate_alerts(make_inputs(tmp_path, live_vs_backtest=live)),
+        evaluate_alerts(make_inputs(tmp_path, live_gate=review([failure]))),
         "serving-diverged",
     )
     assert alert.severity == "red"
-    assert "(n=144)" in alert.message
+    assert alert.message == (
+        "[hourly.pop 24-48h] live gate failed for boa: live Brier 0.250 vs "
+        "backtest 0.100 (factor 1.5, n=30) in the current serving build — the "
+        "serving path has diverged from what the backtest promised"
+    )
+    assert "live_gap_factor" in alert.threshold
+
+
+@pytest.mark.parametrize(
+    ("inputs", "reason"),
+    [
+        ({}, "no approvals and truth to run the live gate on"),
+        (
+            {"live_gate_fault": "OSError: history unreadable"},
+            "the live gate could not read its evidence: OSError: history unreadable",
+        ),
+        ({"live_gate": review(evaluated=False)}, "no realized served forecasts"),
+    ],
+    ids=["no-review", "fault", "no-evidence"],
+)
+def test_serving_diverged_without_evidence_is_not_evaluable(tmp_path, inputs, reason):
+    (alert,) = by_panel(
+        evaluate_alerts(make_inputs(tmp_path, **inputs)), "serving-diverged"
+    )
+    assert not alert.evaluable
+    assert alert.message == f"not evaluable yet: {reason}"
 
 
 def test_an_unpromised_brier_slice_is_not_evaluable(tmp_path):
-    live = compared(
-        variable="pop",
-        method_id=["boa"],
-        n=[30],
-        live_mae=[0.3],
-        live_rmse=[0.5],
-        backtest_loss=[None],
-    )
     (alert,) = by_panel(
-        evaluate_alerts(make_inputs(tmp_path, live_vs_backtest=live)),
+        evaluate_alerts(
+            make_inputs(
+                tmp_path,
+                live_gate=review(unpromised=[("hourly", "pop", "24-48h", "boa")]),
+            )
+        ),
         "serving-diverged",
     )
     assert not alert.evaluable
     assert "boa [hourly.pop 24-48h]" in alert.message
+
+
+def test_pinned_slices_are_listed_as_never_gated(tmp_path):
+    (alert,) = by_panel(
+        evaluate_alerts(
+            make_inputs(
+                tmp_path,
+                live_gate=review(pins=[("hourly", "temp_c"), ("minutely", "temp_c")]),
+            )
+        ),
+        "serving-diverged",
+    )
+    assert alert.severity == "info"
+    assert alert.evaluable
+    assert alert.message == (
+        "pinned in [predict.methods], never live-gated: hourly.temp_c, minutely.temp_c"
+    )
 
 
 def test_unservable_config_alerts_red(tmp_path):
