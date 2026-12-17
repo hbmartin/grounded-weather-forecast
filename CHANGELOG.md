@@ -201,11 +201,17 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Drift peer evidence no longer pages an unchanged provider when a peer stops
   supplying one lead: pair differences are centred per lead hour before the
   bucket mean.
-- Peer evidence must belong to the residual alarm it supports: a pair's split
-  counts only if it persisted into the alarm's event, so a split that
-  recovered weeks earlier cannot page a later station-only alarm red. A
-  provider that broke earlier and stayed broken (weatherapi temperature, all
-  seven buckets on 2026-12-16) still pages red.
+- Peer evidence must belong to the residual alarm it supports. A pair counts
+  only for a change across the alarm's event window: its issues inside the
+  event and as many just before it, with at least 12 on each side. A split
+  that recovered earlier, or one the pair never forecast into, cannot page a
+  later station-only alarm red. When a split covered most of the history, a
+  persistence check on the whole history mistook its recovery for a split, and
+  a pair with no rows in the event fell back to older ones. A provider that
+  broke before the alarm and stayed broken joins the alarm's amber headline.
+  On 2026-12-16, weatherapi temperature stays red only at 24–48 h, the one
+  bucket whose alarm starts with its break. Its six other buckets fold into
+  the "10/11 sources" common-mode headline. No other alarm changes.
 - A source no longer stands out with no other source to compare against, and
   a step after an identical baseline now counts as separation instead of
   being skipped as a constant series.

@@ -1,5 +1,5 @@
 import json
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import polars as pl
@@ -8,8 +8,10 @@ from conftest import synthetic_hourly_matrix, utc, write_config
 
 from grounded_weather_forecast.contracts import hourly_variable
 from grounded_weather_forecast.reports.drift import (
+    _MIN_EVENT_ROWS,
     CONSENSUS_SKIPPED_TIER,
     RESIDUAL_SKIPPED_TIER,
+    _event_separation,
     consensus_alarms,
     drift_report,
     page_hinkley,
@@ -652,6 +654,33 @@ class TestEventMatching:
         alerts = provider_alerts(matrix, None, tmp_path)
         assert red_sources(alerts) == set()
 
+    def test_a_long_split_that_recovered_cannot_corroborate_a_later_alarm(
+        self, tmp_path
+    ):
+        # The split covers most of the history, so its level is the pairs'
+        # median and its recovery, 35 days before the newest issue and well
+        # before the station shift's alarm, is the pairs' largest excursion.
+        base = synthetic_hourly_matrix(
+            days=100, sources=("a", "b", "c"), noise_sd=0.4, seed=51
+        )
+        newest = base["issue_time"].max()
+        split = pl.col("issue_time").is_between(
+            newest - timedelta(days=95), newest - timedelta(days=35)
+        )
+        matrix = shifted(
+            base.with_columns(
+                pl.when(split)
+                .then(pl.col(column) + 8.0)
+                .otherwise(pl.col(column))
+                .alias(column)
+                for column in ("fx__b__temp_c", "fx__c__temp_c")
+            ),
+            truth=6.0,
+            truth_days=10,
+        )
+        alerts = provider_alerts(matrix, None, tmp_path)
+        assert red_sources(alerts) == set()
+
     def test_a_contemporaneous_break_still_pages_red(self, tmp_path):
         matrix = shifted(
             synthetic_hourly_matrix(
@@ -672,6 +701,72 @@ class TestEventMatching:
         red = [alert for alert in alerts if alert.severity == "red"]
         assert red
         assert all("overstate or mask" in alert.message for alert in red)
+
+
+class TestEventWindow:
+    """A pair is evidence for an event only through a change across it."""
+
+    START = datetime(2026, 9, 1, tzinfo=UTC)
+
+    @classmethod
+    def pair(cls, differences):
+        times = [cls.START + timedelta(hours=6 * i) for i in range(len(differences))]
+        return pl.DataFrame(
+            {"issue_time": times, "a|b": np.asarray(differences, dtype=float)}
+        )
+
+    @staticmethod
+    def span(present, first, last):
+        return (present["issue_time"][first], present["issue_time"][last])
+
+    def test_a_split_that_recovered_before_the_event_is_not_evidence(self):
+        present = self.pair([0.0] * 10 + [-8.0] * 60 + [0.0] * 30)
+        event = self.span(present, 85, 99)
+        assert _event_separation(present, "a|b", 1.0, event) == 0.0
+
+    def test_a_split_across_the_event_is_evidence(self):
+        present = self.pair([0.0] * 85 + [-8.0] * 15)
+        event = self.span(present, 85, 99)
+        separation = _event_separation(present, "a|b", 1.0, event)
+        assert separation is not None
+        assert separation > 1.0
+
+    def test_a_pair_with_no_rows_in_the_event_is_not_evidence(self):
+        present = self.pair([0.0] * 20 + [-8.0] * 30)
+        newest = present["issue_time"][-1]
+        event = (newest + timedelta(days=5), newest + timedelta(days=8))
+        assert _event_separation(present, "a|b", 1.0, event) is None
+
+    def test_too_few_rows_on_either_side_are_not_evidence(self):
+        present = self.pair([0.0] * 60 + [-8.0] * (_MIN_EVENT_ROWS - 1))
+        late = self.span(present, 60, present.height - 1)
+        assert _event_separation(present, "a|b", 1.0, late) is None
+        early = self.span(present, _MIN_EVENT_ROWS - 1, 40)
+        assert _event_separation(present, "a|b", 1.0, early) is None
+
+    def test_peers_absent_from_the_event_cannot_make_a_standout(self):
+        base = synthetic_hourly_matrix(
+            days=60, sources=("a", "b", "c"), noise_sd=0.4, seed=7
+        )
+        newest = base["issue_time"].max()
+        split = pl.col("issue_time").is_between(
+            newest - timedelta(days=45), newest - timedelta(days=25)
+        )
+        absent = pl.col("issue_time") > newest - timedelta(days=10)
+        matrix = base.with_columns(
+            pl.when(absent)
+            .then(None)
+            .when(split)
+            .then(pl.col(column) + 8.0)
+            .otherwise(pl.col(column))
+            .alias(column)
+            for column in ("fx__b__temp_c", "fx__c__temp_c")
+        )
+        whole = peer_standouts(matrix, "temp_c")
+        assert {source for source, _ in whole} == {"a"}
+        span = (newest - timedelta(days=8), newest)
+        events = {key: span for key in whole}
+        assert peer_standouts(matrix, "temp_c", events) == {}
 
 
 class TestComparisonPopulation:

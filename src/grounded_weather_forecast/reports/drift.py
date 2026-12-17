@@ -31,7 +31,6 @@ from pathlib import Path
 from typing import cast
 
 import numpy as np
-import numpy.typing as npt
 import polars as pl
 
 from grounded_weather_forecast.contracts import (
@@ -90,10 +89,9 @@ _STATION_TEMPERATURE_VARIABLES = frozenset(
     {"temp_c", "dew_point_c", "temp_max_c", "temp_min_c"}
 )
 
-# Peer evidence for a residual event must still be there during the event:
-# at least this share of the pair's largest shift, over at least this many
-# of the event's issues.
-_PERSISTENCE_SHARE = 0.5
+# Peer evidence for a residual event is a change across the event: the pair
+# needs at least this many shared issues during the event and as many just
+# before it.
 _MIN_EVENT_ROWS = 12
 
 type IssueSpan = tuple[datetime, datetime]
@@ -618,45 +616,30 @@ def _standardized_pair(series: FloatArray, *, spread_floor: float) -> FloatArray
     return np.clip((series - robust.center) / scale, -_PH_CLIP_SIGMA, _PH_CLIP_SIGMA)
 
 
-def _separation(series: FloatArray, *, spread_floor: float) -> float | None:
-    """Page-Hinkley excursion over its own alarm threshold; ``None`` if too short.
+def _separation(standardized: FloatArray) -> float:
+    """Page-Hinkley excursion over its own alarm threshold.
 
     Dividing by the threshold, which grows with the series length, keeps
     pairs with more shared issues from looking more separated.
     """
-    if series.shape[0] < _MIN_ROWS:
-        return None
-    if (standardized := _standardized_pair(series, spread_floor=spread_floor)) is None:
-        return 0.0
     _, excursion = _page_hinkley_event(standardized)
-    return excursion.size / _ph_lambda(series.shape[0])
+    return excursion.size / _ph_lambda(standardized.shape[0])
 
 
-def _persisted(
-    standardized: FloatArray, during: npt.NDArray[np.bool_], excursion: _Excursion
-) -> bool:
-    """Whether at least ``_PERSISTENCE_SHARE`` of the pair's largest shift
-    was still there during the residual event."""
-    if excursion.start == 0 or int(during.sum()) < _MIN_EVENT_ROWS:
-        return False
-    baseline = float(standardized[: excursion.start].mean())
-    shift = float(standardized[excursion.start : excursion.end + 1].mean()) - baseline
-    remaining = float(standardized[during].mean()) - baseline
-    return shift != 0.0 and remaining / shift >= _PERSISTENCE_SHARE
+def _event_window(issue_times: pl.Series, event: IssueSpan) -> slice | None:
+    """A pair's rows that measure one residual event; ``None`` if too few.
 
-
-def _span_series(present: pl.DataFrame, column: str, span: IssueSpan) -> FloatArray:
-    """A pair's differences around one residual event.
-
-    The span keeps the issues from one event length before the event's
-    start through its peak, so the event has a baseline of its own. When
-    that is shorter than ``_MIN_ROWS``, it reaches further back.
+    The window is the event's own rows plus as many rows just before it, so
+    the pair is compared with its level going into the event. Both sides
+    need at least ``_MIN_EVENT_ROWS``: without rows during the event, or a
+    baseline right before it, the pair has nothing to say about the event.
     """
-    start, end = span
-    upto = present.filter(pl.col("issue_time") <= end)
-    inside = upto.filter(pl.col("issue_time") >= start - (end - start))
-    chosen = inside if inside.height >= _MIN_ROWS else upto.tail(_MIN_ROWS)
-    return chosen[column].to_numpy().astype(np.float64)
+    start, end = event
+    first = int(issue_times.search_sorted(start, side="left"))
+    stop = int(issue_times.search_sorted(end, side="right"))
+    if (during := stop - first) < _MIN_EVENT_ROWS or first < _MIN_EVENT_ROWS:
+        return None
+    return slice(first - min(first, during), stop)
 
 
 def _event_separation(
@@ -664,24 +647,22 @@ def _event_separation(
 ) -> float | None:
     """A pair's separation, as evidence for one residual event when given.
 
-    The whole history's largest split counts only if it persisted into the
-    event; a split that recovered before it cannot corroborate it. Failing
-    that, the pair is measured on the event's own span, so a smaller current
-    split behind a larger recovered one is still seen.
+    The scale comes from the pair's whole history (at least ``_MIN_ROWS``
+    shared issues). For an event, only a change across the event's window
+    counts: a split that recovered before the event, or one the pair never
+    forecast into, cannot corroborate it. A provider that broke well before
+    the event and stayed broken shows no change across it: its break is
+    evidence only for an alarm that starts with it.
     """
     series = present[column].to_numpy().astype(np.float64)
     if series.shape[0] < _MIN_ROWS:
         return None
+    window = None if event is None else _event_window(present["issue_time"], event)
+    if event is not None and window is None:
+        return None
     if (standardized := _standardized_pair(series, spread_floor=spread_floor)) is None:
         return 0.0
-    _, excursion = _page_hinkley_event(standardized)
-    whole = excursion.size / _ph_lambda(series.shape[0])
-    if event is None:
-        return whole
-    during = present["issue_time"].is_between(*event).to_numpy()
-    if _persisted(standardized, during, excursion):
-        return whole
-    return _separation(_span_series(present, column, event), spread_floor=spread_floor)
+    return _separation(standardized if window is None else standardized[window])
 
 
 def _weakest_separations(
@@ -746,9 +727,10 @@ def peer_standouts(
     separated too.
 
     With ``events`` (a residual alarm's issue span per source and bucket),
-    only those keys are judged, each as evidence for its own event: a pair's
-    split counts only if it persisted into the event (``_event_separation``),
-    so a split that happened and recovered long before cannot corroborate it.
+    only those keys are judged, each as evidence for its own event: a pair
+    counts only for a change across the event's window
+    (``_event_separation``), so a split that recovered before the event, or
+    one the pair never forecast into, cannot corroborate it.
     """
     sources = _variable_sources(matrix, variable_name)
     if len(sources) <= _MIN_PEERS:
