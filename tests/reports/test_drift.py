@@ -21,6 +21,7 @@ from grounded_weather_forecast.reports.alerts import AlertInputs, evaluate_alert
 
 TEMP = hourly_variable("temp_c")
 PRECIP = hourly_variable("precip_mm")
+WIND = hourly_variable("wind_speed_ms")
 
 
 def swap_matrix(offset=5.0, days=40, sources=("a", "b", "c", "d", "e")):
@@ -244,10 +245,17 @@ def truth_shift_matrix(offset=6.0, days=40, sources=("a", "b", "c", "d", "e")):
     )
 
 
+def dated_verdict(matrix, **verdict):
+    """A truth-QC payload dated the matrix's newest issue, as truth-qc writes it."""
+    newest = matrix["issue_time"].max()
+    return {"drift_verdict": {**verdict, "as_of_date": newest.date().isoformat()}}
+
+
 class TestCommonMode:
     def test_wall_of_alarms_collapses_to_an_attributed_headline(self):
-        truth_qc = {"drift_verdict": {"latched": True, "attribution": "station_drift"}}
-        report = drift_report(truth_shift_matrix(), (TEMP,), truth_qc)
+        matrix = truth_shift_matrix()
+        truth_qc = dated_verdict(matrix, latched=True, attribution="station_drift")
+        report = drift_report(matrix, (TEMP,), truth_qc)
         tiers = report["tier"].to_list()
         assert "common_mode" in tiers
         assert "residual" not in tiers  # every per-source row demoted
@@ -256,8 +264,9 @@ class TestCommonMode:
         assert headline["source"] == "(common)"
 
     def test_regime_verdict_reads_as_regime(self):
-        truth_qc = {"drift_verdict": {"latched": False, "attribution": "regime"}}
-        report = drift_report(truth_shift_matrix(), (TEMP,), truth_qc)
+        matrix = truth_shift_matrix()
+        truth_qc = dated_verdict(matrix, latched=False, attribution="regime")
+        report = drift_report(matrix, (TEMP,), truth_qc)
         headline = report.filter(pl.col("tier") == "common_mode").row(0, named=True)
         assert "regime event" in headline["detail"]
 
@@ -305,6 +314,10 @@ class TestCommonMode:
 STATION_DRIFT = {"drift_verdict": {"latched": True, "attribution": "station_drift"}}
 
 
+def station_drift(matrix):
+    return dated_verdict(matrix, **STATION_DRIFT["drift_verdict"])
+
+
 def shifted(matrix, *, forecast=None, truth=0.0, forecast_days=25, truth_days=3):
     """Shift some sources' forecasts and, separately, the verifying truth."""
     newest_issue = matrix["issue_time"].max()
@@ -337,9 +350,9 @@ def covered_unequally(matrix, frequent="a"):
     )
 
 
-def provider_alerts(matrix, truth_qc, tmp_path):
+def provider_alerts(matrix, truth_qc, tmp_path, variables=(TEMP,)):
     path = tmp_path / "drift.json"
-    write_drift_artifact(drift_report(matrix, (TEMP,), truth_qc), path)
+    write_drift_artifact(drift_report(matrix, variables, truth_qc), path)
     payload = json.loads(path.read_text(encoding="utf-8"))
     inputs = AlertInputs(
         config=write_config(tmp_path), now=utc(2026, 3, 1), drift=payload
@@ -387,7 +400,7 @@ class TestStandoutEvidence:
             truth=2.0,
             truth_days=10,
         )
-        alerts = provider_alerts(matrix, STATION_DRIFT, tmp_path)
+        alerts = provider_alerts(matrix, station_drift(matrix), tmp_path)
         assert red_sources(alerts) == set()
         headlines = [alert for alert in alerts if "common_mode" in alert.message]
         assert len(headlines) == 1
@@ -407,7 +420,7 @@ class TestStandoutEvidence:
             truth=1.0,
             truth_days=8,
         )
-        alerts = provider_alerts(matrix, STATION_DRIFT, tmp_path)
+        alerts = provider_alerts(matrix, station_drift(matrix), tmp_path)
         assert red_sources(alerts) == set()
         suspect = [alert for alert in alerts if "residual_suspect" in alert.message]
         assert suspect
@@ -434,7 +447,7 @@ class TestStandoutEvidence:
             forecast={"a": 8.0},
             truth=6.0,
         )
-        alerts = provider_alerts(matrix, STATION_DRIFT, tmp_path)
+        alerts = provider_alerts(matrix, station_drift(matrix), tmp_path)
         assert red_sources(alerts) == {"a"}
         assert all(
             "station truth is also suspect" in alert.message
@@ -523,3 +536,223 @@ class TestConsensusSupport:
             if alarm.tier == CONSENSUS_SKIPPED_TIER
         ]
         assert skipped == []
+
+
+def as_wind(matrix):
+    """The same synthetic series, read as wind speed (forecasts and truth)."""
+    return matrix.rename(
+        {
+            column: column.replace("temp_c", "wind_speed_ms")
+            for column in matrix.columns
+            if "temp_c" in column
+        }
+    )
+
+
+def lone_alarm_matrix():
+    """A quiet provider alarms alone after a station-only shift."""
+    return shifted(
+        synthetic_hourly_matrix(
+            days=100,
+            sources=("a", "b", "c"),
+            noise_sd={"a": 0.3, "b": 3.0, "c": 3.0},
+            seed=4,
+            max_lead=24,
+        ),
+        truth=1.0,
+        truth_days=8,
+    )
+
+
+class TestVerdictScope:
+    """S-1: the temperature verdict only speaks for temperature-derived truth."""
+
+    def test_a_wind_provider_break_stays_red_under_a_temperature_latch(self, tmp_path):
+        matrix = as_wind(
+            shifted(
+                synthetic_hourly_matrix(days=40, sources=("a", "b"), noise_sd=0.4),
+                forecast={"a": 3.0},
+            )
+        )
+        alerts = provider_alerts(matrix, station_drift(matrix), tmp_path, (WIND,))
+        assert red_sources(alerts) == {"a"}
+        assert not any("residual_suspect" in alert.message for alert in alerts)
+
+    def test_a_wind_wall_is_not_blamed_on_the_temperature_sensor(self):
+        matrix = as_wind(truth_shift_matrix())
+        report = drift_report(matrix, (WIND,), station_drift(matrix))
+        headline = report.filter(pl.col("tier") == "common_mode").row(0, named=True)
+        assert "suspect station truth" not in headline["detail"]
+        assert "covers station temperature only" in headline["detail"]
+
+
+class TestStableLeadSupport:
+    """S-2: a lead going missing is not a forecast change."""
+
+    @staticmethod
+    def lead_offsets_then_dropout():
+        """``a`` is +3 at hour 1 and -3 at hour 2 throughout; its peers stop
+        supplying hour 2 for the last 20 days."""
+        matrix = synthetic_hourly_matrix(
+            days=60,
+            sources=("a", "b", "c"),
+            noise_sd=0.4,
+            snapshots_per_day=4,
+            max_lead=2,
+        )
+        offset = pl.when(pl.col("lead_hours") < 1.5).then(3.0).otherwise(-3.0)
+        late = pl.col("issue_time") > matrix["issue_time"].max() - timedelta(days=20)
+        dropped = late & (pl.col("lead_hours") > 1.5)
+        return matrix.with_columns(
+            (pl.col("fx__a__temp_c") + offset).alias("fx__a__temp_c"),
+            *(
+                pl.when(dropped).then(None).otherwise(pl.col(column)).alias(column)
+                for column in ("fx__b__temp_c", "fx__c__temp_c")
+            ),
+        )
+
+    def test_a_dropped_lead_is_not_peer_evidence(self):
+        assert peer_standouts(self.lead_offsets_then_dropout(), "temp_c") == {}
+
+    def test_a_dropped_lead_does_not_page_a_station_shift_red(self, tmp_path):
+        matrix = shifted(self.lead_offsets_then_dropout(), truth=6.0)
+        assert red_sources(provider_alerts(matrix, None, tmp_path)) == set()
+
+
+class TestEventMatching:
+    """S-3: peer evidence must come from the residual alarm's own event."""
+
+    @staticmethod
+    def recovered_split_then_station_shift():
+        base = synthetic_hourly_matrix(
+            days=100, sources=("a", "b", "c"), noise_sd=0.4, seed=51
+        )
+        newest = base["issue_time"].max()
+        early = pl.col("issue_time").is_between(
+            newest - timedelta(days=60), newest - timedelta(days=40)
+        )
+        return shifted(
+            base.with_columns(
+                pl.when(early)
+                .then(pl.col(column) + 4.0)
+                .otherwise(pl.col(column))
+                .alias(column)
+                for column in ("fx__b__temp_c", "fx__c__temp_c")
+            ),
+            truth=6.0,
+            truth_days=10,
+        )
+
+    def test_a_recovered_split_cannot_corroborate_a_later_alarm(self, tmp_path):
+        matrix = self.recovered_split_then_station_shift()
+        # Over the whole history, ``a`` did separate from both peers.
+        assert any(source == "a" for source, _ in peer_standouts(matrix, "temp_c"))
+        report = drift_report(matrix, (TEMP,), None)
+        assert "a" in set(report.filter(pl.col("tier") == "residual_common")["source"])
+        alerts = provider_alerts(matrix, None, tmp_path)
+        assert red_sources(alerts) == set()
+
+    def test_a_contemporaneous_break_still_pages_red(self, tmp_path):
+        matrix = shifted(
+            synthetic_hourly_matrix(
+                days=100, sources=("a", "b", "c"), noise_sd=0.4, seed=51
+            ),
+            forecast={"a": 8.0},
+            truth=6.0,
+        )
+        assert red_sources(provider_alerts(matrix, None, tmp_path)) == {"a"}
+
+    def test_the_detail_allows_station_error_either_way(self, tmp_path):
+        matrix = shifted(
+            synthetic_hourly_matrix(days=40, sources=("a", "b", "c"), noise_sd=0.4),
+            forecast={"a": 8.0},
+            truth=6.0,
+        )
+        alerts = provider_alerts(matrix, station_drift(matrix), tmp_path)
+        red = [alert for alert in alerts if alert.severity == "red"]
+        assert red
+        assert all("overstate or mask" in alert.message for alert in red)
+
+
+class TestComparisonPopulation:
+    """S-4: no standout without another source to compare against."""
+
+    def test_peers_that_never_overlap_cannot_make_a_standout(self):
+        matrix = synthetic_hourly_matrix(
+            days=60, sources=("a", "b", "c"), noise_sd=0.4, snapshots_per_day=4
+        )
+        hour = pl.col("issue_time").dt.hour()
+        late = pl.col("issue_time") > matrix["issue_time"].max() - timedelta(days=20)
+        schedules = {"fx__b__temp_c": hour % 12 == 0, "fx__c__temp_c": hour % 12 != 0}
+        matrix = matrix.with_columns(
+            pl.when(~present)
+            .then(None)
+            .when(late)
+            .then(pl.col(column) + 4.0)
+            .otherwise(pl.col(column))
+            .alias(column)
+            for column, present in schedules.items()
+        )
+        # ``b`` and ``c`` both broke; ``a`` is only the one source both met.
+        assert peer_standouts(matrix, "temp_c") == {}
+
+
+class TestIdenticalBaseline:
+    """S-5: a step after an identical baseline is separation, not degeneracy."""
+
+    @staticmethod
+    def identical_providers(days=40):
+        matrix = synthetic_hourly_matrix(
+            days=days, sources=("a", "b", "c"), noise_sd=0.4
+        )
+        return matrix.with_columns(
+            pl.col("fx__a__temp_c").alias("fx__b__temp_c"),
+            pl.col("fx__a__temp_c").alias("fx__c__temp_c"),
+        )
+
+    def test_a_step_after_an_identical_baseline_stands_out(self):
+        matrix = shifted(
+            self.identical_providers(), forecast={"a": -8.0}, forecast_days=18
+        )
+        standouts = peer_standouts(matrix, "temp_c")
+        assert standouts
+        assert {source for source, _ in standouts} == {"a"}
+
+    def test_rounding_blips_between_identical_providers_are_not_evidence(self):
+        matrix = self.identical_providers()
+        blip = (pl.int_range(pl.len()) % 20) == 0
+        matrix = matrix.with_columns(
+            pl.when(blip)
+            .then(pl.col("fx__a__temp_c") + 0.01)
+            .otherwise(pl.col("fx__a__temp_c"))
+            .alias("fx__a__temp_c")
+        )
+        assert peer_standouts(matrix, "temp_c") == {}
+
+
+class TestVerdictValidity:
+    """S-6: an undated or future-dated verdict cannot downgrade a red."""
+
+    @pytest.mark.parametrize(
+        "stamp",
+        [None, 20261216, "2099-01-01"],
+        ids=["missing", "integer", "future"],
+    )
+    def test_an_unusable_verdict_leaves_the_red(self, tmp_path, stamp):
+        verdict = dict(STATION_DRIFT["drift_verdict"])
+        if stamp is not None:
+            verdict["as_of_date"] = stamp
+        alerts = provider_alerts(
+            lone_alarm_matrix(), {"drift_verdict": verdict}, tmp_path
+        )
+        assert red_sources(alerts) == {"a"}
+
+    def test_a_future_generated_at_is_unusable(self, tmp_path):
+        matrix = lone_alarm_matrix()
+        payload = station_drift(matrix) | {"generated_at": "2099-01-01T00:00:00+00:00"}
+        assert red_sources(provider_alerts(matrix, payload, tmp_path)) == {"a"}
+
+    def test_a_dated_verdict_still_demotes_a_lone_alarm(self, tmp_path):
+        matrix = lone_alarm_matrix()
+        alerts = provider_alerts(matrix, station_drift(matrix), tmp_path)
+        assert red_sources(alerts) == set()

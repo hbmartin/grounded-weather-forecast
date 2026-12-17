@@ -192,6 +192,26 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A station-drift verdict no longer demotes wind, gust, pressure or rain
+  alarms. The neighbour cross-check judges station temperature, so it now
+  puts truth in doubt only for `temp_c`, `temp_max_c`, `temp_min_c` and
+  `dew_point_c`. On the 2026-12-16 matrix, a latched verdict would have moved
+  176 red rows to 15, with 161 of the demotions outside temperature; it now
+  leaves 125, demoting only dew point.
+- Drift peer evidence no longer pages an unchanged provider when a peer stops
+  supplying one lead: pair differences are centred per lead hour before the
+  bucket mean.
+- Peer evidence must belong to the residual alarm it supports: a pair's split
+  counts only if it persisted into the alarm's event, so a split that
+  recovered weeks earlier cannot page a later station-only alarm red. A
+  provider that broke earlier and stayed broken (weatherapi temperature, all
+  seven buckets on 2026-12-16) still pages red.
+- A source no longer stands out with no other source to compare against, and
+  a step after an identical baseline now counts as separation instead of
+  being skipped as a constant series.
+- An undated, malformed or future-dated truth-QC verdict can no longer
+  downgrade a red drift alarm. The verdict's refresh time is validated as the
+  health check validates it.
 - A station-only shift no longer pages a provider red. Inside a common-mode
   wall, or under a fresh latched station-drift verdict, a residual alarm stays
   red only when the source also stands out from its peers in the same lead

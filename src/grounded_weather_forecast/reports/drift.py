@@ -25,12 +25,13 @@ import json
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import combinations
 from pathlib import Path
 from typing import cast
 
 import numpy as np
+import numpy.typing as npt
 import polars as pl
 
 from grounded_weather_forecast.contracts import (
@@ -40,6 +41,7 @@ from grounded_weather_forecast.contracts import (
     fx_col,
     truth_col,
 )
+from grounded_weather_forecast.health_policy import truth_qc_refresh_time
 from grounded_weather_forecast.leads import hourly_bucket_expr
 
 _FAST_WINDOW_DAYS = 3.0
@@ -81,6 +83,20 @@ _MIN_PEERS = 2
 _STANDOUT_RATIO = 3.0
 # A neighbor verdict older than this is not cited as the cause of a wall.
 _VERDICT_MAX_AGE = timedelta(days=2)
+# The neighbor cross-check judges the station's temperature sensor. Only
+# targets whose truth reads it inherit its suspicion: dew point is computed
+# from station temperature. A wind or rain wall is judged on its own.
+_STATION_TEMPERATURE_VARIABLES = frozenset(
+    {"temp_c", "dew_point_c", "temp_max_c", "temp_min_c"}
+)
+
+# Peer evidence for a residual event must still be there during the event:
+# at least this share of the pair's largest shift, over at least this many
+# of the event's issues.
+_PERSISTENCE_SHARE = 0.5
+_MIN_EVENT_ROWS = 12
+
+type IssueSpan = tuple[datetime, datetime]
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,29 +106,79 @@ class DriftAlarm:
     tier: str  # "consensus" | "residual" | "residual_skipped"
     statistic: float
     detail: str
+    # Issue times of the Page-Hinkley excursion's start and peak (residual tier).
+    event: IssueSpan | None = None
 
 
 def _ph_lambda(n: int) -> float:
     return max(_PH_LAMBDA_FLOOR, _PH_LAMBDA_SCALE * float(np.sqrt(n)))
 
 
+@dataclass(frozen=True, slots=True)
+class _Excursion:
+    """The largest Page-Hinkley rise and where it happened."""
+
+    size: float
+    start: int  # index of the running minimum the rise started from
+    end: int  # index of its peak
+
+
+def _upward_excursion(values: FloatArray, delta: float) -> _Excursion:
+    best = _Excursion(0.0, 0, 0)
+    if values.shape[0] < 2:
+        return best
+    cumulative = 0.0
+    minimum = 0.0
+    minimum_at = 0
+    running_mean = values[0]
+    for index, value in enumerate(values[1:], start=1):
+        running_mean += (value - running_mean) / (index + 1)
+        cumulative += value - running_mean - delta
+        if cumulative < minimum:
+            minimum, minimum_at = cumulative, index
+        if cumulative - minimum > best.size:
+            best = _Excursion(float(cumulative - minimum), minimum_at, index)
+    return best
+
+
 def _upward_page_hinkley(
     values: FloatArray, delta: float = _PH_DELTA, lam: float | None = None
 ) -> tuple[bool, float]:
-    if values.shape[0] < 2:
-        return False, 0.0
     if lam is None:
         lam = _ph_lambda(values.shape[0])
-    cumulative = 0.0
-    minimum = 0.0
-    maximum_excursion = 0.0
-    running_mean = values[0]
-    for index, value in enumerate(values[1:], start=2):
-        running_mean += (value - running_mean) / index
-        cumulative += value - running_mean - delta
-        minimum = min(minimum, cumulative)
-        maximum_excursion = max(maximum_excursion, cumulative - minimum)
-    return maximum_excursion > lam, float(maximum_excursion)
+    excursion = _upward_excursion(values, delta)
+    return excursion.size > lam, excursion.size
+
+
+def _change_point(values: FloatArray) -> int:
+    """Where a single mean shift most plausibly began (Hinkley 1970).
+
+    The argmax of the absolute CUSUM of deviations from the series mean is
+    the last index before the shift. Page-Hinkley's own running minimum is
+    a poor estimate: before a change its sum is a walk drifting down by the
+    dead-band, so the minimum can sit weeks early.
+    """
+    if values.shape[0] < 2:
+        return 0
+    cumulative = np.cumsum(values - values.mean())
+    return int(np.argmax(np.abs(cumulative[:-1]))) + 1
+
+
+def _page_hinkley_event(
+    values: FloatArray, delta: float = _PH_DELTA, lam: float | None = None
+) -> tuple[bool, _Excursion]:
+    """Two-sided Page-Hinkley, with the event window of the larger direction.
+
+    The window runs from the estimated start of the shift that produced the
+    excursion (``_change_point`` up to the peak) to the peak itself.
+    """
+    if lam is None:
+        lam = _ph_lambda(values.shape[0])
+    upward = _upward_excursion(values, delta)
+    downward = _upward_excursion(-values, delta)
+    larger = upward if upward.size >= downward.size else downward
+    start = _change_point(values[: larger.end + 1])
+    return larger.size > lam, _Excursion(larger.size, start, larger.end)
 
 
 def page_hinkley(
@@ -124,9 +190,8 @@ def page_hinkley(
     dead-band. Running the upward statistic on both signs gives falling and
     rising provider bias equal treatment.
     """
-    upward, upward_excursion = _upward_page_hinkley(values, delta, lam)
-    downward, downward_excursion = _upward_page_hinkley(-values, delta, lam)
-    return upward or downward, max(upward_excursion, downward_excursion)
+    alarmed, excursion = _page_hinkley_event(values, delta, lam)
+    return alarmed, excursion.size
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,7 +379,10 @@ def _skipped_degenerate_row(
 
 
 def _residual_row(
-    source: str, lead_bucket: str, residuals: FloatArray
+    source: str,
+    lead_bucket: str,
+    residuals: FloatArray,
+    issue_times: list[datetime],
 ) -> DriftAlarm | None:
     """One report row for a bucket: alarm, skip note, or ``None`` when quiet."""
     robust = _residual_scale(residuals)
@@ -323,18 +391,19 @@ def _residual_row(
     standardized: FloatArray = np.clip(
         (residuals - robust.center) / robust.scale, -_PH_CLIP_SIGMA, _PH_CLIP_SIGMA
     )
-    alarmed, excursion = page_hinkley(standardized)
+    alarmed, excursion = _page_hinkley_event(standardized)
     if not alarmed:
         return None
     return DriftAlarm(
         source=source,
         lead_bucket=lead_bucket,
         tier="residual",
-        statistic=round(excursion, 2),
+        statistic=round(excursion.size, 2),
         detail=(
-            f"two-sided Page-Hinkley excursion {excursion:.1f} on "
+            f"two-sided Page-Hinkley excursion {excursion.size:.1f} on "
             f"{residuals.shape[0]} issue-level residuals"
         ),
+        event=(issue_times[excursion.start], issue_times[excursion.end]),
     )
 
 
@@ -387,35 +456,42 @@ def residual_alarms(
         for bucket_key, bucket_frame in issue_residuals.partition_by(
             "lead_bucket", as_dict=True
         ).items():
-            residuals = (
-                bucket_frame["residual"].drop_nulls().to_numpy().astype(np.float64)
-            )
+            present = bucket_frame.drop_nulls("residual")
+            residuals = present["residual"].to_numpy().astype(np.float64)
             if residuals.shape[0] < _MIN_ROWS:
                 continue
             if (
-                row := _residual_row(source, str(bucket_key[0]), residuals)
+                row := _residual_row(
+                    source,
+                    str(bucket_key[0]),
+                    residuals,
+                    present["issue_time"].to_list(),
+                )
             ) is not None:
                 alarms.append(row)
     return alarms
 
 
 def _fresh_drift_verdict(
-    truth_qc: Mapping[str, object] | None, as_of: date | None
+    truth_qc: Mapping[str, object] | None,
+    newest_issue: datetime | None,
+    now: datetime,
 ) -> Mapping[str, object] | None:
-    """The neighbor verdict, unless it predates the matrix by ``_VERDICT_MAX_AGE``."""
+    """The neighbor verdict, only when dated and not older than the matrix allows.
+
+    The refresh time is validated as the health check validates it
+    (``health_policy.truth_qc_refresh_time``): an undated, unparseable or
+    future-dated payload has no usable verdict, so it cannot downgrade a red.
+    """
     if not isinstance(truth_qc, Mapping):
         return None
     block = truth_qc.get("drift_verdict")
     if not isinstance(block, Mapping):
         return None
-    stamp = block.get("as_of_date")
-    if as_of is not None and isinstance(stamp, str):
-        try:
-            verdict_date = date.fromisoformat(stamp)
-        except ValueError:
-            return None
-        if as_of - verdict_date > _VERDICT_MAX_AGE:
-            return None
+    if (refresh := truth_qc_refresh_time(truth_qc, now)) is None:
+        return None
+    if newest_issue is not None and newest_issue - refresh.latest > _VERDICT_MAX_AGE:
+        return None
     return cast(Mapping[str, object], block)
 
 
@@ -427,8 +503,16 @@ def _station_drift_latched(verdict: Mapping[str, object] | None) -> bool:
     )
 
 
-def _common_mode_detail(verdict: Mapping[str, object] | None) -> str:
+def _common_mode_detail(
+    verdict: Mapping[str, object] | None, variable_name: str
+) -> str:
     """One interpretable line in place of a wall of per-source alarms."""
+    if variable_name not in _STATION_TEMPERATURE_VARIABLES:
+        return (
+            "the neighbor cross-check covers station temperature only, so it "
+            "cannot attribute this wall: check this variable's station sensor "
+            "and the providers"
+        )
     if verdict is not None:
         if _station_drift_latched(verdict):
             return (
@@ -466,12 +550,19 @@ def _variable_sources(matrix: pl.DataFrame, variable_name: str) -> list[str]:
 def _pair_differences(
     matrix: pl.DataFrame, variable_name: str, sources: list[str]
 ) -> pl.DataFrame:
-    """Per issue and lead bucket, the mean difference of each pair of sources."""
+    """Per issue and lead bucket, the mean lead-centred difference of each pair.
+
+    Each pair's difference is first centred by its median at that lead hour
+    over the whole window, so a stable lead-dependent offset contributes
+    nothing and a bucket's mean does not move when one lead goes missing.
+    """
+    pairs = [f"{first}|{second}" for first, second in combinations(sources, 2)]
     return (
         _with_lead_bucket(matrix)
         .select(
             "issue_time",
             "lead_bucket",
+            pl.col("lead_hours").floor().alias("_lead"),
             *(
                 (
                     pl.col(fx_col(first, variable_name))
@@ -481,85 +572,212 @@ def _pair_differences(
             ),
         )
         .fill_nan(None)
+        .with_columns(
+            pl.col(pair) - pl.col(pair).median().over("_lead") for pair in pairs
+        )
         .group_by("issue_time", "lead_bucket")
-        .agg(pl.exclude("issue_time", "lead_bucket").mean())
+        .agg(pl.col(pairs).mean())
         .sort("issue_time", "lead_bucket")
     )
 
 
-def _separation(series: FloatArray) -> float | None:
+def _forecast_spread(
+    matrix: pl.DataFrame, variable_name: str, sources: list[str]
+) -> dict[str, float]:
+    """bucket -> a weather-scale floor: a share of the forecasts' IQR."""
+    long = (
+        _with_lead_bucket(matrix)
+        .select("lead_bucket", *(fx_col(source, variable_name) for source in sources))
+        .unpivot(index="lead_bucket")
+        .filter(pl.col("value").is_finite())
+    )
+    spread = long.group_by("lead_bucket").agg(
+        (pl.col("value").quantile(0.75) - pl.col("value").quantile(0.25)).alias("iqr")
+    )
+    return {
+        str(bucket): _SCALE_IQR_FRACTION * float(iqr)
+        for bucket, iqr in spread.iter_rows()
+        if iqr is not None
+    }
+
+
+def _standardized_pair(series: FloatArray, *, spread_floor: float) -> FloatArray | None:
+    """Robustly standardized pair differences; ``None`` for a constant series.
+
+    Only a constant difference (two sources serving the same model) has no
+    separation. A near-constant one, such as an identical baseline before a
+    step, is scaled by at least ``spread_floor``, so the step counts and
+    rounding blips do not.
+    """
+    robust = _residual_scale(series)
+    scale = robust.scale
+    if robust.degenerate:
+        if float(np.ptp(series)) <= _SCALE_ABS_EPSILON:
+            return None
+        scale = max(scale, spread_floor)
+    return np.clip((series - robust.center) / scale, -_PH_CLIP_SIGMA, _PH_CLIP_SIGMA)
+
+
+def _separation(series: FloatArray, *, spread_floor: float) -> float | None:
     """Page-Hinkley excursion over its own alarm threshold; ``None`` if too short.
 
     Dividing by the threshold, which grows with the series length, keeps
-    pairs with more shared issues from looking more separated. A
-    near-constant difference (two sources serving the same model) is 0.
+    pairs with more shared issues from looking more separated.
     """
     if series.shape[0] < _MIN_ROWS:
         return None
-    robust = _residual_scale(series)
-    if robust.degenerate:
+    if (standardized := _standardized_pair(series, spread_floor=spread_floor)) is None:
         return 0.0
-    standardized: FloatArray = np.clip(
-        (series - robust.center) / robust.scale, -_PH_CLIP_SIGMA, _PH_CLIP_SIGMA
-    )
-    _, excursion = page_hinkley(standardized)
-    return excursion / _ph_lambda(series.shape[0])
+    _, excursion = _page_hinkley_event(standardized)
+    return excursion.size / _ph_lambda(series.shape[0])
 
 
-def _peer_separation(
-    matrix: pl.DataFrame, variable_name: str, sources: list[str]
-) -> dict[str, dict[str, float]]:
-    """bucket -> source -> its weakest separation from any comparable peer."""
-    weakest: dict[str, dict[str, list[float]]] = {}
-    pairs = list(combinations(sources, 2))
+def _persisted(
+    standardized: FloatArray, during: npt.NDArray[np.bool_], excursion: _Excursion
+) -> bool:
+    """Whether at least ``_PERSISTENCE_SHARE`` of the pair's largest shift
+    was still there during the residual event."""
+    if excursion.start == 0 or int(during.sum()) < _MIN_EVENT_ROWS:
+        return False
+    baseline = float(standardized[: excursion.start].mean())
+    shift = float(standardized[excursion.start : excursion.end + 1].mean()) - baseline
+    remaining = float(standardized[during].mean()) - baseline
+    return shift != 0.0 and remaining / shift >= _PERSISTENCE_SHARE
+
+
+def _span_series(present: pl.DataFrame, column: str, span: IssueSpan) -> FloatArray:
+    """A pair's differences around one residual event.
+
+    The span keeps the issues from one event length before the event's
+    start through its peak, so the event has a baseline of its own. When
+    that is shorter than ``_MIN_ROWS``, it reaches further back.
+    """
+    start, end = span
+    upto = present.filter(pl.col("issue_time") <= end)
+    inside = upto.filter(pl.col("issue_time") >= start - (end - start))
+    chosen = inside if inside.height >= _MIN_ROWS else upto.tail(_MIN_ROWS)
+    return chosen[column].to_numpy().astype(np.float64)
+
+
+def _event_separation(
+    present: pl.DataFrame, column: str, spread_floor: float, event: IssueSpan | None
+) -> float | None:
+    """A pair's separation, as evidence for one residual event when given.
+
+    The whole history's largest split counts only if it persisted into the
+    event; a split that recovered before it cannot corroborate it. Failing
+    that, the pair is measured on the event's own span, so a smaller current
+    split behind a larger recovered one is still seen.
+    """
+    series = present[column].to_numpy().astype(np.float64)
+    if series.shape[0] < _MIN_ROWS:
+        return None
+    if (standardized := _standardized_pair(series, spread_floor=spread_floor)) is None:
+        return 0.0
+    _, excursion = _page_hinkley_event(standardized)
+    whole = excursion.size / _ph_lambda(series.shape[0])
+    if event is None:
+        return whole
+    during = present["issue_time"].is_between(*event).to_numpy()
+    if _persisted(standardized, during, excursion):
+        return whole
+    return _separation(_span_series(present, column, event), spread_floor=spread_floor)
+
+
+def _weakest_separations(
+    frame: pl.DataFrame,
+    sources: list[str],
+    spread_floor: float,
+    event: IssueSpan | None,
+) -> dict[str, float]:
+    """source -> its weakest separation from any comparable peer in one bucket."""
+    found: dict[str, list[float]] = {}
+    for first, second in combinations(sources, 2):
+        column = f"{first}|{second}"
+        present = frame.select("issue_time", column).drop_nulls(column)
+        if (
+            separation := _event_separation(present, column, spread_floor, event)
+        ) is None:
+            continue
+        found.setdefault(first, []).append(separation)
+        found.setdefault(second, []).append(separation)
+    return {
+        source: min(values)
+        for source, values in found.items()
+        if len(values) >= _MIN_PEERS
+    }
+
+
+def _standout(
+    source: str, separations: Mapping[str, float]
+) -> tuple[float, float] | None:
+    """(separation, ratio) when ``source`` separated far more than its peers.
+
+    The comparison needs a population: at least one other source with an
+    observed separation. Only then may every other source at 0 make the
+    ratio infinite.
+    """
+    if (value := separations.get(source)) is None:
+        return None
+    others = [v for other, v in separations.items() if other != source]
+    if not others:
+        return None
+    typical = float(np.median(others))
+    ratio = value / typical if typical > 0.0 else float("inf")
+    return (value, ratio) if value > 1.0 and ratio >= _STANDOUT_RATIO else None
+
+
+def peer_standouts(
+    matrix: pl.DataFrame,
+    variable_name: str,
+    events: Mapping[tuple[str, str], IssueSpan] | None = None,
+) -> dict[tuple[str, str], tuple[float, float]]:
+    """Truth-free evidence that a source broke on its own.
+
+    Returns (source, bucket) -> (separation, ratio). Page-Hinkley runs on the
+    per-issue, lead-centred difference between each pair of sources over the
+    issues both forecast, and a source's separation is its weakest pair's
+    excursion over the alarm threshold. It stands out when that exceeds 1 (it
+    separated from every comparable peer, at least ``_MIN_PEERS``) and
+    ``_STANDOUT_RATIO`` times the median separation of the other sources in
+    the bucket. A shift in the verifying station moves no difference; shared
+    rows make issue counts and noise scales irrelevant; and the weakest pair
+    keeps one broken source from making the peers it is compared with look
+    separated too.
+
+    With ``events`` (a residual alarm's issue span per source and bucket),
+    only those keys are judged, each as evidence for its own event: a pair's
+    split counts only if it persisted into the event (``_event_separation``),
+    so a split that happened and recovered long before cannot corroborate it.
+    """
+    sources = _variable_sources(matrix, variable_name)
+    if len(sources) <= _MIN_PEERS:
+        return {}
+    spread = _forecast_spread(matrix, variable_name, sources)
+    standouts: dict[tuple[str, str], tuple[float, float]] = {}
     for bucket_key, frame in (
         _pair_differences(matrix, variable_name, sources)
         .partition_by("lead_bucket", as_dict=True)
         .items()
     ):
-        bucket = weakest.setdefault(str(bucket_key[0]), {})
-        for first, second in pairs:
-            series = frame[f"{first}|{second}"].drop_nulls().to_numpy()
-            if (separation := _separation(series.astype(np.float64))) is None:
-                continue
-            bucket.setdefault(first, []).append(separation)
-            bucket.setdefault(second, []).append(separation)
-    return {
-        bucket: {
-            source: min(values)
-            for source, values in by_source.items()
-            if len(values) >= _MIN_PEERS
-        }
-        for bucket, by_source in weakest.items()
-    }
-
-
-def peer_standouts(
-    matrix: pl.DataFrame, variable_name: str
-) -> dict[tuple[str, str], tuple[float, float]]:
-    """Truth-free evidence that a source broke on its own.
-
-    Returns (source, bucket) -> (separation, ratio). Page-Hinkley runs on the
-    per-issue difference between each pair of sources over the issues both
-    forecast, and a source's separation is its weakest pair's excursion over
-    the alarm threshold. It stands out when that exceeds 1 (it separated from
-    every comparable peer, at least ``_MIN_PEERS``) and ``_STANDOUT_RATIO``
-    times the median separation of the other sources in the bucket. A shift
-    in the verifying station moves no difference; shared rows make issue
-    counts and noise scales irrelevant; and the weakest pair keeps one broken
-    source from making the peers it is compared with look separated too.
-    """
-    sources = _variable_sources(matrix, variable_name)
-    if len(sources) <= _MIN_PEERS:
-        return {}
-    standouts: dict[tuple[str, str], tuple[float, float]] = {}
-    for bucket, separation in _peer_separation(matrix, variable_name, sources).items():
-        for source, value in separation.items():
-            others = [v for other, v in separation.items() if other != source]
-            typical = float(np.median(others)) if others else 0.0
-            ratio = value / typical if typical > 0.0 else float("inf")
-            if value > 1.0 and ratio >= _STANDOUT_RATIO:
-                standouts[(source, bucket)] = (value, ratio)
+        bucket = str(bucket_key[0])
+        floor = spread.get(bucket, _SCALE_ABS_EPSILON)
+        judged: list[tuple[str, IssueSpan | None]] = (
+            [(source, None) for source in sources]
+            if events is None
+            else [(s, span) for (s, b), span in events.items() if b == bucket]
+        )
+        whole = (
+            _weakest_separations(frame, sources, floor, None) if events is None else {}
+        )
+        for source, span in judged:
+            separations = (
+                whole
+                if span is None
+                else _weakest_separations(frame, sources, floor, span)
+            )
+            if (found := _standout(source, separations)) is not None:
+                standouts[(source, bucket)] = found
     return standouts
 
 
@@ -582,7 +800,8 @@ def _evidence_detail(
     if _station_drift_latched(verdict):
         detail += (
             "; station truth is also suspect (latched station-drift verdict), "
-            "so the residual size overstates the provider's own break"
+            "so station error can overstate or mask the provider's own break "
+            "in the residual size"
         )
     return detail
 
@@ -614,6 +833,7 @@ def _collapse_common_mode(
     rows: list[dict[str, object]],
     matrix: pl.DataFrame,
     truth_qc: Mapping[str, object] | None,
+    now: datetime,
 ) -> list[dict[str, object]]:
     """Ask residual alarms for truth-free evidence when truth is in doubt.
 
@@ -628,9 +848,8 @@ def _collapse_common_mode(
     """
     newest = matrix["issue_time"].max() if "issue_time" in matrix.columns else None
     verdict = _fresh_drift_verdict(
-        truth_qc, newest.date() if isinstance(newest, datetime) else None
+        truth_qc, newest if isinstance(newest, datetime) else None, now
     )
-    station_suspect = _station_drift_latched(verdict)
     by_variable: dict[str, set[str]] = {}
     for row in rows:
         if row["tier"] == "residual":
@@ -642,16 +861,23 @@ def _collapse_common_mode(
             n_sources >= _MIN_COMMON_MODE_SOURCES
             and len(alarmed) / n_sources >= _COMMON_MODE_SHARE
         )
-        if not (common or station_suspect):
+        scoped = verdict if variable_name in _STATION_TEMPERATURE_VARIABLES else None
+        if not (common or _station_drift_latched(scoped)):
             continue
+        alarmed_rows = [
+            row
+            for row in collapsed
+            if row["variable"] == variable_name and row["tier"] == "residual"
+        ]
+        events = {
+            (str(row["source"]), str(row["lead_bucket"])): cast(IssueSpan, row["event"])
+            for row in alarmed_rows
+            if row.get("event") is not None
+        }
         _judge_residuals(
-            [
-                row
-                for row in collapsed
-                if row["variable"] == variable_name and row["tier"] == "residual"
-            ],
-            peer_standouts(matrix, variable_name),
-            verdict,
+            alarmed_rows,
+            peer_standouts(matrix, variable_name, events),
+            scoped,
             common=common,
         )
         if not common:
@@ -666,7 +892,7 @@ def _collapse_common_mode(
                 "statistic": float(len(alarmed)),
                 "detail": (
                     f"{len(alarmed)}/{n_sources} sources threw residual "
-                    f"alarms together; {_common_mode_detail(verdict)}"
+                    f"alarms together; {_common_mode_detail(verdict, variable_name)}"
                 ),
             },
         )
@@ -677,6 +903,8 @@ def drift_report(
     matrix: pl.DataFrame,
     variables: tuple[VariableSpec, ...],
     truth_qc: Mapping[str, object] | None = None,
+    *,
+    now: datetime | None = None,
 ) -> pl.DataFrame:
     """All alarms and skip notes across both tiers, one row each.
 
@@ -694,6 +922,7 @@ def drift_report(
             "tier": alarm.tier,
             "statistic": alarm.statistic,
             "detail": alarm.detail,
+            "event": alarm.event,
         }
         for variable in variables
         for alarm in (
@@ -701,9 +930,9 @@ def drift_report(
             *residual_alarms(matrix, variable),
         )
     ]
-    rows = _collapse_common_mode(rows, matrix, truth_qc)
+    rows = _collapse_common_mode(rows, matrix, truth_qc, now or datetime.now(UTC))
     return pl.DataFrame(
-        rows,
+        [{key: value for key, value in row.items() if key != "event"} for row in rows],
         schema={
             "variable": pl.String,
             "source": pl.String,

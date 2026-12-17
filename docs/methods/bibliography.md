@@ -125,6 +125,7 @@ consistency checks, not a new statistical estimator.
 | Craddock, J. M. (1979). Methods of comparing annual rainfall records for climatic purposes. *Weather* 34, 332–346. | `dataset/drift_stats.py::craddock_cusum` |
 | Menne, M. J. & Williams, C. N. (2009). Homogenization of temperature series via pairwise comparisons. *J. Climate* 22(7), 1700–1717. | `dataset/drift_stats.py::attribute_break` |
 | Page, E. S. (1954); Hinkley, D. V. (1971). Cumulative-sum change detection. | `reports/drift.py::page_hinkley` |
+| Hinkley, D. V. (1970). Inference about the change-point in a sequence of random variables. *Biometrika* 57(1), 1–17. | `reports/drift.py::_change_point` — event start for peer evidence |
 | Nakamura, R. & Mahrt, L. (2005). Air temperature measurement errors in naturally ventilated radiation shields. *JAOT* 22(7), 1046–1058. | `dataset/truth_qc.py::solar_load`, `fit_shield_error` |
 | NOAA GMD solar position algorithm. | `solar.py` |
 
