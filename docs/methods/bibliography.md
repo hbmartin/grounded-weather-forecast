@@ -126,6 +126,7 @@ consistency checks, not a new statistical estimator.
 | Menne, M. J. & Williams, C. N. (2009). Homogenization of temperature series via pairwise comparisons. *J. Climate* 22(7), 1700–1717. | `dataset/drift_stats.py::attribute_break` |
 | Page, E. S. (1954); Hinkley, D. V. (1971). Cumulative-sum change detection. | `reports/drift.py::page_hinkley` |
 | Hinkley, D. V. (1970). Inference about the change-point in a sequence of random variables. *Biometrika* 57(1), 1–17. | `reports/drift.py::_change_point` — event start for peer evidence |
+| Hampel, F. R., Ronchetti, E. M., Rousseeuw, P. J. & Stahel, W. A. (1986). *Robust Statistics: The Approach Based on Influence Functions*. Wiley. | `reports/drift.py::_left_usual_level` — the median's standard error, $\sqrt{\pi/2}$ times the mean's at the normal |
 | Nakamura, R. & Mahrt, L. (2005). Air temperature measurement errors in naturally ventilated radiation shields. *JAOT* 22(7), 1046–1058. | `dataset/truth_qc.py::solar_load`, `fit_shield_error` |
 | NOAA GMD solar position algorithm. | `solar.py` |
 

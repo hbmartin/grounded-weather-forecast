@@ -298,9 +298,13 @@ Beyond the sensor, the *pipeline* can drift.
   - **Truth-free peer evidence** (`peer_standouts`). For each pair of
     sources, Page–Hinkley runs on their per-issue difference, on the issues
     both forecast, per lead bucket. Each row's difference is first centred by
-    the pair's median at that lead hour over the window, and only then
-    averaged over the bucket, so a stable lead-dependent offset contributes
-    nothing and the mean does not move when a lead goes missing. Each
+    the pair's median at that lead over the window, and only then averaged
+    over the bucket. Leads are fractional (an issue is the newest collection
+    in its 10-minute cell), so the median is taken per 10-minute lead bin
+    (`round(6 × lead_hours)`, `_LEAD_BINS_PER_HOUR = 6`). An offset that is
+    stable within each bin then contributes nothing, and the mean does not
+    move when a lead goes missing; one that varies inside a bin, on a steep
+    lead curve, is only partly removed. Each
     excursion is divided by its own alarm threshold
     $\lambda = \max(25, 4\sqrt{n})$, so pairs with more shared issues do not
     look more separated. A source's *separation* is its weakest pair's value,
@@ -309,32 +313,65 @@ Beyond the sensor, the *pipeline* can drift.
     least `_STANDOUT_RATIO = 3` times the median separation of the other
     sources in that bucket. There must be other sources to compare with: a
     source whose peers never share an issue with each other cannot stand out.
-    - Only a constant difference (two sources serving one model) has
-      separation 0. A difference that is mostly constant, such as an identical
-      baseline before a step, is standardized by at least
-      `_SCALE_IQR_FRACTION = 0.1` of the interquartile range of the variable's
-      forecasts in that bucket, so the step counts and rounding blips do not.
+    - A difference that never moves more than the variable's published
+      resolution has separation 0: two sources serving one model, or
+      rounding. The resolutions (`_PAIR_RESOLUTION`) are 0.1 for
+      temperatures, dew point, sea-level pressure, wind, gust and rain
+      amounts, 1 % for humidity and 0.01 for PoP. A difference that is mostly
+      constant, such as an identical baseline before a step, is standardized
+      by at least `_SCALE_IQR_FRACTION = 0.1` of the interquartile range of
+      the variable's forecasts in that bucket, so the step counts and rounding
+      blips do not. No pair's scale is below the resolution either. A dry
+      rain bucket's forecasts have an IQR of 0, so without that floor six
+      0.01 mm steps scored a separation of 1.65. Two near-twin sources
+      (met_norway and tomorrow_io temperature at 96–168 h, with a robust
+      scale of 0.03 °C) no longer count each 0.1 °C rounding step as three
+      scale units.
     - The evidence must belong to the alarm. A residual alarm's *event* runs
       from the estimated start of its shift (the single-change CUSUM estimator
       of Hinkley 1970, up to the excursion's peak) to the peak. For that alarm
       a pair is measured only on its window (`drift.py::_event_window`): the
-      pair's issues inside the event, and as many issues just before it. Each
-      side needs at least `_MIN_EVENT_ROWS = 12` shared issues, or the pair is
-      not comparable for this alarm. The robust scale still comes from the
-      pair's whole history (at least `_MIN_ROWS = 48` issues), but the window
-      is centred on its own median before the ±8 clip
-      (`drift.py::_standardized`), so a pair already far from its usual level
-      still shows a further change. The Page-Hinkley threshold is the
-      window's own.
-    - So only a change across the event's window corroborates it. A change up
-      to one event length before the alarm's start counts as the same event,
-      because both starts are estimates. A split that recovered earlier, or
-      one the pair never forecast into, does not: on its own the pair's
-      history cannot tell a split from a recovery, because when a split
-      covers most of the window, its level is the pair's median. A provider
-      that broke well before the alarm and stayed broken shows no change
-      across it, so its break is evidence only for an alarm that starts with
-      it.
+      pair's issues inside the event, and its issues in the event's own length
+      just before it, $[t_0 - (t_1 - t_0),\, t_0)$. The baseline is bounded in
+      time, not in rows, so a forecast gap or a slower early collection
+      cadence cannot stretch it back months. Each side needs at least
+      `_MIN_EVENT_ROWS = 12` shared issues, or the pair is not comparable for
+      this alarm. The robust scale still comes from the pair's whole history
+      (at least `_MIN_ROWS = 48` issues), but the window is centred on its own
+      median before the ±8 clip (`drift.py::_standardized`), so a pair already
+      far from its usual level still shows a further change. The
+      Page-Hinkley threshold is the window's own.
+    - The event's own rows must carry the change
+      (`drift.py::_left_usual_level`). A split that came and went inside the
+      baseline leaves a Page-Hinkley excursion in the window, but the event
+      is back at the pair's usual level. So the median of the event's $n_e$
+      rows must differ from the median of the pair's $n_b$ earlier shared
+      issues (the baseline included) by at least
+      $$\max\Bigl(0.25,\; 3\sqrt{\tfrac{\pi}{2}}\sqrt{\tfrac{1}{n_e} + \tfrac{1}{n_b}}\Bigr)$$
+      pair scales: three standard errors of the difference of two medians
+      (`_EVENT_LEVEL_SE = 3`; a median's standard error is
+      $\sqrt{\pi/2}$ times the mean's for normal data, Hampel et al. 1986).
+      The floor, `_EVENT_LEVEL_FLOOR_SIGMA = 0.25`, is there because issues
+      are autocorrelated, so the white-noise standard error is optimistic for
+      a long event. A short event needs a large shift: about 1.5 scales for
+      12 rows against 12. A small one held through a long event counts. A
+      flat one-scale bar would have dropped three live standouts (on
+      2026-12-16, sources that moved 0.45–1.6 scales against every peer over
+      45–86 days).
+    - Only the judged source's evidence is screened this way. A pair whose
+      change the event does not carry counts 0 for it. The sources it is
+      compared with keep their plain window separations, because they set
+      the bucket's ordinary rate of separation. Screening them too drops the
+      typical separation to 0 and lets any source that passes the screen
+      stand out: on 2026-12-16 that would have paged 27 temperature, dew-point
+      and pressure alarms under a latched verdict, instead of 5.
+    - So only a change across the event's window that the event still
+      carries corroborates it. A change up to one event length before the
+      alarm's start counts as the same event, because both starts are
+      estimates. A split that recovered earlier, or one the pair never
+      forecast into, does not. A provider that broke well before the alarm
+      and stayed broken shows no change across it, so its break is evidence
+      only for an alarm that starts with it.
     - A station shift moves every residual but no difference.
     - Unequal issue counts and noise scales cannot create a standout, because
       each difference uses only shared rows.
@@ -352,7 +389,9 @@ Beyond the sensor, the *pipeline* can drift.
     says the station drifted (latched `station_drift`).
     - The verdict judges the station's temperature sensor, so it only puts
       truth in doubt for variables whose truth reads it: `temp_c`, `temp_max_c`,
-      `temp_min_c` and `dew_point_c`, which is computed from temperature
+      `temp_min_c`, `dew_point_c` (computed from temperature) and
+      `pressure_sea_hpa`, which is reduced from station pressure with the same
+      station temperature, so +2 K moves it by about −1.1 hPa at 1,400 m
       (`_STATION_TEMPERATURE_VARIABLES`). A wind or rain alarm is judged on its
       own, and a wall on those variables is reported as one the cross-check
       cannot attribute.
