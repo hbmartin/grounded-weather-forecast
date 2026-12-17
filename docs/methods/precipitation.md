@@ -357,12 +357,27 @@ steps. Minute intervals use `(start, end]`; hourly day membership uses
 - A complete future local day uses the exact sum of its hourly accumulations,
   with **23, 24, or 25 hours** according to the station timezone. Partial days
   receive a lower bound rather than treating absent hours as dry.
-- Hourly points stop below the served horizon (lead < 96 h), so a future
-  local day is complete only when its last hour starts before lead 96: the
-  day must end less than 97 elapsed hours after the issue
-  (`serve/rainfall.py::_complete_day` compares the day's present hour starts
-  with every elapsed hour of the local day). A scheduled :45 issue has leads
+- Completeness is judged by timestamps (`serve/rainfall.py::_complete_day`).
+  A future local day is complete when its hourly points start at local
+  midnight and at every whole hour after it, up to the next local midnight
+  (23, 24 or 25 starts), and each carries a finite amount. Hourly points stop
+  below the served horizon (lead < 96 h), so the day must also end less than
+  97 elapsed hours after the issue. A scheduled :45 issue has leads
   0.25–95.25 h.
+  - The lead shortcuts below hold only when the station's UTC offset is a
+    whole number of hours and stays the same from the issue to the day's end.
+  - Hourly points start on whole UTC hours. This is an assumption about the
+    upstream archive, not a check: the hourly reader
+    (`dataset/providers.py`) converts each row's Unix timestamp as given.
+    Every hourly valid time in the live matrix on 2026-12-17 (927,499 rows)
+    and in the last 200 served documents (19,201 points) is on a whole UTC
+    hour. In a zone whose offset has a fractional hour, such as Asia/Kolkata
+    (+05:30) or Asia/Kathmandu (+05:45), local midnight therefore never falls
+    on an hourly start, so every future day is a lower bound. Australia/Lord_Howe
+    is the same at its +10:30 standard offset, and behaves like a whole-hour
+    zone at its +11:00 summer offset. A provider that served hourly points at
+    :30 or :45 past the UTC hour could complete such a day; nothing rejects
+    those rows.
   - On days with no DST change before D+4 ends, an issue after 23:00 local
     completes D+4. At 23:45 local, D+4's last hour starts at lead 95.25, so
     D+4 is summed exactly; at any other :45, the day holding lead 96 is

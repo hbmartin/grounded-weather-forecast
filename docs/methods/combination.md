@@ -159,11 +159,12 @@ $\operatorname{mean}|\alpha(\text{base} - y) + (1 - \alpha)(\text{climatology} -
 for every target (`damped.py::_residual_losses`), amounts included. For an
 amount this is not exactly what is served. A zero-base row is served as zero
 at any $\alpha$, but its residual $|(1 - \alpha)\,\text{climatology} - y|$
-still shapes the fit. With dry truth ($y = 0$) it pulls $\alpha$ toward 1;
-with wet truth it pulls toward climatology, reaching its minimum at
-$\alpha = 1 - y/\text{climatology}$ when $y$ is below climatology. The
-2026-12-16 replay below held 568 hourly and 464 daily zero-base rows with wet
-truth.
+still shapes the fit. With dry truth ($y = 0$) it pulls $\alpha$ toward 1.
+With wet truth and a positive climatology $c$ it pulls toward climatology: its
+minimum on the searched range $[0, 1]$ is at $\alpha = \max(0, 1 - y/c)$. With
+$c = 0$ the residual is $|y|$ at every $\alpha$, so such a row does not shape
+the fit. The held-out (scored, not training) rows of the 2026-12-16 replay
+below had 568 hourly and 464 daily zero-base cases with wet truth.
 
 Fitting the served expression instead was replayed on the live dataset on
 2026-12-16, scoring every candidate for `precip_mm` and `precip_sum_mm`. It
@@ -179,10 +180,13 @@ rule existed.
 Daily D2 also moved, from the damped blend (4.1601 mm) to
 `grounded_equal_weight` (4.1679 mm), but those are raw daily scores, and
 readers receive a daily amount reconciled with the hourly path
-([rainfall coherence](precipitation.md#6-coherence)). Reconciling all 745 D2
-cases with each fit's elected hourly path (`serve/rainfall.py::reconcile_daily_rain`,
-empty minute path) reverses the ranking: 4.6389 mm for the residual fit
-against 4.5502 mm for the served-expression fit. D2 does not support the
+([rainfall coherence](precipitation.md#6-coherence)). The replay reconciled
+the 745 retained D2 backtest predictions that have truth, each with the hourly
+predictions of the same fold and issue from that fit's elected hourly path
+(`serve/rainfall.py::reconcile_daily_rain`, empty minute path). Under both
+fits 628 of those days are complete, summed exactly from the hourly path, and
+117 get the lower bound. Reconciled, the ranking reverses: 4.6389 mm for the
+residual fit against 4.5502 mm for the served-expression fit. D2 does not support the
 decision; elections that score daily rain after reconciliation are planned
 work.
 
