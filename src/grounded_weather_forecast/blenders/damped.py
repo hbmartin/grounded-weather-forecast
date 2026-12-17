@@ -58,6 +58,30 @@ def _damp(
     return np.where(base == 0.0, 0.0, damped) if keep_zero else damped
 
 
+def _residual_losses(
+    base: np.ndarray, climatology: np.ndarray, truth: np.ndarray
+) -> list[float]:
+    """MAE per alpha of the weighted residual sum, for every target.
+
+    For an amount this is not what is served (a zero consensus is served as
+    zero), so dry-base rows still pull alpha toward 1. Scoring the served
+    expression instead was replayed on the live data on 2026-12-16 and moved
+    two elections toward worse methods (docs/methods/combination.md), so the
+    fit stays the pre-guard one. The arithmetic is kept as is: rounding
+    decides exact ties.
+    """
+    base_residual = base - truth
+    climatology_residual = climatology - truth
+    return [
+        float(
+            np.mean(
+                np.abs(alpha * base_residual + (1.0 - alpha) * climatology_residual)
+            )
+        )
+        for alpha in _ALPHA_GRID
+    ]
+
+
 @dataclass
 class DampedBlend:
     """``alpha * base + (1 - alpha) * climatology`` with per-bucket alpha."""
@@ -87,18 +111,7 @@ class DampedBlend:
             base = base_point[rows][usable]
             climatology = climatology_point[rows][usable]
             truth = y[rows][usable]
-            # Score exactly what predict serves, zero rule included.
-            losses = [
-                float(
-                    np.mean(
-                        np.abs(
-                            _damp(alpha, base, climatology, keep_zero=self._keep_zero)
-                            - truth
-                        )
-                    )
-                )
-                for alpha in _ALPHA_GRID
-            ]
+            losses = _residual_losses(base, climatology, truth)
             return float(_ALPHA_GRID[int(np.argmin(losses))])
 
         fitter = PerBucketFitter[float](

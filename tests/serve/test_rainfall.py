@@ -655,3 +655,32 @@ def test_served_horizon_leaves_the_day_holding_lead_96_a_lower_bound(
     _, old_day4 = reconciled(lambda lead: lead <= HOURLY_HORIZON_HOURS)
     old_complete = old_day4.methods["precip_sum_mm"] == HOURLY_SUM
     assert old_complete is old_filter_completed_day4
+
+
+def _reconciled_day4(issue, existing_mm=0.0):
+    """D+4 (2026-12-20 local) from a 1 mm/h hourly path served below lead 96."""
+    parent = daily(date(2026, 12, 20), amount=existing_mm)
+    path = [utc(2026, 12, 17, 7) + timedelta(hours=i) for i in range(100)]
+    hours = [
+        hour(t, 1.0, 0.6)
+        for t in path
+        if 0.0 <= (t - issue).total_seconds() / 3600 < HOURLY_HORIZON_HOURS
+    ]
+    reconcile([parent], hours, issue=issue)
+    return parent
+
+
+def test_a_2345_issue_completes_the_day_holding_lead_96():
+    # 23:45 local: D+4's last hour starts at lead 95.25, inside the served
+    # horizon, so the day holding lead 96 is complete and summed exactly.
+    day4 = _reconciled_day4(utc(2026, 12, 17, 7, 45))
+    assert day4.methods["precip_sum_mm"] == HOURLY_SUM
+    assert day4.values["precip_sum_mm"] == pytest.approx(24.0)
+
+
+def test_a_2300_lower_bound_keeps_a_higher_daily_forecast():
+    # 23:00 local: lead 96 is D+4's last hour start and is not served, so its
+    # 23 served hours are only a lower bound; 23 mm cannot lower 30 mm.
+    day4 = _reconciled_day4(utc(2026, 12, 17, 7), existing_mm=30.0)
+    assert day4.values["precip_sum_mm"] == 30.0
+    assert day4.methods.get("precip_sum_mm") != ACCUMULATION_FLOOR

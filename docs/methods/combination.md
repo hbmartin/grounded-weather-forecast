@@ -149,11 +149,27 @@ three default leaderboard references.
 
 For precipitation amounts (`contracts.py::PRECIP_AMOUNTS`) a base of exactly
 zero is served as zero (`damped.py::_damp`): $\hat{y} = 0$ wherever
-$\text{base} = 0$, and the formula above elsewhere. The $\alpha$ search scores
-this same rule. The harmonic climatology of an amount is positive, so without
-the zero case any $\alpha < 1$ would turn the ratio-grounded dry consensus back
-into rain. A row with no base value at all (no provider) still falls back to
-climatology.
+$\text{base} = 0$, and the formula above elsewhere. The harmonic climatology of
+an amount is positive, so without the zero case any $\alpha < 1$ would turn the
+ratio-grounded dry consensus back into rain. A row with no base value at all
+(no provider) still falls back to climatology.
+
+The $\alpha$ search scores the residual form
+$\operatorname{mean}|\alpha(\text{base} - y) + (1 - \alpha)(\text{climatology} - y)|$
+for every target (`damped.py::_residual_losses`), amounts included. For an
+amount this is not exactly what is served: dry-base rows, served as zero at any
+$\alpha$, still pull the fit toward $\alpha = 1$.
+
+Fitting the served expression instead was replayed on the live dataset on
+2026-12-16, scoring every candidate for `precip_mm` and `precip_sum_mm`. It
+made the damped blend better at 12–96 h hourly but worse at 0–1 h and in four
+of the five daily buckets. Rerunning the `mcs` elections with the live
+references, it moved four elections, two of them toward a worse method by MAE
+on the same board: hourly 48–96 h went from `equal_weight` (0.2052 mm) to the
+damped fallback (0.2154 mm), and daily D2 went from the damped blend
+(4.1601 mm) to `grounded_equal_weight` (4.1679 mm). The residual fit was kept.
+On that data it gave exactly the predictions it had given before the zero rule
+existed.
 
 ---
 

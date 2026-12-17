@@ -33,7 +33,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   `96-168h`, `168-240h` and `240h+` buckets drew fits on every fold and
   selected nothing that is served. Training rows, fold origins and the daily
   aggregates are unchanged. Serving now stops strictly below 96 h, so every
-  served lead falls in a scored bucket.
+  served lead falls in a scored bucket. An issue after 23:00 local, such as
+  the scheduled 23:45 one, still completes D+4's rainfall sum; at 23:00
+  exactly, D+4 has 23 hours and gets a lower bound.
 - Evidence identity covers only the code that writes scores. `code_identity()`
   digests the static import closure of the backtest engines, blenders and
   dataset build, instead of every package file, so serving, report, dashboard
@@ -267,7 +269,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   0.0 mm. Its damping mixed the positive amount climatology into a dry
   ratio-grounded consensus, so any fitted α below 1 turned it back into rain
   (0.26 mm hourly in a low-skill reproduction). A row with no provider still
-  falls back to climatology, and the α search scores the same rule.
+  falls back to climatology. The α fit is unchanged for every target: fitting
+  the served expression instead moved two live elections toward worse
+  methods in a replay, so amounts keep the residual fit.
 - `grounded_median_equal_weight` is no longer offered for precipitation
   amounts. Ratio grounding ignores its median intercept, so it duplicated
   `grounded_equal_weight` bit for bit.
