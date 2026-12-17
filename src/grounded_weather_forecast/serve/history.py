@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -74,6 +74,18 @@ class ForecastArchiveError(ValueError):
 
 class ForecastArchiveConflictError(ForecastArchiveError):
     """Different archived forecasts claim the same issue instant."""
+
+
+class ForecastArchiveUnreadableError(ForecastArchiveError):
+    """An archive could not be read, so what it holds is unknown."""
+
+
+class ArchivedDocument(NamedTuple):
+    """An archive file, the forecast it holds, and its text from that read."""
+
+    path: Path
+    forecast: Forecast
+    text: str
 
 
 def forecast_to_rows(
@@ -240,10 +252,11 @@ def _retire_equivalent_aliases(history_path: Path, issue: str, target: Path) -> 
         return
     aliases, held = equivalent
     if _regular_text(target) is None:
-        # The document the aliases were just validated to hold: reading an
-        # alias again could fail where validation did not, and returning then
-        # left the alias beside a replaced canonical file (2026-12-17 review).
-        atomic_write_text(held.to_json(), target)
+        # The alias's own text, from the read that validated it: a second
+        # read could fail where validation did not (2026-12-17 review), and
+        # reserializing dropped fields the document carried, or failed on a
+        # legacy value the parser coerces, on every retry (2026-12-17 review).
+        atomic_write_text(held.text, target)
     for alias in aliases:
         alias.unlink(missing_ok=True)
 
@@ -260,22 +273,29 @@ def _regular_text(path: Path) -> str | None:
 
 def _equivalent_aliases(
     history_path: Path, issue: str, target: Path
-) -> tuple[list[Path], Forecast] | None:
+) -> tuple[list[Path], ArchivedDocument] | None:
     """Legacy spellings of this issue's archive, and the one document all hold.
 
     Replacing only the canonical file would leave them disagreeing with it,
     and the reader rejects an issue whose archives disagree. Archives that
-    already disagree, or cannot be read, are a genuine conflict: they are
-    left for the reader to reject, never resolved here.
+    already disagree, or hold an invalid document, are a genuine conflict:
+    they are left for the reader to reject, never resolved here.
+
+    Raises ``ForecastArchiveUnreadableError`` when the archive cannot be
+    listed or read, so nothing is written: taken for "no alias", a transient
+    read error let the canonical file be replaced beside an alias that,
+    readable again, then disagreed with it for good (2026-12-17 review).
     """
-    try:
-        paths = _archive_paths(history_path)
-        aliases = [path for path in paths.get(issue, ()) if path != target]
-        if not aliases or (archived := _archived_forecast(paths, issue)) is None:
-            return None
-    except (OSError, ValueError):
+    paths = _archive_paths(history_path)
+    if not (aliases := [path for path in paths.get(issue, ()) if path != target]):
         return None
-    return aliases, archived[1]
+    try:
+        archived = _archived_forecast(paths, issue)
+    except (ForecastArchiveUnreadableError,):  # noqa: B013 -- unknown, so defer
+        raise
+    except (ForecastArchiveError,):  # noqa: B013 -- invalid or conflicting archives
+        return None
+    return None if archived is None else (aliases, archived)
 
 
 def _surrogate_index(path: Path) -> Path:
@@ -313,43 +333,51 @@ def _archive_paths(history_path: Path) -> dict[str, list[Path]]:
     except (FileNotFoundError,):  # noqa: B013 -- no issuance has been archived
         pass
     except (OSError,) as exc:  # noqa: B013 -- identify the archive directory
-        raise ForecastArchiveError(
+        raise ForecastArchiveUnreadableError(
             f"could not list forecast archives at {directory}: {exc}"
         ) from exc
     return paths
 
 
-def _read_archived_forecast(path: Path, issue: str) -> Forecast:
+def _read_archived_forecast(path: Path, issue: str) -> tuple[Forecast, str]:
+    """The archived forecast and the text it was parsed from, in one read."""
     try:
         signature = regular_signature(path)
-        if signature is None:
+        payload = None if signature is None else read_regular_bytes(path, signature)
+    except (OSError,) as exc:  # noqa: B013 -- unknown content, not invalid content
+        raise ForecastArchiveUnreadableError(
+            f"could not read archived forecast at {path}: {exc}"
+        ) from exc
+    try:
+        if payload is None:
             raise ValueError("expected a regular archived forecast")
-        forecast = Forecast.from_json(
-            read_regular_bytes(path, signature).decode("utf-8")
-        )
+        text = payload.decode("utf-8")
+        forecast = Forecast.from_json(text)
         if _issue_key(forecast.issued_at) != issue:
             raise ValueError(f"archived forecast issue does not match {issue}")
-    except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise ForecastArchiveError(
             f"invalid archived forecast at {path}: {exc}"
         ) from exc
-    return forecast
+    return forecast, text
 
 
 def _archived_forecast(
     paths: Mapping[str, list[Path]], issue: str
-) -> tuple[Path, Forecast] | None:
+) -> ArchivedDocument | None:
     name = _archive_name(issue)
-    chosen: tuple[Path, Forecast] | None = None
+    chosen: ArchivedDocument | None = None
     for path in sorted(
         paths.get(issue, ()), key=lambda item: (item.name != name, item.name)
     ):
-        forecast = _read_archived_forecast(path, issue)
+        forecast, text = _read_archived_forecast(path, issue)
         if chosen is None:
-            chosen = (path, forecast)
-        elif replace(chosen[1], issued_at=issue) != replace(forecast, issued_at=issue):
+            chosen = ArchivedDocument(path, forecast, text)
+        elif replace(chosen.forecast, issued_at=issue) != replace(
+            forecast, issued_at=issue
+        ):
             raise ForecastArchiveConflictError(
-                f"conflicting archived forecasts for {issue}: {chosen[0]} and {path}"
+                f"conflicting archived forecasts for {issue}: {chosen.path} and {path}"
             )
     return chosen
 
@@ -420,7 +448,7 @@ def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | Non
     archived = _archived_forecast(_archive_paths(history_path), _issue_key(issued_at))
     if archived is None:
         return None
-    path, forecast = archived
+    path, forecast, _ = archived
     try:
         _validate_archived_replay(forecast)
     except (
@@ -511,7 +539,7 @@ def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
             matched = _archived_forecast(archives, issue)
             if matched is None:
                 continue
-            _, archive = matched
+            archive = matched.forecast
             if archive.observation_source is not None:
                 continue
             expected = forecast_to_rows(archive)
@@ -544,7 +572,9 @@ def append_history(
     whole, each of its rows once: a row it shares with an earlier document
     of the issue replaces that copy, stamped with this build. Either way the issue's archive ends up holding this document
     (``_archive_document``), so a reissue after another document repairs it,
-    as does a retry after a failed archive write. Only rows of the same
+    as does a retry after a failed archive write. An archive that cannot be
+    listed or read raises ``ForecastArchiveUnreadableError`` after the rows
+    are recorded and before any archive changes. Only rows of the same
     issue are compared, so the check does not grow with the history.
     """
     fresh = forecast_to_rows(forecast, serving_build=serving_build)

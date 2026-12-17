@@ -1286,8 +1286,7 @@ class TestBacktestSkip:
         undecided = (
             "warning: the current promotion policy decided nothing for "
             "hourly.temp_c 1-3h, 3-6h, 6-12h, 12-24h, 24-48h (gate "
-            "references not scored: climatology); their "
-            "previous approvals keep serving"
+            "references not scored: climatology; previous approval serves)"
         )
         missing_reference = (
             "promotion cannot elect hourly.temp_c from this run: --methods lacks"

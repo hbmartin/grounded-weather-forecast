@@ -79,8 +79,8 @@ def _unelectable(
 ) -> dict[SliceKey, tuple[str, ...]]:
     """Slices with compatible evidence that ``newest()`` could not select.
 
-    Their previous approvals keep serving; promotion reports them rather than
-    leaving the outcome silent. Judged per slice, as ``newest()`` drops
+    A compatible approval or, without one, the degraded fallback serves
+    them; promotion reports them rather than leaving the outcome silent. Judged per slice, as ``newest()`` drops
     incomplete evidence per slice: judged per variable, one electable lead
     bucket hid another's missing reference (2026-12-17 reviews).
     """

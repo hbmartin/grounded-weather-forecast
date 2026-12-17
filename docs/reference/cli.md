@@ -712,14 +712,17 @@ Notes that matter:
       - a slice whose gate references the evaluation never scored there,
         such as a `[promotion.references]` entry outside the run's
         `--methods`. This is judged per lead bucket and names the references
-        the slice's newest evaluation lacks; buckets that lack the same
-        references share one label, such as `hourly.temp_c 12-24h
-        (gate references not scored: equal_weight)`.
+        the slice's newest evaluation lacks.
 
-      Their previous approvals keep serving. Each run, skips included, then
-      prints `warning: the current promotion policy decided nothing for …;
-      their previous approvals keep serving` on stderr, until a policy
-      decides them. A fresh fit of the same inputs would elect nothing
+      Each label also says what serves the slice instead: `previous approval
+      serves` when a compatible approval covers it, otherwise `degraded
+      fallback serves`. A slice of a `[predict.methods]` pinned variable is
+      left out, since its pin serves. Buckets in the same state share one
+      label, such as `hourly.temp_c 12-24h, 24-48h (gate references not
+      scored: equal_weight; degraded fallback serves)`. Each run, skips
+      included, then prints `warning: the current promotion policy decided
+      nothing for …` on stderr with these labels, until a policy decides
+      them. A fresh fit of the same inputs would elect nothing
       either, so this is a warning, not a refit.
     - A record without the election field elects once. A miss clears the record and evaluates. Legacy records also trigger
       evaluation, as do missing or invalid receipts. An I/O error reading the
