@@ -1531,6 +1531,38 @@ def test_full_promotion_marks_unchanged_evidence_carried_forward(tmp_path, monke
 class TestIncumbentRetention:
     KEY = ("hourly", "temp_c", "24-48h")
 
+    def test_a_re_election_elects_only_the_named_evaluations(
+        self, tmp_path, monkeypatch
+    ):
+        """A skip's re-election promoted the newest evaluation sharing the
+        identity, not the scores the skip had verified (2026-12-16 review)."""
+        self._pin_fingerprints(monkeypatch)
+
+        def promote(directory, **options):
+            directory.mkdir()
+            config = write_config(directory)
+            scores_dir = directory / "scores"
+            write_scores(
+                near_tie_scores(
+                    utc(2026, 8, 1), "recorded", "inverse_mse", rival_offset=2.0
+                ),
+                scores_path(scores_dir, "hourly", "live", "expanding", "recorded"),
+            )
+            newer = near_tie_scores(
+                utc(2026, 8, 2), "newer", "cluster_equal_weight", rival_offset=2.0
+            ).with_columns(pl.lit("rolling").alias("window"))
+            write_scores(
+                newer, scores_path(scores_dir, "hourly", "live", "rolling", "newer")
+            )
+            chosen = selection_module.promote_methods(
+                config, scores_dir, **options
+            ).selections[self.KEY]
+            return chosen.method_id, chosen.evaluation_id
+
+        assert promote(tmp_path / "newest") == ("cluster_equal_weight", "newer")
+        named = promote(tmp_path / "named", evaluations=frozenset({"recorded"}))
+        assert named == ("inverse_mse", "recorded")
+
     def _pin_fingerprints(self, monkeypatch):
         monkeypatch.setattr(
             selection_module, "dataset_fingerprint", lambda _config: "ds1"

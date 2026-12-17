@@ -160,6 +160,11 @@ def load_recommended(path: Path) -> dict[str, str]:
             return {}
 
 
+def alignment_artifact_path(artifacts_dir: Path) -> Path:
+    """Where ``alignment`` writes the recommended truth target per variable."""
+    return artifacts_dir / "alignment.json"
+
+
 def semantics_by_variable(
     alignment_path: Path, flag: str, variables: Sequence[VariableSpec]
 ) -> dict[str, TruthSemantics]:

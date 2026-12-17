@@ -1,7 +1,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import date, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from threading import Barrier
 
 import polars as pl
@@ -30,6 +30,16 @@ from grounded_weather_forecast.serve.schema import (
 )
 
 ISSUED = utc(2026, 3, 22, 17, 0)
+
+
+def reissued(forecast, index):
+    """The same served values from an issue ``index`` minutes earlier.
+
+    Appending one document repeatedly adds nothing after the first time, so
+    fixtures that need several cases serve them from distinct issues.
+    """
+    issued = datetime.fromisoformat(forecast.issued_at) - timedelta(minutes=index)
+    return replace(forecast, issued_at=issued.isoformat())
 
 
 def make_forecast(temp=20.0):
@@ -80,6 +90,40 @@ def test_archive_lookup_accepts_legacy_spellings(tmp_path, spelling):
     assert load_archived_forecast(path, ISSUED.isoformat()).issued_at == spelling
     stored = load_history(path)
     assert station_history(stored, path).height == stored.height
+
+
+def test_a_replay_never_adds_served_cases(tmp_path, capsys):
+    """A --now replay of the archive appended the old document again, stamped
+    with the running build, so 24 replays made 24 current-build cases
+    (2026-12-16 review)."""
+    history = tmp_path / "history.parquet"
+    write_config(tmp_path, extra_toml=f'[predict]\nhistory_path = "{history}"\n')
+    append_history(make_forecast(), history, serving_build="served-build")
+    before = history.read_bytes()
+    args = [
+        "--config",
+        str(tmp_path / "config.toml"),
+        "predict",
+        "--now",
+        ISSUED.isoformat(),
+        "--out",
+        "-",
+    ]
+    for _ in range(24):
+        assert main(args) == 0
+    assert "replayed the archived forecast" in capsys.readouterr().err
+    assert history.read_bytes() == before
+    assert set(load_history(history)["serving_build"]) == {"served-build"}
+
+
+def test_appending_a_recorded_document_adds_nothing(tmp_path):
+    path = tmp_path / "history.parquet"
+    document = make_forecast()
+    assert append_history(document, path, serving_build="first") == 2
+    assert append_history(document, path, serving_build="second") == 0
+    assert load_history(path)["serving_build"].to_list() == ["first", "first"]
+    # A different document for the same instant is still recorded whole.
+    assert append_history(make_forecast(21.0), path, serving_build="second") == 2
 
 
 def test_predict_now_reports_conflicting_archive_paths(tmp_path, capsys):
@@ -431,8 +475,8 @@ class TestVerification:
 
     def test_scores_daily_rows_against_daily_truth(self, tmp_path):
         path = tmp_path / "history.parquet"
-        for _ in range(6):
-            append_history(make_forecast(), path)
+        for index in range(6):
+            append_history(reissued(make_forecast(), index), path)
         daily_truth = pl.DataFrame(
             {
                 "date_local": [date(2026, 3, 23)],
@@ -450,8 +494,8 @@ class TestVerification:
 
     def test_scores_daily_when_hourly_truth_is_empty(self, tmp_path):
         path = tmp_path / "history.parquet"
-        for _ in range(6):
-            append_history(make_forecast(), path)
+        for index in range(6):
+            append_history(reissued(make_forecast(), index), path)
         daily_truth = pl.DataFrame(
             {
                 "date_local": [date(2026, 3, 23)],
@@ -477,8 +521,10 @@ class TestVerification:
             temp_c=20.0,
             methods={"temp_c": "anchored_hourly_blend"},
         )
-        for _ in range(6):
-            append_history(replace(make_forecast(), minutely=[minutely]), path)
+        for index in range(6):
+            append_history(
+                reissued(replace(make_forecast(), minutely=[minutely]), index), path
+            )
         truth_minute = pl.DataFrame(
             {
                 "ts": [ISSUED + timedelta(minutes=1, seconds=30)],
@@ -503,8 +549,10 @@ class TestVerification:
             temp_c=20.0,
             methods={"temp_c": "anchored_hourly_blend"},
         )
-        for _ in range(6):
-            append_history(replace(make_forecast(), minutely=[minutely]), path)
+        for index in range(6):
+            append_history(
+                reissued(replace(make_forecast(), minutely=[minutely]), index), path
+            )
         truth_minute = pl.DataFrame(
             {
                 "ts": [ISSUED + timedelta(minutes=1, seconds=30)],
@@ -527,13 +575,14 @@ class TestVerification:
         path = tmp_path / "history.parquet"
         base = make_forecast()
         long_point = replace(base.hourly[0], lead_hours=30.0)
-        for _ in range(5):
-            append_history(replace(base, release_ids=["release-short"]), path)
+        for index in range(5):
             append_history(
-                replace(
-                    base,
-                    release_ids=["release-long"],
-                    hourly=[long_point],
+                reissued(replace(base, release_ids=["release-short"]), index), path
+            )
+            append_history(
+                reissued(
+                    replace(base, release_ids=["release-long"], hourly=[long_point]),
+                    index,
                 ),
                 path,
             )
@@ -555,9 +604,11 @@ class TestVerification:
             values={"temp_c": 100.0},
             truth_semantics={"temp_c": "inst"},
         )
-        for _ in range(5):
-            append_history(replace(base, hourly=[mean_point]), path)
-            append_history(replace(base, hourly=[instantaneous_point]), path)
+        for index in range(5):
+            append_history(reissued(replace(base, hourly=[mean_point]), index), path)
+            append_history(
+                reissued(replace(base, hourly=[instantaneous_point]), index), path
+            )
         truth = pl.DataFrame(
             {
                 "valid_hour": [utc(2026, 3, 22, 18)],
@@ -688,8 +739,8 @@ class TestReleaseProvenance:
 
 def test_verification_can_scope_evidence_by_served_time(tmp_path):
     path = tmp_path / "history.parquet"
-    for _ in range(6):
-        append_history(make_forecast(), path)
+    for index in range(6):
+        append_history(reissued(make_forecast(), index), path)
 
     live = verify_history(
         path,

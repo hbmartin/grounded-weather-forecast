@@ -19,8 +19,21 @@ from grounded_weather_forecast.backtest.minutely import (
 )
 from grounded_weather_forecast.backtest.splits import WindowMode
 from grounded_weather_forecast.contracts import TruthSemantics, VariableSpec
-from grounded_weather_forecast.dataset.matrix import matrix_path, truth_column_for
+from grounded_weather_forecast.dataset.matrix import (
+    DatasetPaths,
+    matrix_path,
+    truth_column_for,
+)
 from grounded_weather_forecast.dataset.truth import truth_minute_grid
+
+
+def minute_truth_path(dataset_dir: Path) -> Path:
+    """The minute truth the minutely backtest scores against.
+
+    Defined here, inside the evidence closure, so changing which truth the
+    minutely scores read rotates the evidence identity (ADR 0007).
+    """
+    return DatasetPaths.in_dir(dataset_dir).truth_minute
 
 
 @dataclass(frozen=True, slots=True)

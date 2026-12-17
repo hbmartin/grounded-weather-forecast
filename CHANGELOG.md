@@ -28,6 +28,26 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- A skip's re-election promotes only from the evaluation IDs its record
+  verified. It used to elect the newest evaluation sharing the identity,
+  which could be another window or a file without a receipt.
+- `predict --now` never appends the archived document it replays, and
+  `append_history` adds nothing when every row of a document is already
+  recorded. Before, each replay added the old forecast again, stamped with
+  the running build, as current-build evidence.
+- The live gate judges a replacement on both cohorts it judges the winner
+  on: a candidate the current serving build already fails is not chosen.
+- The live gate counts every release cohort before pooling. The report's
+  five-row cohort floor had dropped most day-long releases, so six releases
+  of four failing cases never demoted.
+- Under `seq_mcs`, the dashboard bets an obsolete score board's rows on a
+  detached copy of the product's wealth. They used to advance the wealth the
+  current board was then judged with.
+- The minute truth path the backtest and its skip read is defined in
+  `backtest/inputs.py`, inside the evidence closure. Document assembly
+  (request time, truth semantics, approvals and snapshot) moved from the CLI
+  to `serve/assemble.py`, inside the serving identity.
+
 - The MCS block floor counts the blocks the sampler draws as well as clock
   windows: a slice needs eight of each (`reports/mcs.py::too_few_blocks`). A
   configured `[promotion] mcs_block_length` is capped at half the series, like

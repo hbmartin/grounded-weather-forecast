@@ -83,6 +83,7 @@ SELECTION_ROOTS: Final = (
 # a superset of the selection roots.
 SERVING_ROOTS: Final = (
     *SELECTION_ROOTS,
+    "grounded_weather_forecast.serve.assemble",
     "grounded_weather_forecast.serve.predict",
     "grounded_weather_forecast.serve.publish",
 )

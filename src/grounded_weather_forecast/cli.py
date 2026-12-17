@@ -445,7 +445,11 @@ def _split_csv(raw: str) -> tuple[str, ...]:
 
 
 def _alignment_artifact_path(config: Config) -> Path:
-    return config.artifacts_dir / "alignment.json"
+    from grounded_weather_forecast.dataset.alignment import (  # noqa: PLC0415
+        alignment_artifact_path,
+    )
+
+    return alignment_artifact_path(config.artifacts_dir)
 
 
 def _semantics_by_variable(
@@ -889,38 +893,17 @@ def _forecast_document(
     lock_timeout: float | None = None,
     shadow_capture: Path | None = None,
 ) -> Forecast:
-    from grounded_weather_forecast.serve.dataset_snapshot import (  # noqa: PLC0415
-        load_live_snapshot,
-    )
-    from grounded_weather_forecast.serve.predict import predict  # noqa: PLC0415
-    from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
-        load_approved_selections,
+    """``serve.assemble.forecast_document``; the indirection keeps one seam."""
+    from grounded_weather_forecast.serve.assemble import (  # noqa: PLC0415
+        forecast_document,
     )
 
-    forced = None if method == "auto" else method
-    if now is not None and now.tzinfo is None:
-        now = now.replace(tzinfo=UTC)
-    semantics = _semantics_by_variable(config, semantics_flag, HOURLY_VARIABLES)
-    dataset = load_live_snapshot(config, lock_timeout=lock_timeout)
-    selections = (
-        load_approved_selections(
-            config,
-            as_of=now,
-            semantics=semantics,
-            dataset_id=dataset.fingerprint,
-            matrices={"hourly": dataset.hourly, "daily": dataset.daily},
-        )
-        if not forced
-        else {}
-    )
-    return predict(
+    return forecast_document(
         config,
-        selections,
+        method=method,
+        semantics_flag=semantics_flag,
         now=now,
-        semantics=semantics,
-        force_method=forced,
-        dataset_snapshot=dataset,
-        approved_release_loaded=bool(selections),
+        lock_timeout=lock_timeout,
         shadow_capture=shadow_capture,
     )
 
@@ -933,7 +916,6 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int:
     )
     from grounded_weather_forecast.serve.history import (  # noqa: PLC0415
         ForecastArchiveError,
-        append_history,
     )
     from grounded_weather_forecast.serve.predict import (  # noqa: PLC0415
         NoForecastDataError,
@@ -973,18 +955,36 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int:
         activate_served_document(config.artifacts_dir, document.release_ids, target)
         print(f"wrote {out}")
     if not args.no_history:
-        from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
-            serving_identity,
-        )
-
-        added = append_history(
-            document, config.predict.history_path, serving_build=serving_identity()
-        )
-        print(
-            f"appended {added} rows to {config.predict.history_path}",
-            file=sys.stderr if args.out == "-" else sys.stdout,
-        )
+        _record_served_history(config, document, now=args.now, out=args.out)
     return 0
+
+
+def _record_served_history(
+    config: Config, document: Forecast, *, now: datetime | None, out: str
+) -> None:
+    """Append a served document; a ``--now`` replay of the archive adds nothing.
+
+    A replay reissues what was already served. Appending it would stamp the
+    old forecast with the running build and count it as that build's live
+    evidence.
+    """
+    from grounded_weather_forecast.evaluation import serving_identity  # noqa: PLC0415
+    from grounded_weather_forecast.serve.history import (  # noqa: PLC0415
+        append_history,
+        load_archived_forecast,
+    )
+
+    path = config.predict.history_path
+    stream = sys.stderr if out == "-" else sys.stdout
+    if now is not None and load_archived_forecast(path, document.issued_at) is not None:
+        print(
+            f"replayed the archived forecast for {document.issued_at}; "
+            f"{path} unchanged",
+            file=stream,
+        )
+        return
+    added = append_history(document, path, serving_build=serving_identity())
+    print(f"appended {added} rows to {path}", file=stream)
 
 
 def _cmd_publish(config: Config, args: argparse.Namespace) -> int:
@@ -1102,6 +1102,7 @@ def _run_minutely_backtest(
     from grounded_weather_forecast.backtest.inputs import (  # noqa: PLC0415
         UnusableInputs,
         backtest_matrix_path,
+        minute_truth_path,
         minutely_inputs,
     )
     from grounded_weather_forecast.backtest.minutely import (  # noqa: PLC0415
@@ -1117,7 +1118,7 @@ def _run_minutely_backtest(
         print("minutely: backtest is live-only, skipping")
         return ProductBacktestOutcome("minutely", "not_applicable")
     matrix_file = backtest_matrix_path(config.dataset.dir, "minutely", "live")
-    truth_file = config.dataset.dir / "truth_minute.parquet"
+    truth_file = minute_truth_path(config.dataset.dir)
     matrix = _read_backtest_input(matrix_file, "build-dataset")
     if matrix is None:
         return ProductBacktestOutcome("minutely", "failed")
@@ -1710,9 +1711,16 @@ def _elected_under_current_policy(
         "promotion policy or selection code changed since the retained scores"
         " were elected; electing them again"
     )
+    # Exactly the verified scores: a newer evaluation with the same identity
+    # (another window, or a file without a receipt) is not what was skipped to.
+    verified = frozenset(score.evaluation_id for score in record.scores)
     for dataset, products in sorted(datasets.items()):
         _promote_products(
-            config, frozenset(products), dict(semantics), dataset_id=dataset
+            config,
+            frozenset(products),
+            dict(semantics),
+            dataset_id=dataset,
+            evaluations=verified,
         )
     record_election(config, record, election)
     return True
@@ -1756,6 +1764,7 @@ def _promote_products(
     semantics: dict[str, TruthSemantics],
     *,
     dataset_id: str | None = None,
+    evaluations: frozenset[str] | None = None,
 ) -> None:
     from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
         promote_methods,
@@ -1767,6 +1776,7 @@ def _promote_products(
         semantics=semantics,
         dataset_id=dataset_id,
         products=products,
+        evaluations=evaluations,
     )
     for verdict in promoted.gate_verdicts:
         print(

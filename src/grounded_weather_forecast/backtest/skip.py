@@ -10,6 +10,7 @@ from typing import BinaryIO, Literal
 
 import polars as pl
 
+from grounded_weather_forecast.backtest.inputs import minute_truth_path
 from grounded_weather_forecast.backtest.minutely import (
     _PATH_MAX_LEAD_HOURS,
     MINUTELY_SCORE_VARIABLES,
@@ -115,7 +116,7 @@ def _verified_matrix(
 
 
 def _last_scoreable_minute(config: Config) -> datetime:
-    minute = pl.read_parquet(config.dataset.dir / "truth_minute.parquet", glob=False)
+    minute = pl.read_parquet(minute_truth_path(config.dataset.dir), glob=False)
     grid = truth_minute_grid(minute, MINUTELY_SCORE_VARIABLES)
     if grid.is_empty():
         raise ValueError("minute truth grid is empty")

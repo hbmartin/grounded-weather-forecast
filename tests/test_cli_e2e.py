@@ -1201,7 +1201,13 @@ class TestBacktestSkip:
         promote = selection.promote_methods
 
         def spy(config, scores_dir, **options):
-            elections.append((config.promotion.rule, options.get("dataset_id")))
+            elections.append(
+                (
+                    config.promotion.rule,
+                    options.get("dataset_id"),
+                    options.get("evaluations"),
+                )
+            )
             return promote(config, scores_dir, **options)
 
         monkeypatch.setattr(selection, "promote_methods", spy)
@@ -1214,10 +1220,13 @@ class TestBacktestSkip:
         assert "electing them again" in out
         assert "backtest skipped" in out
         assert "score rows" not in out
-        assert elections == [("legacy", evaluated_on)]
         config = load_config(e2e_config / "config.toml")
         record = read_record(config)
         assert record is not None
+        # Exactly the verified evaluations, never a newer one with the same
+        # identity (2026-12-16 review).
+        verified = frozenset(score.evaluation_id for score in record.scores)
+        assert elections == [("legacy", evaluated_on, verified)]
         assert record.election == election_identity(config)
 
         assert self.run(e2e_config) == 0

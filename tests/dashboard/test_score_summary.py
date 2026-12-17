@@ -792,3 +792,54 @@ def test_report_readable_empty_scores_count_as_success(tmp_path, rule):
     empty_scores().write_parquet(paths[0])
     assert _cmd_report(config) == 0
     assert (config.reports_dir / "dashboard.html").exists()
+
+
+def test_an_obsolete_board_cannot_advance_the_wealth_a_current_board_uses(tmp_path):
+    """Under seq_mcs the dashboard shares one store per product across its
+    boards; an obsolete board's bets used to raise the wealth a current
+    board was then judged with (2026-12-16 review)."""
+    config = write_config(tmp_path)
+    config = replace(
+        config, promotion=replace(config.promotion, rule="seq_mcs", alpha=0.01)
+    )
+    key = (pl.col("variable") == "temp_c") & (pl.col("lead_bucket") == "1-3h")
+
+    def board(evaluation, repeats, identity):
+        base = scores(evaluation).with_columns(
+            pl.when(pl.col("method_id") == "challenger")
+            .then(1.0)
+            .otherwise(4.0)
+            .alias("y_pred")
+        )
+        return pl.concat(
+            [
+                base.with_columns(
+                    pl.col("issue_time") + timedelta(hours=8 * index),
+                    pl.col("valid_time") + timedelta(hours=8 * index),
+                    *identity,
+                )
+                for index in range(repeats)
+            ]
+        )
+
+    current_identity = (
+        pl.lit(code_identity()).alias("code_version"),
+        pl.lit(config_fingerprint(config)).alias("config_fingerprint"),
+    )
+    obsolete_identity = (pl.lit("obsolete-code").alias("code_version"),)
+    obsolete = board("obsolete", 8, obsolete_identity)
+    current = board("current", 1, current_identity).with_columns(
+        pl.col("issue_time") + timedelta(days=30),
+        pl.col("valid_time") + timedelta(days=30),
+    )
+
+    def winner(stem, frame, stores):
+        summary = score_summary.summarize_scores(config, stem, frame, stores)
+        return summary.winners.filter(key)["method_id"].item()
+
+    alone = winner("scores_hourly_live_expanding_current", current, {})
+    stores = {}
+    winner("scores_hourly_live_expanding_obsolete", obsolete, stores)
+    after = winner("scores_hourly_live_expanding_current", current, stores)
+    assert alone != "challenger"  # eight current cases cannot reject at 0.01
+    assert after == alone

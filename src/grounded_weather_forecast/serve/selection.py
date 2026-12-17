@@ -476,6 +476,7 @@ def _load_evidence(
     as_of: datetime | None,
     semantics: Mapping[str, TruthSemantics] | None,
     dataset_id: str | None = None,
+    evaluations: frozenset[str] | None = None,
 ) -> ScoreScanResult:
     identity = ScoreIdentity(
         dataset_id or dataset_fingerprint(config),
@@ -483,6 +484,7 @@ def _load_evidence(
         code_identity(),
         as_of,
         semantics,
+        evaluations,
     )
     return compatible_slices(scores_dir, identity, config.promotion)
 
@@ -980,8 +982,13 @@ def promote_methods(
     semantics: Mapping[str, TruthSemantics] | None = None,
     dataset_id: str | None = None,
     products: frozenset[str] | None = None,
+    evaluations: frozenset[str] | None = None,
 ) -> PromotionResult:
-    """Serialize elections and approval commits against the same incumbent state."""
+    """Serialize elections and approval commits against the same incumbent state.
+
+    ``evaluations`` limits the evidence to those evaluation ids: a skip's
+    re-election passes the ones it verified.
+    """
     from grounded_weather_forecast.reports.evidence import (  # noqa: PLC0415
         record_live_gate,
     )
@@ -990,7 +997,13 @@ def promote_methods(
     try:
         with locked_path(config.artifacts_dir / "releases" / ".approval-ledger"):
             return _promote_methods(
-                config, scores_dir, semantics, dataset_id, products, telemetry
+                config,
+                scores_dir,
+                semantics,
+                dataset_id,
+                products,
+                telemetry,
+                evaluations,
             )
     finally:
         if telemetry.provenance is not None:
@@ -1192,6 +1205,7 @@ def _promote_methods(
     dataset_id: str | None,
     products: frozenset[str] | None,
     telemetry: _PromotionTelemetry,
+    evaluations: frozenset[str] | None = None,
 ) -> PromotionResult:
     _require_servable_config(config)
     snapshot = read_approval_snapshot(config.artifacts_dir / "releases")
@@ -1200,7 +1214,7 @@ def _promote_methods(
         snapshot.cutoff, dataset, config_fingerprint(config), code_identity()
     )
     telemetry.provenance = provenance
-    scanned = _load_evidence(config, scores_dir, None, semantics, dataset)
+    scanned = _load_evidence(config, scores_dir, None, semantics, dataset, evaluations)
     slices = {
         key: frame
         for key, frame in scanned.slices.items()
@@ -1320,9 +1334,13 @@ def _live_verification(config: Config, now: datetime) -> _LiveEvidence:
         issued_before=now,
         station_anchored_only=True,
     )
+    # Every cohort counts: the gate pools them and applies ``min_live_n`` to
+    # the pooled count, so the report's per-cohort floor does not apply.
     return _LiveEvidence(
-        cohort_quality(scored),
-        cohort_quality(scored.filter(pl.col("serving_build") == serving_identity())),
+        cohort_quality(scored, min_rows=1),
+        cohort_quality(
+            scored.filter(pl.col("serving_build") == serving_identity()), min_rows=1
+        ),
     )
 
 
@@ -1457,18 +1475,26 @@ def _gate_failure(
 def _replacement_rank(
     key: SliceKey,
     candidate: Selection,
-    pooled: Mapping[LiveKey, _LiveSkill],
+    evidence: tuple[Mapping[LiveKey, _LiveSkill], ...],
     winner_live_loss: float,
     factor: float,
     min_n: int,
     order: int,
 ) -> tuple[float, int, int] | None:
+    """Rank a candidate on its promise and every mature cohort of evidence.
+
+    A mature failure in any cohort (pooled, or the current serving build)
+    disqualifies it, as either would demote it once it served; the rank is
+    the worst of its promise and its mature live losses.
+    """
     promised = _backtest_loss(candidate, key[1])
     if promised is None or promised < 0 or promised >= winner_live_loss:
         return None
     score = promised
-    measured = pooled.get((*key, candidate.method_id))
-    if measured is not None and measured.n >= min_n:
+    for cohort in evidence:
+        measured = cohort.get((*key, candidate.method_id))
+        if measured is None or measured.n < min_n:
+            continue
         if measured.loss >= winner_live_loss or measured.loss > factor * promised:
             return None
         score = max(score, measured.loss)
@@ -1479,7 +1505,7 @@ def _gate_fallback(
     key: SliceKey,
     selected: Selection,
     choices: tuple[Selection, ...],
-    pooled: Mapping[LiveKey, _LiveSkill],
+    evidence: tuple[Mapping[LiveKey, _LiveSkill], ...],
     *,
     factor: float,
     min_n: int,
@@ -1488,7 +1514,9 @@ def _gate_fallback(
     """The best eligible replacement for a failed winner.
 
     ``winner_live_loss`` is the loss that failed the gate, pooled or from the
-    current serving build; candidates are judged on their own pooled evidence.
+    current serving build. Candidates are judged on the same cohorts
+    (``evidence``: pooled, then the current build), so a replacement the
+    current build already fails is never chosen.
     """
     ranked = [
         (rank, candidate)
@@ -1496,7 +1524,7 @@ def _gate_fallback(
         if candidate.method_id != selected.method_id
         and (
             rank := _replacement_rank(
-                key, candidate, pooled, winner_live_loss, factor, min_n, order
+                key, candidate, evidence, winner_live_loss, factor, min_n, order
             )
         )
         is not None
@@ -1560,7 +1588,7 @@ def apply_live_gate(
             key,
             selected,
             choices,
-            pooled,
+            (pooled, current),
             factor=factor,
             min_n=min_n,
             winner_live_loss=measured.loss,
