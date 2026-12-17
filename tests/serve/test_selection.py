@@ -1693,7 +1693,8 @@ class TestIncumbentRetention:
             files={recorded: regular_signature(recorded)},
         )
         assert promoted.undecided == (
-            "hourly.temp_c 24-48h (gate references not scored: equal_weight)",
+            "hourly.temp_c 24-48h (gate references not scored: equal_weight;"
+            " degraded fallback serves)",
         )
 
     def test_verified_evidence_with_conflicting_metadata_raises(
@@ -1750,7 +1751,53 @@ class TestIncumbentRetention:
         )
         assert ("hourly", "temp_c", "24-48h") in promoted.selections
         assert promoted.undecided == (
-            "hourly.temp_c 12-24h (gate references not scored: equal_weight)",
+            "hourly.temp_c 12-24h (gate references not scored: equal_weight;"
+            " degraded fallback serves)",
+        )
+
+    @pytest.mark.parametrize("scoped", [True, False])
+    def test_an_undecided_label_names_what_serves_the_slice(
+        self, tmp_path, monkeypatch, scoped
+    ):
+        """Every label said the previous approval kept serving: a first
+        promotion serves the degraded fallback there, and a pinned variable
+        serves its pin (2026-12-17 review)."""
+        self._pin_fingerprints(monkeypatch)
+        config = write_config(tmp_path)
+        recorded = self.recorded_scores(tmp_path)
+        frame = pl.read_parquet(recorded)
+        shorter = frame.with_columns(pl.lit("12-24h").alias("lead_bucket"))
+        write_scores(pl.concat([frame, shorter]), recorded)
+        first = selection_module.promote_methods(config, tmp_path / "scores")
+        assert ("hourly", "temp_c", "12-24h") in first.selections
+        write_scores(
+            pl.concat([frame, shorter.filter(pl.col("method_id") != "equal_weight")]),
+            recorded,
+        )
+        scope = (
+            {
+                "evaluations": frozenset({"recorded"}),
+                "files": {recorded: regular_signature(recorded)},
+            }
+            if scoped
+            else {}
+        )
+        promoted = selection_module.promote_methods(
+            config, tmp_path / "scores", **scope
+        )
+        assert promoted.undecided == (
+            "hourly.temp_c 12-24h (gate references not scored: equal_weight;"
+            " previous approval serves)",
+        )
+        pinned = write_config(
+            tmp_path,
+            extra_toml='\n[predict.methods]\n"hourly.temp_c" = "inverse_mse"\n',
+        )
+        assert (
+            selection_module.promote_methods(
+                pinned, tmp_path / "scores", **scope
+            ).undecided
+            == ()
         )
 
     def test_a_reference_with_no_predictions_leaves_its_slice_undecided(
@@ -1775,7 +1822,9 @@ class TestIncumbentRetention:
             evaluations=frozenset({"recorded"}),
             files={recorded: regular_signature(recorded)},
         )
-        assert promoted.undecided == ("hourly.temp_c 24-48h (no eligible winner)",)
+        assert promoted.undecided == (
+            "hourly.temp_c 24-48h (no eligible winner; degraded fallback serves)",
+        )
 
     @pytest.mark.parametrize("swapped", [True, False])
     def test_a_read_error_is_a_change_only_when_the_file_changed(
