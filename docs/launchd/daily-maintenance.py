@@ -285,12 +285,17 @@ def run_stage(
 
 
 def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
+    from grounded_weather_forecast import status  # noqa: PLC0415
     from grounded_weather_forecast.status import (  # noqa: PLC0415
         COMMAND_OUTCOME_PATH,
-        MANAGED_BACKTEST,
         CommandOutcome,
         read_outcome_hint,
     )
+
+    # A project older than the wrapper has no such name: it reads only the
+    # outcome path, and ignores this variable. The wrapper and the project
+    # can be staged separately, so the wrapper must not depend on it.
+    managed_backtest = getattr(status, "MANAGED_BACKTEST", "_GWF_MANAGED_BACKTEST")
 
     runtime = os.environ.get("GWF_RUNTIME_ROOT")
     scratch = Path(runtime) / "scratch" if runtime else None
@@ -309,7 +314,7 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
             flush=True,
         )
         return CommandOutcome(
-            run_stage(step, paths, env={**os.environ, MANAGED_BACKTEST: "1"})
+            run_stage(step, paths, env={**os.environ, managed_backtest: "1"})
         )
     try:
         path = Path(directory.name) / "outcome.json"
@@ -329,7 +334,7 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
         code = run_stage(
             step,
             paths,
-            env={**os.environ, MANAGED_BACKTEST: "1", COMMAND_OUTCOME_PATH: str(path)},
+            env={**os.environ, managed_backtest: "1", COMMAND_OUTCOME_PATH: str(path)},
         )
         return read_outcome_hint(path, code)
     finally:

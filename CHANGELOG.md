@@ -32,10 +32,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   (`_GWF_MANAGED_BACKTEST`). When a full scratch volume leaves the child
   without an outcome file, it still writes its progress snapshot and probes
   storage at every fold, instead of running every fold after storage went
-  away.
+  away. The wrapper reads that name from the project only if the project has
+  it, so a new wrapper staged with an older project still runs the backtest.
 - `build-dataset` and `ingest-ensembles` reclaim abandoned score stages before
   they write. A full shared volume used to fail the build first, so the
   scheduled run skipped the backtest that reclaims and failed again every day.
+  They print every stage left behind and why, and the stages deleted before a
+  failed guard release.
 - A retry that raised or was cancelled (a null exit code) no longer
   supersedes the abandoned run it retried; only a success or a backtest with
   no fold yet does.

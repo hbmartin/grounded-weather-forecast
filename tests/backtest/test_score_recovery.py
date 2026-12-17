@@ -866,3 +866,61 @@ def test_a_dataset_build_reclaims_abandoned_stages_before_it_writes(
         lease.release()
     assert not abandoned.exists()
     assert live.exists()
+
+
+def _build_on_a_full_volume(tmp_path, monkeypatch):
+    from grounded_weather_forecast.dataset import matrix  # noqa: PLC0415
+
+    def full(_config):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(matrix, "write_dataset", full)
+    with pytest.raises(OSError, match="No space left"):
+        cli.main(["--config", str(tmp_path / "config.toml"), "build-dataset"])
+
+
+def test_a_reclamation_that_cannot_delete_says_why(
+    tmp_path, monkeypatch, orphan, capsys
+):
+    """An EPERM unlink left the stage and printed nothing, so the log showed
+    only the later write failure (2026-12-17 review)."""
+    config = write_config(tmp_path)
+    scores = config.dataset.dir / "scores"
+    scores.mkdir(parents=True)
+    stuck = orphan(scores, "stuck")
+    unlink = Path.unlink
+
+    def denied(path, *args, **kwargs):
+        if path == stuck:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", denied)
+    _build_on_a_full_volume(tmp_path, monkeypatch)
+    out = capsys.readouterr().out
+    assert stuck.exists()
+    assert f"skipped {stuck.name}: temporary cleanup failed" in out
+    assert "Operation not permitted" in out
+
+
+def test_a_reclamation_cut_short_reports_what_it_deleted(
+    tmp_path, monkeypatch, orphan, capsys
+):
+    config = write_config(tmp_path)
+    scores = config.dataset.dir / "scores"
+    scores.mkdir(parents=True)
+    abandoned = orphan(scores, "abandoned")
+    original = score_storage.locked_path
+
+    @contextmanager
+    def guard(*args, **kwargs):
+        with original(*args, **kwargs):
+            yield
+        raise OSError(errno.EIO, "guard release fixture")
+
+    monkeypatch.setattr(score_storage, "locked_path", guard)
+    _build_on_a_full_volume(tmp_path, monkeypatch)
+    captured = capsys.readouterr()
+    assert not abandoned.exists()
+    assert f"deleted abandoned temporary {abandoned.name}" in captured.out
+    assert "score stage reclamation incomplete" in captured.err

@@ -541,8 +541,12 @@ and prints each one it deletes, as `backtest` does at launch. The dataset and
 the scores share a volume: on a full one this write is the first to fail, and a
 scheduled run then skips the backtest that would otherwise reclaim, so every
 later run would fail the same way. Reclamation takes the directory guard and
-each stage's lease without blocking, so a live writer's stage is never touched,
-and a reclamation error is printed to stderr without failing the command.
+each stage's lease without blocking, so a live writer's stage is never touched.
+It never fails the command. A stage it could not delete or lease prints
+`skipped <stage>: …` with the reason (an `Operation not permitted`, say). If
+releasing the directory guard fails, the stages deleted before that are still
+printed, followed by `score stage reclamation incomplete: …` on stderr; any
+other reclamation error prints `score stage reclamation skipped: …` on stderr.
 
 `build-dataset` does not write synthetic matrices. `backfill` writes
 `hourly_matrix_synthetic.parquet` and `daily_matrix_synthetic.parquet` from

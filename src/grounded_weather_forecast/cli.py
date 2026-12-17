@@ -56,6 +56,7 @@ from grounded_weather_forecast.status import (
 )
 
 if TYPE_CHECKING:
+    from grounded_weather_forecast.backtest.score_storage import ScoreTempCleanup
     from grounded_weather_forecast.backtest.skip import SkipRecord
     from grounded_weather_forecast.reports.approval_report import ApprovalReport
     from grounded_weather_forecast.reports.eprocess import EProcessStore
@@ -447,10 +448,16 @@ def _reclaim_score_stages(config: Config) -> None:
     scores = config.dataset.dir / "scores"
     try:
         temporary = cleanup_score_temporaries(scores)
-    except (OSError, ScoreCoordinationReleaseError) as error:
+    except (ScoreCoordinationReleaseError,) as error:  # noqa: B013 -- nonfatal
+        # Whatever was deleted before the guard release failed is reported.
+        if error.partial_result is not None:
+            _print_cleanup(scores, error.partial_result)
+        print(f"score stage reclamation incomplete: {error}", file=sys.stderr)
+        return
+    except (OSError,) as error:  # noqa: B013 -- reclamation never fails the write
         print(f"score stage reclamation skipped: {error}", file=sys.stderr)
         return
-    _print_score_temporaries(scores, temporary.deleted, temporary.freed_mb)
+    _print_cleanup(scores, temporary)
 
 
 def _cmd_build_dataset(config: Config) -> int:
@@ -1429,12 +1436,7 @@ def _run_backtest_command(
         )
     except (ScoreCoordinationReleaseError,) as error:  # noqa: B013
         if error.partial_result is not None:
-            partial = error.partial_result
-            _print_score_temporaries(
-                config.dataset.dir / "scores", partial.deleted, partial.freed_mb
-            )
-            for note in partial.skipped:
-                print(f"skipped {note}")
+            _print_cleanup(config.dataset.dir / "scores", error.partial_result)
         detail = _backtest_error_detail(error)
         print(detail, file=sys.stderr)
         return _fatal_backtest(
@@ -1582,10 +1584,7 @@ def _backtest_products(
     # Reclaim abandoned stages before anything writes: on a full volume the
     # write probe itself needs the space they hold.
     _prepare_score_directory(scores)
-    temporary = cleanup_score_temporaries(scores)
-    _print_score_temporaries(scores, temporary.deleted, temporary.freed_mb)
-    for note in temporary.skipped:
-        print(f"skipped {note}")
+    _print_cleanup(scores, cleanup_score_temporaries(scores))
     _check_backtest_storage(scores)
     try:
         methods, products = _backtest_targets(config, args)
@@ -2753,6 +2752,13 @@ def _report_pipeline_health(
             ],
         )
     )
+
+
+def _print_cleanup(scores: Path, result: "ScoreTempCleanup") -> None:
+    """Stages a reclamation deleted, then why it left any others."""
+    _print_score_temporaries(scores, result.deleted, result.freed_mb)
+    for note in result.skipped:
+        print(f"skipped {note}")
 
 
 def _print_score_temporaries(
