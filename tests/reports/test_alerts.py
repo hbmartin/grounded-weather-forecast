@@ -462,18 +462,45 @@ def test_backend_swap_stable_window_has_no_alert(tmp_path):
     assert alerts == []
 
 
-def test_serving_diverged_uses_promotion_knobs(tmp_path):
-    live = pl.DataFrame(
+def compared(
+    *,
+    method_id: list[str],
+    n: list[int],
+    live_mae: list[float],
+    live_rmse: list[float],
+    backtest_loss: list[float | None],
+    variable: str = "temp_c",
+    release_id: list[str] | None = None,
+) -> pl.DataFrame:
+    """``compare_to_backtest`` output: one row per release cohort."""
+    rows = len(method_id)
+    return pl.DataFrame(
         {
-            "product": ["hourly", "hourly"],
-            "variable": ["temp_c", "temp_c"],
-            "method_id": ["boa", "gbm"],
-            "n": [30, 5],
-            "live_mae": [2.0, 9.0],
-            "backtest_mae": [1.0, 1.0],
-            "live_loss": [2.0, 9.0],
-            "backtest_loss": [1.0, 1.0],
-        }
+            "product": ["hourly"] * rows,
+            "variable": [variable] * rows,
+            "lead_bucket": ["24-48h"] * rows,
+            "method_id": method_id,
+            "release_id": release_id or [f"r-{m}" for m in method_id],
+            "n": n,
+            "live_mae": live_mae,
+            "live_rmse": live_rmse,
+            "live_loss": [
+                rmse**2 if variable == "pop" else mae
+                for mae, rmse in zip(live_mae, live_rmse, strict=True)
+            ],
+            "backtest_loss": backtest_loss,
+        },
+        schema_overrides={"backtest_loss": pl.Float64},
+    )
+
+
+def test_serving_diverged_uses_promotion_knobs(tmp_path):
+    live = compared(
+        method_id=["boa", "gbm"],
+        n=[30, 5],
+        live_mae=[2.0, 9.0],
+        live_rmse=[2.0, 9.0],
+        backtest_loss=[1.0, 1.0],
     )
     alerts = by_panel(
         evaluate_alerts(make_inputs(tmp_path, live_vs_backtest=live)),
@@ -487,25 +514,57 @@ def test_serving_diverged_uses_promotion_knobs(tmp_path):
 def test_serving_diverged_judges_a_probability_by_brier(tmp_path):
     # Row one fails on Brier with an unremarkable MAE; row two's MAE doubled
     # but its Brier, the gate's measure, held.
-    live = pl.DataFrame(
-        {
-            "product": ["hourly", "hourly"],
-            "variable": ["pop", "pop"],
-            "method_id": ["boa", "gbm"],
-            "n": [30, 30],
-            "live_mae": [0.31, 0.6],
-            "backtest_mae": [0.3, 0.3],
-            "live_loss": [0.25, 0.11],
-            "backtest_loss": [0.1, 0.1],
-        }
+    live = compared(
+        variable="pop",
+        method_id=["boa", "gbm"],
+        n=[30, 30],
+        live_mae=[0.31, 0.6],
+        live_rmse=[0.5, 0.11**0.5],
+        backtest_loss=[0.1, 0.1],
     )
     (alert,) = by_panel(
         evaluate_alerts(make_inputs(tmp_path, live_vs_backtest=live)),
         "serving-diverged",
     )
     assert alert.message.startswith(
-        "boa [hourly.pop] live Brier 0.250 vs backtest 0.100"
+        "boa [hourly.pop 24-48h] live Brier 0.250 vs backtest 0.100"
     )
+
+
+def test_serving_diverged_pools_cohorts_like_the_gate(tmp_path):
+    """Twelve day-long cohorts of 12 fail only once pooled (n=24 floor)."""
+    cohorts = 12
+    live = compared(
+        method_id=["boa"] * cohorts,
+        release_id=[f"r{i}" for i in range(cohorts)],
+        n=[12] * cohorts,
+        live_mae=[2.0] * cohorts,
+        live_rmse=[2.0] * cohorts,
+        backtest_loss=[1.0] * cohorts,
+    )
+    (alert,) = by_panel(
+        evaluate_alerts(make_inputs(tmp_path, live_vs_backtest=live)),
+        "serving-diverged",
+    )
+    assert alert.severity == "red"
+    assert "(n=144)" in alert.message
+
+
+def test_an_unpromised_brier_slice_is_not_evaluable(tmp_path):
+    live = compared(
+        variable="pop",
+        method_id=["boa"],
+        n=[30],
+        live_mae=[0.3],
+        live_rmse=[0.5],
+        backtest_loss=[None],
+    )
+    (alert,) = by_panel(
+        evaluate_alerts(make_inputs(tmp_path, live_vs_backtest=live)),
+        "serving-diverged",
+    )
+    assert not alert.evaluable
+    assert "boa [hourly.pop 24-48h]" in alert.message
 
 
 def test_unservable_config_alerts_red(tmp_path):

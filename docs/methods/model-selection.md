@@ -64,25 +64,33 @@ tick in the product's own step and stay correlated for about a day of weather
 regime. The live slices' lag-1 autocorrelation was 0.48–0.95, which
 $n^{1/3}$ blocks of 4–11 resampled as nearly independent. The same length
 drives the winner's-curse bootstrap and the retention guard. A positive
-`[promotion] mcs_block_length` overrides it.
+`[promotion] mcs_block_length` overrides it. Configured or default, the length
+is capped at half the series, so the bootstrap always joins at least two
+blocks.
 
 **`_MIN_TIMES = 8`: below eight distinct valid times, nothing is eliminated.**
 Thinness is never evidence. A three-observation slice cannot rule anything out,
 and a procedure that lets it would demote standing winners on noise.
 
 **`MIN_BLOCKS = 8`: the bootstrap needs eight distinct blocks.** A
-moving-block bootstrap can only resample the blocks the series has. Blocks are
-counted in clock time, as distinct block-length windows that hold a row
-(`CollapsedLosses.clock_blocks`), because a slice's valid times have gaps.
-Below eight, the promotion gate holds the reference with `mcs_thin_matrix`
+moving-block bootstrap can only resample the blocks the series has. One rule,
+`reports/mcs.py::too_few_blocks`, counts them two ways and needs eight of
+both. The first is clock time: distinct block-length windows that hold a row
+(`clock_blocks`), because a slice's valid times have gaps. The second is rows:
+$\lfloor n_{\text{rows}} / L \rfloor$ with $L$ from `block_length_for`, the
+blocks the sampler actually draws. Without the second, eight sparse daily rows
+spread over eight 3-day windows passed the floor and were resampled as two
+blocks. The promotion gate, the winner's-curse correction, the retention
+guard and overflow attribution all use this rule. Below eight, the promotion
+gate holds the reference with `mcs_thin_matrix`
 (which a far daily bucket may still pool), the winner's-curse correction is
 left null, and the retention guard does not retain. In simulation (two
 equal-skill methods, $\alpha = 0.1$, iid and AR(0.6) noise, block lengths
 12, 24 and 48), two blocks falsely separated the pair 31–36% of the time and
 eight blocks 13–23% (`tests/reports/test_mcs.py`). The bootstrap stays
 oversized at these lengths, but the floor removes the worst of it. In
-practice an hourly slice needs eight days of valid times, and a pooled far
-daily slice 24 dates.
+practice an hourly slice needs 192 valid times spread over eight days, and a
+pooled far daily slice 24 dates.
 
 **The common-case filter.** `collapsed_loss_frame` keeps only
 $(\text{issue\_time}, \text{valid\_time})$ cases that *every* method scored, then
@@ -343,8 +351,12 @@ available pairwise rejection keeps its ordinary gate label. MCS evaluates the
 observed full-set matrix at eight or more shared valid times. A rejection keeps
 `mcs_not_separated`. A favorable result still needs each reference to meet its
 coverage and sample floors. If overflow is the remaining barrier, the decision
-uses `reference_overflow`. A shortfall that persists after counting the flagged
-rows keeps its ordinary missing or thin label.
+uses `reference_overflow`, but only when the restored valid times also clear
+the block floor above (`_ReferenceAvailability.reason`). A restored matrix that
+is still too thin to bootstrap is labelled `mcs_thin_matrix`, because restoring
+the reference would not have made the slice decidable. A shortfall that
+persists after counting the flagged rows keeps its ordinary missing or thin
+label.
 Promotion carries a compatible incumbent that meets serving eligibility in
 the decision scope, preserving its existing evidence and live quality checks.
 
@@ -446,12 +458,18 @@ gate made (null on rows recorded before them, which were all MAE). The
 dashboard's served-vs-realized panel and its `serving diverged` alert compare
 the same `live_loss` and `backtest_loss` that
 `reports/verification.py::compare_to_backtest` adds, so a PoP slice that fails
-on Brier is flagged there too.
+on Brier is flagged there too. The panel takes its promises from every
+product's live board. The alert first pools the release cohorts per (product,
+variable, bucket, method) through the gate's own `pooled_live_skill`, then
+applies `min_live_n` to the pooled count, as the gate does. A probability slice
+whose board has no recorded `loss` is reported as not evaluable instead of
+being skipped. The alert applies no approval-ledger filter: it watches every
+served cohort, while the gate counts only eligible ones.
 
 `live_gap_factor = 1.5`, `min_live_n = 24`, evidence window
 `_LIVE_EVIDENCE_WINDOW = 14 days`.
 
-`_pooled_live_skill` pools eligible release cohorts with an $n$-weighted mean
+`pooled_live_skill` pools eligible release cohorts with an $n$-weighted mean
 (exact for MAE). This is necessary rather than convenient: a release lives about
 a day, while a 24–48 h forecast's truth arrives a day or two later, so no single
 release ever accumulates 24 scored cases on its own. Without pooling the gate

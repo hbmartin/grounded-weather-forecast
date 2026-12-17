@@ -97,7 +97,13 @@ def derive(ctx: DashboardContext) -> Derived:
                 timezone=ctx.config.station.timezone,
             )
             if not live.is_empty():
-                verification = compare_to_backtest(live, boards[live_stem])
+                # Every product's live board: each holds only its own
+                # product's promises, so one board left the others blank.
+                promises = pl.concat(
+                    [board for stem, board in boards.items() if "_live" in stem],
+                    how="diagonal_relaxed",
+                )
+                verification = compare_to_backtest(live, promises)
         except (OSError, ValueError, pl.exceptions.PolarsError):
             verification = pl.DataFrame()
             live_unusable = True

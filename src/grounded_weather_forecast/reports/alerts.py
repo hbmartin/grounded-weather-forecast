@@ -22,6 +22,7 @@ from grounded_weather_forecast.config import Config
 from grounded_weather_forecast.contracts import (
     age_col,
     finite_number,
+    is_probability,
     provider_age_is_fresh,
 )
 from grounded_weather_forecast.evaluation import config_fingerprint
@@ -662,46 +663,92 @@ def _backend_swap_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
     return tuple(alerts)
 
 
+def _backtest_promises(live: pl.DataFrame) -> dict[tuple[str, ...], float | None]:
+    """Per (product, variable, lead bucket, method), the backtest's promise."""
+    promises: dict[tuple[str, ...], float | None] = {}
+    for row in live.iter_rows(named=True):
+        key = tuple(
+            str(row[column])
+            for column in ("product", "variable", "lead_bucket", "method_id")
+        )
+        promised = row["backtest_loss"]
+        if promises.get(key) is None:
+            promises[key] = promised if isinstance(promised, (int, float)) else None
+    return promises
+
+
 def _divergence_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
+    """The live gate's comparison, made on the dashboard's verification.
+
+    Cohorts are pooled first (``serve.selection.pooled_live_skill``, with no
+    approval-ledger filter), exactly as the gate pools them: a release lives
+    about a day, so per-cohort counts rarely reach ``min_live_n`` on their
+    own. A Brier slice whose board has no ``loss`` cannot be compared and is
+    reported as not evaluable rather than skipped.
+    """
+    from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
+        pooled_live_skill,
+    )
+
     promotion = inputs.config.promotion
     threshold = (
         f"config [promotion].live_gap_factor = {promotion.live_gap_factor}, "
-        f"min_live_n = {promotion.min_live_n}"
+        f"min_live_n = {promotion.min_live_n} (pooled over release cohorts)"
     )
     live = inputs.live_vs_backtest
-    needed = {"product", "variable", "method_id", "n", "live_loss", "backtest_loss"}
+    needed = {
+        "product",
+        "variable",
+        "lead_bucket",
+        "method_id",
+        "release_id",
+        "n",
+        "live_loss",
+        "backtest_loss",
+    }
     if live.is_empty() or not needed <= set(live.columns):
         return (
             _not_evaluable(
                 "F", "serving-diverged", "no realized served forecasts", threshold
             ),
         )
+    promises = _backtest_promises(live)
     alerts: list[Alert] = []
-    for row in live.iter_rows(named=True):
-        # The comparison the live gate makes: the selection loss, so a
-        # probability slice is judged by Brier, not by its MAE.
-        measured, promised = row["live_loss"], row["backtest_loss"]
-        if (
-            measured is None
-            or promised is None
-            or row["n"] is None
-            or row["n"] < promotion.min_live_n
-            or measured <= promotion.live_gap_factor * promised
-        ):
+    unpromised: list[str] = []
+    for key, skill in sorted(pooled_live_skill(live, None).items()):
+        product, variable, bucket, method_id = key
+        if (promised := promises.get(key)) is None:
+            if is_probability(variable):
+                unpromised.append(f"{method_id} [{product}.{variable} {bucket}]")
             continue
-        label = metric_label(str(row["variable"]))
+        if skill.n < promotion.min_live_n:
+            continue
+        # The selection loss, so a probability slice is judged by Brier.
+        if skill.loss <= promotion.live_gap_factor * promised:
+            continue
+        label = metric_label(variable)
         alerts.append(
             Alert(
                 severity="red",
                 zone="F",
                 panel_id="serving-diverged",
                 message=(
-                    f"{row['method_id']} [{row['product']}.{row['variable']}] "
-                    f"live {label} {measured:.3f} vs backtest {promised:.3f} "
-                    f"(n={row['n']}) — the serving path has diverged from what "
-                    "the backtest promised"
+                    f"{method_id} [{product}.{variable} {bucket}] live {label} "
+                    f"{skill.loss:.3f} vs backtest {promised:.3f} (n={skill.n}) "
+                    "— the serving path has diverged from what the backtest "
+                    "promised"
                 ),
                 threshold=threshold,
+            )
+        )
+    if unpromised:
+        alerts.append(
+            _not_evaluable(
+                "F",
+                "serving-diverged",
+                "no backtest Brier to compare (a board from before the loss "
+                f"column): {', '.join(unpromised)}",
+                threshold,
             )
         )
     return tuple(alerts)

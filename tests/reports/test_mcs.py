@@ -14,6 +14,7 @@ from grounded_weather_forecast.reports.leaderboard import (
 from grounded_weather_forecast.reports.mcs import (
     MIN_BLOCKS,
     CollapsedLosses,
+    block_length_for,
     collapsed_loss_matrix,
     model_confidence_set,
 )
@@ -104,9 +105,10 @@ class TestMcsPromotionGate:
 
     @pytest.mark.parametrize("pooled", [False, True])
     @pytest.mark.parametrize("restores_eighth_time", [False, True])
-    def test_overflow_label_requires_a_restorable_matrix(
+    def test_a_restored_matrix_that_is_still_thin_is_not_overflow(
         self, pooled, restores_eighth_time
     ):
+        """Eight hourly rows fill one day-block: restoring them cannot help."""
         scores = scores_frame(gap=0.5, n_times=10)
         step = (pl.col("valid_time") - pl.col("valid_time").min()).dt.total_hours()
         method = pl.col("method_id")
@@ -137,10 +139,34 @@ class TestMcsPromotionGate:
         assert matrix.shape[0] == 7
         winners = slice_winners(leaderboard(scores), scores, rule="mcs")
         assert winners.height == (3 if pooled else 1)
-        assert set(winners["decision_gate"]) == {
-            "reference_overflow" if restores_eighth_time else "mcs_thin_matrix"
-        }
+        assert set(winners["decision_gate"]) == {"mcs_thin_matrix"}
         assert set(winners["evidence_scope"]) == {"pooled_D3-10" if pooled else "slice"}
+
+    @pytest.mark.parametrize("restores", [False, True])
+    def test_overflow_label_requires_a_restorable_matrix(self, restores):
+        """191 observed hours are 7 day-blocks; the overflowed 192nd makes 8."""
+        scores = scores_frame(gap=0.5, n_times=200)
+        step = (pl.col("valid_time") - pl.col("valid_time").min()).dt.total_hours()
+        method = pl.col("method_id")
+        overflow = (method == "equal_weight") & (step == (0 if restores else 199))
+        abstained = ((method == "challenger") & (step >= 192)) | (
+            (method == "best_provider") & (step == 0) & pl.lit(not restores)
+        )
+        scores = scores.with_columns(
+            overflow.alias("prediction_overflow"),
+            pl.when(overflow | abstained)
+            .then(None)
+            .when(method == "challenger")
+            .then(pl.col("y_true") + 0.2)
+            .otherwise(pl.col("y_true") + 2.0)
+            .alias("y_pred"),
+        )
+        matrix, _ = collapsed_loss_matrix(scores)
+        assert matrix.shape[0] == 191
+        winners = slice_winners(leaderboard(scores), scores, rule="mcs")
+        assert winners["decision_gate"].to_list() == [
+            "reference_overflow" if restores else "mcs_thin_matrix"
+        ]
 
     def test_missing_dm_column_is_an_ordinary_failure(self):
         scores = scores_frame(gap=0.5, n_times=10)
@@ -683,6 +709,32 @@ class TestClockBlocks:
         collapsed = _collapsed([start + timedelta(hours=i) for i in range(96)])
         assert collapsed.clock_blocks("hourly", 12) == 8
         assert collapsed.clock_blocks("hourly", None) == 4
+
+    def test_sparse_rows_need_blocks_the_sampler_draws(self):
+        """8 daily rows a block apart fill 8 clock windows, but the sampler
+        draws 8 // 3 = 2 blocks of three rows (2026-12-16 review)."""
+        start = datetime(2026, 3, 1)
+        sparse = _collapsed([start + timedelta(days=3 * i) for i in range(8)])
+        assert sparse.clock_blocks("daily", None) == 8
+        assert sparse.thin("daily")
+
+    def test_a_configured_length_is_capped_at_half_the_series(self):
+        assert block_length_for("hourly", 30, 24) == 15
+        assert block_length_for("hourly", 30, 12) == 12
+        assert block_length_for("hourly", 300, 0) == 24
+
+    def test_a_sparse_daily_slice_is_held_through_the_gate(self):
+        scores = scores_frame(gap=0.9, n_times=8).with_columns(
+            pl.lit("daily").alias("product"),
+            pl.lit("temp_max_c").alias("variable"),
+            pl.lit("D1").alias("lead_bucket"),
+            (
+                pl.col("valid_time").min()
+                + (pl.col("valid_time") - pl.col("valid_time").min()) * 72
+            ).alias("valid_time"),
+        )
+        winners = slice_winners(leaderboard(scores), scores=scores, rule="mcs")
+        assert winners["decision_gate"].to_list() == ["mcs_thin_matrix"]
 
 
 def _equal_skill(rng, n, phi):

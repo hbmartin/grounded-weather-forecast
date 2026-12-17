@@ -214,7 +214,7 @@ which lists open runs whenever the chain fails, are authoritative.
 | grounding bias | `reports/leaderboard.py::CONSUMER_TOLERANCES` |
 | baseline implausible | structural heuristic (labeled as such — no knob) |
 | backend swap | leading-expert flip held 0.5d+ within the 3-day drift window |
-| serving diverged | `[promotion].live_gap_factor`, `min_live_n`, compared in the selection loss (Brier for PoP) |
+| serving diverged | `[promotion].live_gap_factor`, `min_live_n` on release cohorts pooled as the live gate pools them, compared in the selection loss (Brier for PoP; not evaluable when the board has no Brier) |
 | config unservable | `serve/selection.py::servable_config_problems`: a `[predict.methods]` pin or `[promotion.references]` method that cannot be served or scored |
 | artifacts stale | manifest vs release fingerprints |
 | silent-empty states | manifest sources/snapshots/rows; `LOCATION_TOLERANCE` |

@@ -20,8 +20,11 @@ from grounded_weather_forecast.diagnostic_values import (
 
 EXIT_NO_FOLDS = 3
 EXIT_CONTENTION = 75
+# A failure confined to promotion: scores were written (or retained), so the
+# chain continues to truth-QC and the report, which raises the alert.
 PROMOTION_ONLY_FAILURE_KINDS = frozenset(
     {
+        "promotion_config_unservable",
         "promotion_evidence_conflict",
         "promotion_evidence_invalid",
         "promotion_publication_failed",

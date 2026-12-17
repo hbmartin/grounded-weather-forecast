@@ -3,6 +3,7 @@ import logging
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 
 import numpy as np
 import polars as pl
@@ -18,14 +19,17 @@ from grounded_weather_forecast.backtest.scores import (
     scores_path,
     write_scores,
 )
+from grounded_weather_forecast.config import config_fingerprint
 from grounded_weather_forecast.contracts import TruthSemantics, hourly_variable
-from grounded_weather_forecast.evaluation import ModelRelease
+from grounded_weather_forecast.evaluation import ModelRelease, election_identity
+from grounded_weather_forecast.reports.alerts import _config_alerts
 from grounded_weather_forecast.reports.eprocess import EProcessStore
 from grounded_weather_forecast.reports.leaderboard import (
     leaderboard,
     pooled_daily_scores,
     slice_winners,
 )
+from grounded_weather_forecast.reports.mcs import MIN_BLOCKS
 from grounded_weather_forecast.serve.evidence import (
     UnservableConfigError,
 )
@@ -432,12 +436,21 @@ class TestSelectMethods:
         config = scored_config(tmp_path)
         selections = select_methods(config, config.dataset.dir / "scores")
         assert selections
+        verdicts = set()
         for (product, variable, _bucket), chosen in selections.items():
             assert product == "hourly"
             assert variable == "temp_c"
             assert chosen.n > 0
             assert chosen.mae is not None
-            assert "lowest backtest MAE" in chosen.reason
+            # The sampler draws 24-row blocks: a slice with fewer than eight
+            # of them is thin, however many clock days its rows touch.
+            thin = chosen.n // 24 < MIN_BLOCKS
+            verdicts.add(thin)
+            if thin:
+                assert chosen.reason == "reference fallback: mcs_thin_matrix"
+            else:
+                assert "lowest backtest MAE" in chosen.reason
+        assert verdicts == {False, True}  # the fixture exercises both sides
         # grounding removes alpha's +3C bias, so it must win somewhere
         assert any(c.method_id == "grounded_equal_weight" for c in selections.values())
         assert all(c.evaluation_id for c in selections.values())
@@ -1250,7 +1263,9 @@ class TestPooledDailySelection:
         directory = config.dataset.dir / "scores"
         TestIncumbentRetention()._pin_fingerprints(monkeypatch)
         key = ("daily", "temp_max_c", "D3-4")
-        prior_scores = daily_pool_scores(utc(2026, 8, 1), n_times=12)
+        # 24 dates: a restored D3-4 matrix is eight 3-day blocks, enough to
+        # attribute its shortfall to overflow rather than to a thin matrix.
+        prior_scores = daily_pool_scores(utc(2026, 8, 1), n_times=24)
         write_scores(
             prior_scores,
             scores_path(directory, "daily", "live", "expanding", "evalpool"),
@@ -1261,7 +1276,7 @@ class TestPooledDailySelection:
         fine = pl.col("lead_bucket") == "D3-4"
         reference = pl.col("method_id") == "equal_weight"
         step = (pl.col("valid_time") - utc(2026, 7, 3)).dt.total_days() % 12
-        # Restoring flagged cases gives 12/12 in D3-4 but only 24/36 in the pool.
+        # Restoring flagged cases gives 24/24 in D3-4 but only 48/72 in the pool.
         overflow = reference & ((fine & (step >= 7)) | (~fine & (step < 6)))
         abstained = reference & ~fine & (step >= 6)
         latest = prior_scores.with_columns(
@@ -2369,6 +2384,81 @@ class TestPinCompatibility:
         )
         assert selection_module.servable_config_problems(config) == {}
 
+    def test_a_pin_edit_keeps_every_approval_serving(self, tmp_path, monkeypatch):
+        """A pin used to rotate the config fingerprint and void every approval
+        the release held (2026-12-16 review)."""
+        monkeypatch.setattr(selection_module, "dataset_fingerprint", lambda _c: "ds1")
+        monkeypatch.setattr(selection_module, "code_identity", lambda: "code1")
+        config = write_config(tmp_path)
+        directory = tmp_path / "scores"
+        write_scores(
+            near_tie_scores(utc(2026, 8, 1), "eval", "inverse_mse").with_columns(
+                pl.lit(config_fingerprint(config)).alias("config_fingerprint")
+            ),
+            directory / "scores_fixture.parquet",
+        )
+        selection_module.promote_methods(config, directory)
+        before = selection_module._approved_choices(config, None)
+        assert before
+        pinned = replace(
+            config,
+            predict=replace(
+                config.predict,
+                methods=MappingProxyType({"hourly.pop": "gbm_quantile"}),
+            ),
+        )
+        assert config_fingerprint(pinned) == config_fingerprint(config)
+        assert election_identity(pinned) != election_identity(config)
+        assert selection_module._approved_choices(pinned, None).keys() == before.keys()
+        with pytest.raises(UnservableConfigError):
+            selection_module.promote_methods(pinned, directory)
+        (alert,) = _config_alerts(SimpleNamespace(config=pinned))
+        assert alert.severity == "red"
+
+    @pytest.mark.parametrize(
+        ("pin", "problem"),
+        [
+            ('"minutely.temp_c" = "minutely_interp"', None),
+            ('"minutely.wind_speed_ms" = "minutely_anchor_full"', None),
+            ('"minutely.temp_c" = "equal_weight"', "is not a minutely path method"),
+            ('"minutely.pop" = "minutely_interp"', "which is not served"),
+        ],
+    )
+    def test_minutely_pins_are_checked_against_minutely_paths(
+        self, tmp_path, pin, problem
+    ):
+        config = write_config(tmp_path, extra_toml=f"\n[predict.methods]\n{pin}\n")
+        problems = selection_module.servable_config_problems(config)
+        if problem is None:
+            assert problems == {}
+        else:
+            ((_entry, reason),) = problems.items()
+            assert problem in reason
+
+    @pytest.mark.parametrize("prior", [False, True])
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            '[predict.methods]\n"hourly.precip_mm" = "orographic_equal_weight"',
+            "[promotion.references]\n"
+            'precip_mm = ["orographic_equal_weight", "equal_weight"]',
+        ],
+    )
+    def test_the_orographic_method_needs_its_prior(self, tmp_path, prior, entry):
+        prior_toml = (
+            "[precipitation.orographic_prior]\nscale = 1.24\n"
+            "effective_at = 2026-12-01T08:00:00Z\n"
+            if prior
+            else ""
+        )
+        config = write_config(tmp_path, extra_toml=f"{prior_toml}\n{entry}\n")
+        problems = selection_module.servable_config_problems(config)
+        if prior:
+            assert problems == {}
+        else:
+            ((_entry, reason),) = problems.items()
+            assert "needs [precipitation.orographic_prior]" in reason
+
     def test_a_compatible_pin_is_kept(self, tmp_path):
         config = write_config(
             tmp_path,
@@ -2460,7 +2550,11 @@ class TestReferenceReplacementIntegration:
             tmp_path,
             extra_toml='\n[promotion.references]\ntemp_c = ["best_provider", "damped_grounded_equal_weight"]\n',
         )
-        scores = near_tie_scores(utc(2026, 8, 1), "eval", "inverse_mse")
+        # A minutely bootstrap draws 60-row blocks: 480 rows are eight.
+        n_times = 480 if product == "minutely" else 288
+        scores = near_tie_scores(
+            utc(2026, 8, 1), "eval", "inverse_mse", n_times=n_times
+        )
         winner, reference, bucket = "inverse_mse", "best_provider", "24-48h"
         if product == "minutely":
             mapping = {

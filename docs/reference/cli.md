@@ -664,7 +664,8 @@ Notes that matter:
       and evaluation ID. Minutely scores have no receipt.
     - A verified match prints `backtest skipped: …` and exits 0. The record
       also notes the election identity (`evaluation.election_identity`: the
-      selection code plus `[promotion]`) its scores last elected under. When
+      selection code plus `[promotion]` and the `[predict.methods]` pins) its
+      scores last elected under. When
       that has changed, the match first prints `promotion policy or selection
       code changed …; electing them again` and promotes from the retained
       scores, on the dataset fingerprint stamped in them, so a `[promotion]`

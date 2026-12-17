@@ -301,7 +301,10 @@ class PromotionConfig:
 class PredictConfig:
     selection: str
     history_path: Path
-    methods: Mapping[str, str]
+    # Pins decide what an election and serving choose from the same scores,
+    # never what a score row holds, so a pin edit must not void approved
+    # evidence: pins rotate the election identity instead.
+    methods: Mapping[str, str] = field(repr=False)
     minutely_tau_hours: float
     # Post-hoc transform applied to natively-emitted quantiles at serve time,
     # routed per product: the offline report A/B found the winner differs by

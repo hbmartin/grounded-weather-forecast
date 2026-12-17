@@ -663,6 +663,7 @@ def test_backtest_exit_one_fails_without_success_stamp(monkeypatch, tmp_path, ca
 @pytest.mark.parametrize(
     "failure_kind",
     [
+        "promotion_config_unservable",
         "promotion_evidence_conflict",
         "promotion_evidence_invalid",
         "promotion_publication_failed",

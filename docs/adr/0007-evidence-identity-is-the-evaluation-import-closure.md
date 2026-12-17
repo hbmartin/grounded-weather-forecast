@@ -59,11 +59,15 @@ Neither of these changes what a score row contains.
      advances the store. `report` still compares older boards, on a detached
      copy that is never saved, so obsolete evidence cannot seed a reset store.
 4. **The config fingerprint drops the selection and output settings.**
-   - `Config.promotion`, `reports_dir` and `artifacts_dir` are `repr=False`,
-     following `interval_expectations` and `publication_archive`.
+   - `Config.promotion`, `reports_dir`, `artifacts_dir` and the
+     `[predict.methods]` pins (`PredictConfig.methods`) are `repr=False`,
+     following `interval_expectations` and `publication_archive`. A pin edit
+     therefore no longer voids every approval: serving honours a compatible
+     pin at once, and an incompatible one is ignored with a warning while the
+     approvals keep serving.
    - The election identity (`election_identity(config)`) covers them
      instead: the closure of the evidence roots and `serve.selection`, plus
-     `repr(config.promotion)`.
+     `repr(config.promotion)` and the sorted pins.
    - A promotion-rule or selection-code change takes effect at the next live
      backtest. One that evaluates promotes as before. One that skips
      (`--skip-if-truth-unchanged`) first elects the verified retained scores

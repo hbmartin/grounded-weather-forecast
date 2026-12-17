@@ -572,9 +572,12 @@ class _ReferenceAvailability:
     cases: pl.DataFrame | None
     short_references: frozenset[str]
 
-    def common_times(self, methods: tuple[str, ...], *, restore: bool) -> int:
+    def common_valid_times(
+        self, methods: tuple[str, ...], *, restore: bool
+    ) -> pl.Series:
+        """Valid times at which every one of ``methods`` has a case."""
         if self.cases is None:
-            return 0
+            return pl.Series("valid_time", [], dtype=pl.Datetime("us", "UTC"))
         scope = self.cases.filter(pl.col("method_id").is_in(methods))
         if not restore:
             scope = scope.filter(pl.col("observed"))
@@ -582,11 +585,36 @@ class _ReferenceAvailability:
             scope.group_by(*_CASE_KEYS)
             .agg(pl.col("method_id").n_unique().alias("methods"))
             .filter(pl.col("methods") == len(methods))["valid_time"]
-            .n_unique()
+            .unique()
+            .sort()
         )
 
-    def reason(self, methods: tuple[str, ...], otherwise: str) -> str:
-        if self.common_times(methods, restore=True) >= _MIN_DM_SAMPLES:
+    def common_times(self, methods: tuple[str, ...], *, restore: bool) -> int:
+        return self.common_valid_times(methods, restore=restore).len()
+
+    def reason(
+        self,
+        methods: tuple[str, ...],
+        otherwise: str,
+        *,
+        product: str | None,
+        block_length: int | None,
+    ) -> str:
+        """Overflow, when restoring the overflowed cases would clear the floor.
+
+        The restored common valid times must pass the same rule as the gate
+        itself (``_MIN_DM_SAMPLES`` rows and ``mcs.too_few_blocks``), or the
+        thinness, not the overflow, is the reason.
+        """
+        from grounded_weather_forecast.reports.mcs import (  # noqa: PLC0415
+            naive_times,
+            too_few_blocks,
+        )
+
+        restored = self.common_valid_times(methods, restore=True)
+        if restored.len() >= _MIN_DM_SAMPLES and not too_few_blocks(
+            naive_times(restored), product, block_length
+        ):
             return REFERENCE_OVERFLOW
         return otherwise
 
@@ -652,12 +680,22 @@ def _mcs_gate(
     )
 
     fallback = _reference_fallback(references)
+    product = _slice_product(slice_scores)
     built = collapsed_losses(slice_scores, method_ids=eligible_methods)
     if built is None or set(built.method_ids) != set(eligible_methods):
-        return fallback, availability.reason(eligible_methods, "mcs_no_matrix")
-    product = _slice_product(slice_scores)
+        return fallback, availability.reason(
+            eligible_methods,
+            "mcs_no_matrix",
+            product=product,
+            block_length=block_length,
+        )
     if built.losses.shape[0] < _MIN_DM_SAMPLES or built.thin(product, block_length):
-        return fallback, availability.reason(eligible_methods, "mcs_thin_matrix")
+        return fallback, availability.reason(
+            eligible_methods,
+            "mcs_thin_matrix",
+            product=product,
+            block_length=block_length,
+        )
     result = model_confidence_set(
         built.losses,
         built.method_ids,
