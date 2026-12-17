@@ -22,15 +22,18 @@ track record (fixed share already gives graceful re-entry either way).
 """
 
 import json
+import math
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import combinations
 from pathlib import Path
+from types import MappingProxyType
 from typing import cast
 
 import numpy as np
+import numpy.typing as npt
 import polars as pl
 
 from grounded_weather_forecast.contracts import (
@@ -84,15 +87,49 @@ _STANDOUT_RATIO = 3.0
 _VERDICT_MAX_AGE = timedelta(days=2)
 # The neighbor cross-check judges the station's temperature sensor. Only
 # targets whose truth reads it inherit its suspicion: dew point is computed
-# from station temperature. A wind or rain wall is judged on its own.
+# from station temperature, and sea-level pressure is reduced from station
+# pressure with it (dataset/truth.py; +2 K moves it about -1.1 hPa at
+# 1400 m). A wind or rain wall is judged on its own.
 _STATION_TEMPERATURE_VARIABLES = frozenset(
-    {"temp_c", "dew_point_c", "temp_max_c", "temp_min_c"}
+    {"temp_c", "dew_point_c", "temp_max_c", "temp_min_c", "pressure_sea_hpa"}
 )
 
 # Peer evidence for a residual event is a change across the event: the pair
-# needs at least this many shared issues during the event and as many just
-# before it.
+# needs at least this many shared issues during the event and as many in the
+# event length just before it.
 _MIN_EVENT_ROWS = 12
+# The event's rows must also sit away from the pair's level before the event
+# (the median of every earlier shared issue), so a split that came and went
+# before the event cannot count: by at least this many standard errors of the
+# difference of the two medians, ...
+_EVENT_LEVEL_SE = 3.0
+# ... and never less than this many pair scales. Issues are autocorrelated,
+# so the white-noise standard error is optimistic for a long event.
+_EVENT_LEVEL_FLOOR_SIGMA = 0.25
+# A median's standard error is sqrt(pi/2) times the mean's for normal data.
+_MEDIAN_SE_FACTOR = math.sqrt(math.pi / 2)
+# The finest step providers publish each variable in: a pair difference that
+# never moves more than this is rounding, not separation, even in a bucket
+# whose forecasts have no spread (a dry rain bucket has an IQR of 0).
+_PAIR_RESOLUTION: Mapping[str, float] = MappingProxyType(
+    {
+        "temp_c": 0.1,
+        "temp_max_c": 0.1,
+        "temp_min_c": 0.1,
+        "dew_point_c": 0.1,
+        "humidity_pct": 1.0,
+        "pressure_sea_hpa": 0.1,
+        "wind_speed_ms": 0.1,
+        "wind_gust_ms": 0.1,
+        "precip_mm": 0.1,
+        "precip_sum_mm": 0.1,
+        "pop": 0.01,
+    }
+)
+# Lead centring bins: collection snapshots fall on a 10-minute grid.
+_LEAD_BINS_PER_HOUR = 6
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND = timedelta(microseconds=1)
 
 type IssueSpan = tuple[datetime, datetime]
 
@@ -507,9 +544,9 @@ def _common_mode_detail(
     """One interpretable line in place of a wall of per-source alarms."""
     if variable_name not in _STATION_TEMPERATURE_VARIABLES:
         return (
-            "the neighbor cross-check covers station temperature only, so it "
-            "cannot attribute this wall: check this variable's station sensor "
-            "and the providers"
+            "the neighbor cross-check covers station temperature (and what is "
+            "derived from it) only, so it cannot attribute this wall: check "
+            "this variable's station sensor and the providers"
         )
     if verdict is not None:
         if _station_drift_latched(verdict):
@@ -550,9 +587,11 @@ def _pair_differences(
 ) -> pl.DataFrame:
     """Per issue and lead bucket, the mean lead-centred difference of each pair.
 
-    Each pair's difference is first centred by its median at that lead hour
-    over the whole window, so a stable lead-dependent offset contributes
-    nothing and a bucket's mean does not move when one lead goes missing.
+    Each pair's difference is first centred by its median at that lead, on
+    the 10-minute snapshot grid, over the whole window. An offset that is
+    stable within each 10-minute lead bin then contributes nothing, and a
+    bucket's mean does not move when one lead goes missing. An offset that
+    varies inside a bin (a steep lead curve) is only partly removed.
     """
     pairs = [f"{first}|{second}" for first, second in combinations(sources, 2)]
     return (
@@ -560,7 +599,7 @@ def _pair_differences(
         .select(
             "issue_time",
             "lead_bucket",
-            pl.col("lead_hours").floor().alias("_lead"),
+            (pl.col("lead_hours") * _LEAD_BINS_PER_HOUR).round().alias("_lead"),
             *(
                 (
                     pl.col(fx_col(first, variable_name))
@@ -599,20 +638,21 @@ def _forecast_spread(
     }
 
 
-def _pair_scale(series: FloatArray, *, spread_floor: float) -> float | None:
+def _pair_scale(
+    series: FloatArray, *, spread_floor: float, resolution: float
+) -> float | None:
     """A pair's robust scale over its whole history; ``None`` if constant.
 
-    Only a constant difference (two sources serving the same model) has no
-    separation. A near-constant one, such as an identical baseline before a
-    step, is scaled by at least ``spread_floor``, so the step counts and
-    rounding blips do not.
+    A difference that never moves more than ``resolution`` (two sources
+    serving the same model, or rounding) has no separation. A near-constant
+    one, such as an identical baseline before a step, is scaled by at least
+    ``spread_floor``, so the step counts and rounding blips do not.
     """
-    robust = _residual_scale(series)
-    if not robust.degenerate:
-        return robust.scale
-    if float(np.ptp(series)) <= _SCALE_ABS_EPSILON:
+    if float(np.ptp(series)) <= resolution:
         return None
-    return max(robust.scale, spread_floor)
+    robust = _residual_scale(series)
+    scale = max(robust.scale, spread_floor) if robust.degenerate else robust.scale
+    return max(scale, resolution)
 
 
 def _standardized(values: FloatArray, scale: float) -> FloatArray:
@@ -635,83 +675,191 @@ def _separation(standardized: FloatArray) -> float:
     return excursion.size / _ph_lambda(standardized.shape[0])
 
 
-def _event_window(issue_times: pl.Series, event: IssueSpan) -> slice | None:
+@dataclass(frozen=True, slots=True)
+class _PairSeries:
+    """One pair's shared issues in one bucket, prepared once for every event."""
+
+    values: FloatArray
+    issue_us: npt.NDArray[np.int64]
+    scale: float | None  # None: a constant difference, never separated
+
+
+def _pair_series(
+    frame: pl.DataFrame, column: str, *, spread_floor: float, resolution: float
+) -> _PairSeries | None:
+    """The pair's rows in one bucket; ``None`` below ``_MIN_ROWS`` issues."""
+    present = frame.select("issue_time", column).drop_nulls(column)
+    if present.height < _MIN_ROWS:
+        return None
+    values = present[column].to_numpy().astype(np.float64)
+    return _PairSeries(
+        values=values,
+        issue_us=present["issue_time"].dt.epoch("us").to_numpy(),
+        scale=_pair_scale(values, spread_floor=spread_floor, resolution=resolution),
+    )
+
+
+def _epoch_us(moment: datetime) -> int:
+    aware = moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+    return (aware - _EPOCH) // _MICROSECOND
+
+
+@dataclass(frozen=True, slots=True)
+class _EventWindow:
+    """Row positions in a pair: baseline ``[baseline, event)``, event
+    ``[event, stop)``."""
+
+    baseline: int
+    event: int
+    stop: int
+
+
+def _event_window(
+    issue_us: npt.NDArray[np.int64], event: IssueSpan
+) -> _EventWindow | None:
     """A pair's rows that measure one residual event; ``None`` if too few.
 
-    The window is the event's own rows plus as many rows just before it, so
-    the pair is compared with its level going into the event. Both sides
-    need at least ``_MIN_EVENT_ROWS``: without rows during the event, or a
-    baseline right before it, the pair has nothing to say about the event.
+    The event's own rows, and the baseline: the pair's rows in the event
+    length just before it, bounded in time so a forecast gap cannot reach
+    back weeks. Each side needs at least ``_MIN_EVENT_ROWS``.
     """
-    start, end = event
-    first = int(issue_times.search_sorted(start, side="left"))
-    stop = int(issue_times.search_sorted(end, side="right"))
-    if (during := stop - first) < _MIN_EVENT_ROWS or first < _MIN_EVENT_ROWS:
+    start, end = (_epoch_us(moment) for moment in event)
+    baseline = int(np.searchsorted(issue_us, start - (end - start), side="left"))
+    first = int(np.searchsorted(issue_us, start, side="left"))
+    stop = int(np.searchsorted(issue_us, end, side="right"))
+    if stop - first < _MIN_EVENT_ROWS or first - baseline < _MIN_EVENT_ROWS:
         return None
-    return slice(first - min(first, during), stop)
+    return _EventWindow(baseline=baseline, event=first, stop=stop)
 
 
-def _event_separation(
-    present: pl.DataFrame, column: str, spread_floor: float, event: IssueSpan | None
-) -> float | None:
+def _left_usual_level(pair: _PairSeries, window: _EventWindow, scale: float) -> bool:
+    """Whether the event's rows sit away from the pair's level before the event.
+
+    That level is the median of every shared issue before the event, the
+    baseline included (so at least ``_MIN_EVENT_ROWS``). A split that came
+    and went in the baseline leaves a Page-Hinkley excursion in the window,
+    but the event itself is back at the pair's usual level, so its gap is
+    noise: it must exceed ``_EVENT_LEVEL_SE`` standard errors of the
+    difference of the two medians, and ``_EVENT_LEVEL_FLOOR_SIGMA``. A small
+    shift held through a long event counts; a short event needs a large one.
+    """
+    before = pair.values[: window.event]
+    during = pair.values[window.event : window.stop]
+    gap = abs(float(np.median(during)) - float(np.median(before)))
+    noise = _MEDIAN_SE_FACTOR * math.sqrt(1 / during.shape[0] + 1 / before.shape[0])
+    return gap >= max(_EVENT_LEVEL_FLOOR_SIGMA, _EVENT_LEVEL_SE * noise) * scale
+
+
+@dataclass(frozen=True, slots=True)
+class _PairEvidence:
+    """One pair's separation across a window, and whether the event carries it."""
+
+    separation: float
+    carried: bool
+
+
+def _event_evidence(pair: _PairSeries, event: IssueSpan | None) -> _PairEvidence | None:
     """A pair's separation, as evidence for one residual event when given.
 
     The scale comes from the pair's whole history (at least ``_MIN_ROWS``
     shared issues); the tested rows are centred on their own median. For an
-    event, only a change across the event's window counts: a split that recovered before the event, or one the pair never
-    forecast into, cannot corroborate it. A provider that broke well before
-    the event and stayed broken shows no change across it: its break is
-    evidence only for an alarm that starts with it.
+    event, the separation is the change across the event's window, and it is
+    *carried* only if the event's own rows left the pair's usual level: a
+    split that recovered before the event cannot corroborate it, nor can one
+    the pair never forecast into (``None``), nor one that broke well before
+    the window and stayed broken (no change across it).
     """
-    series = present[column].to_numpy().astype(np.float64)
-    if series.shape[0] < _MIN_ROWS:
+    if event is None:
+        if pair.scale is None:
+            return _PairEvidence(separation=0.0, carried=True)
+        separation = _separation(_standardized(pair.values, pair.scale))
+        return _PairEvidence(separation=separation, carried=True)
+    if (window := _event_window(pair.issue_us, event)) is None:
         return None
-    window = None if event is None else _event_window(present["issue_time"], event)
-    if event is not None and window is None:
-        return None
-    if (scale := _pair_scale(series, spread_floor=spread_floor)) is None:
-        return 0.0
-    return _separation(
-        _standardized(series if window is None else series[window], scale)
+    if pair.scale is None:
+        return _PairEvidence(separation=0.0, carried=True)
+    tested = pair.values[window.baseline : window.stop]
+    return _PairEvidence(
+        separation=_separation(_standardized(tested, pair.scale)),
+        carried=_left_usual_level(pair, window, pair.scale),
     )
 
 
-def _weakest_separations(
+def _prepared_pairs(
     frame: pl.DataFrame,
     sources: list[str],
+    *,
     spread_floor: float,
-    event: IssueSpan | None,
-) -> dict[str, float]:
-    """source -> its weakest separation from any comparable peer in one bucket."""
-    found: dict[str, list[float]] = {}
+    resolution: float,
+) -> dict[tuple[str, str], _PairSeries]:
+    """Every comparable pair in one bucket, prepared once for all its events."""
+    prepared: dict[tuple[str, str], _PairSeries] = {}
     for first, second in combinations(sources, 2):
-        column = f"{first}|{second}"
-        present = frame.select("issue_time", column).drop_nulls(column)
-        if (
-            separation := _event_separation(present, column, spread_floor, event)
-        ) is None:
+        pair = _pair_series(
+            frame,
+            f"{first}|{second}",
+            spread_floor=spread_floor,
+            resolution=resolution,
+        )
+        if pair is not None:
+            prepared[(first, second)] = pair
+    return prepared
+
+
+@dataclass(frozen=True, slots=True)
+class _BucketSeparations:
+    """source -> its weakest separation from any comparable peer in one bucket.
+
+    ``window`` counts every pair's change across the window: it is the
+    population a source is compared with, so it keeps the bucket's ordinary
+    rate of separation. ``carried`` is a judged source's own evidence: a pair
+    whose change the event's rows do not carry counts 0.
+    """
+
+    window: dict[str, float]
+    carried: dict[str, float]
+
+
+def _weakest_separations(
+    prepared: Mapping[tuple[str, str], _PairSeries], event: IssueSpan | None
+) -> _BucketSeparations:
+    found: dict[str, list[_PairEvidence]] = {}
+    for (first, second), pair in prepared.items():
+        if (evidence := _event_evidence(pair, event)) is None:
             continue
-        found.setdefault(first, []).append(separation)
-        found.setdefault(second, []).append(separation)
-    return {
-        source: min(values)
-        for source, values in found.items()
-        if len(values) >= _MIN_PEERS
+        found.setdefault(first, []).append(evidence)
+        found.setdefault(second, []).append(evidence)
+    comparable = {
+        source: values for source, values in found.items() if len(values) >= _MIN_PEERS
     }
+    return _BucketSeparations(
+        window={
+            source: min(item.separation for item in values)
+            for source, values in comparable.items()
+        },
+        carried={
+            source: min(item.separation if item.carried else 0.0 for item in values)
+            for source, values in comparable.items()
+        },
+    )
 
 
 def _standout(
-    source: str, separations: Mapping[str, float]
+    source: str, separations: _BucketSeparations
 ) -> tuple[float, float] | None:
     """(separation, ratio) when ``source`` separated far more than its peers.
 
-    The comparison needs a population: at least one other source with an
+    The source's own value counts only the changes its event carries; the
+    others' values are their plain window separations. The gate can only
+    remove evidence: screening the population too would drop the typical
+    separation to 0 and let any source that passes it stand out. The
+    comparison needs a population: at least one other source with an
     observed separation. Only then may every other source at 0 make the
     ratio infinite.
     """
-    if (value := separations.get(source)) is None:
+    if (value := separations.carried.get(source)) is None:
         return None
-    others = [v for other, v in separations.items() if other != source]
+    others = [v for other, v in separations.window.items() if other != source]
     if not others:
         return None
     typical = float(np.median(others))
@@ -739,14 +887,15 @@ def peer_standouts(
 
     With ``events`` (a residual alarm's issue span per source and bucket),
     only those keys are judged, each as evidence for its own event: a pair
-    counts only for a change across the event's window
-    (``_event_separation``), so a split that recovered before the event, or
-    one the pair never forecast into, cannot corroborate it.
+    counts only for a change across the event's window that the event's rows
+    still carry (``_event_evidence``). Each pair is prepared once per
+    bucket, and alarms sharing a span share its separations.
     """
     sources = _variable_sources(matrix, variable_name)
     if len(sources) <= _MIN_PEERS:
         return {}
     spread = _forecast_spread(matrix, variable_name, sources)
+    resolution = _PAIR_RESOLUTION.get(variable_name, _SCALE_ABS_EPSILON)
     standouts: dict[tuple[str, str], tuple[float, float]] = {}
     for bucket_key, frame in (
         _pair_differences(matrix, variable_name, sources)
@@ -754,22 +903,24 @@ def peer_standouts(
         .items()
     ):
         bucket = str(bucket_key[0])
-        floor = spread.get(bucket, _SCALE_ABS_EPSILON)
         judged: list[tuple[str, IssueSpan | None]] = (
             [(source, None) for source in sources]
             if events is None
             else [(s, span) for (s, b), span in events.items() if b == bucket]
         )
-        whole = (
-            _weakest_separations(frame, sources, floor, None) if events is None else {}
+        if not judged:
+            continue
+        prepared = _prepared_pairs(
+            frame,
+            sources,
+            spread_floor=spread.get(bucket, _SCALE_ABS_EPSILON),
+            resolution=resolution,
         )
+        by_span: dict[IssueSpan | None, _BucketSeparations] = {}
         for source, span in judged:
-            separations = (
-                whole
-                if span is None
-                else _weakest_separations(frame, sources, floor, span)
-            )
-            if (found := _standout(source, separations)) is not None:
+            if span not in by_span:
+                by_span[span] = _weakest_separations(prepared, span)
+            if (found := _standout(source, by_span[span])) is not None:
                 standouts[(source, bucket)] = found
     return standouts
 

@@ -209,28 +209,44 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- A station-drift verdict no longer demotes wind, gust, pressure or rain
-  alarms. The neighbour cross-check judges station temperature, so it now
-  puts truth in doubt only for `temp_c`, `temp_max_c`, `temp_min_c` and
-  `dew_point_c`. On the 2026-12-16 matrix, a latched verdict would have moved
-  176 red rows to 15, with 161 of the demotions outside temperature; it now
-  leaves 125, demoting only dew point.
+- A station-drift verdict no longer demotes wind, gust or rain alarms. The
+  neighbour cross-check judges station temperature, so it now puts truth in
+  doubt only for `temp_c`, `temp_max_c`, `temp_min_c`, `dew_point_c` and
+  `pressure_sea_hpa` (reduced to sea level with station temperature: +2 K
+  moves it about −1.1 hPa). On the 2026-12-16 matrix, a latched verdict
+  would have moved 176 red rows to 15, with 161 of the demotions outside
+  temperature; it now leaves 69 of 171, demoting dew point (54 rows) and
+  pressure (48).
 - Drift peer evidence no longer pages an unchanged provider when a peer stops
-  supplying one lead: pair differences are centred per lead hour before the
-  bucket mean.
+  supplying one lead: pair differences are centred per 10-minute lead bin
+  (leads are fractional) before the bucket mean.
 - Peer evidence must belong to the residual alarm it supports. A pair counts
   only for a change across the alarm's event window: its issues inside the
-  event and as many just before it, with at least 12 on each side. A split
-  that recovered earlier, or one the pair never forecast into, cannot page a
-  later station-only alarm red. When a split covered most of the history, a
-  persistence check on the whole history mistook its recovery for a split, and
-  a pair with no rows in the event fell back to older ones. A provider that
-  broke before the alarm and stayed broken joins the alarm's amber headline.
-  Each tested window is centred on its own median before clipping, so a pair
-  that was already far apart and moves further during the alarm still counts.
-  On 2026-12-16, weatherapi temperature stays red only at 24–48 h, the one
-  bucket whose alarm starts with its break. Its six other buckets fold into
-  the "10/11 sources" common-mode headline. No other alarm changes.
+  event and in the event's own length just before it, with at least 12 on
+  each side. The baseline is bounded in time, so a forecast gap or a slower
+  early collection cadence cannot stretch it back months. The event's own
+  rows must carry the change: their median must sit three standard errors
+  of the difference of medians, and at least 0.25 pair scales, from the
+  pair's earlier level. Only the judged source is screened; the sources it
+  is compared with keep their window separations. A split that recovered
+  earlier, even inside the baseline, or one the pair never forecast into,
+  cannot page a later station-only alarm red. When a split covered most of
+  the history, a persistence check on the whole history mistook its recovery
+  for a split, and a pair with no rows in the event fell back to older ones.
+  A provider that broke before the alarm and stayed broken joins the alarm's
+  amber headline. Each tested window is centred on its own median before
+  clipping, so a pair that was already far apart and moves further during
+  the alarm still counts. On 2026-12-16, weatherapi temperature stays red
+  only at 24–48 h, the one bucket whose alarm starts with its break; its six
+  other buckets fold into the "10/11 sources" common-mode headline.
+  visual_crossing temperature at 96–168 h pages red: it moved 0.8–1.6 pair
+  scales against every peer over 86 days. Each pair is prepared once per
+  bucket, and the drift report runs in 17–30 s instead of 50.
+- A pair difference that never moves more than the variable's resolution
+  (0.1 for temperature, dew point, pressure, wind and rain, 1 % humidity,
+  0.01 PoP) is rounding, not separation, and no pair is scaled below it. In a
+  dry rain bucket, whose forecasts have an IQR of 0, six 0.01 mm steps scored
+  a separation of 1.65.
 - A source no longer stands out with no other source to compare against, and
   a step after an identical baseline now counts as separation instead of
   being skipped as a constant series.

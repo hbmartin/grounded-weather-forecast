@@ -6,12 +6,18 @@ import polars as pl
 import pytest
 from conftest import synthetic_hourly_matrix, utc, write_config
 
-from grounded_weather_forecast.contracts import hourly_variable
+from grounded_weather_forecast.contracts import (
+    DAILY_VARIABLES,
+    HOURLY_VARIABLES,
+    hourly_variable,
+)
 from grounded_weather_forecast.reports.drift import (
     _MIN_EVENT_ROWS,
+    _PAIR_RESOLUTION,
     CONSENSUS_SKIPPED_TIER,
     RESIDUAL_SKIPPED_TIER,
-    _event_separation,
+    _event_evidence,
+    _pair_series,
     consensus_alarms,
     drift_report,
     page_hinkley,
@@ -24,6 +30,7 @@ from grounded_weather_forecast.reports.alerts import AlertInputs, evaluate_alert
 TEMP = hourly_variable("temp_c")
 PRECIP = hourly_variable("precip_mm")
 WIND = hourly_variable("wind_speed_ms")
+PRESSURE = hourly_variable("pressure_sea_hpa")
 
 
 def swap_matrix(offset=5.0, days=40, sources=("a", "b", "c", "d", "e")):
@@ -540,15 +547,19 @@ class TestConsensusSupport:
         assert skipped == []
 
 
-def as_wind(matrix):
-    """The same synthetic series, read as wind speed (forecasts and truth)."""
+def as_variable(matrix, name):
+    """The same synthetic series, read as another variable (forecasts and truth)."""
     return matrix.rename(
         {
-            column: column.replace("temp_c", "wind_speed_ms")
+            column: column.replace("temp_c", name)
             for column in matrix.columns
             if "temp_c" in column
         }
     )
+
+
+def as_wind(matrix):
+    return as_variable(matrix, "wind_speed_ms")
 
 
 def lone_alarm_matrix():
@@ -580,21 +591,34 @@ class TestVerdictScope:
         assert red_sources(alerts) == {"a"}
         assert not any("residual_suspect" in alert.message for alert in alerts)
 
+    def test_a_lone_pressure_alarm_folds_under_a_temperature_latch(self, tmp_path):
+        # Sea-level pressure is reduced with station temperature, so a
+        # thermistor fault moves it with the raw barometer held fixed.
+        matrix = as_variable(lone_alarm_matrix(), "pressure_sea_hpa")
+        unlatched = provider_alerts(matrix, None, tmp_path, (PRESSURE,))
+        assert red_sources(unlatched) == {"a"}
+        latched = provider_alerts(matrix, station_drift(matrix), tmp_path, (PRESSURE,))
+        assert red_sources(latched) == set()
+
     def test_a_wind_wall_is_not_blamed_on_the_temperature_sensor(self):
         matrix = as_wind(truth_shift_matrix())
         report = drift_report(matrix, (WIND,), station_drift(matrix))
         headline = report.filter(pl.col("tier") == "common_mode").row(0, named=True)
         assert "suspect station truth" not in headline["detail"]
-        assert "covers station temperature only" in headline["detail"]
+        assert "covers station temperature" in headline["detail"]
 
 
 class TestStableLeadSupport:
     """S-2: a lead going missing is not a forecast change."""
 
     @staticmethod
-    def lead_offsets_then_dropout():
-        """``a`` is +3 at hour 1 and -3 at hour 2 throughout; its peers stop
-        supplying hour 2 for the last 20 days."""
+    def lead_offsets_then_dropout(second_lead=2.0):
+        """``a`` is +3 at hour 1 and -3 at ``second_lead`` throughout; its peers
+        stop supplying ``second_lead`` for the last 20 days.
+
+        Collection snapshots land on a 10-minute grid, so leads are
+        fractional: at 1.5 h both leads share a whole hour.
+        """
         matrix = synthetic_hourly_matrix(
             days=60,
             sources=("a", "b", "c"),
@@ -611,10 +635,17 @@ class TestStableLeadSupport:
                 pl.when(dropped).then(None).otherwise(pl.col(column)).alias(column)
                 for column in ("fx__b__temp_c", "fx__c__temp_c")
             ),
+        ).with_columns(
+            pl.when(pl.col("lead_hours") > 1.5)
+            .then(second_lead)
+            .otherwise(pl.col("lead_hours"))
+            .alias("lead_hours")
         )
 
-    def test_a_dropped_lead_is_not_peer_evidence(self):
-        assert peer_standouts(self.lead_offsets_then_dropout(), "temp_c") == {}
+    @pytest.mark.parametrize("second_lead", [2.0, 1.5], ids=["whole", "fractional"])
+    def test_a_dropped_lead_is_not_peer_evidence(self, second_lead):
+        matrix = self.lead_offsets_then_dropout(second_lead)
+        assert peer_standouts(matrix, "temp_c") == {}
 
     def test_a_dropped_lead_does_not_page_a_station_shift_red(self, tmp_path):
         matrix = shifted(self.lead_offsets_then_dropout(), truth=6.0)
@@ -719,15 +750,92 @@ class TestEventWindow:
     def span(present, first, last):
         return (present["issue_time"][first], present["issue_time"][last])
 
+    @staticmethod
+    def separation(present, event):
+        pair = _pair_series(present, "a|b", spread_floor=1.0, resolution=0.1)
+        assert pair is not None
+        if (evidence := _event_evidence(pair, event)) is None:
+            return None
+        return evidence.separation if evidence.carried else 0.0
+
+    def test_a_baseline_cannot_reach_back_across_a_forecast_gap(self):
+        # 100 issues, a 60-day gap in which the pair broke, then the event:
+        # nothing in the event length before it, so no baseline.
+        times = [self.START + timedelta(hours=6 * i) for i in range(100)]
+        resumed = times[-1] + timedelta(days=60)
+        times += [resumed + timedelta(hours=6 * i) for i in range(20)]
+        present = pl.DataFrame({"issue_time": times, "a|b": [0.0] * 100 + [5.0] * 20})
+        assert self.separation(present, self.span(present, 100, 119)) is None
+
+    @pytest.mark.parametrize(
+        "differences",
+        [
+            [0.0] * 164 + [6.0] * 12 + [0.0] * 24,
+            [0.0] * 150 + [6.0] * 20 + [0.0] * 30,
+        ],
+        ids=["inside-baseline", "ends-mid-baseline"],
+    )
+    def test_a_split_gone_before_the_event_is_not_evidence(self, differences):
+        present = self.pair(differences)
+        assert self.separation(present, self.span(present, 180, 199)) == 0.0
+
+    def test_a_small_shift_held_through_a_long_event_is_evidence(self):
+        # 0.7 noise sds over 1,000 issues: Page-Hinkley sees it, and the
+        # event's median sits many standard errors from the earlier one.
+        noise = np.random.default_rng(3).normal(size=2500)
+        present = self.pair(noise + np.r_[np.zeros(1500), np.full(1000, 0.7)])
+        evidence = self.separation(present, self.span(present, 1500, 2499))
+        assert evidence is not None
+        assert evidence > 1.0
+
+    @pytest.mark.parametrize("seed", range(20))
+    def test_noise_cannot_carry_a_split_that_recovered(self, seed):
+        noise = np.random.default_rng(seed).normal(size=250)
+        split = np.zeros(250)
+        split[214:226] = 6.0
+        present = self.pair(noise + split)
+        pair = _pair_series(present, "a|b", spread_floor=1.0, resolution=0.1)
+        assert pair is not None
+        evidence = _event_evidence(pair, self.span(present, 230, 249))
+        assert evidence is not None
+        assert evidence.separation > 1.0  # the window still sees the split
+        assert not evidence.carried
+
+    def test_an_early_onset_split_that_persists_is_evidence(self):
+        present = self.pair([0.0] * 177 + [-8.0] * 23)
+        separation = self.separation(present, self.span(present, 180, 199))
+        assert separation is not None
+        assert separation > 1.0
+
+    def test_every_variable_has_a_published_resolution(self):
+        names = {spec.name for spec in (*HOURLY_VARIABLES, *DAILY_VARIABLES)}
+        assert names <= _PAIR_RESOLUTION.keys()
+
+    def test_rounding_in_a_dry_bucket_is_not_separation(self):
+        # Three zero-rain sources: the bucket's forecast IQR is 0, so only
+        # the variable's resolution keeps six 0.01 mm steps from counting.
+        issues = [self.START + timedelta(hours=i) for i in range(120)]
+        blip = [0.01 if 60 <= i < 66 else 0.0 for i in range(120)]
+        matrix = pl.DataFrame(
+            {
+                "issue_time": issues,
+                "lead_hours": [2.0] * 120,
+                "fx__a__precip_mm": blip,
+                "fx__b__precip_mm": [0.0] * 120,
+                "fx__c__precip_mm": [0.0] * 120,
+            }
+        )
+        assert peer_standouts(matrix, "precip_mm") == {}
+
     def test_a_split_that_recovered_before_the_event_is_not_evidence(self):
         present = self.pair([0.0] * 10 + [-8.0] * 60 + [0.0] * 30)
         event = self.span(present, 85, 99)
-        assert _event_separation(present, "a|b", 1.0, event) == 0.0
+        assert self.separation(present, event) == 0.0
 
     def test_a_split_across_the_event_is_evidence(self):
         present = self.pair([0.0] * 85 + [-8.0] * 15)
         event = self.span(present, 85, 99)
-        separation = _event_separation(present, "a|b", 1.0, event)
+        separation = self.separation(present, event)
         assert separation is not None
         assert separation > 1.0
 
@@ -736,7 +844,7 @@ class TestEventWindow:
         # ceiling; centred on the window, the change is plain.
         present = self.pair([0.0] * 170 + [20.0] * 15 + [30.0] * 15)
         event = self.span(present, 185, 199)
-        separation = _event_separation(present, "a|b", 1.0, event)
+        separation = self.separation(present, event)
         assert separation is not None
         assert separation > 1.0
 
@@ -744,14 +852,14 @@ class TestEventWindow:
         present = self.pair([0.0] * 20 + [-8.0] * 30)
         newest = present["issue_time"][-1]
         event = (newest + timedelta(days=5), newest + timedelta(days=8))
-        assert _event_separation(present, "a|b", 1.0, event) is None
+        assert self.separation(present, event) is None
 
     def test_too_few_rows_on_either_side_are_not_evidence(self):
         present = self.pair([0.0] * 60 + [-8.0] * (_MIN_EVENT_ROWS - 1))
         late = self.span(present, 60, present.height - 1)
-        assert _event_separation(present, "a|b", 1.0, late) is None
+        assert self.separation(present, late) is None
         early = self.span(present, _MIN_EVENT_ROWS - 1, 40)
-        assert _event_separation(present, "a|b", 1.0, early) is None
+        assert self.separation(present, early) is None
 
     def test_peers_absent_from_the_event_cannot_make_a_standout(self):
         base = synthetic_hourly_matrix(
