@@ -213,13 +213,26 @@ def stage_text(text: str, path: Path, *, durable: bool = False) -> Path:
     return temporary
 
 
-def atomic_write_parquet(frame: pl.DataFrame, path: Path) -> None:
-    """Write parquet beside its destination, then replace it atomically."""
-    temporary = stage_parquet(frame, path)
+def _replace_staged(temporary: Path, path: Path) -> None:
+    """Replace ``path`` with ``temporary``; remove the stage only if that fails.
+
+    After a successful replace the staged name is gone, so there is nothing
+    to clean up, and a cleanup error must not report a published file as
+    unwritten.
+    """
     try:
         temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    except (Exception, KeyboardInterrupt) as error:
+        try:
+            temporary.unlink(missing_ok=True)
+        except (OSError,) as cleanup:  # noqa: B013 -- keep the replace error first
+            error.add_note(f"staged {temporary} not removed: {cleanup}")
+        raise
+
+
+def atomic_write_parquet(frame: pl.DataFrame, path: Path) -> None:
+    """Write parquet beside its destination, then replace it atomically."""
+    _replace_staged(stage_parquet(frame, path), path)
 
 
 def publish_parquet(temporary: Path, path: Path) -> None:
@@ -230,14 +243,10 @@ def publish_parquet(temporary: Path, path: Path) -> None:
 
 def atomic_write_text(text: str, path: Path, *, durable: bool = False) -> None:
     """Write text beside its destination, then replace it atomically."""
-    temporary = stage_text(text, path, durable=durable)
-    try:
-        temporary.replace(path)
-        if durable and os.name == "posix":
-            directory = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _replace_staged(stage_text(text, path, durable=durable), path)
+    if durable and os.name == "posix":
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)

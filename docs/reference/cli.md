@@ -41,7 +41,10 @@ missing or invalid metadata cannot exempt an evaluation failure. The file is
 removed after the stage and does not replace the durable run journal. If its
 scratch directory cannot be created, the backtest runs without it and the exit
 code alone classifies the stage, so a full scratch volume never blocks the
-child that reclaims it.
+child that reclaims it. Either way the wrapper marks the child as managed
+(`_GWF_MANAGED_BACKTEST`), so it keeps its progress snapshot and its per-fold
+storage probe; a backtest started by an older wrapper is managed when the
+outcome path alone is set.
 
 ---
 
@@ -532,6 +535,14 @@ staleness and what serving checks before trusting a release.
 
 Prints the fingerprint, source list, snapshot count, and per-file row counts with
 a 16-character hash.
+
+Before it writes, it reclaims abandoned score stages in `[dataset] dir/scores`
+and prints each one it deletes, as `backtest` does at launch. The dataset and
+the scores share a volume: on a full one this write is the first to fail, and a
+scheduled run then skips the backtest that would otherwise reclaim, so every
+later run would fail the same way. Reclamation takes the directory guard and
+each stage's lease without blocking, so a live writer's stage is never touched,
+and a reclamation error is printed to stderr without failing the command.
 
 `build-dataset` does not write synthetic matrices. `backfill` writes
 `hourly_matrix_synthetic.parquet` and `daily_matrix_synthetic.parquet` from
@@ -1425,6 +1436,10 @@ only, because Open-Meteo keeps members for the latest run alone.
 Incompatible shared column types in either store return exit 1 with an error
 naming that store. That store's existing parquet is preserved. An interrupted
 HTTP response returns exit 1 before either store is written.
+
+Like `build-dataset`, it first reclaims abandoned score stages in
+`[dataset] dir/scores`, without blocking and without failing on a reclamation
+error.
 
 These are features, not sources: adding 51 members as 51 sources would inflate
 apparent diversity without adding information.

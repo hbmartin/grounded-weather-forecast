@@ -183,7 +183,8 @@ def _terminal_runs(frame: pl.DataFrame, cutoff: datetime) -> pl.DataFrame:
     Only a run that did the work counts (``_WORK_DONE_EXITS``). A failed
     retry of a crashed run, such as a storage failure, leaves the crash
     open; so does a run that exited on lock contention, which never started.
-    A row without an exit code predates exit codes and counts as done.
+    A null exit code is a command that raised or was cancelled (the CLI
+    records the exception name instead), so it never supersedes either.
     """
     ended = (
         pl.col("ended_at").is_not_null() & (pl.col("ended_at") <= cutoff)
@@ -191,7 +192,7 @@ def _terminal_runs(frame: pl.DataFrame, cutoff: datetime) -> pl.DataFrame:
         else pl.lit(value=True)
     )
     done = (
-        pl.col("exit_code").fill_null(0).is_in(_WORK_DONE_EXITS)
+        pl.col("exit_code").is_in(_WORK_DONE_EXITS).fill_null(value=False)
         if "exit_code" in frame.columns
         else pl.lit(value=True)
     )

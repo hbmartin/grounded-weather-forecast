@@ -39,6 +39,7 @@ from grounded_weather_forecast.serve.schema import Forecast
 from grounded_weather_forecast.status import (
     COMMAND_OUTCOME_PATH,
     EXIT_NO_FOLDS,
+    MANAGED_BACKTEST,
     PROMOTION_ONLY_FAILURE_KINDS,
     CommandOutcome,
     ComponentDiagnostic,
@@ -428,9 +429,33 @@ def _cmd_qc(config: Config) -> int:
     return 0
 
 
+def _reclaim_score_stages(config: Config) -> None:
+    """Free abandoned score stages before a dataset write needs the space.
+
+    Dataset and scores share a volume. On a full one the dataset write fails
+    first, the scheduled run then skips the backtest that would reclaim, and
+    every later run fails the same way. Cleanup takes the directory guard
+    and each stage's lease without blocking, so a live writer's stage is
+    never touched, and a failure here never fails the write.
+    """
+    from grounded_weather_forecast.backtest.score_storage import (  # noqa: PLC0415
+        ScoreCoordinationReleaseError,
+        cleanup_score_temporaries,
+    )
+
+    scores = config.dataset.dir / "scores"
+    try:
+        temporary = cleanup_score_temporaries(scores)
+    except (OSError, ScoreCoordinationReleaseError) as error:
+        print(f"score stage reclamation skipped: {error}", file=sys.stderr)
+        return
+    _print_score_temporaries(scores, temporary.deleted, temporary.freed_mb)
+
+
 def _cmd_build_dataset(config: Config) -> int:
     from grounded_weather_forecast.dataset.matrix import write_dataset  # noqa: PLC0415
 
+    _reclaim_score_stages(config)
     manifest = write_dataset(config)
     print(f"dataset fingerprint: {manifest.fingerprint}")
     print(f"sources: {', '.join(manifest.sources) or '<none>'}")
@@ -820,6 +845,7 @@ def _cmd_ingest_ensembles(config: Config, args: argparse.Namespace) -> int:
     models = _split_csv(args.models)
     if models:
         config = replace(config, ensembles=replace(config.ensembles, models=models))
+    _reclaim_score_stages(config)
     try:
         fresh = ingest_ensembles(config)
         path = ensembles_path(config)
@@ -1320,7 +1346,9 @@ def _cmd_backtest(config: Config, args: argparse.Namespace) -> CommandOutcome:
 
     result = BacktestResult()
     root = os.environ.get("GWF_RUNTIME_ROOT")
-    if not root or not os.environ.get(COMMAND_OUTCOME_PATH) or args.source != "live":
+    # A wrapper older than MANAGED_BACKTEST signals with the outcome path alone.
+    managed = os.environ.get(MANAGED_BACKTEST) or os.environ.get(COMMAND_OUTCOME_PATH)
+    if not root or not managed or args.source != "live":
         return _run_backtest_command(config, args, result)
 
     runtime = Path(root)

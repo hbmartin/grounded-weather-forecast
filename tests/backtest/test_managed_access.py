@@ -13,7 +13,7 @@ from grounded_weather_forecast.backtest import access, progress, score_storage
 from grounded_weather_forecast.backtest.outcomes import ProductBacktestOutcome
 from grounded_weather_forecast.backtest.score_receipt import read_published_truth
 from grounded_weather_forecast.serve import selection
-from grounded_weather_forecast.status import COMMAND_OUTCOME_PATH
+from grounded_weather_forecast.status import COMMAND_OUTCOME_PATH, MANAGED_BACKTEST
 
 
 def test_probe_reports_rename_failure_and_cleans_up(tmp_path, monkeypatch):
@@ -157,13 +157,19 @@ def test_managed_failures_have_paths_and_only_shared_loss_blocks_promotion(
     assert final.read_text() == "previous score"
 
 
-def test_storage_lost_mid_run_fails_at_the_next_fold(tmp_path, monkeypatch, capsys):
-    """2026-12-14: access went away mid-run and surfaced only after 6.4 h."""
+def _lose_storage_after_fold_one(tmp_path, monkeypatch, environment, products):
+    """Run a backtest whose storage probe fails from fold 2 on.
+
+    Returns the exit code, the folds that ran, and the runtime root.
+    """
     write_config(tmp_path)
     runtime = tmp_path / "runtime"
     (runtime / "scratch").mkdir(parents=True)
     monkeypatch.setenv("GWF_RUNTIME_ROOT", str(runtime))
-    monkeypatch.setenv(COMMAND_OUTCOME_PATH, str(runtime / "scratch/outcome.json"))
+    monkeypatch.delenv(COMMAND_OUTCOME_PATH, raising=False)
+    monkeypatch.delenv(MANAGED_BACKTEST, raising=False)
+    for name, value in environment(runtime).items():
+        monkeypatch.setenv(name, value)
     folds = []
 
     def denied(_directory):
@@ -187,14 +193,41 @@ def test_storage_lost_mid_run_fails_at_the_next_fold(tmp_path, monkeypatch, caps
             "--methods",
             "equal_weight",
             "--products",
-            "hourly,daily",
+            products,
         ]
+    )
+    return code, folds, runtime
+
+
+def test_storage_lost_mid_run_fails_at_the_next_fold(tmp_path, monkeypatch, capsys):
+    """2026-12-14: access went away mid-run and surfaced only after 6.4 h."""
+    code, folds, runtime = _lose_storage_after_fold_one(
+        tmp_path,
+        monkeypatch,
+        lambda runtime: {COMMAND_OUTCOME_PATH: str(runtime / "scratch/outcome.json")},
+        "hourly,daily",
     )
     assert code == 1
     assert folds == [("hourly", 1)]
     result = json.loads((runtime / "scratch/outcome.json").read_text())
     assert result["failure_kind"] == "backtest_storage"
     assert "Operation not permitted" in capsys.readouterr().err
+
+
+def test_a_managed_run_without_an_outcome_file_keeps_its_fold_probes(
+    tmp_path, monkeypatch
+):
+    """The wrapper's full-scratch fallback ran every fold after storage went
+    away: only the outcome path switched managed mode on (2026-12-17
+    review)."""
+    code, folds, runtime = _lose_storage_after_fold_one(
+        tmp_path, monkeypatch, lambda _runtime: {MANAGED_BACKTEST: "1"}, "hourly"
+    )
+    assert code == 1
+    assert folds == [("hourly", 1)]
+    snapshot = json.loads((runtime / "backtest-progress/current.json").read_text())
+    assert snapshot["state"] == "failed"
+    assert not (runtime / "scratch/outcome.json").exists()
 
 
 def test_preflight_refuses_a_disk_that_cannot_hold_another_evaluation(

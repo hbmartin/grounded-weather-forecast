@@ -287,6 +287,7 @@ def run_stage(
 def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
     from grounded_weather_forecast.status import (  # noqa: PLC0415
         COMMAND_OUTCOME_PATH,
+        MANAGED_BACKTEST,
         CommandOutcome,
         read_outcome_hint,
     )
@@ -298,7 +299,8 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
     except (OSError,) as error:  # noqa: B013 -- a full scratch must not block reclamation
         # The child is what reclaims stale score temporaries, so a full
         # scratch still runs it: without an outcome file, the exit code alone
-        # classifies the stage (no continuation exemption).
+        # classifies the stage (no continuation exemption). It stays managed,
+        # so its progress and per-fold storage probes still run.
         print(
             f"create backtest scratch stage in "
             f"{scratch or 'the configured temp directory'}: {error}; "
@@ -306,7 +308,9 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
             file=sys.stderr,
             flush=True,
         )
-        return CommandOutcome(run_stage(step, paths))
+        return CommandOutcome(
+            run_stage(step, paths, env={**os.environ, MANAGED_BACKTEST: "1"})
+        )
     try:
         path = Path(directory.name) / "outcome.json"
         if "GWF_RUNTIME_ROOT" in os.environ:
@@ -323,7 +327,9 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
                         flush=True,
                     )
         code = run_stage(
-            step, paths, env={**os.environ, COMMAND_OUTCOME_PATH: str(path)}
+            step,
+            paths,
+            env={**os.environ, MANAGED_BACKTEST: "1", COMMAND_OUTCOME_PATH: str(path)},
         )
         return read_outcome_hint(path, code)
     finally:

@@ -312,6 +312,72 @@ def test_each_maintain_stage_shares_its_standalone_work_key(tmp_path, monkeypatc
     }
 
 
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [
+        ("backtest", PermissionError("matrix read denied")),
+        ("backtest", KeyboardInterrupt()),
+        ("maintain", RuntimeError("stage crashed")),
+    ],
+    ids=["raised", "cancelled", "maintain-stage-raised"],
+)
+def test_a_retry_that_raises_leaves_the_abandoned_run_open(
+    tmp_path, monkeypatch, command, error
+):
+    """A null exit code read as success, so a retry that raised cleared the
+    crashed run it retried (2026-12-17 review)."""
+    from grounded_weather_forecast.run_health import STARTED_KIND, open_runs
+    from grounded_weather_forecast.runs import RunRecord, append_run
+
+    config = write_config(tmp_path)
+    argv = ["--config", str(tmp_path / "config.toml")]
+    work = cli_module._args_summary(
+        cli_module.build_parser().parse_args([*argv, "backtest", "--source", "live"])
+    )
+    crashed_at = datetime.now(UTC) - timedelta(hours=40)
+    assert (
+        append_run(
+            RunRecord(
+                run_id="crashed",
+                command="backtest",
+                args_json=work,
+                started_at=crashed_at,
+                ended_at=None,
+                exit_code=None,
+                error=None,
+                dataset_fingerprint="",
+                config_fingerprint="",
+                code_version="",
+                record_kind=STARTED_KIND,
+            ),
+            runs_path(config),
+            now=crashed_at,
+        )
+        is None
+    )
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    for name in ("_cmd_build_dataset", "_cmd_truth_qc"):
+        monkeypatch.setattr(cli_module, name, lambda *_args: 0)
+    monkeypatch.setattr(cli_module, "_cmd_report", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr(cli_module, "_cmd_backtest", fail)
+    rest = ["backtest", "--source", "live"] if command == "backtest" else ["maintain"]
+    try:
+        main([*argv, *rest])
+    except (PermissionError, KeyboardInterrupt, RuntimeError):
+        pass
+    runs = load_runs(runs_path(config))
+    retried = runs.filter(
+        (pl.col("command") == "backtest") & (pl.col("run_id") != "crashed")
+    )
+    assert retried["exit_code"].to_list() == [None]
+    assert retried["error"].to_list() == [type(error).__name__]
+    still_open = open_runs(runs, datetime.now(UTC))
+    assert still_open["started_at"].to_list() == [crashed_at]
+
+
 def test_pipeline_child_records_do_not_inherit_parent_failure_kind(tmp_path):
     import argparse
 

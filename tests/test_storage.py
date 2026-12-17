@@ -1,5 +1,7 @@
+import errno
 import os
 import stat
+from pathlib import Path
 
 import polars as pl
 import pytest
@@ -71,5 +73,48 @@ def test_durable_write_preserves_original_if_file_sync_fails(tmp_path, monkeypat
     monkeypatch.setattr(os, "fsync", fail_sync)
     with pytest.raises(OSError, match="fixture sync failure"):
         atomic_write_text("new", path, durable=True)
+    assert path.read_text() == "original"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def staged_unlink_fails(monkeypatch):
+    """EIO from any unlink of a staged ``.tmp`` sibling."""
+    unlink = Path.unlink
+
+    def failing(self, *args, **kwargs):
+        if self.name.endswith(".tmp"):
+            raise OSError(errno.EIO, "fixture unlink failure")
+        return unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing)
+
+
+@pytest.mark.parametrize("kind", ["parquet", "text"])
+def test_a_cleanup_fault_after_the_replace_is_not_a_failed_write(
+    tmp_path, monkeypatch, kind
+):
+    """The stage was unlinked in ``finally`` even after a successful rename,
+    so its EIO reported a published file as unwritten (2026-12-17 review)."""
+    path = tmp_path / f"state.{kind}"
+    staged_unlink_fails(monkeypatch)
+    if kind == "parquet":
+        atomic_write_parquet(pl.DataFrame({"x": [1]}), path)
+        assert pl.read_parquet(path)["x"].to_list() == [1]
+    else:
+        atomic_write_text("new", path)
+        assert path.read_text() == "new"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_a_failed_replace_raises_and_removes_the_stage(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    path.write_text("original")
+
+    def refuse(_self, _target):
+        raise OSError(errno.EXDEV, "fixture replace failure")
+
+    monkeypatch.setattr(Path, "replace", refuse)
+    with pytest.raises(OSError, match="fixture replace failure"):
+        atomic_write_text("new", path)
     assert path.read_text() == "original"
     assert list(tmp_path.iterdir()) == [path]

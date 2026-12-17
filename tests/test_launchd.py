@@ -425,7 +425,29 @@ def test_a_full_scratch_still_runs_the_backtest_that_reclaims_it(
     ]
     assert len(backtests) == 1
     assert "_GWF_COMMAND_OUTCOME_PATH" not in (backtests[0] or {})
+    # Still managed: the child keeps its progress and per-fold storage probes
+    # (2026-12-17 review).
+    assert (backtests[0] or {}).get("_GWF_MANAGED_BACKTEST") == "1"
     assert "running the stage without an outcome file" in capsys.readouterr().err
+
+
+def test_a_managed_backtest_is_signalled_beside_its_outcome_file(monkeypatch, tmp_path):
+    seen = {}
+
+    def record(_module, environments):
+        seen["environments"] = environments
+
+    code, commands, _directory = run_maintenance(
+        monkeypatch, tmp_path, steps=[["backtest"]], prepare=record
+    )
+    assert code == 0
+    (backtest,) = [
+        env
+        for command, env in zip(commands, seen["environments"], strict=True)
+        if "backtest" in command
+    ]
+    assert backtest["_GWF_MANAGED_BACKTEST"] == "1"
+    assert backtest["_GWF_COMMAND_OUTCOME_PATH"]
 
 
 def load_script(path):

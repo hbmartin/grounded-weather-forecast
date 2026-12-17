@@ -217,6 +217,30 @@ class TestStrictRewrite:
         assert "the old ledger was left in place" in issue.reason
         assert "started a new one" not in issue.reason
 
+    def test_a_cleanup_fault_after_the_replacement_still_records(
+        self, tmp_path, monkeypatch
+    ):
+        """An EIO unlinking the already-renamed stage reported the new ledger
+        as not written and the old one as left in place (2026-12-17
+        review)."""
+        path = tmp_path / "runs.parquet"
+        path.write_bytes(b"not a parquet file")
+        unlink = Path.unlink
+
+        def failing(self, *args, **kwargs):
+            if self.name.endswith(".tmp"):
+                raise OSError(errno.EIO, "fixture unlink failure")
+            return unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", failing)
+        issue = append_run(_record(), path, now=TEST_NOW)
+        (aside,) = tmp_path.glob("runs.unreadable-*.parquet")
+        assert issue is not None
+        assert issue.recorded
+        assert issue.reason.endswith("and started a new one")
+        assert aside.read_bytes() == b"not a parquet file"
+        assert load_runs(path).height == 1
+
 
 def test_load_normalization_failure_returns_empty_schema_frame(tmp_path, monkeypatch):
     class BrokenFrame:

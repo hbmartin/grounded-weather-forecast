@@ -28,6 +28,20 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The maintenance wrapper marks its backtest child as managed
+  (`_GWF_MANAGED_BACKTEST`). When a full scratch volume leaves the child
+  without an outcome file, it still writes its progress snapshot and probes
+  storage at every fold, instead of running every fold after storage went
+  away.
+- `build-dataset` and `ingest-ensembles` reclaim abandoned score stages before
+  they write. A full shared volume used to fail the build first, so the
+  scheduled run skipped the backtest that reclaims and failed again every day.
+- A retry that raised or was cancelled (a null exit code) no longer
+  supersedes the abandoned run it retried; only a success or a backtest with
+  no fold yet does.
+- `atomic_write_parquet` and `atomic_write_text` remove the staged file only
+  when the replace fails. A cleanup error after a successful rename used to
+  report a written file, such as a re-created run ledger, as unwritten.
 - Drift peer evidence ties its persistence check to the change Page-Hinkley
   scores. That change must begin in the residual event, or within a quarter
   of the event's length before it, and the event must sit away from the
