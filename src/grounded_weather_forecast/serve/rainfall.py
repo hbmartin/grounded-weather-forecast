@@ -90,6 +90,12 @@ class RainfallTimeline:
         that hour counts toward neither day: its rain may fall on either side
         of midnight, so counting it toward one day would break that day's
         lower bound.
+
+        A sum of these hours is a lower bound only if they do not overlap:
+        two contained intervals from different grids may describe the same
+        rain. The hourly points are assumed to form one grid of whole UTC
+        hours. That is an upstream assumption, not a check; it holds in all
+        live data.
         """
         return tuple(
             i
@@ -333,9 +339,11 @@ def _complete_day(
 ) -> bool:
     """Whether hourly intervals tile the local day, each with an amount.
 
-    The day must last a whole number of hours. Lord Howe's April change makes
-    a 24.5-hour day, which no set of hourly intervals covers exactly, so it
-    is a lower bound however many of its hours are served.
+    The day must last a whole number of hours. An ordinary 24-hour day in a
+    fractional-offset zone could be tiled by a grid shifted to its offset,
+    but the whole-UTC-hour grid never starts at its midnight. Lord Howe's
+    change days (24.5 hours in April, 23.5 in October) cannot be tiled by any
+    one-hour grid, so they are lower bounds however many hours are served.
     """
     span, remainder = divmod(end - start, _HOUR)
     if remainder:
@@ -405,7 +413,11 @@ def reconcile_daily_rain(
     effects: RainfallEffects | None = None,
     timeline: RainfallTimeline | None = None,
 ) -> None:
-    """Exact sums for complete local days; explicit lower bounds otherwise."""
+    """Exact sums for complete local days; explicit lower bounds otherwise.
+
+    A partial day's sum is a lower bound on the assumption that the hourly
+    points form one non-overlapping grid (``RainfallTimeline.hours_between``).
+    """
     zone = ZoneInfo(timezone)
     today = issue_time.astimezone(zone).date()
     if timeline is None:

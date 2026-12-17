@@ -246,13 +246,15 @@ toward neither date. A future local day is complete when it lasts a whole
 number of hours and its hourly points start at local midnight and at every
 whole hour after it up to the next local midnight (23, 24 or 25 starts), each
 with a finite amount. Hourly points stop below 96 hours, so the day must also end
-less than 97 elapsed hours after the issue. Hourly points start on whole UTC
-hours (an assumption about the upstream archive that holds in all live data,
-not a check; see [precipitation](../methods/precipitation.md)), so in a zone
-with a fractional offset (Asia/Kolkata, Asia/Kathmandu, or Australia/Lord_Howe
-at its +10:30 standard offset) local midnight is never an hourly start and
-every future day is a lower bound, as are Lord Howe's 24.5- and 23.5-hour
-change days. With a whole-hour
+less than 97 elapsed hours after the issue. Every exact sum and lower bound
+assumes the hourly points form one grid of non-overlapping one-hour
+intervals on whole UTC hours. That assumption about the upstream archive
+holds in all live data but is not checked; see
+[precipitation](../methods/precipitation.md). Under that grid, an ordinary
+day in a fractional-offset zone (Asia/Kolkata, Asia/Kathmandu, or
+Australia/Lord_Howe at its +10:30 standard offset) is a lower bound because
+the grid never starts at its local midnight. Lord Howe's 24.5- and 23.5-hour
+change days are lower bounds because no one-hour grid can tile them. With a whole-hour
 offset that does not change before the day ends, an issue after 23:00 local
 completes D+4: the
 scheduled 23:45 issue reaches D+4's last hour at lead 95.25 and sums it

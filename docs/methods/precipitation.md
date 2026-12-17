@@ -372,20 +372,27 @@ steps. Minute intervals use `(start, end]`; hourly day membership uses
   0.25–95.25 h.
   - The lead shortcuts below hold only when the station's UTC offset is a
     whole number of hours and stays the same from the issue to the day's end.
-  - Hourly points start on whole UTC hours. This is an assumption about the
-    upstream archive, not a check: the hourly reader
-    (`dataset/providers.py`) converts each row's Unix timestamp as given.
+  - Hourly points form one grid of non-overlapping one-hour intervals that
+    start on whole UTC hours. Every exact sum and every lower bound here
+    rests on this: two contained intervals from different grids (5 mm each,
+    say) would give a 10 mm floor though both may describe the same rain.
+    It is an assumption about the upstream archive, not a check. The hourly
+    reader (`dataset/providers.py`) converts each row's Unix timestamp as
+    given, and the matrix can combine starts from different providers.
     Every hourly valid time in the live matrix on 2026-12-17 (927,499 rows)
     and in the last 200 served documents (19,201 points) is on a whole UTC
-    hour. In a zone whose offset has a fractional hour, such as Asia/Kolkata
-    (+05:30) or Asia/Kathmandu (+05:45), local midnight therefore never falls
-    on an hourly start, so every future day is a lower bound. Australia/Lord_Howe
-    is the same at its +10:30 standard offset, and behaves like a whole-hour
-    zone at its +11:00 summer offset, except on its two change days: the
-    24.5-hour day in April and the 23.5-hour day in October are not a whole
-    number of hours, so they are always lower bounds. A provider that served hourly points at
-    :30 or :45 past the UTC hour could complete such a day; nothing rejects
-    those rows.
+    hour.
+  - Two kinds of day are lower bounds under that grid, for different
+    reasons:
+    - An ordinary 24-hour day in a zone whose offset has a fractional hour,
+      such as Asia/Kolkata (+05:30), Asia/Kathmandu (+05:45) or
+      Australia/Lord_Howe at its +10:30 standard offset. A grid shifted to
+      the offset could tile such a day, but the whole-UTC-hour grid never
+      starts at its local midnight. (Lord Howe at its +11:00 summer offset
+      behaves like a whole-hour zone.)
+    - Lord Howe's change days: 24.5 hours in April and 23.5 in October. No
+      one-hour grid tiles a day that is not a whole number of hours, so
+      these are lower bounds whatever the grid.
   - On days with no DST change before D+4 ends, an issue after 23:00 local
     completes D+4. At 23:45 local, D+4's last hour starts at lead 95.25, so
     D+4 is summed exactly; at any other :45, the day holding lead 96 is
