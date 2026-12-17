@@ -211,6 +211,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="refresh realized forecast quality from history and station truth"
         " without waiting for backtests",
     )
+    verify_attribution = subparsers.add_parser(
+        "verify-attribution",
+        help="check that a served forecast carries its approvals, slice by slice",
+    )
+    verify_attribution.add_argument(
+        "--forecast",
+        type=Path,
+        required=True,
+        help="served forecast JSON to check, such as publish/last-good-forecast.json",
+    )
     import_public = subparsers.add_parser(
         "import-public-forecasts",
         help="archive public forecast payloads from an offline Git repository and push log",
@@ -2151,6 +2161,53 @@ def _cmd_import_public_forecasts(config: Config, args: argparse.Namespace) -> in
     return int(bool(counts["missing"] or counts["rejected"]))
 
 
+def _cmd_verify_attribution(config: Config, forecast_path: Path) -> int:
+    """Each approved slice attributed or overridden by name; history by this build."""
+    import polars as pl  # noqa: PLC0415
+
+    from grounded_weather_forecast.evaluation import serving_identity  # noqa: PLC0415
+    from grounded_weather_forecast.serve.attribution import (  # noqa: PLC0415
+        approved_slices,
+        attribution_report,
+        history_attribution,
+        report_lines,
+    )
+    from grounded_weather_forecast.serve.schema import Forecast  # noqa: PLC0415
+
+    try:
+        forecast = Forecast.from_json(forecast_path.read_text(encoding="utf-8"))
+        release_id, approved = approved_slices(config)
+        history = history_attribution(
+            config.predict.history_path, forecast, serving_identity()
+        )
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        pl.exceptions.PolarsError,
+    ) as error:
+        print(
+            f"verify-attribution: cannot check {forecast_path}: "
+            f"{type(error).__name__}: {error}",
+            file=sys.stderr,
+        )
+        return 1
+    report = attribution_report(forecast, release_id, approved, history)
+    for line in report_lines(report):
+        print(line)
+    if problems := report.problems:
+        print(f"verify-attribution: {len(problems)} problem(s)", file=sys.stderr)
+        for problem in problems:
+            print(f"  {problem}", file=sys.stderr)
+        return 1
+    print(
+        "verify-attribution: every approved slice is served and attributed or"
+        " overridden by name, and this build appended the issue's history rows"
+    )
+    return 0
+
+
 def _cmd_verify_served(config: Config, *, now: datetime | None = None) -> int:
     import sqlite3  # noqa: PLC0415
 
@@ -3164,6 +3221,8 @@ def _run_command(
             return _cmd_report(config, semantics_flag=args.semantics)
         case "verify-served":
             return _cmd_verify_served(config)
+        case "verify-attribution":
+            return _cmd_verify_attribution(config, args.forecast)
         case "alignment":
             return _cmd_alignment(config)
         case "backfill":

@@ -121,34 +121,24 @@ could not execute the launcher or its system-disk interpreter.
      again.
    - The top-level `release_ids` is the union over every emitted point, so a
      single surviving hourly approval makes it non-empty while whole products
-     serve unattributed. Check attribution per slice instead. This lists each
-     product, variable and lead bucket (daily points without one by
-     `lead_days`), how many of its emitted points carry a release ID, and the
-     methods that served it:
-
-     ```bash
-     jq -r '
-       [ (.hourly[]?   | {p: "hourly",   b: .lead_bucket, m: .methods, r: .release_ids}),
-         (.daily[]?    | {p: "daily",    b: (.lead_bucket // "lead_days=\(.lead_days)"),
-                          m: .methods, r: .release_ids}),
-         (.minutely[]? | {p: "minutely", b: "0-60m", m: .methods, r: .release_ids}) ]
-       | map(. as $pt | ($pt.m // {} | keys[]) as $v
-             | {slice: "\($pt.p).\($v).\($pt.b)", method: $pt.m[$v],
-                attributed: (($pt.r // {})[$v] != null)})
-       | group_by(.slice)[]
-       | "\(.[0].slice)\t\(map(select(.attributed)) | length)/\(length)\t\(map(.method) | unique | join(","))"
-     ' forecast.json | column -t
-     ```
-
-     Every slice the approvals cover must be attributed on every point. Account
-     for each other one by name before switching: a `[predict.methods]` pin, a
-     `degraded fallback`, a rainfall reconciliation (`hourly_rainfall_sum`,
-     `hourly_rainfall_probability_floor`), or a minutely path without its own
-     promotion. If any approved product, variable or lead is missing, backtest
-     again; do not switch on a partial set.
+     serve unattributed. Check attribution per slice instead, on a `predict`
+     of a fresh issue (not a `--now` replay, which appends nothing). Its
+     output must report `appended N rows` with N above zero. Then run
+     `uv run grounded-weather-forecast --config config.toml verify-attribution --forecast <ready forecast>`
+     in the workspace; it must exit 0. It expects every slice of the newest
+     approval that serving can emit (hourly below 96 h, daily below lead day
+     10, minutely `minutely_*` constructions), joins served values to it
+     through the canonical lead buckets, and names every override, inside
+     approved slices too. It also requires every history row of the issue to
+     carry the workspace checkout's `serving_identity()`; print that value
+     with
+     `uv run python -c "from grounded_weather_forecast.evaluation import serving_identity; print(serving_identity())"`
+     rather than quoting one. See [`verify-attribution`](../reference/cli.md#verify-attribution)
+     for the overrides it accepts. If it reports an approved slice missing or
+     served without its approval, backtest again; do not switch on a partial
+     set.
    - Check that the ready forecast has hourly temperature and humidity
-     intervals, and that the rows its `predict` appended to
-     `predict_history.parquet` carry a `serving_build`. Exercise an hourly write error
+     intervals. Exercise an hourly write error
    and the missing-mount and required-log refusals before installing the agents.
 4. Rehearse the rollback `ProgramArguments` and `GWF_JOB_LOG_VIA_UV` pairs with
    the migrated runtime settings. For an original `/bin/sh` command, use shell
@@ -192,8 +182,11 @@ marker, so the probes below also run when a full scratch volume left the child
 without one. A project that reads only the outcome path is `main` from the
 per-fold probe (#191) up to the marker (#210), and was never deployed: #198
 only moved reclamation ahead of the probe. Such a project runs unmanaged under
-this wrapper when scratch staging fails, and the score writer's own probe is
-its last check. The deployed project predates #191 and has no per-fold probe.
+this wrapper when scratch staging fails, which turns off its per-fold probes.
+With `GWF_RUNTIME_ROOT` set it still probes storage at startup and again
+before promotion after a live backtest, and the score writer's own probe is
+the final check before a score file is replaced. The deployed project
+predates #191 and has no per-fold probe.
 Its wrapper, and the older installed one, stop the stage when scratch staging
 fails and never launch the child, so neither pairing runs unmanaged.
 At launch the backtest first creates and lists the score directory without

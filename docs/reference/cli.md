@@ -1035,6 +1035,61 @@ a latched drift verdict stays red. Successful refreshes clear older failures.
 
 ---
 
+## `verify-attribution`
+
+```bash
+uv run grounded-weather-forecast --config config.toml verify-attribution \
+  --forecast /path/to/runtime/publish/last-good-forecast.json
+```
+
+Checks, slice by slice, that a served forecast carries the approvals it
+should. A document's top-level `release_ids` is the union over its points, so
+one attributed point makes it non-empty while whole products serve without
+their approval. This command reads only; it writes nothing.
+
+- **Expected slices.** The newest approved release under
+  `[artifacts].dir/releases`, each of its slices that serving can emit: hourly
+  buckets starting below 96 h, daily buckets starting below lead day 10, and
+  minutely slices whose approved method is a `minutely_*` construction (any
+  other minutely approval leaves the anchored hourly path in place).
+  Compatibility is not filtered: a slice whose approval the running build
+  cannot honour shows up as served without it.
+- **Served values.** Every non-null value in the document, assigned to its
+  slice by the lead buckets serving uses: hourly by `lead_hours`, daily by
+  `lead_days` (`D1` covers lead days 0 and 1), minutely by `minutes_ahead`
+  (five buckets, `0-5m` to `45-60m`).
+- **Per slice.** Values that carry exactly the approval's release ID are
+  attributed. A value without one is accounted for when it is one of these
+  named overrides:
+  - a rainfall reconciliation (`hourly_rainfall_sum`,
+    `rainfall_accumulation_floor`, `hourly_rainfall_probability_floor`,
+    `observed_daily_occurrence`, `minutely_rainfall_floor`,
+    `hourly_rainfall_fallback`), which drops the release it replaced;
+  - the rainfall safeguard (`rainfall fallback: …`);
+  - a row fallback (`degraded fallback: … gave no value for this row`);
+  - a `[predict.methods]` pin (`pinned in config`);
+  - in a minutely slice, `anchored_hourly_blend` or `minutely_interp`, where
+    the approved construction did not apply (the hourly path was already
+    anchored, or no observation was fresh enough).
+- **Problems.** No approved release; an expected slice with no served value
+  (a null value does not count); a value carrying any other release ID; or an
+  unattributed value in an expected slice that is none of the overrides above,
+  such as the whole-slice fallback `no backtest evidence for this slice`.
+  Slices outside the approval are listed with the methods that served them,
+  and fail only when they carry a release ID.
+- **History.** `[predict] history_path` must hold rows for the document's
+  issue, and every one must carry this checkout's
+  `evaluation.serving_identity()` as `serving_build`. A `--now` replay or an
+  exact reissue appends no rows, and rows written before builds were recorded
+  carry none, so run it on a fresh issue's `predict`.
+
+It prints one line per slice (approved or not, served and attributed counts,
+then overrides and unexplained values), the history line, and the problems on
+stderr. It exits 0 when there are none and 1 otherwise, including when the
+forecast, the approvals or the history cannot be read.
+
+---
+
 ## `verify-served`
 
 ```bash
