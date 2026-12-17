@@ -301,10 +301,12 @@ Beyond the sensor, the *pipeline* can drift.
     the pair's median at that lead over the window, and only then averaged
     over the bucket. Leads are fractional (an issue is the newest collection
     in its 10-minute cell), so the median is taken per 10-minute lead bin
-    (`round(6 × lead_hours)`, `_LEAD_BINS_PER_HOUR = 6`). An offset that is
-    stable within each bin then contributes nothing, and the mean does not
-    move when a lead goes missing; one that varies inside a bin, on a steep
-    lead curve, is only partly removed. Each
+    (`round(6 × lead_hours)`, `_LEAD_BINS_PER_HOUR = 6`) within each bucket.
+    A bin on a bucket edge (57 and 63 minutes both round to 60) is centred
+    separately on each side, so one bucket's leads never set the other's
+    centre. An offset that is stable within each bin then contributes
+    nothing, and the mean does not move when a lead goes missing; one that
+    varies inside a bin, on a steep lead curve, is only partly removed. Each
     excursion is divided by its own alarm threshold
     $\lambda = \max(25, 4\sqrt{n})$, so pairs with more shared issues do not
     look more separated. A source's *separation* is its weakest pair's value,
@@ -317,7 +319,9 @@ Beyond the sensor, the *pipeline* can drift.
       resolution has separation 0: two sources serving one model, or
       rounding. The resolutions (`_PAIR_RESOLUTION`) are 0.1 for
       temperatures, dew point, sea-level pressure, wind, gust and rain
-      amounts, 1 % for humidity and 0.01 for PoP. A difference that is mostly
+      amounts, 1 % for humidity and 0.01 for PoP. The comparison allows a
+      relative error of `_RESOLUTION_RTOL = 1e-9`: in floating point,
+      20.1 − 20.0 is 0.10000000000000142, still one step. A difference that is mostly
       constant, such as an identical baseline before a step, is standardized
       by at least `_SCALE_IQR_FRACTION = 0.1` of the interquartile range of
       the variable's forecasts in that bucket, so the step counts and rounding
@@ -332,25 +336,44 @@ Beyond the sensor, the *pipeline* can drift.
       of Hinkley 1970, up to the excursion's peak) to the peak. For that alarm
       a pair is measured only on its window (`drift.py::_event_window`): the
       pair's issues inside the event, and its issues in the event's own length
-      just before it, $[t_0 - (t_1 - t_0),\, t_0)$. The baseline is bounded in
-      time, not in rows, so a forecast gap or a slower early collection
-      cadence cannot stretch it back months. Each side needs at least
+      just before it, $[t_0 - L,\, t_0)$. The event's issues are inclusive at
+      both ends, so its length is $L = t_1 - t_0 + s$, where $s$ is the median
+      spacing of its issues: twelve issues at one cadence span eleven steps,
+      and a baseline at the same cadence then also holds twelve. The baseline
+      is bounded in time, not in rows, so a forecast gap or a slower early
+      collection cadence cannot stretch it back months. Each side needs at least
       `_MIN_EVENT_ROWS = 12` shared issues, or the pair is not comparable for
       this alarm. The robust scale still comes from the pair's whole history
       (at least `_MIN_ROWS = 48` issues), but the window is centred on its own
       median before the ±8 clip (`drift.py::_standardized`), so a pair already
       far from its usual level still shows a further change. The
       Page-Hinkley threshold is the window's own.
-    - The event's own rows must carry the change
-      (`drift.py::_left_usual_level`). A split that came and went inside the
-      baseline leaves a Page-Hinkley excursion in the window, but the event
-      is back at the pair's usual level. So the median of the event's $n_e$
-      rows must differ from the median of the pair's $n_b$ earlier shared
-      issues (the baseline included) by at least
-      $$\max\Bigl(0.25,\; 3\sqrt{\tfrac{\pi}{2}}\sqrt{\tfrac{1}{n_e} + \tfrac{1}{n_b}}\Bigr)$$
-      pair scales: three standard errors of the difference of two medians
-      (`_EVENT_LEVEL_SE = 3`; a median's standard error is
-      $\sqrt{\pi/2}$ times the mean's for normal data, Hampel et al. 1986).
+    - The change Page-Hinkley scores must be the event's, and the event must
+      hold it (`drift.py::_carried_change`). Let $t_c$ be where the window's
+      scored excursion began (the same change-point estimator).
+      - $t_c$ must lie in the event, or at most
+        `_EVENT_ONSET_TOLERANCE = 0.25` of $L$ before $t_0$: an early onset
+        counts, a split that came and went before the event does not. A
+        residual event's start is itself an estimate, so a change inside a
+        long event still counts (on 2026-12-16 weatherapi temperature broke
+        against every peer 14 days into a 47-day event).
+      - The level before the change is the median of the pair's issues in
+        $[t_c - L,\, t_c)$, at least 12 of them. It must be settled: at
+        least `_SETTLED_SHARE = 0.75` of those issues within
+        `_SETTLED_SIGMA = 2` pair scales of it. The end of a transient is not
+        a change from a level, so a split that recovered just before the
+        event cannot corroborate it.
+      - The median of the event's $n_e$ issues from $t_c$ on (at least 12)
+        must differ from that level, over its $n_b$ issues, by at least
+        $$\max\Bigl(0.25,\; 3\sqrt{\tfrac{\pi}{2}}\sqrt{\tfrac{1}{n_e} + \tfrac{1}{n_b}}\Bigr)$$
+        pair scales: three standard errors of the difference of two medians
+        (`_EVENT_LEVEL_SE = 3`; a median's standard error is
+        $\sqrt{\pi/2}$ times the mean's for normal data, Hampel et al. 1986).
+      - The level is local, not the pair's long-run median. A provider
+        settled at +1 that spiked to +9 and came back before the event has
+        no change at the event, though +1 differs from its older history. A
+        provider that moved from +1 back to an older 0 at the event changed,
+        though 0 is its long-run median (2026-12-17 review).
       The floor, `_EVENT_LEVEL_FLOOR_SIGMA = 0.25`, is there because issues
       are autocorrelated, so the white-noise standard error is optimistic for
       a long event. A short event needs a large shift: about 1.5 scales for
@@ -366,9 +389,9 @@ Beyond the sensor, the *pipeline* can drift.
       stand out: on 2026-12-16 that would have paged 27 temperature, dew-point
       and pressure alarms under a latched verdict, instead of 5.
     - So only a change across the event's window that the event still
-      carries corroborates it. A change up to one event length before the
-      alarm's start counts as the same event, because both starts are
-      estimates. A split that recovered earlier, or one the pair never
+      carries corroborates it. A change up to a quarter of the event's length
+      before the alarm's start counts as the same event, because both starts
+      are estimates. A split that recovered earlier, or one the pair never
       forecast into, does not. A provider that broke well before the alarm
       and stayed broken shows no change across it, so its break is evidence
       only for an alarm that starts with it.
@@ -395,6 +418,15 @@ Beyond the sensor, the *pipeline* can drift.
       (`_STATION_TEMPERATURE_VARIABLES`). A wind or rain alarm is judged on its
       own, and a wall on those variables is reported as one the cross-check
       cannot attribute.
+    - The verdict only speaks for alarms verified after the station broke.
+      Truth is quarantined from the verdict's `break_date`
+      (`truth_qc.quarantine_dates`). An alarm whose verifying observations all
+      precede local midnight of that date, in the station's time zone, was
+      judged against good truth, so the latch leaves it red
+      (`drift.py::_latch_covers`). The newest verifying time is the latest
+      `valid_time` of the matrix rows in the alarm's bucket issued inside its
+      event; issue times alone could precede the observations by days. A
+      verdict without a break date covers every alarm.
     - The verdict must carry a valid refresh time, read as the health check
       reads it (`health_policy.truth_qc_refresh_time`: an aware `generated_at`,
       or a date-only `drift_verdict.as_of_date`, never in the future). It must

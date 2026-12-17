@@ -42,6 +42,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 - `atomic_write_parquet` and `atomic_write_text` remove the staged file only
   when the replace fails. A cleanup error after a successful rename used to
   report a written file, such as a re-created run ledger, as unwritten.
+- Drift peer evidence ties its persistence check to the change Page-Hinkley
+  scores. That change must begin in the residual event, or within a quarter
+  of the event's length before it, and the event must sit away from the
+  pair's settled level just before the change, not its long-run median.
+  A spike that recovered before the event no longer corroborates it, and a
+  change back to an older level at the event now does.
+- Pair differences are centred per lead bin within each lead bucket, so a
+  10-minute bin on a bucket edge no longer pools 0–1 h and 1–3 h leads.
+- A latched station-drift verdict demotes only alarms verified on or after
+  its `break_date`; an alarm verified entirely before the break stays red.
+- A one-step pair difference counts as rounding at any magnitude
+  (20.1 − 20.0 is 0.10000000000000142).
+- A residual event's length includes one issue step, so twelve event issues
+  at one cadence have a twelve-issue baseline.
+
 - A skip's re-election promotes only from the evaluation IDs its record
   verified. It used to elect the newest evaluation sharing the identity,
   which could be another window or a file without a receipt.
