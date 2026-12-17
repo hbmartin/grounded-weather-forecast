@@ -1679,12 +1679,14 @@ def _backtest_products(
                 "running", f"product {outcome.status}, score_rows={outcome.row_count}"
             )
     total = sum(outcome.row_count for outcome in outcomes)
+    undecided: tuple[str, ...] = ()
     if total and args.source == "live":
         _check_backtest_storage(scores)
-        _promote_evaluated(config, outcomes, promotion_semantics)
+        undecided = _promote_evaluated(config, outcomes, promotion_semantics)
+        _warn_undecided(undecided)
     if skip_inputs is not None:
         _remember_evaluated_run(
-            config, skip_inputs, outcomes, scope, promotion_semantics
+            config, skip_inputs, outcomes, scope, promotion_semantics, undecided
         )
     if not total and not any(
         outcome.status in {"failed", "pending"} for outcome in outcomes
@@ -1739,6 +1741,8 @@ def _skipped_unchanged(
             "backtest skipped: scoring inputs are unchanged and prior scores"
             " and approvals are compatible"
         )
+        # A re-election above rewrote the record with its own outcome.
+        _warn_undecided((read_record(config) or record).undecided)
         return True
     clear_record(config)
     return False
@@ -1761,6 +1765,7 @@ def _elected_under_current_policy(
     from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
         record_election,
         retained_datasets,
+        verify_retained_scores,
     )
     from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
         election_identity,
@@ -1781,20 +1786,28 @@ def _elected_under_current_policy(
     # Exactly the verified scores: a newer evaluation with the same identity
     # (another window, or a file without a receipt) is not what was skipped to.
     verified = frozenset(score.evaluation_id for score in record.scores)
+    undecided: list[str] = []
     try:
         for dataset, products in sorted(datasets.items()):
-            _promote_products(
-                config,
-                frozenset(products),
-                dict(semantics),
-                dataset_id=dataset,
-                evaluations=verified,
-                files=files,
+            undecided.extend(
+                _promote_products(
+                    config,
+                    frozenset(products),
+                    dict(semantics),
+                    dataset_id=dataset,
+                    evaluations=verified,
+                    files=files,
+                )
             )
     except (VerifiedScoresChangedError,) as error:  # noqa: B013 -- evaluate afresh
         print(f"retained scores cannot be elected again: {error}")
+        # Classify the changed file while the record that holds its digest
+        # still exists: a proven-corrupt one is quarantined now, before hours
+        # of fitting, instead of crashing the fresh run's promotion scan, and
+        # an unreadable one fails here, keeping the record for the retry.
+        verify_retained_scores(config, record)
         return False
-    record_election(config, record, election)
+    record_election(config, record, election, tuple(undecided))
     return True
 
 
@@ -1820,8 +1833,8 @@ def _promote_evaluated(
     config: Config,
     outcomes: Sequence[ProductBacktestOutcome],
     semantics: dict[str, TruthSemantics],
-) -> None:
-    _promote_products(
+) -> tuple[str, ...]:
+    return _promote_products(
         config,
         frozenset(
             outcome.product for outcome in outcomes if outcome.status == "evaluated"
@@ -1838,7 +1851,8 @@ def _promote_products(
     dataset_id: str | None = None,
     evaluations: frozenset[str] | None = None,
     files: Mapping[Path, "FileSignature"] | None = None,
-) -> None:
+) -> tuple[str, ...]:
+    """Promote ``products``; what the current policy decided nothing for."""
     from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
         promote_methods,
     )
@@ -1868,6 +1882,17 @@ def _promote_products(
         print("retained approved selections; no new model release")
     else:
         print("no eligible model release promoted")
+    return promoted.undecided
+
+
+def _warn_undecided(undecided: Sequence[str]) -> None:
+    """Every run says what the current policy left to earlier approvals."""
+    if undecided:
+        print(
+            "warning: the current promotion policy decided nothing for "
+            f"{'; '.join(undecided)}; their previous approvals keep serving",
+            file=sys.stderr,
+        )
 
 
 def _skip_inputs(
@@ -1929,6 +1954,7 @@ def _remember_evaluated_run(
     outcomes: Sequence[ProductBacktestOutcome],
     scope: Mapping[str, frozenset[str]],
     semantics: Mapping[str, TruthSemantics],
+    undecided: tuple[str, ...] = (),
 ) -> None:
     """Record a fully evaluated, promoted run; anything less stays retryable."""
     from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
@@ -1952,7 +1978,11 @@ def _remember_evaluated_run(
 
         try:
             record_evaluated_run(
-                config, inputs, evaluated, election=election_identity(config)
+                config,
+                inputs,
+                evaluated,
+                election=election_identity(config),
+                undecided=undecided,
             )
         except (OSError,) as error:  # noqa: B013 -- evaluation and promotion already completed
             print(f"could not record backtest for reuse: {error}", file=sys.stderr)

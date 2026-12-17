@@ -198,6 +198,9 @@ class PromotionResult:
     disposition: ApprovalDisposition = "none"
     gate_verdicts: tuple[GateVerdict, ...] = ()
     provenance: PromotionProvenance | None = None
+    # Slices and variables in scope the current policy decided nothing for:
+    # their previous approvals keep serving. Labels, for the operator.
+    undecided: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1073,8 +1076,17 @@ def _elect_slices(
     carried: Mapping[SliceKey, Selection],
     *,
     scoped: bool = False,
-) -> tuple[dict[SliceKey, Selection], dict[SliceKey, tuple[Selection, ...]]]:
+) -> tuple[
+    dict[SliceKey, Selection], dict[SliceKey, tuple[Selection, ...]], list[SliceKey]
+]:
+    """Each slice's winner, its reference candidates, and the undecided slices.
+
+    A slice is undecided when no method wins it and it is not pinned. One
+    whose compatible approval the reference-overflow rule keeps is decided:
+    the current policy chose to retain it.
+    """
     pinned = _pins(config)
+    undecided: list[SliceKey] = []
     incumbents = _incumbent_methods(config, snapshot=snapshot)
     selected: dict[SliceKey, Selection] = {}
     candidates: dict[SliceKey, tuple[Selection, ...]] = {}
@@ -1107,6 +1119,7 @@ def _elect_slices(
             eprocess_store=_eprocess_store_for(config, key[0], stores, scoped=scoped),
         )
         if winners.is_empty():
+            undecided.append(key)
             continue
         row = winners.row(0, named=True)
         pool = None
@@ -1145,7 +1158,26 @@ def _elect_slices(
             dataset,
         ) or _selection_from_row(row, frame, dataset, reason)
         selected[key] = replace(choice, training_cutoff=cutoffs.get(key))
-    return selected, candidates
+    return selected, candidates, undecided
+
+
+def _undecided_labels(
+    undecided: list[SliceKey],
+    unelectable: Mapping[tuple[str, str], tuple[str, ...]],
+    products: frozenset[str] | None,
+) -> tuple[str, ...]:
+    """What the current policy decided nothing for, as the operator reads it."""
+    variables = [
+        f"{product}.{variable} (gate references not scored: {', '.join(refs)})"
+        for (product, variable), refs in sorted(unelectable.items())
+        if products is None or product in products
+    ]
+    slices = [
+        f"{product}.{variable} {bucket} (no eligible winner)"
+        for product, variable, bucket in sorted(undecided)
+        if products is None or product in products
+    ]
+    return (*variables, *slices)
 
 
 def _winner_reason(row: Mapping[str, object]) -> str:
@@ -1271,7 +1303,7 @@ def _promote_methods(
     }
     approved = _approved_choices(config, semantics, dataset, snapshot=snapshot)
     carried = {key: value.selection for key, value in approved.items()}
-    elected, candidates = _elect_slices(
+    elected, candidates, undecided = _elect_slices(
         config,
         slices,
         dataset,
@@ -1281,6 +1313,7 @@ def _promote_methods(
         scoped=evaluations is not None or files is not None,
     )
     selections = carried | elected
+    labels = _undecided_labels(undecided, scanned.unelectable, products)
     contexts: dict[SliceKey, Mapping[str, object] | None] = {
         key: choice.context for key, choice in approved.items()
     }
@@ -1320,6 +1353,7 @@ def _promote_methods(
             disposition="unchanged" if current else "none",
             gate_verdicts=tuple(diagnostics),
             provenance=provenance,
+            undecided=labels,
         )
     release = _make_release(
         config,
@@ -1343,6 +1377,7 @@ def _promote_methods(
         commit.disposition,
         tuple(diagnostics),
         provenance,
+        labels,
     )
 
 
