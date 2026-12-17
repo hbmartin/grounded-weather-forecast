@@ -285,12 +285,17 @@ def run_stage(
 
 
 def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
+    from grounded_weather_forecast import status  # noqa: PLC0415
     from grounded_weather_forecast.status import (  # noqa: PLC0415
         COMMAND_OUTCOME_PATH,
-        MANAGED_BACKTEST,
         CommandOutcome,
         read_outcome_hint,
     )
+
+    # A project older than the wrapper has no such name: it reads only the
+    # outcome path, and ignores this variable. The wrapper and the project
+    # can be staged separately, so the wrapper must not depend on it.
+    managed_backtest = getattr(status, "MANAGED_BACKTEST", "_GWF_MANAGED_BACKTEST")
 
     runtime = os.environ.get("GWF_RUNTIME_ROOT")
     scratch = Path(runtime) / "scratch" if runtime else None
@@ -299,8 +304,13 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
     except (OSError,) as error:  # noqa: B013 -- a full scratch must not block reclamation
         # The child is what reclaims stale score temporaries, so a full
         # scratch still runs it: without an outcome file, the exit code alone
-        # classifies the stage (no continuation exemption). It stays managed,
-        # so its progress and per-fold storage probes still run.
+        # classifies the stage (no continuation exemption). A project that
+        # reads MANAGED_BACKTEST stays managed, so its progress and per-fold
+        # storage probes still run. One that reads only the outcome path (main
+        # between the per-fold probe, #198, and the marker, #210; never
+        # deployed) runs unmanaged here, and the score writer's own probe is
+        # its last check. The deployed project before them has no per-fold
+        # probe, and the wrapper ships with its project.
         print(
             f"create backtest scratch stage in "
             f"{scratch or 'the configured temp directory'}: {error}; "
@@ -309,7 +319,7 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
             flush=True,
         )
         return CommandOutcome(
-            run_stage(step, paths, env={**os.environ, MANAGED_BACKTEST: "1"})
+            run_stage(step, paths, env={**os.environ, managed_backtest: "1"})
         )
     try:
         path = Path(directory.name) / "outcome.json"
@@ -329,7 +339,7 @@ def backtest_stage(step: list[str], paths: RuntimePaths) -> "CommandOutcome":
         code = run_stage(
             step,
             paths,
-            env={**os.environ, MANAGED_BACKTEST: "1", COMMAND_OUTCOME_PATH: str(path)},
+            env={**os.environ, managed_backtest: "1", COMMAND_OUTCOME_PATH: str(path)},
         )
         return read_outcome_hint(path, code)
     finally:

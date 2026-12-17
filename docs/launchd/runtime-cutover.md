@@ -153,9 +153,14 @@ a full scratch volume left the child without one.
 At launch the backtest first creates and lists the score directory without
 writing, then reclaims abandoned score stages, then probes: on a volume too
 full for the probe's own file, the reclaimed stages are the space it needs.
-The probe runs at launch and again at the start of every fold, so storage that
-goes away mid-run stops the backtest within one fold. On 2026-12-14 it only
-surfaced at the end of the hourly product, after 6.4 hours. Before the first
+The probe runs at launch and again at the start of every fold of a managed
+`--source live` run. Storage that goes away mid-run therefore stops the
+backtest at the next fold boundary, provided the fault is one these probes
+detect in the scratch or score directory. On 2026-12-14 it only surfaced at the
+end of the hourly product, after 6.4 hours. A fault on another path, such as a
+matrix or truth file, surfaces where that read fails, with that path in the
+message. The progress snapshot is best-effort and may lag the failure; the
+score writer's own probe before it replaces a file is the final check. Before the first
 product, the backtest refuses to start with less free space than twice the
 largest score file, because a run stages each score file beside its
 destination while the previous evaluation stays on disk. That check runs after

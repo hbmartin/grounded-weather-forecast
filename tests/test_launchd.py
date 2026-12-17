@@ -431,7 +431,17 @@ def test_a_full_scratch_still_runs_the_backtest_that_reclaims_it(
     assert "running the stage without an outcome file" in capsys.readouterr().err
 
 
-def test_a_managed_backtest_is_signalled_beside_its_outcome_file(monkeypatch, tmp_path):
+@pytest.mark.parametrize("package", ["current", "older"])
+def test_a_managed_backtest_is_signalled_beside_its_outcome_file(
+    monkeypatch, tmp_path, package
+):
+    """Staging can pair this wrapper with a project older than the managed
+    signal; importing the name then failed before the child ran (2026-12-17
+    review)."""
+    if package == "older":
+        from grounded_weather_forecast import status  # noqa: PLC0415
+
+        monkeypatch.delattr(status, "MANAGED_BACKTEST")
     seen = {}
 
     def record(_module, environments):
