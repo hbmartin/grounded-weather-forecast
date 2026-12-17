@@ -16,6 +16,7 @@ from typing import NamedTuple, cast
 
 import polars as pl
 
+from grounded_weather_forecast.blenders.orographic import OROGRAPHIC_METHOD_ID
 from grounded_weather_forecast.blenders.registry import (
     available_methods,
     supports_product,
@@ -24,6 +25,7 @@ from grounded_weather_forecast.config import Config
 from grounded_weather_forecast.contracts import (
     DAILY_VARIABLES,
     HOURLY_VARIABLES,
+    MINUTELY_REFERENCES,
     RAIN_VARIABLES,
     Product,
     TruthSemantics,
@@ -342,8 +344,32 @@ def _configured_pins(config: Config) -> dict[tuple[str, str], str]:
     return pinned
 
 
-def _method_problem(product: str, variable: str, method_id: str) -> str | None:
+def _minutely_problem(variable: str, method_id: str) -> str | None:
+    """Why a minutely pin cannot serve, or ``None``.
+
+    Minutely serving builds a path from a minutely construction
+    (``backtest.minutely.minutely_methods``) or reference; a blender id
+    would be ignored by ``serve.predict._minutely_plans``.
+    """
+    from grounded_weather_forecast.backtest.minutely import (  # noqa: PLC0415
+        MINUTELY_SCORE_VARIABLES,
+        minutely_methods,
+    )
+
+    if variable not in MINUTELY_SCORE_VARIABLES:
+        return f"{method_id!r} is set for minutely.{variable}, which is not served"
+    paths = {method.method_id for method in minutely_methods()}
+    if method_id not in paths | set(MINUTELY_REFERENCES):
+        return f"{method_id!r} is not a minutely path method"
+    return None
+
+
+def _method_problem(
+    config: Config, product: str, variable: str, method_id: str
+) -> str | None:
     """Why ``method_id`` cannot run for this product variable, or ``None``."""
+    if product == Product.MINUTELY.value:
+        return _minutely_problem(variable, method_id)
     try:
         kind = Product(product)
         spec = (daily_variable if kind is Product.DAILY else hourly_variable)(variable)
@@ -353,6 +379,11 @@ def _method_problem(product: str, variable: str, method_id: str) -> str | None:
         return f"{method_id!r} is not a registered method"
     if not supports_product(method_id, kind, spec):
         return f"{method_id!r} does not support {product}.{variable}"
+    if method_id == OROGRAPHIC_METHOD_ID and config.orographic_prior is None:
+        return (
+            f"{method_id!r} needs [precipitation.orographic_prior], which is not "
+            "configured (it would serve NaN)"
+        )
     return None
 
 
@@ -361,7 +392,7 @@ def incompatible_pins(config: Config) -> dict[tuple[str, str], str]:
     return {
         key: problem
         for key, method_id in _configured_pins(config).items()
-        if (problem := _method_problem(*key, method_id)) is not None
+        if (problem := _method_problem(config, *key, method_id)) is not None
     }
 
 
@@ -394,7 +425,8 @@ def unscorable_references(config: Config) -> dict[str, str]:
             problem
             for method_id in methods
             for product in products
-            if (problem := _method_problem(product, variable, method_id)) is not None
+            if (problem := _method_problem(config, product, variable, method_id))
+            is not None
         ]
         if reasons:
             problems[variable] = "; ".join(reasons)
@@ -1311,7 +1343,7 @@ def _live_row_loss(row: Mapping[str, object]) -> float | None:
     return float(live_mae) if isinstance(live_mae, (int, float)) else None
 
 
-def _pooled_live_skill(
+def pooled_live_skill(
     live: pl.DataFrame,
     eligible_releases: frozenset[str] | EligibleReleases | None,
 ) -> dict[LiveKey, _LiveSkill]:
@@ -1505,11 +1537,11 @@ def apply_live_gate(
     served before it, so once the current build has ``min_n`` cases it can
     demote on its own. It never keeps a method the pooled evidence demotes.
     """
-    pooled = _pooled_live_skill(live, eligible_releases)
+    pooled = pooled_live_skill(live, eligible_releases)
     if not pooled:
         return selections
     current = (
-        _pooled_live_skill(current_build, eligible_releases)
+        pooled_live_skill(current_build, eligible_releases)
         if current_build is not None
         else {}
     )

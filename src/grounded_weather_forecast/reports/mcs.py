@@ -80,24 +80,48 @@ class CollapsedLosses:
 
     def clock_blocks(self, product: str | None, block_length: int | None) -> int:
         """Distinct block-length windows of clock time that hold a row."""
-        if self.valid_times.shape[0] == 0:
-            return 0
-        steps = PRODUCT_BLOCK_LENGTHS.get(product or "")
-        length = (
-            block_length if block_length is not None and block_length > 0 else steps
-        )
-        step = PRODUCT_STEPS.get(product or "")
-        if length is None or step is None:
-            # An unknown product has no clock: fall back to row-count blocks.
-            rows = self.valid_times.shape[0]
-            return rows // block_length_for(product, rows, block_length)
-        span = np.timedelta64(length * step)
-        offsets = (self.valid_times - self.valid_times.min()) // span
-        return int(np.unique(offsets).shape[0])
+        return clock_blocks(self.valid_times, product, block_length)
 
     def thin(self, product: str | None, block_length: int | None = None) -> bool:
-        """Too few clock-time blocks for the bootstrap to be trusted."""
-        return self.clock_blocks(product, block_length) < MIN_BLOCKS
+        """Too few blocks for the bootstrap to be trusted (``too_few_blocks``)."""
+        return too_few_blocks(self.valid_times, product, block_length)
+
+
+def clock_blocks(
+    valid_times: np.ndarray, product: str | None, block_length: int | None
+) -> int:
+    """Distinct block-length windows of clock time that hold a row."""
+    if valid_times.shape[0] == 0:
+        return 0
+    steps = PRODUCT_BLOCK_LENGTHS.get(product or "")
+    length = block_length if block_length is not None and block_length > 0 else steps
+    step = PRODUCT_STEPS.get(product or "")
+    if length is None or step is None:
+        # An unknown product has no clock: fall back to row-count blocks.
+        rows = valid_times.shape[0]
+        return rows // block_length_for(product, rows, block_length)
+    span = np.timedelta64(length * step)
+    offsets = (valid_times - valid_times.min()) // span
+    return int(np.unique(offsets).shape[0])
+
+
+def too_few_blocks(
+    valid_times: np.ndarray, product: str | None, block_length: int | None
+) -> bool:
+    """Whether a bootstrap over these valid times has too few blocks to trust.
+
+    One rule for every bootstrap gate (the MCS floor, the winner's-curse and
+    retention checks, overflow attribution): at least ``MIN_BLOCKS``
+    clock-time windows that hold a row, because a slice's valid times have
+    gaps, and at least ``MIN_BLOCKS`` blocks of the length the sampler
+    actually draws (``block_length_for``), so sparse rows cannot pass on
+    clock windows the sampler never sees.
+    """
+    rows = valid_times.shape[0]
+    if rows == 0:
+        return True
+    sampled = rows // block_length_for(product, rows, block_length)
+    return min(clock_blocks(valid_times, product, block_length), sampled) < MIN_BLOCKS
 
 
 def block_length_for(
@@ -106,15 +130,16 @@ def block_length_for(
     """Bootstrap block length: configured, else the product default.
 
     ``configured`` None or non-positive selects the product's default, or
-    ``n_times ** (1/3)`` for an unknown product. Capped at half the series so
-    the bootstrap always joins at least two blocks.
+    ``n_times ** (1/3)`` for an unknown product. Either is capped at half the
+    series, so the bootstrap always joins at least two blocks.
     """
     if configured is not None and configured > 0:
-        return configured
-    default = PRODUCT_BLOCK_LENGTHS.get(
-        product or "", max(1, round(n_times ** (1.0 / 3.0)))
-    )
-    return max(1, min(default, n_times // 2))
+        chosen = configured
+    else:
+        chosen = PRODUCT_BLOCK_LENGTHS.get(
+            product or "", max(1, round(n_times ** (1.0 / 3.0)))
+        )
+    return max(1, min(chosen, n_times // 2))
 
 
 def model_confidence_set(
@@ -249,11 +274,11 @@ def collapsed_losses(
     return CollapsedLosses(
         losses=collapsed.select(list(methods)).to_numpy().astype(np.float64),
         method_ids=methods,
-        valid_times=_naive_times(collapsed["valid_time"]),
+        valid_times=naive_times(collapsed["valid_time"]),
     )
 
 
-def _naive_times(column: pl.Series) -> np.ndarray:
+def naive_times(column: pl.Series) -> np.ndarray:
     """Valid times as naive UTC ``datetime64[us]`` for clock arithmetic."""
     if isinstance(column.dtype, pl.Datetime) and column.dtype.time_zone is not None:
         column = column.dt.replace_time_zone(None)

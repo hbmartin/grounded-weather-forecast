@@ -28,6 +28,32 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The MCS block floor counts the blocks the sampler draws as well as clock
+  windows: a slice needs eight of each (`reports/mcs.py::too_few_blocks`). A
+  configured `[promotion] mcs_block_length` is capped at half the series, like
+  the default. Sparse slices that passed on clock windows the bootstrap never
+  saw now fall back with `mcs_thin_matrix`. The winner's-curse correction, the
+  retention guard and overflow attribution use the same rule, so a restored
+  matrix that is still thin is no longer labelled `reference_overflow`.
+- `[predict.methods]` pins leave the config fingerprint and join the election
+  identity. A pin edit no longer voids every approval the release holds; it
+  re-elects through the unchanged-truth skip path instead.
+- A backtest skipped for unchanged truth validates the configuration first. An
+  unservable pin or reference fails it as `promotion_config_unservable`, which
+  is now a promotion-only failure, so scheduled maintenance continues to
+  `report` and the red `config unservable` alert publishes.
+- Pin validation:
+  - a minutely pin must name a minutely path method or reference, so
+    `minutely_interp` is accepted and a blender such as `equal_weight` is
+    refused;
+  - `orographic_equal_weight`, as a pin or a gate reference, needs
+    `[precipitation.orographic_prior]`.
+- The dashboard compares served forecasts against every product's live board,
+  not only the first one found, so hourly rows get their promises when a daily
+  board exists. The `serving diverged` alert pools release cohorts as the live
+  gate does before applying `min_live_n`. It reports a probability slice with
+  no recorded Brier as not evaluable.
+
 - The backtest scores hourly leads below 96 h only, the horizon the hourly
   product serves (`[backtest] max_scored_lead_hours`, default 96). The
   `96-168h`, `168-240h` and `240h+` buckets drew fits on every fold and

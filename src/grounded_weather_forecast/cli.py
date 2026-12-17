@@ -1646,13 +1646,22 @@ def _skipped_unchanged(
     """Check the prior scores even when this run's scoring inputs changed.
 
     Unchanged inputs make the retained scores reusable, not the approvals
-    they elected: when the election identity (selection code and
-    ``[promotion]``) has changed, they are elected again before the skip.
+    they elected: when the election identity (selection code, ``[promotion]``
+    and the pins) has changed, they are elected again before the skip. A
+    skip is never reported under configuration promotion would refuse: that
+    raises ``UnservableConfigError``, so the chain reaches ``report`` and its
+    red alert instead of stopping silently clean.
     """
     from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
         clear_record,
         read_record,
         verify_retained_scores,
+    )
+    from grounded_weather_forecast.serve.evidence import (  # noqa: PLC0415
+        UnservableConfigError,
+    )
+    from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
+        servable_config_problems,
     )
 
     record = read_record(config)
@@ -1665,6 +1674,8 @@ def _skipped_unchanged(
         and _elected_under_current_policy(config, record, semantics)
         and _compatible_approvals(config, scope, semantics)
     ):
+        if problems := servable_config_problems(config):
+            raise UnservableConfigError(problems)
         print(
             "backtest skipped: scoring inputs are unchanged and prior scores"
             " and approvals are compatible"

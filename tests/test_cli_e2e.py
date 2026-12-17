@@ -245,6 +245,39 @@ class TestBacktestSkip:
         assert self.run(e2e_config) == 0
         assert "backtest skipped" in capsys.readouterr().out
 
+    def test_an_invalid_pin_fails_the_skip_without_rescoring(self, e2e_config, capsys):
+        """A pin edit no longer rotates the scoring inputs; re-election
+        refuses it, and the backtest fails as a promotion-only failure."""
+        config_path = e2e_config / "config.toml"
+        assert main(["--config", str(config_path), "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        capsys.readouterr()
+        with config_path.open("a") as handle:
+            handle.write('\n[predict.methods]\n"hourly.pop" = "gbm_quantile"\n')
+        assert self.run(e2e_config) == 1
+        captured = capsys.readouterr()
+        assert "score rows" not in captured.out  # nothing was re-scored
+        assert "backtest skipped" not in captured.out
+        assert "configuration cannot be served" in captured.err
+
+    def test_a_skip_is_never_reported_under_unservable_config(
+        self, e2e_config, capsys, monkeypatch
+    ):
+        from grounded_weather_forecast.serve import selection
+
+        assert main(["--config", str(e2e_config / "config.toml"), "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        capsys.readouterr()
+        monkeypatch.setattr(
+            selection,
+            "servable_config_problems",
+            lambda _config: {"[predict.methods] hourly.temp_c": "withdrawn"},
+        )
+        assert self.run(e2e_config) == 1
+        captured = capsys.readouterr()
+        assert "backtest skipped" not in captured.out
+        assert "withdrawn" in captured.err
+
     def test_missing_score_file_forces_a_run(self, e2e_config, capsys):
         from grounded_weather_forecast.backtest.skip import skip_record_path
         from grounded_weather_forecast.config import load_config

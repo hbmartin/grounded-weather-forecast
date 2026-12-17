@@ -364,10 +364,21 @@ Without training truth or a release, a pin to `grounded_equal_weight` can
 serve the provider mean labelled `equal_weight` as a cold start.
 
 A pin must be servable: a registered method, on a served product variable, that
-the method supports (no quantile point head for `pop`, for example). Otherwise
+the method supports (no quantile point head for `pop`, for example). A minutely
+pin (`"minutely.<variable>"`, for `temp_c`, `humidity_pct`, `dew_point_c` or
+`wind_speed_ms`) names a minutely path method (`minutely_interp`,
+`minutely_persistence`, `minutely_anchor_tau_<h>h`, `minutely_anchor_full`,
+`minutely_ramp`, `minutely_fitted_slope`), never a blender.
+`orographic_equal_weight`, as a pin or a gate reference, needs
+`[precipitation.orographic_prior]`; without it the method serves NaN. Otherwise
 promotion stops with `UnservableConfigError` before committing an approval, and
 serving ignores the pin with a logged warning (`report` raises a red
 `config unservable` alert) until the pin is fixed.
+
+Pins are not part of the config fingerprint (`PredictConfig.methods` is
+`repr=False`), so editing one never voids approved evidence. They are part of
+the election identity (`evaluation.election_identity`), so the next live
+backtest elects again, from the retained scores when it skips.
 
 !!! note "Retired for rain amounts: `grounded_median_equal_weight`"
     Since 2026-12 the median twin is withheld for `precip_mm` and

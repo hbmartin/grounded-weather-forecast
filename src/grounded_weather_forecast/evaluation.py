@@ -116,12 +116,13 @@ def code_identity(*extra_roots: str) -> str:
 def election_identity(config: Config) -> str:
     """What decides an election from compatible scores.
 
-    The selection code (with the evidence code it reads) plus
-    ``[promotion]``: neither changes a score row, so neither is in the
-    evidence identity, but either can change the approval the same scores
+    The selection code (with the evidence code it reads), ``[promotion]`` and
+    the ``[predict.methods]`` pins: none changes a score row, so none is in
+    the evidence identity, but each can change the approval the same scores
     elect.
     """
-    payload = f"{closure_identity(SELECTION_ROOTS)}|{config.promotion!r}"
+    pins = sorted(config.predict.methods.items())
+    payload = f"{closure_identity(SELECTION_ROOTS)}|{config.promotion!r}|{pins!r}"
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 

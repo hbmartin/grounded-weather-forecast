@@ -162,7 +162,11 @@ against the process exit code, to apply the same continuation boundary. Missing
 or invalid metadata never exempts a failed evaluation; logs remain diagnostic text.
 Promotion evidence conflicts and missing required
 contexts record `promotion_evidence_conflict` or `promotion_evidence_invalid`,
-publish no approval changes, and preserve `last-maintenance`. An insufficient-history
+publish no approval changes, and preserve `last-maintenance`. A pin or gate
+reference promotion cannot honour records `promotion_config_unservable`, even
+when the backtest would otherwise skip unchanged inputs; like the other
+promotion-only failures, the chain continues to truth-QC and `report`, which
+raises the red `config unservable` alert. An insufficient-history
 backtest (exit 3) and a handled truth-QC
 failure permit diagnostics under the same lock. Pending evaluation returns 0
 when the other required stages pass; a real truth-QC failure remains nonzero.
