@@ -199,3 +199,21 @@ def test_a_malformed_station_database_still_writes_dashboard(tmp_path):
 
     assert text.encode("utf-8") != previous
     assert f"station/{config.station.db_path.name}" in text
+
+
+def test_a_station_database_that_will_not_open_is_named(tmp_path, monkeypatch):
+    """``read_observations`` reports an open failure as ``OSError``, which QC
+    collection swallowed: the dashboard wrote without naming the station
+    database (2026-12-17 review)."""
+    import sqlite3  # noqa: PLC0415
+
+    config = write_config(tmp_path)
+    sqlite3.connect(config.station.db_path).close()
+
+    def refuse(*_args, **_kwargs):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(sqlite3, "connect", refuse)
+    text = write_dashboard(config, now=NOW).read_text(encoding="utf-8")
+
+    assert f"station/{config.station.db_path.name}" in text

@@ -144,9 +144,27 @@ def test_the_archive_holds_the_latest_document_after_a_reissue(tmp_path):
     assert append_history(second, path) == 2
     assert append_history(first, path) == 0
     assert archived(path) == first
-    assert load_history(path).height == 4
+    # Two hourly rows, and the daily high both documents share, once.
+    assert load_history(path).height == 3
     kept = station_history(load_history(path), path)
     assert kept.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [20.0]
+
+
+def test_a_revision_counts_each_unchanged_row_once(tmp_path):
+    """A revision that changed only the hourly temperature recorded the daily
+    high again; both copies matched the archive, so the live gate counted
+    one case twice (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    assert append_history(make_forecast(), path, serving_build="b1") == 2
+    assert append_history(make_forecast(temp=21.0), path, serving_build="b2") == 2
+    kept = station_history(load_history(path), path)
+    daily = kept.filter(pl.col("product") == "daily")
+    assert daily.height == 1
+    assert daily["serving_build"].to_list() == ["b2"]
+    assert kept.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [21.0]
+    # Serving the first document again restores it from rows already kept.
+    assert append_history(make_forecast(), path, serving_build="b3") == 0
+    assert station_history(load_history(path), path).height == 2
 
 
 def test_a_document_differing_outside_its_rows_is_archived(tmp_path):
@@ -370,7 +388,8 @@ class TestHistory:
         path = tmp_path / "history.parquet"
         assert append_history(make_forecast(20.0), path) == 2
         assert append_history(make_forecast(21.0), path) == 2
-        assert load_history(path).height == 4
+        # The unchanged daily high is kept once.
+        assert load_history(path).height == 3
         replayed = load_archived_forecast(path, ISSUED.isoformat())
         assert replayed is not None
         assert replayed.to_json() == make_forecast(21.0).to_json()
@@ -414,7 +433,10 @@ class TestHistory:
             rows_added = tuple(executor.map(append, temperatures))
 
         assert rows_added == (2,) * len(temperatures)
-        assert load_history(path).height == 2 * len(temperatures)
+        stored = load_history(path)
+        # Every hourly row survives; the daily high all of them share, once.
+        assert stored.filter(pl.col("product") == "hourly").height == len(temperatures)
+        assert stored.filter(pl.col("product") == "daily").height == 1
 
     def test_daily_history_uses_local_midnight(self):
         rows = forecast_to_rows(make_forecast())

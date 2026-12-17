@@ -189,11 +189,24 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Promotion reads no live-gate evidence when every slice in scope is pinned.
   A pin over the approval's own method stayed in the gate's input, so a
   product-scoped promotion failed when the station database was unavailable.
+  The dashboard's gate review likewise reads evidence only when an unpinned
+  approval remains; it used to report an evidence fault before listing the
+  pins.
 - The dashboard is written when the station database is malformed. QC
   collection did not catch `sqlite3.Error`, so the previous dashboard stayed
-  in place; the database is now listed among the unreadable inputs.
+  in place; the database is now listed among the unreadable inputs, as is
+  one that exists but will not open (reported as `OSError`), which used to
+  go unnamed.
 - The served-vs-realized panel is `info`, not green, when no scored cohort has
   a comparable promise.
+- The served-vs-realized panel reads an MAE slice's promise as the live gate
+  does: its recorded MAE. It used to prefer the recorded loss, so an
+  approval with `mae: null` and a finite loss compared there while the gate
+  could not judge it.
+- A revised document for an issue records each of its rows once. Rows it
+  shares with the issue's earlier document replace their copies, stamped
+  with the build that served the revision; both copies used to match the
+  archive, so one case counted twice in the live gate's pools.
 
 - The backtest scores hourly leads below 96 h only, the horizon the hourly
   product serves (`[backtest] max_scored_lead_hours`, default 96). The
