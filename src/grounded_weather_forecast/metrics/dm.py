@@ -4,6 +4,12 @@ Compares two aligned loss series (e.g. absolute errors of two methods on the
 same cases). Uses a Bartlett-kernel HAC variance so multi-step forecast
 horizons with serially correlated loss differentials are handled, and the
 Harvey-Leybourne-Newbold small-sample correction with a Student-t reference.
+
+The HAC bandwidth and the HLN horizon are separate inputs. The bandwidth
+covers whatever autocorrelation the losses carry (``hac_lags``, e.g. a day
+of weather regime), while HLN corrects only for the forecast horizon
+``h``. Passing a 24-lag floor as ``h`` made HLN shrink every short-series
+statistic toward zero (p near 1 at n <= 25 hourly).
 """
 
 from dataclasses import dataclass
@@ -18,25 +24,27 @@ MIN_SAMPLES = 8
 
 @dataclass(frozen=True, slots=True)
 class DMResult:
+    """``p_value`` is None when the sample is too short for its bandwidth."""
+
     statistic: float
-    p_value: float
+    p_value: float | None
     n: int
     mean_loss_diff: float
 
     @property
     def significant(self) -> bool:
-        return self.p_value < 0.05
+        return self.p_value is not None and self.p_value < 0.05
 
 
-def _bartlett_hac_variance(diff: FloatArray, horizon_steps: int) -> float:
+def _bartlett_hac_variance(diff: FloatArray, bandwidth: int) -> float:
+    """Newey-West variance of the mean with ``bandwidth`` lags."""
     n = diff.shape[0]
     centered = diff - diff.mean()
     gamma0 = float(centered @ centered) / n
     variance = gamma0
-    max_lag = min(horizon_steps - 1, n - 1)
-    for lag in range(1, max_lag + 1):
+    for lag in range(1, min(bandwidth, n - 1) + 1):
         gamma = float(centered[lag:] @ centered[:-lag]) / n
-        weight = 1.0 - lag / horizon_steps
+        weight = 1.0 - lag / (bandwidth + 1)
         variance += 2.0 * weight * gamma
     return max(variance, 0.0) / n
 
@@ -48,9 +56,19 @@ def _hln_factor(n: int, horizon_steps: int) -> float:
 
 
 def diebold_mariano(
-    loss_a: FloatArray, loss_b: FloatArray, horizon_steps: int = 1
+    loss_a: FloatArray,
+    loss_b: FloatArray,
+    horizon_steps: int = 1,
+    *,
+    hac_lags: int | None = None,
 ) -> DMResult:
-    """Test H0: equal expected loss. Negative statistic favors method A."""
+    """Test H0: equal expected loss. Negative statistic favors method A.
+
+    ``horizon_steps`` is the forecast horizon h. The HAC bandwidth is
+    ``max(h - 1, hac_lags)``. With fewer than ``2 * (bandwidth + 1)``
+    samples the variance cannot be estimated at that bandwidth, so the
+    p-value is None rather than a number that only looks like evidence.
+    """
     if loss_a.shape != loss_b.shape:
         msg = f"shape mismatch: {loss_a.shape} vs {loss_b.shape}"
         raise ValueError(msg)
@@ -66,7 +84,10 @@ def diebold_mariano(
         raise ValueError(msg)
     diff = loss_a - loss_b
     mean_diff = float(diff.mean())
-    variance = _bartlett_hac_variance(diff, horizon_steps)
+    bandwidth = max(horizon_steps - 1, hac_lags or 0)
+    if n < 2 * (bandwidth + 1):
+        return DMResult(float("nan"), None, n, mean_diff)
+    variance = _bartlett_hac_variance(diff, bandwidth)
     if variance == 0.0:
         statistic = 0.0 if mean_diff == 0.0 else float(np.sign(mean_diff) * np.inf)
         p_value = 1.0 if mean_diff == 0.0 else 0.0

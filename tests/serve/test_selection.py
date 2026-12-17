@@ -1,4 +1,5 @@
 import json
+import logging
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,6 +25,9 @@ from grounded_weather_forecast.reports.leaderboard import (
     leaderboard,
     pooled_daily_scores,
     slice_winners,
+)
+from grounded_weather_forecast.serve.evidence import (
+    UnservableConfigError,
 )
 from grounded_weather_forecast.serve.evidence import (
     evaluation_contexts as _evaluation_contexts,
@@ -265,7 +269,7 @@ class TestEvaluationContexts:
         context = {
             "dataset_fingerprint": "ds1",
             "evaluation_created_at": utc(2026, 8, 1).isoformat(),
-            "training_cutoff": utc(2026, 7, 2, 5).isoformat(),
+            "training_cutoff": utc(2026, 7, 12, 23).isoformat(),
             "evaluation_id": "evaluation-fixed",
             "source_kind": "live",
             "source_set_json": '["nws"]',
@@ -282,13 +286,13 @@ class TestEvaluationContexts:
                 "evaluation_id": "evaluation-fixed",
                 "dataset_fingerprint": "ds1",
                 "code_version": "code1",
-                "n": 30,
+                "n": 288,
                 "mae": 1.0,
                 "loss": 1.0,
                 "truth_semantics": "inst",
                 "retained": False,
                 "carried_forward": False,
-                "training_cutoff": utc(2026, 7, 2, 5).isoformat(),
+                "training_cutoff": utc(2026, 7, 12, 23).isoformat(),
             }
         }
         expected = ModelRelease.create(
@@ -296,7 +300,7 @@ class TestEvaluationContexts:
             configuration="cfg1",
             evaluation_ids=("evaluation-fixed",),
             evaluation_contexts=(context,),
-            training_cutoff=utc(2026, 7, 2, 5),
+            training_cutoff=utc(2026, 7, 12, 23),
             selections=payload,
         )
         actual = json.loads(
@@ -309,7 +313,7 @@ class TestEvaluationContexts:
         }
         assert actual["evaluation_contexts"] == [context]
         assert actual["selections"] == payload
-        assert actual["training_cutoff"] == "2026-07-02T05:00:00+00:00"
+        assert actual["training_cutoff"] == "2026-07-12T23:00:00+00:00"
         assert before <= datetime.fromisoformat(actual["promoted_at"]) <= after
         assert select_methods(config, directory) == selected
 
@@ -418,6 +422,11 @@ class TestSelectMethods:
         reason = selection_module._winner_reason({"gate": gate})
         assert fragment in reason
         assert "reference fallback" not in reason
+
+    def test_winner_reason_names_the_selection_metric(self):
+        reason = selection_module._winner_reason({"gate": None, "variable": "pop"})
+        assert reason.startswith("lowest backtest Brier among")
+        assert "MAE" not in reason
 
     def test_winner_per_slice(self, tmp_path):
         config = scored_config(tmp_path)
@@ -1047,8 +1056,12 @@ class TestForecastStatusReason:
         assert Forecast.from_json(legacy).status_reason is None
 
 
-def daily_pool_scores(created, n_times=5):
-    """Far daily buckets, each scored at the requested number of valid times."""
+def daily_pool_scores(created, n_times=9):
+    """Far daily buckets, each scored at the requested number of valid times.
+
+    Nine dates a bucket pool to 27: nine 3-day bootstrap blocks, above the
+    MCS floor of eight, while each fine bucket alone (three blocks) is thin.
+    """
     rng = np.random.default_rng(31)
     methods = (
         "inverse_mse",
@@ -1131,10 +1144,16 @@ class TestPooledDailySelection:
                     "best_provider",
                     "damped_grounded_equal_weight",
                 )
+                if bucket == "D8-10":
+                    # The overflowed leader is unranked on its own board, so
+                    # the slice leader is a reference: it needs no pooled gate.
+                    assert "pooled D3-10" not in chosen.reason
+                    assert chosen.n == 9
+                    continue
             else:
                 assert chosen.method_id == "inverse_mse"
             assert "pooled D3-10" in chosen.reason
-            assert chosen.n == 15  # pooled evidence, not the fine bucket's 5
+            assert chosen.n == 27  # pooled evidence, not the fine bucket's 9
 
     @pytest.mark.parametrize("rule", ["mcs", "seq_mcs"])
     @pytest.mark.parametrize("with_healthy_fallback", [False, True])
@@ -1315,7 +1334,7 @@ class TestPooledDailySelection:
     def test_missing_pooled_reference_can_supply_the_only_healthy_fallback(self):
         reference = pl.col("method_id") == "equal_weight"
         step = (pl.col("valid_time") - utc(2026, 7, 3)).dt.total_days() % 5
-        scores = daily_pool_scores(utc(2026, 8, 1)).with_columns(
+        scores = daily_pool_scores(utc(2026, 8, 1), n_times=5).with_columns(
             (reference & (step == 1)).alias("prediction_overflow"),
             pl.when(reference & (step > 0))
             .then(None)
@@ -1332,7 +1351,16 @@ class TestPooledDailySelection:
         ]
 
 
-def near_tie_scores(created, evaluation_id, best_method, *, rival_offset=1.05):
+def near_tie_scores(
+    created,
+    evaluation_id,
+    best_method,
+    *,
+    rival_offset=1.05,
+    n_times=288,
+    spacing=timedelta(hours=1),
+    seed=11,
+):
     """One hourly 24-48h slice: `best_method` edges `inverse_mse`-vs-`cluster`.
 
     A shared per-time draw plays the weather (it cancels in the paired
@@ -1340,13 +1368,15 @@ def near_tie_scores(created, evaluation_id, best_method, *, rival_offset=1.05):
     supplies the idiosyncratic noise that gives the difference a real
     sampling variance. All three default references are present and clearly
     worse, keeping the MCS gate decisive so the winner is a true argmin pick.
+    288 hourly times span twelve day-long bootstrap blocks (the MCS floor is
+    eight) and exceed the 50 a 24-lag DM bandwidth needs.
     """
-    rng = np.random.default_rng(11)
+    rng = np.random.default_rng(seed)
     pair = ("inverse_mse", "cluster_equal_weight")
     references = ("equal_weight", "best_provider", "damped_grounded_equal_weight")
     rows = []
-    for step in range(30):
-        valid = utc(2026, 7, 1) + timedelta(hours=step)
+    for step in range(n_times):
+        valid = utc(2026, 7, 1) + step * spacing
         truth = 25.0 + rng.normal(0.0, 0.1)
         shared_noise = rng.normal(0.0, 0.3)
         for method in pair + references:
@@ -1539,7 +1569,8 @@ class TestIncumbentRetention:
         )
         store = EProcessStore(tmp_path / "wealth.json", "cfg1", "code1")
         board = leaderboard(frame)
-        assert board.filter(method == candidate)["dm_p_vs_best_provider"].item() > 0.8
+        # Eight hourly rows cannot carry a 24-lag HAC bandwidth: no p-value.
+        assert board.filter(method == candidate)["dm_p_vs_best_provider"].item() is None
         winners = slice_winners(board, frame, rule=rule, eprocess_store=store)
         assert winners.select("method_id", "decision_gate").rows() == [
             ("best_provider", rejection)
@@ -1573,7 +1604,9 @@ class TestIncumbentRetention:
         incumbent = selection_module.promote_methods(config, directory)
         assert incumbent.selections[self.KEY].method_id == candidate
 
-        step = (pl.col("valid_time") - utc(2026, 7, 1)).dt.total_hours()
+        # One step is a day of hourly rows, so the complete matrix spans
+        # enough bootstrap blocks for the MCS to decide.
+        step = (pl.col("valid_time") - utc(2026, 7, 1)).dt.total_days()
         method = pl.col("method_id")
         truth = pl.col("y_true")
         overflow = (method == "equal_weight") & (step >= 9)
@@ -1633,10 +1666,12 @@ class TestIncumbentRetention:
         (config.dataset.dir / "manifest.json").write_text('{"fingerprint":"ds1"}')
         previous = selection_module.promote_methods(config, directory)
 
-        step = (pl.col("valid_time") - utc(2026, 7, 1)).dt.total_hours()
+        # Days of hourly rows: healthy comparisons stay decisive, and the
+        # reference is short (coverage 0.7) only because it overflowed.
+        step = (pl.col("valid_time") - utc(2026, 7, 1)).dt.total_days()
         method = pl.col("method_id")
         contender = method == "cluster_equal_weight"
-        overflow = (method == "equal_weight") & (step == 0)
+        overflow = (method == "equal_weight") & (step < 3)
         latest = prior.filter(step < 10).with_columns(
             pl.lit("latest").alias("evaluation_id"),
             pl.lit(utc(2026, 8, 2)).alias("evaluation_created_at"),
@@ -1826,7 +1861,7 @@ class TestIncumbentRetention:
             )
             extra = frame.filter(pl.col("valid_time") < utc(2026, 7, 1, 10))
             frame = pl.concat(
-                [frame, extra.with_columns(pl.col("valid_time") + timedelta(hours=30))]
+                [frame, extra.with_columns(pl.col("valid_time") + timedelta(hours=288))]
             )
             overflow = (
                 pl.lit(evaluation == "latest")
@@ -1847,7 +1882,7 @@ class TestIncumbentRetention:
             assert (choice.method_id, choice.evaluation_id, choice.n) == (
                 "inverse_mse",
                 evaluation,
-                40,
+                298,
             )
         # A stronger reference must still be able to defeat the challenger, even
         # though it cannot be chosen as the fallback.
@@ -1896,9 +1931,12 @@ class TestIncumbentRetention:
         frame = near_tie_scores(
             utc(2026, 8, 2), "latest", "inverse_mse", rival_offset=2.0
         )
-        frame = frame.filter(pl.col("valid_time") < utc(2026, 7, 1, 10))
-        first = pl.col("valid_time") < utc(2026, 7, 1, 2)
-        last = pl.col("valid_time") >= utc(2026, 7, 1, 8)
+        # Ten days of hourly rows, so healthy comparisons are decisive. The
+        # reference overflows for three (coverage 0.7): short only because
+        # of the overflow, which restores it to every case.
+        frame = frame.filter(pl.col("valid_time") < utc(2026, 7, 11))
+        first = pl.col("valid_time") < utc(2026, 7, 4)
+        last = pl.col("valid_time") >= utc(2026, 7, 9)
         overflow = first & (pl.col("method_id") == "equal_weight")
         abstained = last & (pl.col("method_id") == "inverse_mse")
         frame = frame.with_columns(
@@ -1940,8 +1978,9 @@ class TestIncumbentRetention:
         scores = near_tie_scores(
             utc(2026, 8, 1), "evalone", "inverse_mse", rival_offset=2.0
         )
+        # Present for 231 of 288 hours: coverage just over the 0.8 floor.
         missed = (pl.col("method_id") == "inverse_mse") & (
-            pl.col("valid_time") >= utc(2026, 7, 2)
+            pl.col("valid_time") >= utc(2026, 7, 1) + timedelta(hours=231)
         )
         healthy = scores.with_columns(
             pl.lit("1-3h").alias("lead_bucket"), pl.lit(2.0).alias("lead_hours")
@@ -1962,10 +2001,10 @@ class TestIncumbentRetention:
         chosen = selections[self.KEY]
         if status == "overflow":
             assert chosen.method_id == "cluster_equal_weight"
-            assert chosen.n == 30
+            assert chosen.n == 288
         else:
             assert chosen.method_id == "inverse_mse"
-            assert chosen.n == 24
+            assert chosen.n == 231
         assert selections[("hourly", "temp_c", "1-3h")].method_id == "inverse_mse"
 
     @pytest.mark.parametrize("replacement", [False, True])
@@ -2025,7 +2064,14 @@ class TestIncumbentRetention:
         # paired common-case difference stays inside one bootstrap SE — it
         # must not evict the serving incumbent.
         write_scores(
-            near_tie_scores(utc(2026, 8, 2), "evaltwo", "cluster_equal_weight"),
+            near_tie_scores(
+                utc(2026, 8, 2),
+                "evaltwo",
+                "cluster_equal_weight",
+                # Leads the board by 0.005 over 288 rows, inside one SE.
+                rival_offset=1.005,
+                seed=4,
+            ),
             scores_path(scores_dir, "hourly", "live", "expanding", "evaltwo"),
         )
         second = select_methods(config, scores_dir)
@@ -2076,7 +2122,14 @@ class TestIncumbentRetention:
         )
         select_methods(config, scores_dir)
         write_scores(
-            near_tie_scores(utc(2026, 8, 2), "evaltwo", "cluster_equal_weight"),
+            near_tie_scores(
+                utc(2026, 8, 2),
+                "evaltwo",
+                "cluster_equal_weight",
+                # Leads the board by 0.005 over 288 rows, inside one SE.
+                rival_offset=1.005,
+                seed=4,
+            ),
             scores_path(scores_dir, "hourly", "live", "expanding", "evaltwo"),
         )
         second = select_methods(config, scores_dir)
@@ -2228,14 +2281,113 @@ class TestPruneRaceResilience:
         assert "no live backtest evidence" in reason
 
 
+class TestPinCompatibility:
+    @pytest.mark.parametrize(
+        "product,variable,method,reason",
+        [
+            ("hourly", "pop", "gbm_quantile", "does not support hourly.pop"),
+            ("hourly", "temp_c", "no_such_method", "is not a registered method"),
+            ("weekly", "temp_c", "emos", "which is not served"),
+        ],
+    )
+    def test_promotion_refuses_a_pin_serving_would_refuse(
+        self, tmp_path, monkeypatch, product, variable, method, reason
+    ):
+        config = write_config(
+            tmp_path,
+            extra_toml=f'\n[predict.methods]\n"{product}.{variable}" = "{method}"\n',
+        )
+        TestIncumbentRetention()._pin_fingerprints(monkeypatch)
+        write_scores(
+            near_tie_scores(utc(2026, 8, 1), "eval", "inverse_mse"),
+            tmp_path / "scores" / "scores_fixture.parquet",
+        )
+        with pytest.raises(UnservableConfigError) as raised:
+            selection_module.promote_methods(config, tmp_path / "scores")
+        message = str(raised.value)
+        assert f"[predict.methods] {product}.{variable}" in message
+        assert method in message and reason in message
+        assert raised.value.failure_kind == "promotion_config_unservable"
+        # Refused before the approval commit: nothing was released.
+        assert not list((config.artifacts_dir / "releases").glob("*.json"))
+
+    def test_serving_ignores_an_incompatible_pin(self, tmp_path, caplog):
+        config = write_config(
+            tmp_path,
+            extra_toml='\n[predict.methods]\n"hourly.pop" = "gbm_quantile"\n',
+        )
+        approved = Selection("inverse_mse", reason="lowest backtest Brier", n=30)
+        with caplog.at_level(logging.WARNING, logger=selection_module.__name__):
+            chosen = selection_module.method_for(
+                {("hourly", "pop", "1-3h"): approved}, "hourly", "pop", "1-3h", config
+            )
+        assert chosen == approved
+        assert not chosen.pinned
+        assert "ignoring [predict.methods] hourly.pop" in caplog.text
+        assert "'gbm_quantile' does not support hourly.pop" in caplog.text
+
+    def test_promotion_refuses_a_reference_the_engine_never_scores(
+        self, tmp_path, monkeypatch
+    ):
+        # R3 withheld the median twin for rain amounts; a reference left on it
+        # would skip every fresh evaluation of the slice.
+        config = write_config(
+            tmp_path,
+            extra_toml=(
+                "\n[promotion.references]\n"
+                'precip_mm = ["grounded_median_equal_weight", "equal_weight"]\n'
+            ),
+        )
+        TestIncumbentRetention()._pin_fingerprints(monkeypatch)
+        write_scores(
+            near_tie_scores(utc(2026, 8, 1), "eval", "inverse_mse"),
+            tmp_path / "scores" / "scores_fixture.parquet",
+        )
+        with pytest.raises(UnservableConfigError) as raised:
+            selection_module.promote_methods(config, tmp_path / "scores")
+        assert "[promotion.references] precip_mm" in str(raised.value)
+        assert "'grounded_median_equal_weight' does not support hourly.precip_mm" in (
+            str(raised.value)
+        )
+        assert not list((config.artifacts_dir / "releases").glob("*.json"))
+
+    def test_the_live_references_are_scorable(self, tmp_path):
+        references = '["grounded_equal_weight", "damped_grounded_equal_weight"]'
+        config = write_config(
+            tmp_path,
+            extra_toml="\n[promotion.references]\n"
+            + "".join(
+                f"{variable} = {references}\n"
+                for variable in (
+                    "pressure_sea_hpa",
+                    "wind_speed_ms",
+                    "wind_gust_ms",
+                    "precip_mm",
+                    "precip_sum_mm",
+                )
+            ),
+        )
+        assert selection_module.servable_config_problems(config) == {}
+
+    def test_a_compatible_pin_is_kept(self, tmp_path):
+        config = write_config(
+            tmp_path,
+            extra_toml='\n[predict.methods]\n"hourly.temp_c" = "emos"\n',
+        )
+        assert selection_module.servable_config_problems(config) == {}
+        chosen = selection_module.method_for({}, "hourly", "temp_c", "1-3h", config)
+        assert (chosen.method_id, chosen.pinned) == ("emos", True)
+
+
 class TestPinnedEvidence:
     @pytest.mark.parametrize(
         "method,n,mae,evaluation,overflow",
         [
-            ("best_provider", 30, 5.0, "eval", False),
+            ("best_provider", 288, 5.0, "eval", False),
             ("best_provider", 0, None, None, True),
-            ("absent_method", 0, None, None, False),
-            ("sparse_method", 1, 2.0, "eval", False),
+            # Registered methods: a pin serving cannot run is refused.
+            ("emos", 0, None, None, False),  # no scored rows
+            ("analog_ensemble", 1, 2.0, "eval", False),  # one scored row
         ],
     )
     def test_pin_uses_own_statistics_and_skips_retention(
@@ -2253,7 +2405,7 @@ class TestPinnedEvidence:
             ).alias("y_pred"),
         )
         sparse = scores.head(1).with_columns(
-            pl.lit("sparse_method").alias("method_id"),
+            pl.lit("analog_ensemble").alias("method_id"),
             (pl.col("y_true") + 2.0).alias("y_pred"),
         )
         flagged = (
@@ -2400,10 +2552,16 @@ def approved_archive(tmp_path, monkeypatch):
         ).fingerprint
 
     def evaluate(product, evaluation, day=1):
+        daily = product == "daily"
         scores = near_tie_scores(
-            utc(2026, 8, day), evaluation, "inverse_mse", rival_offset=2.0
+            utc(2026, 8, day),
+            evaluation,
+            "inverse_mse",
+            rival_offset=2.0,
+            n_times=30 if daily else 288,
+            spacing=timedelta(days=1) if daily else timedelta(hours=1),
         )
-        if product == "daily":
+        if daily:
             scores = scores.with_columns(
                 pl.lit("daily").alias("product"),
                 pl.lit("temp_max_c").alias("variable"),
@@ -2889,7 +3047,8 @@ def test_replaced_slice_does_not_leave_its_cutoff_in_combined_release(approved_a
     raw = json.loads(
         (config.artifacts_dir / "releases" / f"{result.release_id}.json").read_text()
     )
-    assert raw["training_cutoff"] == utc(2026, 7, 2, 5).isoformat()
+    # The replacement's last hourly valid time: 288 hours from July 1.
+    assert raw["training_cutoff"] == utc(2026, 7, 12, 23).isoformat()
     daily = next(
         c for c in raw["evaluation_contexts"] if c["evaluation_id"] == "day-original"
     )

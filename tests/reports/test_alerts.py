@@ -471,6 +471,8 @@ def test_serving_diverged_uses_promotion_knobs(tmp_path):
             "n": [30, 5],
             "live_mae": [2.0, 9.0],
             "backtest_mae": [1.0, 1.0],
+            "live_loss": [2.0, 9.0],
+            "backtest_loss": [1.0, 1.0],
         }
     )
     alerts = by_panel(
@@ -480,6 +482,48 @@ def test_serving_diverged_uses_promotion_knobs(tmp_path):
     assert len(alerts) == 1  # the n=5 row is below min_live_n
     assert alerts[0].severity == "red"
     assert "live_gap_factor" in alerts[0].threshold
+
+
+def test_serving_diverged_judges_a_probability_by_brier(tmp_path):
+    # Row one fails on Brier with an unremarkable MAE; row two's MAE doubled
+    # but its Brier, the gate's measure, held.
+    live = pl.DataFrame(
+        {
+            "product": ["hourly", "hourly"],
+            "variable": ["pop", "pop"],
+            "method_id": ["boa", "gbm"],
+            "n": [30, 30],
+            "live_mae": [0.31, 0.6],
+            "backtest_mae": [0.3, 0.3],
+            "live_loss": [0.25, 0.11],
+            "backtest_loss": [0.1, 0.1],
+        }
+    )
+    (alert,) = by_panel(
+        evaluate_alerts(make_inputs(tmp_path, live_vs_backtest=live)),
+        "serving-diverged",
+    )
+    assert alert.message.startswith(
+        "boa [hourly.pop] live Brier 0.250 vs backtest 0.100"
+    )
+
+
+def test_unservable_config_alerts_red(tmp_path):
+    config = write_config(
+        tmp_path,
+        extra_toml=(
+            '\n[predict.methods]\n"hourly.pop" = "gbm_quantile"\n'
+            '\n[promotion.references]\nprecip_sum_mm = ["grounded_median_equal_weight"]\n'
+        ),
+    )
+    alerts = by_panel(
+        evaluate_alerts(make_inputs(tmp_path, config=config)), "config-unservable"
+    )
+    assert {alert.severity for alert in alerts} == {"red"}
+    messages = " | ".join(alert.message for alert in alerts)
+    assert "[predict.methods] hourly.pop" in messages and "'gbm_quantile'" in messages
+    assert "[promotion.references] precip_sum_mm" in messages
+    assert not by_panel(evaluate_alerts(make_inputs(tmp_path)), "config-unservable")
 
 
 def test_serving_status_alerts(tmp_path):

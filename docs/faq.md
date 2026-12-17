@@ -207,9 +207,11 @@ arrived — and some is noise. The system tracks this: `reports/selection_churn.
 reports how often the served method changes, and a high churn rate is itself a
 signal that slices are too thin to decide.
 
-The promotion gate exists to suppress exactly this. If churn is high, keep
-`[promotion] rule = "mcs"` rather than `seq_mcs`: on autocorrelated hourly
-losses the sequential gate promotes far more readily, not less.
+The promotion gate exists to suppress exactly this. If churn is high, use
+`[promotion] rule = "mcs"` (the code default) rather than `seq_mcs`: on
+autocorrelated hourly losses the sequential gate promotes far more readily,
+not less. Check the `rule` in your `config.toml`; the code default applies
+only when it is absent.
 
 ### Why is a method missing from a slice entirely?
 

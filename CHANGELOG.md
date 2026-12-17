@@ -205,6 +205,44 @@ adheres to [Semantic Versioning](https://semver.org/).
   provider columns. A lone forecast was its own median: when its peers went
   missing, an unchanged source alarmed, and a source issued more often than
   its peers was skipped as degenerate.
+- The MCS needs eight bootstrap blocks before it may separate methods
+  (`reports/mcs.py::MIN_BLOCKS`), counted in clock time because slice valid
+  times have gaps. With as few as two blocks the moving-block bootstrap falsely
+  separated two equal-skill methods 28–42% of the time at α = 0.1, against
+  11–22% at eight or more. A thinner slice holds its reference
+  (`mcs_thin_matrix`, which far daily buckets may still pool), leaves the
+  winner's-curse correction null, and does not retain an incumbent. An hourly
+  slice now needs eight days of valid times; a pooled far daily slice 24 dates.
+- Diebold–Mariano keeps its per-product lag floor out of the
+  Harvey–Leybourne–Newbold correction. The floor (24 hourly, 60 minutely, 2
+  daily) was passed as the forecast horizon, which shrank every short-series
+  statistic toward zero (p ≈ 1 for 25 or fewer hourly cases). It now widens
+  only the HAC bandwidth, and a series shorter than twice the bandwidth gets a
+  null p-value instead of a number that only looks like evidence.
+- Winner's-curse corrections on a PoP slice are in Brier and say so. New
+  `curse_metric`, `loss_debiased`, `loss_hybrid` and `loss_hybrid_upper`
+  columns carry them; the `mae_*` columns are filled for MAE slices only, and
+  the verdicts ledger records Brier slices as `winner_bias_brier_mean` apart
+  from the MAE `winner_bias_mean`. A PoP winner's selection reason reads
+  "lowest backtest Brier".
+- The `serving diverged` alert and the served-vs-realized dashboard panel judge
+  a PoP slice by Brier, as the live gate does. `compare_to_backtest` adds
+  `metric`, `live_loss`, `backtest_loss` and `loss_gap`, and live-gate verdicts
+  record `metric`, `live_loss` and `backtest_loss` beside the MAE columns.
+- A `[predict.methods]` pin that serving cannot run (an unregistered method, an
+  unserved target, or a method the target does not support) stops promotion
+  with `UnservableConfigError` before an approval is committed. Serving ignores
+  such a pin with a warning, and `report` raises a red `config unservable`
+  alert. Promotion used to approve it, and every `predict` then refused it.
+  A `[promotion.references]` method the engine never scores for its variable,
+  such as `grounded_median_equal_weight` for rain amounts, is refused the same
+  way: it left every fresh evaluation of the slice unusable. Replace it with
+  `grounded_equal_weight`, which serves the same amounts.
+- Docs no longer say a host runs `mcs`: it is the code default and the
+  recommended rule, and each host's `config.toml` decides. Dated errata give the
+  working `[precipitation.orographic_prior]` form,
+  `effective_at = 2026-12-01T00:00:00-08:00`, in the comprehensive review and
+  its assessment.
 - The climatology-damped precipitation reference serves a zero consensus as
   0.0 mm. Its damping mixed the positive amount climatology into a dry
   ratio-grounded consensus, so any fitted α below 1 turned it back into rain

@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import numpy as np
 import polars as pl
@@ -12,6 +12,8 @@ from grounded_weather_forecast.reports.leaderboard import (
     slice_winners,
 )
 from grounded_weather_forecast.reports.mcs import (
+    MIN_BLOCKS,
+    CollapsedLosses,
     collapsed_loss_matrix,
     model_confidence_set,
 )
@@ -51,7 +53,7 @@ class TestModelConfidenceSet:
         assert result.survivors == ("challenger",)
 
 
-def scores_frame(gap: float, n_times=80, seed=9):
+def scores_frame(gap: float, n_times=200, seed=9):
     """Two methods with independent errors; ``gap`` shrinks the challenger's.
 
     Independent noise streams matter: a deterministic per-case edge would be
@@ -204,10 +206,17 @@ class TestMcsPromotionGate:
         winners = slice_winners(board, scores=scores, rule="mcs", alpha=0.1)
         assert winners["method_id"][0] == "challenger"
 
+    def test_a_clear_winner_on_too_few_clock_blocks_is_held(self):
+        """150 hourly rows span 7 day-blocks: rows enough, blocks not."""
+        scores = scores_frame(gap=0.5, n_times=150)
+        winners = slice_winners(leaderboard(scores), scores=scores, rule="mcs")
+        assert winners["method_id"][0] == "equal_weight"
+        assert winners["gate"][0] == "mcs_thin_matrix"
+
     def test_near_tie_keeps_the_reference(self):
-        # seed 10: the challenger leads on sample MAE (the winner's-curse
+        # seed 2: the challenger leads on sample MAE (the winner's-curse
         # configuration) yet the MCS keeps both, so the reference serves
-        scores = scores_frame(gap=0.0, seed=10)
+        scores = scores_frame(gap=0.0, seed=2)
         board = leaderboard(scores)
         ranked = board.sort("mae")
         assert ranked["method_id"][0] == "challenger"  # lucky on the sample
@@ -597,3 +606,84 @@ class TestGuardedReplacement:
             self.gate((Selection("winner", "reference", mae=1.0),)).method_id
             == "winner"
         )
+
+
+def _collapsed(times):
+    return CollapsedLosses(
+        losses=np.zeros((len(times), 2)),
+        method_ids=("a", "b"),
+        valid_times=np.array(times, dtype="datetime64[us]"),
+    )
+
+
+class TestClockBlocks:
+    """Blocks are counted in clock time, not rows (2026-12-16 review, C1)."""
+
+    def test_contiguous_hourly_rows(self):
+        start = datetime(2026, 3, 1)
+        assert _collapsed([start + timedelta(hours=i) for i in range(150)]).thin(
+            "hourly"
+        )
+        nine_days = _collapsed([start + timedelta(hours=i) for i in range(200)])
+        assert nine_days.clock_blocks("hourly", None) == 9
+        assert not nine_days.thin("hourly")
+
+    def test_gaps_count_only_blocks_that_hold_rows(self):
+        start = datetime(2026, 3, 1)
+        # 200 rows, but crammed into the first and last of 20 days.
+        times = [start + timedelta(minutes=30 * i) for i in range(100)]
+        times += [start + timedelta(days=19, minutes=7 * i) for i in range(100)]
+        collapsed = _collapsed(times)
+        assert collapsed.clock_blocks("hourly", None) == 4
+        assert collapsed.thin("hourly")
+
+    def test_daily_blocks_are_three_days(self):
+        start = datetime(2026, 3, 1)
+        dates = [start + timedelta(days=i) for i in range(24)]
+        assert _collapsed(dates).clock_blocks("daily", None) == 8
+        assert _collapsed(dates[:21]).thin("daily")
+
+    def test_a_configured_length_sets_the_block(self):
+        start = datetime(2026, 3, 1)
+        collapsed = _collapsed([start + timedelta(hours=i) for i in range(96)])
+        assert collapsed.clock_blocks("hourly", 12) == 8
+        assert collapsed.clock_blocks("hourly", None) == 4
+
+
+def _equal_skill(rng, n, phi):
+    """Two equal-skill loss series sharing weather, AR(phi) in their own noise."""
+    noise = rng.standard_normal((n, 2))
+    if phi:
+        for row in range(1, n):
+            noise[row] = phi * noise[row - 1] + np.sqrt(1 - phi**2) * noise[row]
+    return 1.0 + 0.5 * rng.standard_normal((n, 1)) + noise
+
+
+def _false_separation(blocks, length, phi, reps=150):
+    rng = np.random.default_rng(7 * blocks + length + int(10 * phi))
+    false = 0
+    for _ in range(reps):
+        losses = _equal_skill(rng, blocks * length, phi)
+        result = model_confidence_set(
+            losses, ("a", "b"), alpha=0.1, n_bootstrap=200, block_length=length
+        )
+        false += len(result.survivors) < 2
+    return false / reps
+
+
+def test_the_block_floor_removes_the_worst_false_separation():
+    """Two equal-skill methods at alpha 0.1, iid and AR(0.6) noise.
+
+    The moving-block bootstrap is oversized at these lengths: about 0.15
+    even with 8 blocks. With 2 blocks it was 0.28-0.42, which is the regime
+    the floor now holds. The test pins both, so a change to either shows.
+    """
+    admitted, refused = [], []
+    for phi in (0.0, 0.6):
+        for length in (12, 24, 48):
+            admitted.append(_false_separation(MIN_BLOCKS, length, phi))
+            refused.append(_false_separation(2, length, phi))
+    assert max(admitted) <= 0.25
+    assert sum(admitted) / len(admitted) <= 0.2
+    assert min(refused) > sum(admitted) / len(admitted)
+    assert sum(refused) / len(refused) >= 0.28

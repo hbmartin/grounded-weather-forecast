@@ -302,11 +302,16 @@ def _dm_columns(
         case _:
             lead_steps = lead_lo
     # Collapsed losses keep about a day of autocorrelation at every lead, so
-    # short leads get at least that many HAC lags rather than none.
+    # short leads get at least that many HAC lags rather than none. The floor
+    # widens the HAC bandwidth only: the HLN correction uses the lead.
     floor = _DM_LAG_FLOOR.get(product, 0)
-    lags = min(max(lead_steps, floor), max(47, floor), loss_method.shape[0] - 2)
-    horizon_steps = int(max(0, lags)) + 1
-    result = diebold_mariano(loss_method, loss_reference, horizon_steps)
+    lead_lags = min(max(lead_steps, 0.0), max(47, floor), loss_method.shape[0] - 2)
+    result = diebold_mariano(
+        loss_method,
+        loss_reference,
+        int(max(0, lead_lags)) + 1,
+        hac_lags=floor,
+    )
     return skill, result.p_value
 
 
@@ -642,24 +647,24 @@ def _mcs_gate(
     can supply comparisons. Only healthy references are serving fallbacks.
     """
     from grounded_weather_forecast.reports.mcs import (  # noqa: PLC0415
-        collapsed_loss_matrix,
+        collapsed_losses,
         model_confidence_set,
     )
 
     fallback = _reference_fallback(references)
-    built = collapsed_loss_matrix(slice_scores, method_ids=eligible_methods)
-    if built is None or set(built[1]) != set(eligible_methods):
+    built = collapsed_losses(slice_scores, method_ids=eligible_methods)
+    if built is None or set(built.method_ids) != set(eligible_methods):
         return fallback, availability.reason(eligible_methods, "mcs_no_matrix")
-    matrix, methods = built
-    if matrix.shape[0] < _MIN_DM_SAMPLES:
+    product = _slice_product(slice_scores)
+    if built.losses.shape[0] < _MIN_DM_SAMPLES or built.thin(product, block_length):
         return fallback, availability.reason(eligible_methods, "mcs_thin_matrix")
     result = model_confidence_set(
-        matrix,
-        methods,
+        built.losses,
+        built.method_ids,
         alpha=alpha,
         n_bootstrap=n_bootstrap,
         block_length=block_length,
-        product=_slice_product(slice_scores),
+        product=product,
     )
     candidate_id = str(candidate["method_id"])
     reference_ids = tuple(str(reference["method_id"]) for reference in references)

@@ -70,6 +70,20 @@ drives the winner's-curse bootstrap and the retention guard. A positive
 Thinness is never evidence. A three-observation slice cannot rule anything out,
 and a procedure that lets it would demote standing winners on noise.
 
+**`MIN_BLOCKS = 8`: the bootstrap needs eight distinct blocks.** A
+moving-block bootstrap can only resample the blocks the series has. Blocks are
+counted in clock time, as distinct block-length windows that hold a row
+(`CollapsedLosses.clock_blocks`), because a slice's valid times have gaps.
+Below eight, the promotion gate holds the reference with `mcs_thin_matrix`
+(which a far daily bucket may still pool), the winner's-curse correction is
+left null, and the retention guard does not retain. In simulation (two
+equal-skill methods, $\alpha = 0.1$, iid and AR(0.6) noise, block lengths
+12, 24 and 48), two blocks falsely separated the pair 31–36% of the time and
+eight blocks 13–23% (`tests/reports/test_mcs.py`). The bootstrap stays
+oversized at these lengths, but the floor removes the worst of it. In
+practice an hourly slice needs eight days of valid times, and a pooled far
+daily slice 24 dates.
+
 **The common-case filter.** `collapsed_loss_frame` keeps only
 $(\text{issue\_time}, \text{valid\_time})$ cases that *every* method scored, then
 averages absolute loss per valid time per method. Comparing methods on different
@@ -229,8 +243,14 @@ $\beta = \alpha/10$). This hybridization is what keeps the estimator from
 degenerating when the conditioning event is nearly deterministic — pure
 conditional inference has unbounded length there.
 
-Outputs: `mae_hybrid` (median-unbiased, $\tau = 0.5$) and `mae_hybrid_upper` at
-level $(\alpha - \beta)/(1 - \beta)$.
+Outputs: `loss_hybrid` (median-unbiased, $\tau = 0.5$) and `loss_hybrid_upper`
+at level $(\alpha - \beta)/(1 - \beta)$, beside `loss_debiased` (the bootstrap
+estimate). They are in the slice's [selection loss](#selection-loss), named by
+the `curse_metric` column: `mae`, or `brier` for PoP. The `mae_debiased`,
+`mae_hybrid` and `mae_hybrid_upper` columns repeat them for MAE slices only and
+stay null for a Brier slice, so a Brier correction is never read as degrees.
+The verdicts ledger likewise keeps `winner_bias_mean` over MAE slices only and
+records Brier slices as `winner_bias_brier_mean`.
 
 ### Guards
 
@@ -239,8 +259,9 @@ bootstrap SE, or when the common-case argmin disagrees with the served own-case
 winner — in which case only the unconditional bias applies. (Fang & Santos: at
 exact ties the bootstrap is only first-order valid.)
 
-Deltas are applied as **labeled shifts** to the own-case MAE, never as a
-recomputed number from the smaller common-case sample. Otherwise the correction
+Deltas are applied as **labeled shifts** to the own-case selection loss, never
+as a recomputed number from the smaller common-case sample. A Brier row without
+a recorded `loss` is left uncorrected rather than shifting its MAE. Otherwise the correction
 would silently change the sample the headline number refers to.
 
 ---
@@ -265,7 +286,9 @@ The rule applies to:
 - the board order and the reference fallback;
 - DM skill and losses, so PoP skill is a Brier skill score;
 - the MCS loss matrix, the e-process and the incumbent retention guard;
-- the winner's-curse shifts, which apply to the selection loss;
+- the winner's-curse shifts, which apply to the selection loss (§4);
+- the selection reason: "lowest backtest Brier among promotable common-case
+  methods" for PoP;
 - the gap ratio in "Blocked promotions";
 - the live gate (§6).
 
@@ -297,13 +320,14 @@ Then one of three rules (`[promotion] rule`):
 | `mcs` | candidate **in** the MCS and every reference **out** of it |
 | `seq_mcs` | e-process wealth $\ge \ln(1/\alpha)$ against every reference |
 
-`mcs` is the rule this deployment runs (since 2026-12-16; it ran `seq_mcs`
-from 2026-08-07). `alpha = 0.1`. `seq_mcs` remains available, but its wealth
-grows on serially correlated loss differentials even when mean skill is zero
+`mcs` is the code default and the recommended rule; `alpha = 0.1`. A host's
+`config.toml` sets the rule it actually runs, and the release records it.
+`seq_mcs` remains available, but its wealth grows on serially correlated loss
+differentials even when mean skill is zero
 ([theory](../theory.md#but-dm-is-no-longer-what-decides-promotion),
 [assessment](../research/review-assessment-2026-12-16.md#seq_mcs-is-anti-conservative)).
 
-Gate failures can fall back to the best eligible reference by MAE, with
+Gate failures can fall back to the best eligible reference by selection loss, with
 `equal_weight` breaking exact ties. To attribute a shortfall to overflow, count
 the flagged reference rows as available on their original issue and valid times
 and check whether that restores the applicable coverage and sample floors.
@@ -409,8 +433,13 @@ For a probability target both sides are Brier scores in place of MAE. The live
 side is the n-weighted mean of `live_rmse`², which is exact for mean squared
 error. The backtest side is the `loss` recorded on the selection; a release
 without one leaves the slice standing. Replacement candidates are ranked in
-the same loss. The live-gate ledger's `live_mae` and `backtest_mae` stay MAE,
-and the verdict text names the Brier comparison.
+the same loss. The live-gate ledger's `live_mae` and `backtest_mae` stay MAE;
+its `metric`, `live_loss` and `backtest_loss` columns record the comparison the
+gate made (null on rows recorded before them, which were all MAE). The
+dashboard's served-vs-realized panel and its `serving diverged` alert compare
+the same `live_loss` and `backtest_loss` that
+`reports/verification.py::compare_to_backtest` adds, so a PoP slice that fails
+on Brier is flagged there too.
 
 `live_gap_factor = 1.5`, `min_live_n = 24`, evidence window
 `_LIVE_EVIDENCE_WINDOW = 14 days`.
@@ -437,6 +466,22 @@ served different recent cases. If none qualifies, keep the current method and
 statistics. `live gate failed` / `replacement blocked` measurements are
 separate typed diagnostics in `history/live_gate.parquet`, not changes to the
 incumbent's approval reason or content identity. No unscored fallback is synthesized. Config pins remain exempt.
+
+**Pins and references must be servable.** Promotion refuses to run, before
+any approval is committed (`UnservableConfigError`), when:
+
+- a `[predict.methods]` pin names an unregistered method, a target that is not
+  served, or a method `supports_product` rejects for that target. Promotion
+  used to approve such a pin and every `predict` then refused it;
+- a `[promotion.references]` method is unregistered or withheld for that
+  variable in a product it gates. The engine never scores it, so every fresh
+  evaluation of the slice would be skipped.
+
+Serving ignores a bad pin with a logged warning and keeps the approved choice;
+references do not affect serving. `report` raises a red `config unservable`
+alert per problem (`serve/selection.py::servable_config_problems`). These are
+checked at promotion, not when the config loads, so a bad entry stops the next
+approval without stopping `predict`.
 
 `apply_live_gate(fallbacks=...)` remains a compatibility adapter: its candidates
 must pass the same scored quality guard as `replacement_candidates`. Supplying

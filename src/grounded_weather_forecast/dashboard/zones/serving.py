@@ -1,5 +1,6 @@
 """Zone F: serving and self-verification."""
 
+from collections.abc import Mapping
 from datetime import timedelta
 
 import polars as pl
@@ -44,7 +45,7 @@ def _verification_panel(ctx: DashboardContext, derived: Derived) -> Panel:
             return empty_panel(
                 "f1",
                 "f1",
-                "Served vs realized (mae_gap)",
+                "Served vs realized (loss_gap)",
                 "red",
                 "live scores exist but could not be read or scored — this is a "
                 "damaged artifact, not a young archive; check scores_*_live.parquet",
@@ -52,15 +53,15 @@ def _verification_panel(ctx: DashboardContext, derived: Derived) -> Panel:
         return empty_panel(
             "f1",
             "f1",
-            "Served vs realized (mae_gap)",
+            "Served vs realized (loss_gap)",
             "info",
             "not enough realized served forecasts to verify (each slice "
             "needs >= 5 rows whose truth has since arrived)",
         )
     factor = ctx.config.promotion.live_gap_factor
     labels: list[str] = []
-    live_maes: list[float | None] = []
-    backtest_maes: list[float | None] = []
+    live_losses: list[float | None] = []
+    backtest_losses: list[float | None] = []
     rows: list[tuple[str, ...]] = []
     classes: list[tuple[str, ...]] = []
     worst = "ok"
@@ -72,13 +73,14 @@ def _verification_panel(ctx: DashboardContext, derived: Derived) -> Panel:
         labels.append(label)
         # `is not None` admits NaN and every NaN comparison is False, so a
         # broken row rendered green while its cell literally read "nan".
-        # A genuinely absent backtest_mae is different: `compare_to_backtest`
+        # A genuinely absent backtest_loss is different: `compare_to_backtest`
         # left-joins, so a slice with no board row is simply not comparable
-        # and must not raise the verdict.
-        raw = (row["live_mae"], row.get("backtest_mae"), row.get("mae_gap"))
-        live_mae, backtest_mae, gap = (finite_number(value) for value in raw)
-        live_maes.append(live_mae)
-        backtest_maes.append(backtest_mae)
+        # and must not raise the verdict. The loss is the gate's own: MAE, or
+        # Brier for a probability slice.
+        raw = (row.get("live_loss"), row.get("backtest_loss"), row.get("loss_gap"))
+        live_loss, backtest_loss, gap = (finite_number(value) for value in raw)
+        live_losses.append(live_loss)
+        backtest_losses.append(backtest_loss)
         broken = any(
             value is not None and finite_number(value) is None for value in raw
         )
@@ -86,8 +88,8 @@ def _verification_panel(ctx: DashboardContext, derived: Derived) -> Panel:
         if broken:
             gap_class = "cell-unknown"
             worst = "amber" if worst == "ok" else worst
-        elif live_mae is not None and backtest_mae is not None and gap is not None:
-            if live_mae > factor * backtest_mae:
+        elif live_loss is not None and backtest_loss is not None and gap is not None:
+            if live_loss > factor * backtest_loss:
                 gap_class = "cell-bad"
                 worst = "red"
             elif gap > 0:
@@ -96,26 +98,35 @@ def _verification_panel(ctx: DashboardContext, derived: Derived) -> Panel:
         rows.append(
             (
                 label,
+                fmt(row.get("metric")),
                 fmt(row.get("n")),
-                fmt(row.get("live_mae"), 3),
-                fmt(row.get("backtest_mae"), 3),
+                fmt(row.get("live_loss"), 3),
+                fmt(row.get("backtest_loss"), 3),
                 fmt(gap, 3),
                 fmt(row.get("live_bias"), 3),
             )
         )
-        classes.append(("", "", "", "", gap_class, ""))
+        classes.append(("", "", "", "", "", gap_class, ""))
     return Panel(
         panel_id="f1",
-        title="Served vs realized (mae_gap)",
+        title="Served vs realized (loss_gap)",
         status=worst,
         copy=PANEL_COPY["f1"],
         chart=bar_chart(
             labels,
-            [("live MAE", live_maes), ("backtest MAE", backtest_maes)],
-            y_label="MAE",
+            [("live loss", live_losses), ("backtest loss", backtest_losses)],
+            y_label="selection loss (MAE, or Brier for PoP)",
         ),
         table=TableSpec(
-            columns=("slice", "n", "live_mae", "backtest_mae", "mae_gap", "live_bias"),
+            columns=(
+                "slice",
+                "metric",
+                "n",
+                "live_loss",
+                "backtest_loss",
+                "loss_gap",
+                "live_bias",
+            ),
             rows=tuple(rows),
             cell_classes=tuple(classes),
         ),
@@ -290,8 +301,9 @@ def _gate_panel(ctx: DashboardContext) -> Panel | None:
                 "slice",
                 "method",
                 "verdict",
-                "live_mae",
-                "backtest_mae",
+                "metric",
+                "live_loss",
+                "backtest_loss",
                 "n",
                 "detail",
             ),
@@ -301,14 +313,25 @@ def _gate_panel(ctx: DashboardContext) -> Panel | None:
                     f"{r['product']}.{r['variable']}.{r['lead_bucket']}",
                     str(r["method_id"]),
                     str(r["verdict"]),
-                    fmt(finite_number(r["live_mae"]), 3),
-                    fmt(finite_number(r["backtest_mae"]), 3),
+                    *_gate_losses(r),
                     fmt(r["n"]),
                     fmt(r["detail"]),
                 )
                 for r in recent.sort("recorded_at").tail(20).iter_rows(named=True)
             ),
         ),
+    )
+
+
+def _gate_losses(row: Mapping[str, object]) -> tuple[str, str, str]:
+    """A verdict's metric and losses; a row from before them showed MAE."""
+    if row.get("metric") is None:
+        live, promised = row.get("live_mae"), row.get("backtest_mae")
+        return "mae", fmt(finite_number(live), 3), fmt(finite_number(promised), 3)
+    return (
+        str(row["metric"]),
+        fmt(finite_number(row.get("live_loss")), 3),
+        fmt(finite_number(row.get("backtest_loss")), 3),
     )
 
 

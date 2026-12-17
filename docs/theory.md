@@ -609,8 +609,8 @@ rules:
   candidate's *average* skill is zero. Under zero-mean AR(1) differentials
   with lag-1 correlation 0.5, the exact gate code reaches $e \ge 10$ in 44.5% of
   1,500-step runs. The candidate is also chosen as the argmin before testing.
-  This deployment ran `seq_mcs` from 2026-08-07 and returned to `mcs` on
-  2026-12-16.
+  `mcs` is therefore the code default and the recommended rule; a host's
+  `config.toml` chooses the rule it runs.
 - **`legacy`** — the original single-DM rule.
 
 Around them sit BH and e-BH false-discovery control over the comparison family,

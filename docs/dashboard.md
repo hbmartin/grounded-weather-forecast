@@ -112,8 +112,9 @@ importances (with a loud red state when lightgbm is missing and the method
 silently absent from the registry), the fitted anchoring decay timescale and
 its weight curve, and best_provider's per-bucket source rankings.
 
-**F — Serving & self-verification.** Served-vs-realized MAE per slice with
-the `mae_gap` against the backtest's promise (red past
+**F — Serving & self-verification.** Served-vs-realized selection loss per
+slice (MAE, or Brier for PoP, as the live gate measures it) with the
+`loss_gap` against the backtest's promise (red past
 `[promotion].live_gap_factor`), served slices per day stacked by selection
 reason, and the release lineage table — dataset fingerprint → evaluations →
 release → served documents — with stale fingerprints flagged. The degraded
@@ -213,7 +214,8 @@ which lists open runs whenever the chain fails, are authoritative.
 | grounding bias | `reports/leaderboard.py::CONSUMER_TOLERANCES` |
 | baseline implausible | structural heuristic (labeled as such — no knob) |
 | backend swap | leading-expert flip held 0.5d+ within the 3-day drift window |
-| serving diverged | `[promotion].live_gap_factor`, `min_live_n` |
+| serving diverged | `[promotion].live_gap_factor`, `min_live_n`, compared in the selection loss (Brier for PoP) |
+| config unservable | `serve/selection.py::servable_config_problems`: a `[predict.methods]` pin or `[promotion.references]` method that cannot be served or scored |
 | artifacts stale | manifest vs release fingerprints |
 | silent-empty states | manifest sources/snapshots/rows; `LOCATION_TOLERANCE` |
 

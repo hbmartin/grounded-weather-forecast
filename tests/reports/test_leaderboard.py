@@ -366,7 +366,8 @@ class TestDmCollapsesPseudoReplication:
         rng = np.random.default_rng(0)
         start = utc(2026, 3, 1)
         rows = []
-        for i in range(12):
+        # 60 valid times: a 24-lag HAC bandwidth needs at least 50.
+        for i in range(60):
             valid = start + timedelta(hours=i)
             loss_reference = 1.0 + abs(float(rng.normal(0.0, 0.3)))
             loss_challenger = loss_reference + float(rng.normal(0.0, 0.5))
@@ -402,7 +403,7 @@ class TestDmCollapsesPseudoReplication:
         assert p_replicated == pytest.approx(p_single)
         # n still reports every scored row; only the DM test collapses
         n_replicated = replicated.filter(pl.col("method_id") == "challenger")["n"][0]
-        assert n_replicated == 360
+        assert n_replicated == 1800
 
 
 class TestDmComparisonProjection:

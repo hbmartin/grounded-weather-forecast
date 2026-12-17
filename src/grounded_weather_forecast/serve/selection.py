@@ -6,6 +6,7 @@ pins override, and any slice with no evidence falls back to a named default —
 never to silence.
 """
 
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -15,10 +16,19 @@ from typing import NamedTuple, cast
 
 import polars as pl
 
+from grounded_weather_forecast.blenders.registry import (
+    available_methods,
+    supports_product,
+)
 from grounded_weather_forecast.config import Config
 from grounded_weather_forecast.contracts import (
+    DAILY_VARIABLES,
+    HOURLY_VARIABLES,
     RAIN_VARIABLES,
+    Product,
     TruthSemantics,
+    daily_variable,
+    hourly_variable,
     is_probability,
 )
 from grounded_weather_forecast.dataset.signatures import (
@@ -30,7 +40,10 @@ from grounded_weather_forecast.evaluation import (
     config_fingerprint,
     dataset_fingerprint,
 )
-from grounded_weather_forecast.metrics.selection_loss import metric_label
+from grounded_weather_forecast.metrics.selection_loss import (
+    metric_label,
+    selection_metric,
+)
 from grounded_weather_forecast.reports.eprocess import (
     EProcessStore,
     product_eprocess_store,
@@ -71,6 +84,7 @@ from grounded_weather_forecast.serve.evidence import (
     EvidenceSummary,
     GateVerdict,
     PromotionEvidenceError,
+    UnservableConfigError,
     ValidatedContexts,
 )
 from grounded_weather_forecast.serve.provenance import (
@@ -116,6 +130,9 @@ RAIN_AMOUNT_METHOD = "orographic_equal_weight"
 RAIN_AMOUNT_VARIABLES: frozenset[str] = frozenset({"precip_mm", "precip_sum_mm"})
 DEGRADED_METHODS: frozenset[str] = frozenset({DEGRADED_METHOD, RAIN_AMOUNT_METHOD})
 _LIVE_KEY = ("product", "variable", "lead_bucket", "method_id")
+_LOGGER = logging.getLogger(__name__)
+# (product, variable, reason) this process has already logged.
+_WARNED_PINS: set[tuple[str, str, str]] = set()
 # How long a served row may still testify. A module constant rather than a
 # config field on purpose: a new field changes `repr(config)`, hence
 # `config_fingerprint`, which would invalidate every score and release once.
@@ -314,13 +331,109 @@ def _approved_choices(
     return selections
 
 
-def _pins(config: Config) -> dict[tuple[str, str], str]:
+def _configured_pins(config: Config) -> dict[tuple[str, str], str]:
     """``[predict.methods]`` keys are ``"<product>.<variable>"``."""
     pinned: dict[tuple[str, str], str] = {}
     for key, method_id in config.predict.methods.items():
         product, _, variable = key.partition(".")
         if product and variable:
             pinned[(product, variable)] = method_id
+    return pinned
+
+
+def _method_problem(product: str, variable: str, method_id: str) -> str | None:
+    """Why ``method_id`` cannot run for this product variable, or ``None``."""
+    try:
+        kind = Product(product)
+        spec = (daily_variable if kind is Product.DAILY else hourly_variable)(variable)
+    except (KeyError, ValueError):
+        return f"{method_id!r} is set for {product}.{variable}, which is not served"
+    if method_id not in available_methods():
+        return f"{method_id!r} is not a registered method"
+    if not supports_product(method_id, kind, spec):
+        return f"{method_id!r} does not support {product}.{variable}"
+    return None
+
+
+def incompatible_pins(config: Config) -> dict[tuple[str, str], str]:
+    """Pins serving would refuse, with the reason (naming the method)."""
+    return {
+        key: problem
+        for key, method_id in _configured_pins(config).items()
+        if (problem := _method_problem(*key, method_id)) is not None
+    }
+
+
+def _reference_products(variable: str) -> tuple[str, ...]:
+    """The gated products a ``[promotion.references]`` override applies to."""
+    return tuple(
+        product.value
+        for product, specs in (
+            (Product.HOURLY, HOURLY_VARIABLES),
+            (Product.DAILY, DAILY_VARIABLES),
+        )
+        if any(spec.name == variable for spec in specs)
+    )
+
+
+def unscorable_references(config: Config) -> dict[str, str]:
+    """``[promotion.references]`` entries the engine can never score.
+
+    A reference that is unregistered, or that ``supports_product`` withholds
+    for the variable (as R3 withheld the median twin for rain amounts), never
+    appears in fresh scores, so every new evaluation of the slice is skipped.
+    """
+    problems: dict[str, str] = {}
+    for variable, methods in config.promotion.references.items():
+        products = _reference_products(variable)
+        if not products:
+            problems[variable] = f"{variable} is not an hourly or daily variable"
+            continue
+        reasons = [
+            problem
+            for method_id in methods
+            for product in products
+            if (problem := _method_problem(product, variable, method_id)) is not None
+        ]
+        if reasons:
+            problems[variable] = "; ".join(reasons)
+    return problems
+
+
+def servable_config_problems(config: Config) -> dict[str, str]:
+    """Every pin or gate reference serving or evidence cannot honour."""
+    return {
+        **{
+            f"[predict.methods] {product}.{variable}": problem
+            for (product, variable), problem in incompatible_pins(config).items()
+        },
+        **{
+            f"[promotion.references] {variable}": problem
+            for variable, problem in unscorable_references(config).items()
+        },
+    }
+
+
+def _require_servable_config(config: Config) -> None:
+    """Refuse to promote under configuration that cannot be honoured."""
+    if problems := servable_config_problems(config):
+        raise UnservableConfigError(problems)
+
+
+def _pins(config: Config) -> dict[tuple[str, str], str]:
+    """The pins serving can honour.
+
+    An incompatible pin is logged and ignored, so an approval made before the
+    pin was edited keeps serving instead of every ``predict`` failing on it.
+    Promotion refuses such a pin outright (``_require_servable_config``), and
+    ``report`` raises a red ``config unservable`` alert.
+    """
+    pinned = _configured_pins(config)
+    for key, problem in incompatible_pins(config).items():
+        if (*key, problem) not in _WARNED_PINS:
+            _WARNED_PINS.add((*key, problem))
+            _LOGGER.warning("ignoring [predict.methods] %s: %s", ".".join(key), problem)
+        del pinned[key]
     return pinned
 
 
@@ -957,7 +1070,8 @@ def _elect_slices(
 
 def _winner_reason(row: Mapping[str, object]) -> str:
     """Preserve the decision gate when a reference replaces the board leader."""
-    reason = "lowest backtest MAE among promotable common-case methods"
+    label = metric_label(str(row.get("variable", "")))
+    reason = f"lowest backtest {label} among promotable common-case methods"
     gate = decision_gate(row)
     if gate not in (None, ELIGIBILITY, POOLED_SCOPE):
         reason = f"reference fallback: {gate}"
@@ -1044,6 +1158,7 @@ def _promote_methods(
     products: frozenset[str] | None,
     telemetry: _PromotionTelemetry,
 ) -> PromotionResult:
+    _require_servable_config(config)
     snapshot = read_approval_snapshot(config.artifacts_dir / "releases")
     dataset = dataset_id or dataset_fingerprint(config)
     provenance = PromotionProvenance(
@@ -1376,6 +1491,9 @@ def apply_live_gate(
                     measured.mae,
                     float(selected.mae or 0.0),
                     measured.n,
+                    metric=selection_metric(key[1]),
+                    live_loss=measured.loss,
+                    backtest_loss=_backtest_loss(selected, key[1]),
                 )
             )
         if fallback is None:

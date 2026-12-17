@@ -602,7 +602,24 @@ def test_live_gate_diagnostic_ledger_is_visible_in_report(tmp_path):
         1.0,
         30,
     )
-    evidence.record_live_gate(config, (verdict,), now=NOW)
+    # A PoP slice is gated on Brier; its MAE fields are not the comparison.
+    brier = GateVerdict(
+        "hourly",
+        "pop",
+        "0-1h",
+        "inverse_mse",
+        "evaluation",
+        "release",
+        "blocked",
+        "live gate failed",
+        0.4,
+        0.3,
+        30,
+        metric="brier",
+        live_loss=0.25,
+        backtest_loss=0.1,
+    )
+    evidence.record_live_gate(config, (verdict, brier), now=NOW)
     ctx = collect_context(config, now=NOW)
     panel = next(
         p for p in serving.build(ctx, derive(ctx)).panels if p.panel_id == "f4"
@@ -613,13 +630,17 @@ def test_live_gate_diagnostic_ledger_is_visible_in_report(tmp_path):
         "slice",
         "method",
         "verdict",
-        "live_mae",
-        "backtest_mae",
+        "metric",
+        "live_loss",
+        "backtest_loss",
         "n",
         "detail",
     )
-    assert panel.table.rows[0][4:7] == ("5.000", "1.000", "30")
-    assert "replacement blocked" in panel.table.rows[0][-1]
+    rows = {row[1]: row for row in panel.table.rows}
+    # A verdict recorded before the loss fields existed was measured in MAE.
+    assert rows["hourly.temp_c.0-1h"][4:8] == ("mae", "5.000", "1.000", "30")
+    assert "replacement blocked" in rows["hourly.temp_c.0-1h"][-1]
+    assert rows["hourly.pop.0-1h"][4:8] == ("brier", "0.250", "0.100", "30")
 
 
 def test_live_gate_panel_formats_nullable_measurements(tmp_path):
@@ -646,4 +667,5 @@ def test_live_gate_panel_formats_nullable_measurements(tmp_path):
         p for p in serving.build(ctx, derive(ctx)).panels if p.panel_id == "f4"
     )
     assert panel.status == "amber"
-    assert panel.table.rows[0][4:] == ("—", "—", "—", "—")
+    # A row without a metric predates it, when every verdict was MAE.
+    assert panel.table.rows[0][4:] == ("mae", "—", "—", "—", "—")

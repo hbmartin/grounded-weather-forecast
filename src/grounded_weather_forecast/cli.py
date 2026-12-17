@@ -1394,11 +1394,16 @@ def _run_backtest_command(
     )
     from grounded_weather_forecast.serve.evidence import (  # noqa: PLC0415
         PromotionEvidenceError,
+        UnservableConfigError,
     )
 
     try:
         return _backtest_products(config, args, result=result)
-    except (PromotionEvidenceError, ApprovalPublicationError) as error:
+    except (
+        PromotionEvidenceError,
+        ApprovalPublicationError,
+        UnservableConfigError,
+    ) as error:
         print(f"promotion failed: {error}", file=sys.stderr)
         result.promotion = CommandOutcome(
             1,

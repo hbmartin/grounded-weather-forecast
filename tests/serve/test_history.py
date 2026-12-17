@@ -336,6 +336,72 @@ class TestVerification:
         row = compared.row(0, named=True)
         assert row["backtest_mae"] == pytest.approx(1.0)
         assert row["mae_gap"] == pytest.approx(row["live_mae"] - 1.0)
+        assert row["metric"] == "mae"
+        # A board from before the ``loss`` column promises its MAE.
+        assert row["backtest_loss"] == pytest.approx(1.0)
+        assert row["loss_gap"] == pytest.approx(row["mae_gap"])
+
+    @staticmethod
+    def selection_live():
+        return pl.DataFrame(
+            {
+                "product": ["hourly", "hourly"],
+                "variable": ["temp_c", "pop"],
+                "lead_bucket": ["1-3h", "1-3h"],
+                "method_id": ["m", "m"],
+                "n": [30, 30],
+                "live_mae": [1.5, 0.4],
+                "live_rmse": [2.0, 0.5],
+            }
+        )
+
+    def test_a_probability_is_compared_in_brier(self):
+        board = pl.DataFrame(
+            {
+                "product": ["hourly"] * 3,
+                "variable": ["temp_c", "pop", "pop"],
+                "lead_bucket": ["1-3h"] * 3,
+                "method_id": ["m"] * 3,
+                "n": [10, 10, 30],
+                "mae": [1.0, 0.3, 0.3],
+                "loss": [1.0, 0.08, 0.12],
+            }
+        )
+        rows = {
+            row["variable"]: row
+            for row in compare_to_backtest(self.selection_live(), board).iter_rows(
+                named=True
+            )
+        }
+        assert rows["temp_c"]["metric"] == "mae"
+        assert rows["temp_c"]["live_loss"] == pytest.approx(1.5)
+        assert rows["pop"]["metric"] == "brier"
+        # Live Brier is the squared live RMSE; the promise is n-weighted.
+        assert rows["pop"]["live_loss"] == pytest.approx(0.25)
+        assert rows["pop"]["backtest_loss"] == pytest.approx(0.11)
+        assert rows["pop"]["loss_gap"] == pytest.approx(0.14)
+        assert rows["pop"]["backtest_mae"] == pytest.approx(0.3)
+
+    def test_a_legacy_board_leaves_brier_without_a_promise(self):
+        board = pl.DataFrame(
+            {
+                "product": ["hourly", "hourly"],
+                "variable": ["temp_c", "pop"],
+                "lead_bucket": ["1-3h", "1-3h"],
+                "method_id": ["m", "m"],
+                "n": [10, 10],
+                "mae": [1.0, 0.3],
+            }
+        )
+        rows = {
+            row["variable"]: row
+            for row in compare_to_backtest(self.selection_live(), board).iter_rows(
+                named=True
+            )
+        }
+        assert rows["temp_c"]["backtest_loss"] == pytest.approx(1.0)
+        assert rows["pop"]["backtest_loss"] is None
+        assert rows["pop"]["loss_gap"] is None
 
     def test_scores_daily_rows_against_daily_truth(self, tmp_path):
         path = tmp_path / "history.parquet"

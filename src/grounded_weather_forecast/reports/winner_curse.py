@@ -40,10 +40,15 @@ import polars as pl
 from scipy.stats import norm
 
 from grounded_weather_forecast.backtest.scores import with_default_score_semantics
+from grounded_weather_forecast.metrics.selection_loss import (
+    BRIER,
+    MAE,
+    selection_metric,
+)
 from grounded_weather_forecast.reports.mcs import (
     _block_indices,
     block_length_for,
-    collapsed_loss_matrix,
+    collapsed_losses,
 )
 from grounded_weather_forecast.selection_decisions import argmin_selected
 
@@ -58,12 +63,23 @@ _PROJECTION_DRAWS = 2000
 _BISECT_STEPS = 80
 _DENOMINATOR_FLOOR = 1e-12
 
+# ``loss_*`` are in the slice's selection loss, named by ``curse_metric``
+# (``mae`` or ``brier``). ``mae_*`` repeat them for MAE slices only, so a
+# Brier correction can never be read as degrees.
 CURSE_COLUMNS: tuple[tuple[str, pl.DataType], ...] = (
+    ("curse_metric", pl.String()),
     ("winner_bias", pl.Float64()),
+    ("loss_debiased", pl.Float64()),
+    ("loss_hybrid", pl.Float64()),
+    ("loss_hybrid_upper", pl.Float64()),
     ("mae_debiased", pl.Float64()),
     ("mae_hybrid", pl.Float64()),
     ("mae_hybrid_upper", pl.Float64()),
     ("near_tie_flag", pl.Boolean()),
+)
+_SHIFTS = (
+    ("loss_hybrid", "mae_hybrid_shift"),
+    ("loss_hybrid_upper", "mae_hybrid_upper_shift"),
 )
 
 
@@ -266,35 +282,20 @@ def winner_curse_adjusted(
                 slice_scores = slice_scores.filter(
                     pl.col("semantics") == row["truth_semantics"]
                 )
-            collapsed = collapsed_loss_matrix(slice_scores)
-            if collapsed is not None:
-                losses, method_ids = collapsed
+            collapsed = collapsed_losses(slice_scores)
+            if collapsed is not None and not collapsed.thin(
+                str(row["product"]), block_length
+            ):
                 correction = _slice_correction(
-                    losses,
-                    method_ids,
+                    collapsed.losses,
+                    collapsed.method_ids,
                     str(row["method_id"]),
                     n_bootstrap=n_bootstrap,
                     block_length=block_length,
                     alpha=alpha,
                     product=str(row["product"]),
                 )
-                # The deltas are in the selection loss the matrix holds:
-                # MAE, or Brier for a probability target.
-                loss = row.get("loss")
-                mae = float(loss if isinstance(loss, (int, float)) else row["mae"])
-                bias = correction["winner_bias"]
-                record["winner_bias"] = bias
-                if bias is not None:
-                    record["mae_debiased"] = mae - float(cast("float", bias))
-                if correction["mae_hybrid_shift"] is not None:
-                    record["mae_hybrid"] = mae + float(
-                        cast("float", correction["mae_hybrid_shift"])
-                    )
-                if correction["mae_hybrid_upper_shift"] is not None:
-                    record["mae_hybrid_upper"] = mae + float(
-                        cast("float", correction["mae_hybrid_upper_shift"])
-                    )
-                record["near_tie_flag"] = correction["near_tie_flag"]
+                record |= _corrected(row, correction)
         rows.append(record)
     columns = [
         pl.Series(name, [record[name] for record in rows], dtype=dtype)
@@ -352,13 +353,14 @@ def should_retain_incumbent(
             pl.col("semantics") == winner_row["truth_semantics"]
         )
     served = str(winner_row["method_id"])
-    collapsed = collapsed_loss_matrix(
+    collapsed = collapsed_losses(
         slice_scores,
         method_ids=(served, incumbent_method),
     )
-    if collapsed is None:
+    configured = promotion.mcs_block_length if promotion is not None else None
+    if collapsed is None or collapsed.thin(str(winner_row["product"]), configured):
         return False
-    losses, method_ids = collapsed
+    losses, method_ids = collapsed.losses, collapsed.method_ids
     n_times, n_methods = losses.shape
     if (
         n_times < _MIN_TIMES
@@ -375,11 +377,7 @@ def should_retain_incumbent(
     n_bootstrap = (
         promotion.mcs_bootstrap if promotion is not None else _DEFAULT_BOOTSTRAP
     )
-    block_length = block_length_for(
-        str(winner_row["product"]),
-        n_times,
-        promotion.mcs_block_length if promotion is not None else None,
-    )
+    block_length = block_length_for(str(winner_row["product"]), n_times, configured)
     indices = _block_indices(rng, n_times, block_length, n_bootstrap)
     se = float(np.std(diffs[indices].mean(axis=1)))
     if not math.isfinite(se) or se <= 0.0:
@@ -389,16 +387,60 @@ def should_retain_incumbent(
     return float(diffs.mean()) <= _RETENTION_SE_MULT * se
 
 
+def _corrected(
+    row: Mapping[str, object], correction: Mapping[str, object]
+) -> dict[str, object]:
+    """The slice's corrected losses, in its own selection metric.
+
+    The deltas come from the collapsed matrix, which holds the selection loss:
+    MAE, or Brier for a probability target. They shift the row's ``loss``. A
+    probability row without one is left uncorrected rather than shifting its
+    MAE by a Brier delta.
+    """
+    metric = selection_metric(str(row["variable"]))
+    record: dict[str, object] = {
+        "curse_metric": metric,
+        "winner_bias": correction["winner_bias"],
+        "near_tie_flag": correction["near_tie_flag"],
+    }
+    loss = row.get("loss")
+    if not isinstance(loss, (int, float)) or not math.isfinite(loss):
+        loss = row.get("mae") if metric == MAE else None
+    if not isinstance(loss, (int, float)):
+        return record
+    if (bias := correction["winner_bias"]) is not None:
+        record["loss_debiased"] = float(loss) - float(cast("float", bias))
+    for column, shift in _SHIFTS:
+        if (delta := correction[shift]) is not None:
+            record[column] = float(loss) + float(cast("float", delta))
+    if metric == MAE:
+        for name in ("debiased", "hybrid", "hybrid_upper"):
+            record[f"mae_{name}"] = record.get(f"loss_{name}")
+    return record
+
+
 def winner_curse_verdicts(winners: pl.DataFrame) -> dict[str, float]:
-    """Scalar diagnostics for the verdicts ledger."""
+    """Scalar diagnostics for the verdicts ledger.
+
+    ``winner_bias_mean`` averages MAE slices only, in the variable's units;
+    Brier slices get their own ``winner_bias_brier_mean``. Mixing them made
+    the ledger mean a sum of degrees and squared probabilities.
+    """
     if winners.is_empty() or "winner_bias" not in winners.columns:
         return {}
-    biases = winners["winner_bias"].drop_nulls()
-    if biases.is_empty():
+    metric = (
+        pl.col("curse_metric").fill_null(MAE)
+        if "curse_metric" in winners.columns
+        else pl.lit(MAE)
+    )
+    result: dict[str, float] = {}
+    for name, value in ((MAE, ""), (BRIER, "_brier")):
+        biases = winners.filter(metric == name)["winner_bias"].drop_nulls()
+        if not biases.is_empty():
+            result[f"winner_bias{value}_mean"] = float(cast("float", biases.mean()))
+            result[f"winner_bias{value}_slices"] = float(biases.len())
+    if not result:
         return {}
     flags = winners["near_tie_flag"].drop_nulls()
-    return {
-        "winner_bias_mean": float(cast("float", biases.mean())),
-        "winner_bias_slices": float(biases.len()),
-        "near_tie_slices": float(flags.sum()) if not flags.is_empty() else 0.0,
-    }
+    result["near_tie_slices"] = float(flags.sum()) if not flags.is_empty() else 0.0
+    return result
