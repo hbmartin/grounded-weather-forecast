@@ -3,7 +3,7 @@
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO, Literal
@@ -73,6 +73,9 @@ class RetainedScore:
 class SkipRecord:
     inputs: BacktestInputs | None
     scores: tuple[RetainedScore, ...]
+    # ``evaluation.election_identity`` of the approvals these scores last
+    # elected; ``None`` for a record written before it was tracked.
+    election: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,7 +230,10 @@ def read_record(config: Config) -> SkipRecord | None:
             _valid_reference(score) and score.sha256 for score in scores
         ):
             return None
-        return SkipRecord(raw["inputs"], scores)
+        election = raw.get("election")
+        return SkipRecord(
+            raw["inputs"], scores, election if isinstance(election, str) else None
+        )
     except (FileNotFoundError, KeyError, TypeError, ValueError):
         return None
 
@@ -417,23 +423,65 @@ def verify_retained_scores(config: Config, record: SkipRecord) -> bool:
 
 
 def record_evaluated_run(
-    config: Config, inputs: BacktestInputs, score_files: Mapping[str, Path]
+    config: Config,
+    inputs: BacktestInputs,
+    score_files: Mapping[str, Path],
+    *,
+    election: str,
 ) -> None:
-    path = skip_record_path(config)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    scores = [
+    scores = tuple(
         RetainedScore(
             product, file.name, file.stem.rsplit("_", 1)[-1], _file_hash(file)
         )
         for product, file in sorted(score_files.items())
-    ]
+    )
+    _write_record(config, SkipRecord(inputs, scores, election))
+
+
+def record_election(config: Config, record: SkipRecord, election: str) -> None:
+    """Note that the retained scores have elected under ``election``."""
+    _write_record(config, replace(record, election=election))
+
+
+def _write_record(config: Config, record: SkipRecord) -> None:
+    path = skip_record_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": _RECORD_VERSION,
         "recorded_at": datetime.now(UTC).isoformat(),
-        "inputs": inputs,
-        "score_files": [asdict(score) for score in scores],
+        "inputs": record.inputs,
+        "score_files": [asdict(score) for score in record.scores],
+        "election": record.election,
     }
     atomic_write_text(json.dumps(payload, indent=2, sort_keys=True), path)
+
+
+def retained_datasets(config: Config, record: SkipRecord) -> dict[str, set[str]] | None:
+    """Products per dataset fingerprint stamped on the retained scores.
+
+    Scores reused by a skip were evaluated on an earlier manifest than the one
+    published now, so a re-election must ask for their own dataset. ``None``
+    when a score does not carry one; call after ``verify_retained_scores``.
+    """
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
+    directory = config.dataset.dir / "scores"
+    datasets: dict[str, set[str]] = {}
+    for score in record.scores:
+        try:
+            with pq.ParquetFile(directory / score.filename) as parquet:
+                first = next(
+                    parquet.iter_batches(batch_size=1, columns=["dataset_fingerprint"]),
+                    None,
+                )
+        except (OSError, ValueError, KeyError):
+            return None
+        rows = first.to_pylist() if first is not None else []
+        dataset = rows[0].get("dataset_fingerprint") if rows else None
+        if not isinstance(dataset, str) or not dataset:
+            return None
+        datasets.setdefault(dataset, set()).add(score.product)
+    return datasets
 
 
 def clear_record(config: Config) -> None:

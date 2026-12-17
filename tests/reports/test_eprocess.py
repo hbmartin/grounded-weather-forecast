@@ -181,6 +181,44 @@ class TestStorePersistence:
         assert payload["config_fingerprint"] == "cfg1"
         assert "key" in payload["entries"]
 
+    def test_a_detached_store_bets_without_touching_the_original(self, tmp_path):
+        store = make_store(tmp_path)
+        store.update_pair("key", np.array([1.0]), np.array([2.0]), times(1))
+        detached = store.detached()
+        detached.update_pair(
+            "key", np.array([1.0, 1.0]), np.array([2.0, 2.0]), times(2)
+        )
+        assert detached.entries["key"].t > store.entries["key"].t == 1
+        with pytest.raises(RuntimeError, match="read-only"):
+            detached.save()
+        assert not store.path.exists()
+
+    def test_only_current_score_identity_matches(self, tmp_path):
+        from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
+            code_identity,
+            config_fingerprint,
+        )
+        from grounded_weather_forecast.reports.eprocess import (  # noqa: PLC0415
+            evidence_matches,
+        )
+
+        config = write_config(tmp_path)
+        current = pl.DataFrame(
+            {
+                "code_version": [code_identity()] * 2,
+                "config_fingerprint": [config_fingerprint(config)] * 2,
+            }
+        )
+        assert evidence_matches(config, current)
+        for column in ("code_version", "config_fingerprint"):
+            stale = current.with_columns(pl.lit("old").alias(column))
+            assert not evidence_matches(config, stale)
+        mixed = pl.concat(
+            [current, current.with_columns(pl.lit("old").alias("code_version"))]
+        )
+        assert not evidence_matches(config, mixed)
+        assert not evidence_matches(config, current.drop("code_version"))
+
     def test_pair_key_shape(self):
         key = pair_key("hourly", "temp_c", "mean", "0-1h", "cand", "ref")
         assert key == "hourly|temp_c|mean|0-1h|cand|ref"

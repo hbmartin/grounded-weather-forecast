@@ -44,6 +44,21 @@ adheres to [Semantic Versioning](https://semver.org/).
   and the output directories. E-process wealth still resets when its betting
   rule changes. Existing evidence is invalidated once.
   ([ADR 0007](docs/adr/0007-evidence-identity-is-the-evaluation-import-closure.md))
+  The code left outside now has identities of its own:
+  - The input preparation that picks each product's matrix, minute truth grid
+    and request moved from the CLI into `backtest/inputs.py`, inside the
+    closure, so a change there rotates evidence and a CLI edit does not.
+  - A `[promotion]` or selection-code change rotates an election identity
+    recorded with the retained scores. A scheduled backtest that skips
+    elects those scores again, on the dataset they were scored on, so the new
+    rule applies without another fit. Before, it kept the old approval.
+  - `report` advances e-process wealth only from a board under the current
+    evidence identity; older boards are still compared and reported.
+  - Served history rows and shadow captures record the serving build. Once
+    the current build has `min_live_n` cases, the live gate can demote on
+    them alone, so a serving regression is not diluted by the previous
+    build's healthy cases. A frozen shadow enrollment rejects captures from
+    another serving build.
 - PoP is selected on Brier score instead of MAE. Every ranking, DM/MCS/e-process
   test, winner's-curse correction and the live gate use squared error for
   probability targets (`loss` board column, `metrics/selection_loss.py`).

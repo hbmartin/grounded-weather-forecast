@@ -154,6 +154,13 @@ Two operational properties make this safe to run nightly:
   `reports/eprocess.py`, so a changed bettor also resets it. It is deliberately **not** keyed to the dataset fingerprint: new
   data arriving is the normal case, and resetting on it would destroy the
   accumulated evidence the method exists to accumulate.
+- **Only current evidence bets.** `report` advances and saves the store only
+  from a live score board whose every row carries the current evidence code
+  and config identity (`reports/eprocess.py::evidence_matches`). An older
+  board is still compared and reported, on `EProcessStore.detached()`, a copy
+  that cannot be saved. Otherwise a reset store would be seeded with bets on
+  obsolete evidence, and its cursor would then skip those times when current
+  scores arrive.
 
 ---
 
@@ -421,7 +428,7 @@ products, carried choices still pass the live gate even when no new winner exist
 Replacement candidates must have validated current evidence; without a qualifying
 reference the incumbent stays and records the blocked verdict.
 
-*Implemented in: `serve/selection.py::apply_live_gate`, `_live_verdict`*
+*Implemented in: `serve/selection.py::apply_live_gate`, `_live_verdict`, `_gate_failure`*
 
 Promotion is not permanent. An unpinned method whose realized error exceeds
 its backtest promise fails the live gate:
@@ -450,11 +457,22 @@ a day, while a 24–48 h forecast's truth arrives a day or two later, so no sing
 release ever accumulates 24 scored cases on its own. Without pooling the gate
 would never fire.
 
+Pooling also dilutes a serving change: a serving-only commit keeps the score
+approvals, so up to 14 days of healthy cases from the previous build sit beside
+the new build's errors. Each history row records the `serving_build` that
+served it (`evaluation.serving_identity()`), and the gate applies the same test
+to the current build's cases alone. Once those reach `min_live_n`, a failure
+there demotes even when the pooled evidence passes; the verdict ends "in the
+current serving build", and replacements are judged against that failing loss.
+The current build can only add a demotion, never keep a method the pooled
+evidence fails. Rows written before the column existed, or rebuilt from an
+archived document, have no build and count only in the pool.
+
 Replacement candidates are eligible members of `gate_references`, including
 per-variable overrides and the minutely interpolation/persistence references.
 References themselves are monitored. The current method cannot replace itself.
 A candidate must have finite nonnegative backtest MAE **strictly below** the
-failing method's pooled live MAE. When the reference also has at least
+failing method's live MAE (pooled, or the current build's when that failed). When the reference also has at least
 `min_live_n` compatible live cases, its live MAE must be strictly lower and
 must not exceed `live_gap_factor` times its own backtest MAE.
 

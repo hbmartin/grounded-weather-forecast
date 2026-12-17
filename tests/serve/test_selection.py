@@ -2504,7 +2504,11 @@ class TestReferenceReplacementIntegration:
                 "live_mae": [10.0],
             }
         )
-        monkeypatch.setattr(selection_module, "_live_verification", lambda *_: live)
+        monkeypatch.setattr(
+            selection_module,
+            "_live_verification",
+            lambda *_: selection_module._LiveEvidence(live, pl.DataFrame()),
+        )
         replaced = select_methods(config, tmp_path / "scores")[key]
         assert replaced.method_id == reference
         assert replaced.mae == 5.0
@@ -3128,16 +3132,19 @@ def test_carried_completed_choice_is_live_gated_without_new_winner(
     monkeypatch.setattr(
         selection_module,
         "_live_verification",
-        lambda *_a: pl.DataFrame(
-            {
-                "product": [key[0]],
-                "variable": [key[1]],
-                "lead_bucket": [key[2]],
-                "method_id": [selected.method_id],
-                "release_id": [selected.release_id],
-                "n": [30],
-                "live_mae": [20.0],
-            }
+        lambda *_a: selection_module._LiveEvidence(
+            pl.DataFrame(
+                {
+                    "product": [key[0]],
+                    "variable": [key[1]],
+                    "lead_bucket": [key[2]],
+                    "method_id": [selected.method_id],
+                    "release_id": [selected.release_id],
+                    "n": [30],
+                    "live_mae": [20.0],
+                }
+            ),
+            pl.DataFrame(),
         ),
     )
     if not replacement:
@@ -3196,16 +3203,19 @@ def test_carried_pin_remains_exempt_from_live_gate(approved_archive, monkeypatch
     monkeypatch.setattr(
         selection_module,
         "_live_verification",
-        lambda *_a: pl.DataFrame(
-            {
-                "product": [key[0]],
-                "variable": [key[1]],
-                "lead_bucket": [key[2]],
-                "method_id": [initial.selections[key].method_id],
-                "release_id": [initial.release_id],
-                "n": [30],
-                "live_mae": [100.0],
-            }
+        lambda *_a: selection_module._LiveEvidence(
+            pl.DataFrame(
+                {
+                    "product": [key[0]],
+                    "variable": [key[1]],
+                    "lead_bucket": [key[2]],
+                    "method_id": [initial.selections[key].method_id],
+                    "release_id": [initial.release_id],
+                    "n": [30],
+                    "live_mae": [100.0],
+                }
+            ),
+            pl.DataFrame(),
         ),
     )
     result = selection_module.promote_methods(
@@ -3634,16 +3644,19 @@ def test_blocked_gate_measurements_do_not_rotate_approval(
         monkeypatch.setattr(
             selection_module,
             "_live_verification",
-            lambda *_a: pl.DataFrame(
-                {
-                    "product": [key[0]],
-                    "variable": [key[1]],
-                    "lead_bucket": [key[2]],
-                    "method_id": [selected.method_id],
-                    "release_id": [initial.release_id],
-                    "n": [n],
-                    "live_mae": [live_mae],
-                }
+            lambda *_a: selection_module._LiveEvidence(
+                pl.DataFrame(
+                    {
+                        "product": [key[0]],
+                        "variable": [key[1]],
+                        "lead_bucket": [key[2]],
+                        "method_id": [selected.method_id],
+                        "release_id": [initial.release_id],
+                        "n": [n],
+                        "live_mae": [live_mae],
+                    }
+                ),
+                pl.DataFrame(),
             ),
         )
         result = selection_module.promote_methods(

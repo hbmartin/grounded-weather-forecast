@@ -70,7 +70,7 @@ from grounded_weather_forecast.dataset.matrix import (
     to_forecast_matrix,
     to_supervised_slice,
 )
-from grounded_weather_forecast.evaluation import code_identity
+from grounded_weather_forecast.evaluation import serving_identity
 from grounded_weather_forecast.shadow_artifacts import (
     CAPTURED_TRUTH_FILE,
     COMPLETIONS_FILE,
@@ -134,7 +134,8 @@ def issue_record_target(output: Path, origin: datetime) -> Path:
 
 @cache
 def package_identity() -> str:
-    return code_identity()
+    """The production build a capture must match: serving, not just evidence."""
+    return serving_identity()
 
 
 def implementation_lock(

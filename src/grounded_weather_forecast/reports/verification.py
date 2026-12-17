@@ -70,6 +70,7 @@ SCORED_SCHEMA: pl.Schema = pl.Schema(
         "method_id": pl.String,
         "dataset_fingerprint": pl.String,
         "release_id": pl.String,
+        "serving_build": pl.String,
         "issued_at": pl.Datetime("us", "UTC"),
         "valid_time": pl.Datetime("us", "UTC"),
         "valid_day": pl.Date,
@@ -290,8 +291,13 @@ def scored_history(
             matched.append(joined)
     if not matched:
         return pl.DataFrame(schema=SCORED_SCHEMA)
+    combined = pl.concat(matched, how="diagonal_relaxed")
+    if "serving_build" not in combined.columns:
+        combined = combined.with_columns(
+            pl.lit(None, dtype=pl.String).alias("serving_build")
+        )
     return (
-        _with_band_and_day(pl.concat(matched, how="diagonal_relaxed"), timezone)
+        _with_band_and_day(combined, timezone)
         .select(SCORED_SCHEMA.names())
         .cast(SCORED_SCHEMA, strict=False)
     )

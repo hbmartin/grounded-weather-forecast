@@ -49,7 +49,15 @@ HISTORY_SCHEMA: pl.Schema = pl.Schema(
         # null: the station's own reading (or none); "neighbor:..." when a
         # calibrated neighbour stood in (ADR 0006), never live-gate evidence.
         "observation_source": pl.String(),
+        # ``evaluation.serving_identity()`` of the process that served the
+        # row; null for rows written before it was recorded. Not part of the
+        # public document, so rows rebuilt from an archive cannot carry it.
+        "serving_build": pl.String(),
     }
+)
+# Columns an archived document reproduces exactly (everything but the build).
+_DOCUMENT_COLUMNS = tuple(
+    name for name in HISTORY_SCHEMA.names() if name != "serving_build"
 )
 
 _HOURS_PER_DAY = 24.0
@@ -68,7 +76,9 @@ class ForecastArchiveConflictError(ForecastArchiveError):
     """Different archived forecasts claim the same issue instant."""
 
 
-def forecast_to_rows(forecast: Forecast) -> pl.DataFrame:
+def forecast_to_rows(
+    forecast: Forecast, *, serving_build: str | None = None
+) -> pl.DataFrame:
     """Flatten an emitted document into scoreable rows."""
     rows: list[dict[str, object]] = []
     # Per-variable provenance where the point carries it, falling back to the
@@ -180,6 +190,7 @@ def forecast_to_rows(forecast: Forecast) -> pl.DataFrame:
             pl.lit(forecast.observation_source, dtype=pl.String()).alias(
                 "observation_source"
             ),
+            pl.lit(serving_build, dtype=pl.String()).alias("serving_build"),
         )
         .select(HISTORY_SCHEMA.names())
         .cast(HISTORY_SCHEMA)
@@ -450,14 +461,22 @@ def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
         ):
             continue
         confirmed.append(
-            rows.join(expected, on=HISTORY_SCHEMA.names(), how="semi", nulls_equal=True)
+            rows.join(
+                expected, on=list(_DOCUMENT_COLUMNS), how="semi", nulls_equal=True
+            )
         )
     return pl.concat(confirmed) if confirmed else history.clear()
 
 
-def append_history(forecast: Forecast, path: Path) -> int:
-    """Append an emitted forecast; returns the number of rows added."""
-    fresh = forecast_to_rows(forecast)
+def append_history(
+    forecast: Forecast, path: Path, *, serving_build: str | None = None
+) -> int:
+    """Append an emitted forecast; returns the number of rows added.
+
+    ``serving_build`` is the serving identity of the process that produced
+    ``forecast``, so the live gate can judge a serving change on its own.
+    """
+    fresh = forecast_to_rows(forecast, serving_build=serving_build)
     if fresh.is_empty():
         return 0
     path.parent.mkdir(parents=True, exist_ok=True)

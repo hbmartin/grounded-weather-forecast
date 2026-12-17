@@ -122,7 +122,7 @@ def test_history_failure_after_visible_publication_returns_outcome(
     monkeypatch.setattr(
         publish_module,
         "append_history",
-        lambda *_args: (_ for _ in ()).throw(OSError("history unavailable")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("history unavailable")),
     )
     outcome = publish_document(
         forecast(), destination, tmp_path / "history.parquet", now=NOW
@@ -322,7 +322,7 @@ def test_publish_history_failure_still_records_attempt_and_schedules_recovery(
     monkeypatch.setattr(
         publish_module,
         "append_history",
-        lambda *_args: (_ for _ in ()).throw(OSError("history unavailable")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("history unavailable")),
     )
     scheduled = []
     monkeypatch.setattr(

@@ -266,6 +266,32 @@ class TestHistory:
         assert replayed is not None
         assert replayed.to_json() == make_forecast(21.0).to_json()
 
+    def test_rows_record_the_serving_build_and_stay_station_anchored(self, tmp_path):
+        """A serving change must be measurable apart from earlier builds
+        (2026-12-16 review); the archive cannot carry the build, so it must not
+        decide whether the rows are corroborated."""
+        path = tmp_path / "history.parquet"
+        append_history(make_forecast(20.0), path, serving_build="build-a")
+        stored = load_history(path)
+        assert stored["serving_build"].to_list() == ["build-a"] * stored.height
+        assert forecast_to_rows(make_forecast())["serving_build"].is_null().all()
+        anchored = station_history(stored, path)
+        assert anchored.height == stored.height
+        assert anchored["serving_build"].to_list() == ["build-a"] * stored.height
+
+    def test_scored_rows_keep_the_serving_build(self, tmp_path):
+        from grounded_weather_forecast.reports.verification import (  # noqa: PLC0415
+            scored_history,
+        )
+
+        path = tmp_path / "history.parquet"
+        append_history(make_forecast(20.0), path, serving_build="build-a")
+        truth = pl.DataFrame(
+            {"valid_hour": [utc(2026, 3, 22, 18)], "t__temp_c__inst": [19.0]}
+        )
+        scored = scored_history(path, truth)
+        assert scored["serving_build"].to_list() == ["build-a"]
+
     def test_concurrent_appends_are_serialized(self, tmp_path):
         path = tmp_path / "history.parquet"
         temperatures = tuple(float(value) for value in range(8))

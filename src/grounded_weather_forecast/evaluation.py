@@ -38,13 +38,17 @@ def dataset_fingerprint(config: Config) -> str:
 
 
 # The modules that turn a dataset and a config into score rows: the backtest
-# engines, the score frame, every blender, and the dataset build that computes
-# truth (the dataset fingerprint counts rows, so a changed truth formula needs
-# this identity to rotate). Serving, selection, reports and the dashboard read
+# engines and the input preparation that feeds them (which matrix, truth grid
+# and request), the score frame, every blender, and the dataset build that computes
+# truth (approvals carry across datasets with matching source and feature
+# signatures, so a changed truth formula needs this identity to rotate even
+# though the content-hashed dataset fingerprint changes too). Serving,
+# selection, reports and the dashboard read
 # that evidence without changing it, so their commits keep it valid; the live
 # gate is what catches serving that drifts from its backtest promise.
 EVIDENCE_ROOTS: Final = (
     "grounded_weather_forecast.backtest.engine",
+    "grounded_weather_forecast.backtest.inputs",
     "grounded_weather_forecast.backtest.minutely",
     "grounded_weather_forecast.backtest.scores",
     "grounded_weather_forecast.blenders.orographic",
@@ -69,22 +73,64 @@ EVIDENCE_BOUNDARY: Final = frozenset(
 )
 
 
+# The code that turns compatible scores into approvals, rooted on the
+# evidence roots too so an election identity always covers its evidence.
+SELECTION_ROOTS: Final = (
+    *EVIDENCE_ROOTS,
+    "grounded_weather_forecast.serve.selection",
+)
+# The code that turns approvals and live inputs into a published document;
+# a superset of the selection roots.
+SERVING_ROOTS: Final = (
+    *SELECTION_ROOTS,
+    "grounded_weather_forecast.serve.predict",
+    "grounded_weather_forecast.serve.publish",
+)
+
+
 @cache
-def code_identity(*extra_roots: str) -> str:
-    """Version plus a digest of the source that produces evaluation evidence.
+def closure_identity(roots: tuple[str, ...]) -> str:
+    """Version plus a digest of the first-party source reachable from ``roots``.
 
     Package versions are release labels, not implementation identities: a
     checkout can change blender code several times before the next release.
-    Evidence must not cross that boundary, so it records a digest of the
-    first-party modules reachable from ``EVIDENCE_ROOTS``. ``extra_roots``
-    extends the closure for state that also depends on its own consumer, such
-    as e-process wealth on its betting rule.
+    The digest covers every first-party module the roots import, stopping at
+    the plumbing in ``EVIDENCE_BOUNDARY``.
     """
     modules = module_files(Path(__file__).parent)
-    closure = import_closure(
-        modules, (*EVIDENCE_ROOTS, *extra_roots), EVIDENCE_BOUNDARY
-    )
+    closure = import_closure(modules, roots, EVIDENCE_BOUNDARY)
     return f"{__version__}+{source_digest(modules, closure)[:12]}"
+
+
+@cache
+def code_identity(*extra_roots: str) -> str:
+    """The identity of the source that produces evaluation evidence.
+
+    Evidence records the closure of ``EVIDENCE_ROOTS``. ``extra_roots``
+    extends it for state that also depends on its own consumer, such as
+    e-process wealth on its betting rule.
+    """
+    return closure_identity((*EVIDENCE_ROOTS, *extra_roots))
+
+
+def election_identity(config: Config) -> str:
+    """What decides an election from compatible scores.
+
+    The selection code (with the evidence code it reads) plus
+    ``[promotion]``: neither changes a score row, so neither is in the
+    evidence identity, but either can change the approval the same scores
+    elect.
+    """
+    payload = f"{closure_identity(SELECTION_ROOTS)}|{config.promotion!r}"
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def serving_identity() -> str:
+    """The build that produced a served document, apart from its approvals.
+
+    Covers the evidence and selection code as well as serving itself.
+    """
+    return closure_identity(SERVING_ROOTS)
 
 
 def active_release_path(artifacts_dir: Path) -> Path:

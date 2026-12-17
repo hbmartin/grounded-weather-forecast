@@ -103,6 +103,7 @@ def test_evidence_closure_covers_the_code_that_writes_scores():
         f"{prefix}{name}"
         for name in (
             "backtest.engine",
+            "backtest.inputs",
             "backtest.splits",
             "blenders.grounding",
             "blenders.analog",
@@ -177,3 +178,55 @@ def test_selection_and_output_settings_keep_the_fingerprint(tmp_path, extra):
 def test_evaluation_settings_rotate_the_fingerprint(tmp_path):
     rotated = _fingerprint(tmp_path, "\n[backtest]\nstep_days = 14\n")
     assert rotated != _fingerprint(tmp_path, "")
+
+
+def test_score_input_preparation_is_hashed_outside_the_cli():
+    """The minute truth grid and each product's request decide score rows
+    (2026-12-16 review); they must rotate the identity, while CLI edits do not."""
+    from grounded_weather_forecast.backtest import inputs  # noqa: PLC0415
+
+    package = Path(evaluation.__file__).parent
+    closure = set(
+        import_closure(module_files(package), EVIDENCE_ROOTS, EVIDENCE_BOUNDARY)
+    )
+    assert inputs.__name__ in closure
+    assert "grounded_weather_forecast.cli" not in closure
+    cli_source = (package / "cli.py").read_text(encoding="utf-8")
+    for preparation in ("truth_minute_grid(", "BacktestRequest(", "MinutelyRequest("):
+        assert preparation not in cli_source
+
+
+def test_serving_and_election_identities_cover_their_own_code():
+    """Selection and serving sit outside the evidence closure, so each needs
+    its own identity (2026-12-16 review)."""
+    from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
+        SELECTION_ROOTS,
+        SERVING_ROOTS,
+    )
+
+    package = Path(evaluation.__file__).parent
+    modules = module_files(package)
+    evidence = set(import_closure(modules, EVIDENCE_ROOTS, EVIDENCE_BOUNDARY))
+    election = set(import_closure(modules, SELECTION_ROOTS, EVIDENCE_BOUNDARY))
+    serving = set(import_closure(modules, SERVING_ROOTS, EVIDENCE_BOUNDARY))
+    prefix = "grounded_weather_forecast."
+    assert f"{prefix}serve.predict" not in evidence | election
+    assert {f"{prefix}serve.predict", f"{prefix}serve.publish"} <= serving
+    assert evidence <= election <= serving
+    assert f"{prefix}cli" not in serving
+
+
+def test_a_promotion_edit_rotates_only_the_election_identity(tmp_path):
+    from dataclasses import replace  # noqa: PLC0415
+
+    from conftest import write_config  # noqa: PLC0415
+
+    from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
+        config_fingerprint,
+        election_identity,
+    )
+
+    config = write_config(tmp_path)
+    edited = replace(config, promotion=replace(config.promotion, rule="legacy"))
+    assert config_fingerprint(edited) == config_fingerprint(config)
+    assert election_identity(edited) != election_identity(config)

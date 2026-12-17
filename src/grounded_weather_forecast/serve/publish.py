@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import cast
 
 from grounded_weather_forecast.config import Config
-from grounded_weather_forecast.evaluation import code_identity, config_fingerprint
+from grounded_weather_forecast.evaluation import (
+    code_identity,
+    config_fingerprint,
+    serving_identity,
+)
 from grounded_weather_forecast.serve.history import append_history
 from grounded_weather_forecast.serve.schema import Forecast
 from grounded_weather_forecast.storage import (
@@ -79,7 +83,9 @@ def publish_document(
             )
         atomic_write_text(document.to_json(), target)
         try:
-            added = append_history(document, history_path)
+            added = append_history(
+                document, history_path, serving_build=serving_identity()
+            )
         except Exception as exc:  # the output is already visible
             action = (
                 "published_ready"

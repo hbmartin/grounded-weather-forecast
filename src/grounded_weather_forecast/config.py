@@ -329,8 +329,9 @@ class Config:
     ensembles: EnsemblesConfig
     backtest: BacktestConfig
     predict: PredictConfig
-    # Selection reads scores without changing them; a rule change takes effect
-    # at the next report rather than invalidating every evaluation.
+    # Selection reads scores without changing them, so a rule change does not
+    # invalidate evaluations: it rotates the election identity, and the next
+    # live backtest elects again (from retained scores when it skips).
     promotion: PromotionConfig = field(repr=False)
     truth_qc: TruthQcConfig
     reports_dir: Path = field(repr=False)

@@ -27,10 +27,14 @@ Neither of these changes what a score row contains.
 
 1. **Code identity is a static import closure.**
    - `code_identity()` hashes the first-party modules reachable from
-     `EVIDENCE_ROOTS`: the backtest engines, the score frame, the blender
-     registry, and the dataset build that computes truth. The build is
-     included because the dataset fingerprint counts rows, so a changed truth
-     formula would otherwise reuse old evidence.
+     `EVIDENCE_ROOTS`: the backtest engines, the input preparation that picks
+     their matrix, truth grid and request (`backtest/inputs.py`), the score
+     frame, the blender registry, and the dataset build that computes truth.
+   - The build is included because approvals carry forward across datasets.
+     The dataset fingerprint does change with a truth formula: the manifest
+     hashes every file's contents as well as its row count. But an approval
+     stays valid on a new dataset whose source and feature signatures match,
+     so only the code identity keeps old evidence from standing.
    - The walk reads every `import` statement at any depth, including
      function-local and `TYPE_CHECKING` imports. The package never imports
      first-party modules by string.
@@ -41,14 +45,30 @@ Neither of these changes what a score row contains.
    - They read evidence without changing it.
    - A serving change that makes served values drift from the backtest
      promise is the live gate's job (`live_gap_factor`), not the identity's.
+     Each served document and history row records its serving build
+     (`serving_identity()`, the closure of the evidence roots,
+     `serve.selection`, `serve.predict` and `serve.publish`), so the gate can
+     also judge the current build alone:
+     once that build has `min_live_n` cases, it can demote a method that
+     the pooled evidence still keeps. It can never rescue one.
 3. **E-process wealth adds its own rule.**
    - The store is keyed by `code_identity("…reports.eprocess")`.
    - A changed bettor is a different null hypothesis, so wealth still resets
      when the betting code changes.
+   - Only a score board under the current evidence identity (code and config)
+     advances the store. `report` still compares older boards, on a detached
+     copy that is never saved, so obsolete evidence cannot seed a reset store.
 4. **The config fingerprint drops the selection and output settings.**
    - `Config.promotion`, `reports_dir` and `artifacts_dir` are `repr=False`,
      following `interval_expectations` and `publication_archive`.
-   - A promotion-rule change takes effect at the next `report`.
+   - The election identity (`election_identity(config)`) covers them
+     instead: the closure of the evidence roots and `serve.selection`, plus
+     `repr(config.promotion)`.
+   - A promotion-rule or selection-code change takes effect at the next live
+     backtest. One that evaluates promotes as before. One that skips
+     (`--skip-if-truth-unchanged`) first elects the verified retained scores
+     again, on the dataset they were scored on, when the election identity
+     recorded with them differs. `report` only reads approvals.
 
 ## Consequences
 

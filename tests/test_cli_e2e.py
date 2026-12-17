@@ -163,6 +163,34 @@ class TestEndToEnd:
         assert "no backtest scores yet" in dashboard
 
 
+def append_forecast_beyond_truth(root):
+    """One more issue whose only lead is past the last truth."""
+    issue = START + timedelta(days=DAYS + 1, hours=12)
+    with (
+        closing(sqlite3.connect(root / "fx.sqlite")) as connection,
+        connection,
+    ):
+        run = connection.execute(
+            "INSERT INTO forecast_runs (latitude, longitude, completed_at) VALUES (34, -117, ?)",
+            (issue.isoformat(),),
+        ).lastrowid
+        for provider in ("nws", "open_meteo"):
+            result = connection.execute(
+                "INSERT INTO provider_results (run_id, provider, status, fetched_at) "
+                "VALUES (?, ?, 'success', ?)",
+                (run, provider, issue.isoformat()),
+            ).lastrowid
+            source = connection.execute(
+                "INSERT INTO source_forecasts (provider_result_id, provider, model) VALUES (?, ?, ?)",
+                (result, provider, provider),
+            ).lastrowid
+            connection.execute(
+                "INSERT INTO hourly_points (source_forecast_id, timestamp_unix, temperature) "
+                "VALUES (?, ?, 15.0)",
+                (source, int((issue + timedelta(hours=1)).timestamp())),
+            )
+
+
 class TestBacktestSkip:
     """Scheduled maintenance must not re-score identical truth every day."""
 
@@ -1104,33 +1132,86 @@ class TestBacktestSkip:
         assert main([*command, "build-dataset"]) == 0
         assert self.run(e2e_config) == 0
         capsys.readouterr()
-        issue = START + timedelta(days=DAYS + 1, hours=12)
-        with (
-            closing(sqlite3.connect(e2e_config / "fx.sqlite")) as connection,
-            connection,
-        ):
-            run = connection.execute(
-                "INSERT INTO forecast_runs (latitude, longitude, completed_at) VALUES (34, -117, ?)",
-                (issue.isoformat(),),
-            ).lastrowid
-            for provider in ("nws", "open_meteo"):
-                result = connection.execute(
-                    "INSERT INTO provider_results (run_id, provider, status, fetched_at) "
-                    "VALUES (?, ?, 'success', ?)",
-                    (run, provider, issue.isoformat()),
-                ).lastrowid
-                source = connection.execute(
-                    "INSERT INTO source_forecasts (provider_result_id, provider, model) VALUES (?, ?, ?)",
-                    (result, provider, provider),
-                ).lastrowid
-                connection.execute(
-                    "INSERT INTO hourly_points (source_forecast_id, timestamp_unix, temperature) "
-                    "VALUES (?, ?, 15.0)",
-                    (source, int((issue + timedelta(hours=1)).timestamp())),
-                )
+        append_forecast_beyond_truth(e2e_config)
         assert main([*command, "build-dataset"]) == 0
         assert self.run(e2e_config) == 0
         assert "backtest skipped" in capsys.readouterr().out
+
+    def test_a_promotion_change_elects_the_retained_scores_again(
+        self, e2e_config, capsys, monkeypatch
+    ):
+        """2026-12-16 review: changing only mcs to legacy skipped the backtest
+        and left the old approval serving."""
+        from grounded_weather_forecast.backtest.skip import read_record
+        from grounded_weather_forecast.config import load_config
+        from grounded_weather_forecast.evaluation import (
+            dataset_fingerprint,
+            election_identity,
+        )
+        from grounded_weather_forecast.serve import selection
+
+        command = ["--config", str(e2e_config / "config.toml")]
+        assert main([*command, "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        published = load_config(e2e_config / "config.toml")
+        evaluated_on = dataset_fingerprint(published)
+        # A later generation whose scoring inputs are unchanged (a forecast
+        # past the last truth) keeps the skip under a new fingerprint; the
+        # skip reads per-file digests, so only the fingerprint is rewritten.
+        # The re-election must ask for the dataset the scores were made on.
+        manifest = published.dataset.dir / "manifest.json"
+        generation = json.loads(manifest.read_text())
+        generation["fingerprint"] = "0123456789abcdef"
+        manifest.write_text(json.dumps(generation))
+        assert dataset_fingerprint(published) != evaluated_on
+        elections = []
+        promote = selection.promote_methods
+
+        def spy(config, scores_dir, **options):
+            elections.append((config.promotion.rule, options.get("dataset_id")))
+            return promote(config, scores_dir, **options)
+
+        monkeypatch.setattr(selection, "promote_methods", spy)
+        with (e2e_config / "config.toml").open("a", encoding="utf-8") as handle:
+            handle.write('\n[promotion]\nrule = "legacy"\n')
+        capsys.readouterr()
+
+        assert self.run(e2e_config) == 0
+        out = capsys.readouterr().out
+        assert "electing them again" in out
+        assert "backtest skipped" in out
+        assert "score rows" not in out
+        assert elections == [("legacy", evaluated_on)]
+        config = load_config(e2e_config / "config.toml")
+        record = read_record(config)
+        assert record is not None
+        assert record.election == election_identity(config)
+
+        assert self.run(e2e_config) == 0
+        out = capsys.readouterr().out
+        assert "backtest skipped" in out
+        assert "electing them again" not in out
+        assert len(elections) == 1
+
+    def test_a_record_without_an_election_elects_once(self, e2e_config, capsys):
+        from grounded_weather_forecast.backtest.skip import skip_record_path
+        from grounded_weather_forecast.config import load_config
+
+        config = load_config(e2e_config / "config.toml")
+        assert main(["--config", str(e2e_config / "config.toml"), "build-dataset"]) == 0
+        assert self.run(e2e_config) == 0
+        path = skip_record_path(config)
+        record = json.loads(path.read_text())
+        del record["election"]
+        path.write_text(json.dumps(record))
+        capsys.readouterr()
+
+        assert self.run(e2e_config) == 0
+        out = capsys.readouterr().out
+        assert "electing them again" in out
+        assert "backtest skipped" in out
+        assert self.run(e2e_config) == 0
+        assert "electing them again" not in capsys.readouterr().out
 
     def test_minutely_historical_input_invalidates_skip(self, e2e_config, capsys):
         command = ["--config", str(e2e_config / "config.toml")]

@@ -39,6 +39,7 @@ from grounded_weather_forecast.evaluation import (
     code_identity,
     config_fingerprint,
     dataset_fingerprint,
+    serving_identity,
 )
 from grounded_weather_forecast.metrics.selection_loss import (
     metric_label,
@@ -1125,9 +1126,11 @@ def _gate_completed(
                 for c in refs
             }
         )
+        live = _live_verification(config, snapshot.cutoff)
         gated = apply_live_gate(
             in_scope,
-            _live_verification(config, snapshot.cutoff),
+            live.pooled,
+            current_build=live.current_build,
             factor=config.promotion.live_gap_factor,
             min_n=config.promotion.min_live_n,
             candidates=candidates,
@@ -1257,17 +1260,25 @@ def _project_context(
     }
 
 
-def _live_verification(config: Config, now: datetime) -> pl.DataFrame:
+class _LiveEvidence(NamedTuple):
+    """Release cohorts of served skill: all builds, and the running one alone."""
+
+    pooled: pl.DataFrame
+    current_build: pl.DataFrame
+
+
+def _live_verification(config: Config, now: datetime) -> _LiveEvidence:
     """Realized served-forecast skill, empty until history and truth exist."""
     if not config.predict.history_path.exists():
-        return pl.DataFrame()
+        return _LiveEvidence(pl.DataFrame(), pl.DataFrame())
     from grounded_weather_forecast.dataset.matrix import build_truth  # noqa: PLC0415
     from grounded_weather_forecast.reports.verification import (  # noqa: PLC0415
-        verify_history,
+        cohort_quality,
+        scored_history,
     )
 
     minute, hourly, daily = build_truth(config)
-    return verify_history(
+    scored = scored_history(
         config.predict.history_path,
         hourly,
         minute,
@@ -1276,6 +1287,10 @@ def _live_verification(config: Config, now: datetime) -> pl.DataFrame:
         issued_after=now - _LIVE_EVIDENCE_WINDOW,
         issued_before=now,
         station_anchored_only=True,
+    )
+    return _LiveEvidence(
+        cohort_quality(scored),
+        cohort_quality(scored.filter(pl.col("serving_build") == serving_identity())),
     )
 
 
@@ -1389,6 +1404,24 @@ def _live_verdict(
     )
 
 
+def _gate_failure(
+    pooled: Mapping[LiveKey, _LiveSkill],
+    current: Mapping[LiveKey, _LiveSkill],
+    key: SliceKey,
+    selected: Selection,
+    *,
+    factor: float,
+    min_n: int,
+) -> tuple[str, _LiveSkill] | None:
+    """The demotion reason and the evidence behind it, pooled first."""
+    live_key = (*key, selected.method_id)
+    if verdict := _live_verdict(pooled, key, selected, factor=factor, min_n=min_n):
+        return verdict, pooled[live_key]
+    if verdict := _live_verdict(current, key, selected, factor=factor, min_n=min_n):
+        return f"{verdict} in the current serving build", current[live_key]
+    return None
+
+
 def _replacement_rank(
     key: SliceKey,
     candidate: Selection,
@@ -1418,8 +1451,13 @@ def _gate_fallback(
     *,
     factor: float,
     min_n: int,
+    winner_live_loss: float,
 ) -> Selection | None:
-    winner_live_loss = pooled[(*key, selected.method_id)].loss
+    """The best eligible replacement for a failed winner.
+
+    ``winner_live_loss`` is the loss that failed the gate, pooled or from the
+    current serving build; candidates are judged on their own pooled evidence.
+    """
     ranked = [
         (rank, candidate)
         for order, candidate in enumerate(choices)
@@ -1444,6 +1482,7 @@ def apply_live_gate(
     candidates: Mapping[SliceKey, tuple[Selection, ...]] | None = None,
     eligible_releases: frozenset[str] | EligibleReleases | None = None,
     diagnostics: list[GateVerdict] | None = None,
+    current_build: pl.DataFrame | None = None,
 ) -> dict[tuple[str, str, str], Selection]:
     """Close the self-verification loop: demote methods that underdeliver live.
 
@@ -1460,23 +1499,41 @@ def apply_live_gate(
     ``None`` means no ledger filter — every release-tagged row is eligible.
     ``fallbacks`` is a compatibility adapter: its scored candidates obey the
     same quality guard as ``candidates``; unscored fallbacks are rejected.
+
+    ``current_build`` is the same evidence from the running serving build
+    alone. Pooling dilutes a serving change with the healthy observations
+    served before it, so once the current build has ``min_n`` cases it can
+    demote on its own. It never keeps a method the pooled evidence demotes.
     """
     pooled = _pooled_live_skill(live, eligible_releases)
     if not pooled:
         return selections
+    current = (
+        _pooled_live_skill(current_build, eligible_releases)
+        if current_build is not None
+        else {}
+    )
     gated = dict(selections)
     for key, selected in selections.items():
-        verdict = _live_verdict(pooled, key, selected, factor=factor, min_n=min_n)
-        if verdict is None:
+        failure = _gate_failure(
+            pooled, current, key, selected, factor=factor, min_n=min_n
+        )
+        if failure is None:
             continue
+        verdict, measured = failure
         choices = (candidates or {}).get(key, ())
         if fallbacks is not None and key in fallbacks:
             choices = (*choices, fallbacks[key])
         fallback = _gate_fallback(
-            key, selected, choices, pooled, factor=factor, min_n=min_n
+            key,
+            selected,
+            choices,
+            pooled,
+            factor=factor,
+            min_n=min_n,
+            winner_live_loss=measured.loss,
         )
         if diagnostics is not None:
-            measured = pooled[(*key, selected.method_id)]
             diagnostics.append(
                 GateVerdict(
                     *key,
