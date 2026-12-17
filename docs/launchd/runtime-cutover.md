@@ -144,8 +144,12 @@ rewinding the public issue time.
 
 ## Diagnose backtest storage failures
 
-Managed backtests probe the configured scratch and score directories by
+Managed backtests, the ones the maintenance wrapper runs under
+`GWF_RUNTIME_ROOT`, probe the configured scratch and score directories by
 writing, syncing, renaming and removing a disposable file in each directory.
+The wrapper marks its child as managed with `_GWF_MANAGED_BACKTEST` whether or
+not it could stage the child's outcome file, so the probes below also run when
+a full scratch volume left the child without one.
 At launch the backtest first creates and lists the score directory without
 writing, then reclaims abandoned score stages, then probes: on a volume too
 full for the probe's own file, the reclaimed stages are the space it needs.
@@ -169,7 +173,7 @@ shared storage probe stops promotion. Use the maintenance log and the
 to correlate failures with the product and fold. A run killed before it could
 record its end keeps its `started` row in `data/runs.parquet` until a later run
 of the same work (the same command and work-selecting arguments) succeeds; a
-failed retry leaves it open. When a maintenance chain fails, the job log lists
+retry that fails, raises or is cancelled leaves it open. When a maintenance chain fails, the job log lists
 every such run (`open run: <command> started <time> (running|abandoned)`).
 That listing and `read-daily-report` are authoritative. The dashboard's
 *runs abandoned* alert is only as fresh as the last `report`, which a stopped

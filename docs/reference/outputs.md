@@ -600,7 +600,9 @@ than 6 hours (24 hours for `backfill`, `backtest`, `maintain`, `recover` and
 exiting 0 or 3 (a backtest with no fold to score yet), the row is superseded
 and no longer listed (`run_health.py::_WORK_DONE_EXITS`). A failed retry, such
 as a storage failure, or a crash leaves it open, and so does a lock-contention
-exit (75), since the run holding the lock is still going. The same work is the
+exit (75), since the run holding the lock is still going. A retry that raised
+or was cancelled records a null `exit_code` with the exception name in
+`error`, and it supersedes nothing either. The same work is the
 same command with the same recorded arguments, apart from
 `skip_if_truth_unchanged` (`run_health.py::work_key`): a synthetic backtest
 does not supersede a live one. Each `maintain` stage records the arguments its

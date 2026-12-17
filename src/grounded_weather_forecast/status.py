@@ -35,6 +35,9 @@ PROMOTION_ONLY_FAILURE_KINDS = frozenset(
 PENDING_EXIT_CODES = (0, 1, EXIT_NO_FOLDS)
 # Private, invocation-local transport for the standalone maintenance wrapper.
 COMMAND_OUTCOME_PATH = "_GWF_COMMAND_OUTCOME_PATH"
+# The wrapper runs this backtest: keep its progress snapshot and per-fold
+# storage probes even when the outcome file could not be staged.
+MANAGED_BACKTEST = "_GWF_MANAGED_BACKTEST"
 INVALID_COMMAND_OUTCOME = "invalid_command_outcome"
 VERIFICATION_VERDICT_DETAILS = {
     "retention_clear": "published-score protection verified",

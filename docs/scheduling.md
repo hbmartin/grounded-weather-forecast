@@ -163,7 +163,11 @@ or invalid metadata never exempts a failed evaluation; logs remain diagnostic te
 When the wrapper cannot create that file's directory under
 `$GWF_RUNTIME_ROOT/scratch` (a full scratch volume), it still runs the backtest,
 without the file, because the child is what reclaims stale score temporaries;
-the exit code alone then classifies the stage.
+the exit code alone then classifies the stage. The child stays managed
+(`_GWF_MANAGED_BACKTEST`), so its progress snapshot and per-fold storage probe
+still run. `build-dataset` and `ingest-ensembles` also reclaim abandoned score
+stages before they write, so a full volume that fails the dataset build is
+not left full for every later run.
 Promotion evidence conflicts and missing required
 contexts record `promotion_evidence_conflict` or `promotion_evidence_invalid`,
 publish no approval changes, and preserve `last-maintenance`. A pin or gate

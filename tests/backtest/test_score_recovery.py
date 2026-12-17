@@ -1,5 +1,6 @@
 """Process-level ownership, hard-stop recovery, and lazy writer dependencies."""
 
+import errno
 import os
 import queue
 import signal
@@ -835,3 +836,33 @@ def test_writers_to_different_files_run_in_parallel(tmp_path, writer_processes):
     release(first)
     assert load_scores(tmp_path / DESTINATION).height == 2
     assert load_scores(tmp_path / DESTINATION.replace("fixed", "other")).height == 3
+
+
+def test_a_dataset_build_reclaims_abandoned_stages_before_it_writes(
+    tmp_path, monkeypatch, orphan
+):
+    """A full shared volume failed build-dataset first; the scheduled run then
+    skipped the backtest that reclaims, every day (2026-12-17 review)."""
+    from grounded_weather_forecast import cli  # noqa: PLC0415
+    from grounded_weather_forecast.backtest import score_storage  # noqa: PLC0415
+    from grounded_weather_forecast.dataset import matrix  # noqa: PLC0415
+
+    config = write_config(tmp_path)
+    scores = config.dataset.dir / "scores"
+    scores.mkdir(parents=True)
+    abandoned = orphan(scores, "abandoned")
+    live = orphan(scores, "live")
+    lease = score_storage.FileLock(score_storage._lease_path(live))
+    lease.acquire(timeout=0)
+
+    def full(_config):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(matrix, "write_dataset", full)
+    try:
+        with pytest.raises(OSError, match="No space left"):
+            cli.main(["--config", str(tmp_path / "config.toml"), "build-dataset"])
+    finally:
+        lease.release()
+    assert not abandoned.exists()
+    assert live.exists()
