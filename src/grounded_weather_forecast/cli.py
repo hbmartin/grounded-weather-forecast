@@ -1777,7 +1777,13 @@ def _elected_under_current_policy(
     election = election_identity(config)
     if record.election == election:
         return True
-    if (datasets := retained_datasets(config, record)) is None:
+    try:
+        datasets = retained_datasets(config, record)
+    except (OSError, ValueError) as error:
+        print(f"retained scores cannot be elected again: {error}")
+        _classify_unreadable_retained(config, record, error)
+        return False
+    if datasets is None:
         return False
     print(
         "promotion policy or selection code changed since the retained scores"
@@ -1809,6 +1815,24 @@ def _elected_under_current_policy(
         return False
     record_election(config, record, election, tuple(undecided))
     return True
+
+
+def _classify_unreadable_retained(
+    config: Config, record: "SkipRecord", error: Exception
+) -> None:
+    """Verify retained files a re-election could not read, before the refit.
+
+    The record still holds their digests: a proven-corrupt file is
+    quarantined (verification returns ``None``) and the caller evaluates
+    afresh; an unreadable one raises ``OSError`` and keeps the record. One
+    that verifies unchanged yet would not read is a fault, never a change.
+    """
+    from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
+        verify_retained_scores,
+    )
+
+    if verify_retained_scores(config, record) is not None:
+        raise OSError(f"retained scores verify but cannot be read: {error}") from error
 
 
 def _compatible_approvals(

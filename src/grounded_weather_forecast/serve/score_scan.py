@@ -76,22 +76,35 @@ def _unelectable(
     catalog: "EvaluationCatalog",
     selected: Mapping[SliceKey, "SliceEvidence"],
     promotion: PromotionConfig,
-) -> dict[tuple[str, str], tuple[str, ...]]:
-    """Variables with compatible evidence that no slice can elect from.
+) -> dict[SliceKey, tuple[str, ...]]:
+    """Slices with compatible evidence that ``newest()`` could not select.
 
     Their previous approvals keep serving; promotion reports them rather than
-    leaving the outcome silent (2026-12-17 review).
+    leaving the outcome silent. Judged per slice, as ``newest()`` drops
+    incomplete evidence per slice: judged per variable, one electable lead
+    bucket hid another's missing reference (2026-12-17 reviews).
     """
-    scored: dict[tuple[str, str], set[str]] = {}
-    for (evaluation, _key), evidence in catalog.slices.items():
-        if evaluation not in catalog.contexts.invalid:
-            scored.setdefault(evidence.key[:2], set()).update(evidence.methods)
-    unelectable: dict[tuple[str, str], tuple[str, ...]] = {}
-    for product, variable in sorted(scored.keys() - {key[:2] for key in selected}):
-        references = gate_references(variable, promotion, product=product)
-        missing = tuple(m for m in references if m not in scored[product, variable])
-        unelectable[product, variable] = missing or references
-    return unelectable
+    newest: dict[SliceKey, SliceEvidence] = {}
+    for (evaluation, key), evidence in catalog.slices.items():
+        if evaluation in catalog.contexts.invalid:
+            continue
+        current = newest.get(key)
+        if current is None or (evidence.created_at, evidence.evaluation_id) > (
+            current.created_at,
+            current.evaluation_id,
+        ):
+            newest[key] = evidence
+    # The references the slice's newest evaluation lacks: a union over
+    # evaluations could hold them all though none scored them together, and
+    # then named every reference as unscored (2026-12-17 review).
+    return {
+        key: tuple(
+            method
+            for method in gate_references(key[1], promotion, product=key[0])
+            if method not in newest[key].methods
+        )
+        for key in sorted(newest.keys() - selected.keys())
+    }
 
 
 class EvidenceChangedError(RuntimeError):
@@ -156,9 +169,9 @@ class ScoreScanResult:
     slices: Mapping[SliceKey, pl.DataFrame] = field(default_factory=dict)
     contexts: Mapping[str, EvaluationContext] = field(default_factory=dict)
     cutoffs: Mapping[SliceKey, datetime | None] = field(default_factory=dict)
-    # Variables with compatible evidence but no electable slice (a gate
-    # reference the evaluation never scored), each with its gate references.
-    unelectable: Mapping[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)
+    # Slices with compatible evidence but none electable (a gate reference
+    # the evaluation never scored there), each with the references it lacks.
+    unelectable: Mapping[SliceKey, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -396,6 +409,27 @@ def _scan_result(
     )
 
 
+def _require_valid_evidence(catalog: "EvaluationCatalog") -> None:
+    """Verified files must hold compatible evidence the catalog accepts.
+
+    A rejected evaluation (conflicting context metadata) keeps its slices in
+    the catalog but elects and warns about nothing, so accepting it recorded
+    the new election while the old approvals kept serving (2026-12-17
+    review). Such files are not what a clean run wrote: evaluate afresh.
+    """
+    if not catalog.slices:
+        raise VerifiedScoresChangedError(
+            "the verified retained scores hold no compatible evidence"
+        )
+    if rejected := sorted(
+        {evaluation for evaluation, _ in catalog.slices} & catalog.contexts.invalid
+    ):
+        raise VerifiedScoresChangedError(
+            "the verified retained scores carry conflicting context metadata for "
+            + ", ".join(rejected)
+        )
+
+
 def _scan_verified(
     identity: ScoreIdentity,
     promotion: PromotionConfig,
@@ -411,10 +445,7 @@ def _scan_verified(
     try:
         for path in sorted(files):
             _catalog_file(catalog, path, identity)
-        if not catalog.slices:
-            raise VerifiedScoresChangedError(
-                "the verified retained scores hold no compatible evidence"
-            )
+        _require_valid_evidence(catalog)
         selected = catalog.newest(promotion)
         frames = _materialize(catalog, selected, identity)
     except (FileNotFoundError, EvidenceChangedError) as error:

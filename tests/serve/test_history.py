@@ -899,6 +899,37 @@ def test_an_interrupted_alias_retirement_is_finished_by_the_next_append(
     assert load_archived_forecast(path, ISSUED.isoformat()) == explained
 
 
+def test_a_transient_alias_read_cannot_split_a_legacy_only_archive(
+    tmp_path, monkeypatch
+):
+    """Retirement validated the sole legacy alias, then read it a second time
+    to seed the canonical name. A one-time EIO there was swallowed, the new
+    document was written beside the old alias, and the issue stayed an
+    archive conflict after every retry (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    (canonical,) = (tmp_path / "served_forecasts").glob("*.json")
+    canonical.unlink()
+    alias = offset_alias(path, make_forecast())
+    real_read = history_module.read_regular_bytes
+    alias_reads: list[Path] = []
+
+    def flaky_read(target, signature):
+        if Path(target) == alias:
+            alias_reads.append(alias)
+            if len(alias_reads) == 2:
+                raise OSError(5, "Input/output error")
+        return real_read(target, signature)
+
+    monkeypatch.setattr(history_module, "read_regular_bytes", flaky_read)
+    explained = replace(make_forecast(), status_reason="provider outage")
+    assert append_history(explained, path) == 0
+    monkeypatch.setattr(history_module, "read_regular_bytes", real_read)
+    assert append_history(explained, path) == 0
+    assert not alias.exists()
+    assert archived(path) == explained
+
+
 def test_a_legacy_only_archive_moves_to_its_canonical_name(tmp_path):
     path = tmp_path / "history.parquet"
     append_history(make_forecast(), path)

@@ -43,6 +43,11 @@ from grounded_weather_forecast.evaluation import (
     dataset_fingerprint,
     serving_identity,
 )
+from grounded_weather_forecast.leads import (
+    DAILY_BUCKET_LABELS,
+    HOURLY_BUCKET_LABELS,
+    MINUTELY_BUCKET_LABELS,
+)
 from grounded_weather_forecast.metrics.selection_loss import (
     metric_label,
     selection_metric,
@@ -1163,21 +1168,45 @@ def _elect_slices(
 
 def _undecided_labels(
     undecided: list[SliceKey],
-    unelectable: Mapping[tuple[str, str], tuple[str, ...]],
+    unelectable: Mapping[SliceKey, tuple[str, ...]],
     products: frozenset[str] | None,
 ) -> tuple[str, ...]:
-    """What the current policy decided nothing for, as the operator reads it."""
-    variables = [
-        f"{product}.{variable} (gate references not scored: {', '.join(refs)})"
-        for (product, variable), refs in sorted(unelectable.items())
-        if products is None or product in products
+    """What the current policy decided nothing for, as the operator reads it.
+
+    Unelectable slices are grouped by variable and the references they lack,
+    so one label names every lead bucket missing the same references.
+    """
+    grouped: dict[tuple[str, str, tuple[str, ...]], list[str]] = {}
+    for key in sorted(unelectable, key=_lead_order):
+        product, variable, bucket = key
+        if products is None or product in products:
+            missing = unelectable[key]
+            grouped.setdefault((product, variable, missing), []).append(bucket)
+    references = [
+        f"{product}.{variable} {', '.join(buckets)} "
+        f"(gate references not scored: {', '.join(missing)})"
+        for (product, variable, missing), buckets in grouped.items()
     ]
     slices = [
         f"{product}.{variable} {bucket} (no eligible winner)"
-        for product, variable, bucket in sorted(undecided)
+        for product, variable, bucket in sorted(undecided, key=_lead_order)
         if products is None or product in products
     ]
-    return (*variables, *slices)
+    return (*references, *slices)
+
+
+_LEAD_RANK = {
+    label: rank
+    for rank, label in enumerate(
+        (*HOURLY_BUCKET_LABELS, *DAILY_BUCKET_LABELS, *MINUTELY_BUCKET_LABELS)
+    )
+}
+
+
+def _lead_order(key: SliceKey) -> tuple[str, str, int, str]:
+    """Slices by product and variable, then by lead, not by label text."""
+    product, variable, bucket = key
+    return product, variable, _LEAD_RANK.get(bucket, len(_LEAD_RANK)), bucket
 
 
 def _winner_reason(row: Mapping[str, object]) -> str:

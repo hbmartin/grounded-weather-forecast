@@ -1693,7 +1693,64 @@ class TestIncumbentRetention:
             files={recorded: regular_signature(recorded)},
         )
         assert promoted.undecided == (
-            "hourly.temp_c (gate references not scored: equal_weight)",
+            "hourly.temp_c 24-48h (gate references not scored: equal_weight)",
+        )
+
+    def test_verified_evidence_with_conflicting_metadata_raises(
+        self, tmp_path, monkeypatch
+    ):
+        """A rejected evaluation kept its slices in the catalog, so the scan
+        accepted files that elect and warn about nothing (2026-12-17 review)."""
+        self._pin_fingerprints(monkeypatch)
+        config = write_config(tmp_path)
+        recorded = self.recorded_scores(tmp_path)
+        frame = pl.read_parquet(recorded)
+        write_scores(
+            frame.with_columns(
+                pl.when(pl.col("method_id") == "cluster_equal_weight")
+                .then(pl.lit('["conflicting"]'))
+                .otherwise(pl.col("feature_set_json"))
+                .alias("feature_set_json")
+            ),
+            recorded,
+        )
+        with pytest.raises(VerifiedScoresChangedError, match="conflicting context"):
+            selection_module.promote_methods(
+                config,
+                tmp_path / "scores",
+                evaluations=frozenset({"recorded"}),
+                files={recorded: regular_signature(recorded)},
+            )
+
+    @pytest.mark.parametrize("scoped", [True, False])
+    def test_a_bucket_missing_its_reference_is_reported_beside_an_elected_one(
+        self, tmp_path, monkeypatch, scoped
+    ):
+        """Judged per variable, an electable 24-48h bucket hid 12-24h's missing
+        reference, which kept its old approval silently (2026-12-17 review)."""
+        self._pin_fingerprints(monkeypatch)
+        config = write_config(tmp_path)
+        recorded = self.recorded_scores(tmp_path)
+        frame = pl.read_parquet(recorded)
+        shorter = frame.with_columns(pl.lit("12-24h").alias("lead_bucket")).filter(
+            pl.col("method_id") != "equal_weight"
+        )
+        write_scores(pl.concat([frame, shorter]), recorded)
+        promoted = selection_module.promote_methods(
+            config,
+            tmp_path / "scores",
+            **(
+                {
+                    "evaluations": frozenset({"recorded"}),
+                    "files": {recorded: regular_signature(recorded)},
+                }
+                if scoped
+                else {}
+            ),
+        )
+        assert ("hourly", "temp_c", "24-48h") in promoted.selections
+        assert promoted.undecided == (
+            "hourly.temp_c 12-24h (gate references not scored: equal_weight)",
         )
 
     def test_a_reference_with_no_predictions_leaves_its_slice_undecided(

@@ -491,20 +491,22 @@ def retained_datasets(config: Config, record: SkipRecord) -> dict[str, set[str]]
     Scores reused by a skip were evaluated on an earlier manifest than the one
     published now, so a re-election must ask for their own dataset. ``None``
     when a score does not carry one; call after ``verify_retained_scores``.
+    A read error raises (``OSError`` or ``ValueError``): returning ``None``
+    for it cleared the skip record before the file was classified, so a
+    damaged one crashed the fresh run's promotion (2026-12-17 review).
     """
     import pyarrow.parquet as pq  # noqa: PLC0415
 
     directory = config.dataset.dir / "scores"
     datasets: dict[str, set[str]] = {}
     for score in record.scores:
-        try:
-            with pq.ParquetFile(directory / score.filename) as parquet:
-                first = next(
-                    parquet.iter_batches(batch_size=1, columns=["dataset_fingerprint"]),
-                    None,
-                )
-        except (OSError, ValueError, KeyError):
-            return None
+        with pq.ParquetFile(directory / score.filename) as parquet:
+            if "dataset_fingerprint" not in parquet.schema_arrow.names:
+                return None
+            first = next(
+                parquet.iter_batches(batch_size=1, columns=["dataset_fingerprint"]),
+                None,
+            )
         rows = first.to_pylist() if first is not None else []
         dataset = rows[0].get("dataset_fingerprint") if rows else None
         if not isinstance(dataset, str) or not dataset:
