@@ -678,6 +678,37 @@ def test_a_2345_issue_completes_the_day_holding_lead_96():
     assert day4.values["precip_sum_mm"] == pytest.approx(24.0)
 
 
+@pytest.mark.parametrize(
+    ("issue", "day", "served_hours", "method"),
+    [
+        # Fall back: 2026-11-01 has 25 hours. From 23:45 PDT on Oct 28 its
+        # last hour starts at lead 96.25, past the served horizon, so a
+        # 23:45 issue leaves it 24 of 25 hours: a lower bound.
+        (utc(2026, 10, 29, 6, 45), date(2026, 11, 1), 24, ACCUMULATION_FLOOR),
+        # Spring forward: 2026-03-08 has 23 hours. From 23:00 PST on Mar 4 its
+        # last hour starts at lead 95, so even an on-the-hour 23:00 issue
+        # completes it: an exact 23-hour sum.
+        (utc(2026, 3, 5, 7), date(2026, 3, 8), 23, HOURLY_SUM),
+    ],
+)
+def test_dst_moves_the_issue_that_completes_the_day_holding_lead_96(
+    issue, day, served_hours, method
+):
+    """Completeness is every hour of the local day starting before lead 96,
+    not "after 23:00": a DST change in between moves the day's end by an hour
+    (2026-12-16 review)."""
+    parent = daily(day)
+    first = issue.replace(minute=0)
+    hours = [
+        hour(t, 1.0, 0.6)
+        for t in (first + timedelta(hours=i) for i in range(101))
+        if 0.0 <= (t - issue).total_seconds() / 3600 < HOURLY_HORIZON_HOURS
+    ]
+    reconcile([parent], hours, issue=issue)
+    assert parent.methods["precip_sum_mm"] == method
+    assert parent.values["precip_sum_mm"] == pytest.approx(float(served_hours))
+
+
 def test_a_2300_lower_bound_keeps_a_higher_daily_forecast():
     # 23:00 local: lead 96 is D+4's last hour start and is not served, so its
     # 23 served hours are only a lower bound; 23 mm cannot lower 30 mm.

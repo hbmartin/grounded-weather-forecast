@@ -33,9 +33,12 @@ adheres to [Semantic Versioning](https://semver.org/).
   `96-168h`, `168-240h` and `240h+` buckets drew fits on every fold and
   selected nothing that is served. Training rows, fold origins and the daily
   aggregates are unchanged. Serving now stops strictly below 96 h, so every
-  served lead falls in a scored bucket. An issue after 23:00 local, such as
-  the scheduled 23:45 one, still completes D+4's rainfall sum; at 23:00
-  exactly, D+4 has 23 hours and gets a lower bound.
+  served lead falls in a scored bucket. D+4's rainfall is an exact sum only
+  when every hour of that local day starts before lead 96. Without a DST change
+  in between, that holds for an issue after 23:00 local, such as the
+  scheduled 23:45 one, while at 23:00 exactly D+4 has 23 hours and gets a
+  lower bound. The scheduled 23:45 issue on the Wednesday before the
+  November change leaves the 25-hour Sunday a lower bound (24 of its hours).
 - Evidence identity covers only the code that writes scores. `code_identity()`
   digests the static import closure of the backtest engines, blenders and
   dataset build, instead of every package file, so serving, report, dashboard
@@ -293,8 +296,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   ratio-grounded consensus, so any fitted α below 1 turned it back into rain
   (0.26 mm hourly in a low-skill reproduction). A row with no provider still
   falls back to climatology. The α fit is unchanged for every target: fitting
-  the served expression instead moved two live elections toward worse
-  methods in a replay, so amounts keep the residual fit.
+  the served expression instead moved the hourly 48–96 h election toward a
+  worse method in a replay, so amounts keep the residual fit. (The replay's
+  raw daily D2 change pointed the same way, but reconciled with the hourly
+  path, as readers receive it, D2 favoured the served-expression fit:
+  4.5502 mm against 4.6389 mm.)
 - `grounded_median_equal_weight` is no longer offered for precipitation
   amounts. Ratio grounding ignores its median intercept, so it duplicated
   `grounded_equal_weight` bit for bit.
