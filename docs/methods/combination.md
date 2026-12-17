@@ -180,15 +180,21 @@ rule existed.
 Daily D2 also moved, from the damped blend (4.1601 mm) to
 `grounded_equal_weight` (4.1679 mm), but those are raw daily scores, and
 readers receive a daily amount reconciled with the hourly path
-([rainfall coherence](precipitation.md#6-coherence)). The replay reconciled
-the 745 retained D2 backtest predictions that have truth, each with the hourly
-predictions of the same fold and issue from that fit's elected hourly path
-(`serve/rainfall.py::reconcile_daily_rain`, empty minute path). Under both
-fits 628 of those days are complete, summed exactly from the hourly path, and
-117 get the lower bound. Reconciled, the ranking reverses: 4.6389 mm for the
-residual fit against 4.5502 mm for the served-expression fit. D2 does not support the
-decision; elections that score daily rain after reconciliation are planned
-work.
+([rainfall coherence](precipitation.md#6-coherence)). A retrospective replay
+with the elections fixed as above reconciled the 745 retained D2 backtest
+predictions that have truth, each with the hourly predictions of the same
+fold and issue from that fit's elected hourly path
+(`serve/rainfall.py::reconcile_daily_rain`, empty minute path). The backtest
+predicts only hours that have a station observation, so the replay's hourly
+paths are the scored hours, not what serving forecasts. Among scored hours,
+628 of the days are complete under both fits and 117 are not. The live
+matrix holds every hour of all 117 (24 each); 423 of those hours lacked an
+observation and were never predicted. Over the scored hours, reconciliation
+reverses the ranking: 4.6389 mm for the residual fit against 4.5502 mm for
+the served-expression fit. That is not a measurement of what readers receive,
+where every one of those days would be summed from 24 forecast hours, so D2
+does not support the decision either way. Elections that score daily rain
+after reconciliation are planned work.
 
 ---
 

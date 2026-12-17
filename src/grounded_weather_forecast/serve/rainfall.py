@@ -28,6 +28,7 @@ __all__ = ["RAIN_VARIABLES"]
 
 MIN_WET_DAYS = 5
 MAX_NATIVE_GAP = timedelta(minutes=15)
+_HOUR = timedelta(hours=1)
 HOURLY_FALLBACK = "hourly_rainfall_fallback"
 MINUTELY_FLOOR = "minutely_rainfall_floor"
 HOURLY_SUM = "hourly_rainfall_sum"
@@ -83,8 +84,17 @@ class RainfallTimeline:
         )
 
     def hours_between(self, start: datetime, end: datetime) -> tuple[int, ...]:
+        """Hours whose whole interval lies inside ``[start, end)``.
+
+        Where local midnight falls inside an hour (a fractional UTC offset),
+        that hour counts toward neither day: its rain may fall on either side
+        of midnight, so counting it toward one day would break that day's
+        lower bound.
+        """
         return tuple(
-            i for i, time in enumerate(self.hour_starts) if start <= time < end
+            i
+            for i, time in enumerate(self.hour_starts)
+            if start <= time and time + _HOUR <= end
         )
 
 
@@ -321,10 +331,16 @@ def _complete_day(
     start: datetime,
     end: datetime,
 ) -> bool:
-    expected = {
-        start + timedelta(hours=i)
-        for i in range(int((end - start).total_seconds() / 3600))
-    }
+    """Whether hourly intervals tile the local day, each with an amount.
+
+    The day must last a whole number of hours. Lord Howe's April change makes
+    a 24.5-hour day, which no set of hourly intervals covers exactly, so it
+    is a lower bound however many of its hours are served.
+    """
+    span, remainder = divmod(end - start, _HOUR)
+    if remainder:
+        return False
+    expected = {start + _HOUR * i for i in range(span)}
     return set(starts) == expected and all(
         _finite(h.values.get("precip_mm")) is not None for h in hours
     )

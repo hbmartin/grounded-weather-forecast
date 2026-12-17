@@ -240,16 +240,19 @@ intentional ([ADR 0002](../adr/0002-anchored-nowcast-instead-of-temporal-disaggr
 Automatic daily rainfall equals the hourly sum for a complete future local day.
 For partial days it is at least the known hourly accumulation, plus today's
 observed rain and the native minute prefix before the first future hour. Its method and
-reason distinguish an exact sum from a lower bound. A future local day is
-complete when its hourly points start at local midnight and at every whole
-hour after it up to the next local midnight (23, 24 or 25 starts), each with a
-finite amount. Hourly points stop below 96 hours, so the day must also end
+reason distinguish an exact sum from a lower bound. A day counts only hourly
+intervals that lie wholly inside it; an hour spanning local midnight counts
+toward neither date. A future local day is complete when it lasts a whole
+number of hours and its hourly points start at local midnight and at every
+whole hour after it up to the next local midnight (23, 24 or 25 starts), each
+with a finite amount. Hourly points stop below 96 hours, so the day must also end
 less than 97 elapsed hours after the issue. Hourly points start on whole UTC
 hours (an assumption about the upstream archive that holds in all live data,
 not a check; see [precipitation](../methods/precipitation.md)), so in a zone
 with a fractional offset (Asia/Kolkata, Asia/Kathmandu, or Australia/Lord_Howe
 at its +10:30 standard offset) local midnight is never an hourly start and
-every future day is a lower bound. With a whole-hour
+every future day is a lower bound, as are Lord Howe's 24.5- and 23.5-hour
+change days. With a whole-hour
 offset that does not change before the day ends, an issue after 23:00 local
 completes D+4: the
 scheduled 23:45 issue reaches D+4's last hour at lead 95.25 and sums it
