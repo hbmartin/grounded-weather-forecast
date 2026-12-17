@@ -395,9 +395,19 @@ def _regular(path: Path) -> bool:
 
 
 def _stage_payloads(directory: Path) -> list[Path]:
+    """Every staged score payload in ``directory``, from its payload or lease.
+
+    Listed with ``os.scandir`` rather than ``Path.glob``: glob swallows a
+    listing error, so a directory that denied listing looked empty and
+    reclamation reported nothing (2026-12-17 review). The error reaches the
+    caller's discovery diagnostic instead.
+    """
+    prefix = f".{SCORE_STAGE_NAMESPACE}."
     payloads: set[Path] = set()
-    for entry in directory.glob(f".{SCORE_STAGE_NAMESPACE}.*"):
-        path = entry.with_name(entry.name.removesuffix(".lease"))
+    with os.scandir(directory) as entries:
+        names = [entry.name for entry in entries if entry.name.startswith(prefix)]
+    for name in names:
+        path = directory / name.removesuffix(".lease")
         destination = temporary_destination(path, namespace=SCORE_STAGE_NAMESPACE)
         if (
             destination
