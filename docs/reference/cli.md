@@ -711,8 +711,9 @@ Notes that matter:
         say);
       - a slice whose gate references the evaluation never scored there,
         such as a `[promotion.references]` entry outside the run's
-        `--methods`. This is judged per lead bucket, and buckets that lack
-        the same references share one label, such as `hourly.temp_c 12-24h
+        `--methods`. This is judged per lead bucket and names the references
+        the slice's newest evaluation lacks; buckets that lack the same
+        references share one label, such as `hourly.temp_c 12-24h
         (gate references not scored: equal_weight)`.
 
       Their previous approvals keep serving. Each run, skips included, then

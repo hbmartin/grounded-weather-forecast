@@ -448,3 +448,24 @@ def test_missing_multi_evaluation_file_excludes_all_affected_slices(
     result = select(tmp_path)
     assert set(result) == {KEY, second_key, humidity_key}
     assert all(frame["evaluation_id"][0] == "old" for frame in result.values())
+
+
+def test_unelectable_names_what_the_newest_evaluation_lacks():
+    """Two evaluations each missing a different reference hold every one
+    between them; the union then named all of them as unscored though each
+    was scored somewhere (2026-12-17 review)."""
+    promotion = PromotionConfig()
+    key = ("hourly", "temp_c", "12-24h")
+    references = score_scan.gate_references("temp_c", promotion, product="hourly")
+    assert len(references) >= 2
+    catalog = score_scan.EvaluationCatalog()
+    for evaluation, created, methods in (
+        ("older", utc(2026, 8, 1), {"inverse_mse", *references[1:]}),
+        ("newer", utc(2026, 8, 2), {"inverse_mse", references[0]}),
+    ):
+        catalog.slices[evaluation, key] = score_scan.SliceEvidence(
+            evaluation, created, key, set(methods)
+        )
+    assert score_scan._unelectable(catalog, {}, promotion) == {
+        key: tuple(references[1:])
+    }

@@ -84,16 +84,27 @@ def _unelectable(
     incomplete evidence per slice: judged per variable, one electable lead
     bucket hid another's missing reference (2026-12-17 reviews).
     """
-    scored: dict[SliceKey, set[str]] = {}
+    newest: dict[SliceKey, SliceEvidence] = {}
     for (evaluation, key), evidence in catalog.slices.items():
-        if evaluation not in catalog.contexts.invalid:
-            scored.setdefault(key, set()).update(evidence.methods)
-    unelectable: dict[SliceKey, tuple[str, ...]] = {}
-    for key in sorted(scored.keys() - selected.keys()):
-        references = gate_references(key[1], promotion, product=key[0])
-        missing = tuple(m for m in references if m not in scored[key])
-        unelectable[key] = missing or references
-    return unelectable
+        if evaluation in catalog.contexts.invalid:
+            continue
+        current = newest.get(key)
+        if current is None or (evidence.created_at, evidence.evaluation_id) > (
+            current.created_at,
+            current.evaluation_id,
+        ):
+            newest[key] = evidence
+    # The references the slice's newest evaluation lacks: a union over
+    # evaluations could hold them all though none scored them together, and
+    # then named every reference as unscored (2026-12-17 review).
+    return {
+        key: tuple(
+            method
+            for method in gate_references(key[1], promotion, product=key[0])
+            if method not in newest[key].methods
+        )
+        for key in sorted(newest.keys() - selected.keys())
+    }
 
 
 class EvidenceChangedError(RuntimeError):
