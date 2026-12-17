@@ -1470,8 +1470,11 @@ def _prepare_score_directory(scores: Path) -> None:
     try:
         with storage_operation("prepare score directory", scores):
             scores.mkdir(parents=True, exist_ok=True)
-        with storage_operation("list score directory", scores), os.scandir(scores):
-            pass
+        with (
+            storage_operation("list score directory", scores),
+            os.scandir(scores) as entries,
+        ):
+            next(entries, None)  # one read proves the directory lists
     except (OSError,) as error:  # noqa: B013 -- shared storage failure blocks promotion
         raise BacktestStorageError(error) from error
 
