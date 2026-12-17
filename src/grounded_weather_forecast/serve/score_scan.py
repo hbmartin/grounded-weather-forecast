@@ -54,12 +54,49 @@ class VerifiedScoresChangedError(RuntimeError):
     """
 
 
+def _changed(files: Mapping[Path, FileSignature]) -> Path | None:
+    return next(
+        (
+            path
+            for path, signature in files.items()
+            if regular_signature(path) != signature
+        ),
+        None,
+    )
+
+
 def _require_signatures(files: Mapping[Path, FileSignature]) -> None:
-    for path, signature in files.items():
-        if regular_signature(path) != signature:
-            raise VerifiedScoresChangedError(
-                f"verified score changed since it was checked: {path}"
-            )
+    if (path := _changed(files)) is not None:
+        raise VerifiedScoresChangedError(
+            f"verified score changed since it was checked: {path}"
+        )
+
+
+def _require_electable(
+    catalog: "EvaluationCatalog",
+    selected: Mapping[SliceKey, "SliceEvidence"],
+    promotion: PromotionConfig,
+) -> None:
+    """Every variable the verified files hold must elect, or none is trusted.
+
+    A variable whose evidence became ineligible (a configured gate reference
+    the retained run did not score) would keep its old approval, which still
+    counts as coverage, under the new election identity.
+    """
+    present = {evidence.key[:2] for evidence in catalog.slices.values()}
+    if not present:
+        raise VerifiedScoresChangedError(
+            "the verified retained scores hold no compatible evidence"
+        )
+    if missing := sorted(present - {key[:2] for key in selected}):
+        detail = "; ".join(
+            f"{product}.{variable} (gate references: "
+            f"{', '.join(gate_references(variable, promotion, product=product))})"
+            for product, variable in missing
+        )
+        raise VerifiedScoresChangedError(
+            f"the verified retained scores elect nothing for {detail}"
+        )
 
 
 class EvidenceChangedError(RuntimeError):
@@ -342,40 +379,73 @@ def _materialize(
     }
 
 
+def _scan_result(
+    catalog: "EvaluationCatalog",
+    selected: Mapping[SliceKey, "SliceEvidence"],
+    frames: Mapping[SliceKey, pl.DataFrame],
+) -> ScoreScanResult:
+    cutoffs = {
+        key: value if isinstance(value := frame["valid_time"].max(), datetime) else None
+        for key, frame in frames.items()
+    }
+    evaluations = {evidence.evaluation_id for evidence in selected.values()}
+    return ScoreScanResult(
+        slices=frames,
+        contexts={key: catalog.contexts.contexts[key] for key in sorted(evaluations)},
+        cutoffs=cutoffs,
+    )
+
+
+def _scan_verified(
+    identity: ScoreIdentity,
+    promotion: PromotionConfig,
+    files: Mapping[Path, FileSignature],
+) -> ScoreScanResult:
+    """Exactly ``files``, at their signatures, or ``VerifiedScoresChangedError``.
+
+    A read error on a file whose signature changed is that change, and says
+    so; on a file that did not change it is a fault and propagates.
+    """
+    _require_signatures(files)
+    catalog = EvaluationCatalog()
+    try:
+        for path in sorted(files):
+            _catalog_file(catalog, path, identity)
+        selected = catalog.newest(promotion)
+        _require_electable(catalog, selected, promotion)
+        frames = _materialize(catalog, selected, identity)
+    except (FileNotFoundError, EvidenceChangedError) as error:
+        raise VerifiedScoresChangedError(str(error)) from error
+    except (pl.exceptions.PolarsError, OSError) as error:
+        if (path := _changed(files)) is not None:
+            raise VerifiedScoresChangedError(
+                f"verified score changed while it was read: {path}: {error}"
+            ) from error
+        raise
+    _require_signatures(files)
+    return _scan_result(catalog, selected, frames)
+
+
 def _scan_once(
     scores_dir: Path,
     identity: ScoreIdentity,
     promotion: PromotionConfig,
     *,
     excluded: frozenset[str] = frozenset(),
-    files: Mapping[Path, FileSignature] | None = None,
 ) -> ScoreScanResult:
     catalog = EvaluationCatalog()
     catalog.contexts.invalid.update(excluded)
-    if files is not None:
-        _require_signatures(files)
-    paths = (
-        sorted(files)
-        if files is not None
-        else sorted(scores_dir.glob("scores_*.parquet"))
-    )
-    for path in paths:
+    for path in sorted(scores_dir.glob("scores_*.parquet")):
         try:
             _catalog_file(catalog, path, identity)
         except (FileNotFoundError,) as error:  # noqa: B013 -- project convention
-            if files is not None:
-                raise VerifiedScoresChangedError(str(error)) from error
             raise EvidenceChangedError(
                 str(error), catalog.path_evaluations.get(path, frozenset())
             ) from error
     while selected := catalog.newest(promotion):
         try:
             frames = _materialize(catalog, selected, identity)
-            if files is not None:
-                _require_signatures(files)
         except (EvidenceChangedError,) as error:  # noqa: B013 -- project convention
-            if files is not None:
-                raise VerifiedScoresChangedError(str(error)) from error
             newly_invalid = error.evaluations - catalog.contexts.invalid
             if not newly_invalid:
                 raise EvidenceChangedError(
@@ -383,20 +453,7 @@ def _scan_once(
                 ) from error
             catalog.contexts.invalid.update(newly_invalid)
             continue
-        cutoffs = {
-            key: value
-            if isinstance(value := frame["valid_time"].max(), datetime)
-            else None
-            for key, frame in frames.items()
-        }
-        evaluations = {evidence.evaluation_id for evidence in selected.values()}
-        return ScoreScanResult(
-            slices=frames,
-            contexts={
-                key: catalog.contexts.contexts[key] for key in sorted(evaluations)
-            },
-            cutoffs=cutoffs,
-        )
+        return _scan_result(catalog, selected, frames)
     return ScoreScanResult()
 
 
@@ -410,15 +467,16 @@ def compatible_slices(
     """The newest complete compatible evidence per slice.
 
     ``files`` scans only those verified score files, never the rest of the
-    directory, and checks each signature before cataloguing and after
-    materializing; a change raises ``VerifiedScoresChangedError``.
+    directory (``_scan_verified``): a change, a read error on a changed file,
+    or a variable left with nothing electable raises
+    ``VerifiedScoresChangedError`` instead of electing part of the evidence.
     """
+    if files is not None:
+        return _scan_verified(identity, promotion, files)
     excluded: frozenset[str] = frozenset()
     for _ in range(MAX_SCORE_SCAN_ATTEMPTS):
         try:
-            return _scan_once(
-                scores_dir, identity, promotion, excluded=excluded, files=files
-            )
+            return _scan_once(scores_dir, identity, promotion, excluded=excluded)
         except (EvidenceChangedError,) as error:  # noqa: B013 -- project convention
             excluded |= error.evaluations
     return ScoreScanResult()

@@ -17,6 +17,7 @@ from grounded_weather_forecast.reports.verification import (
 from grounded_weather_forecast.serve import history as history_module
 from grounded_weather_forecast.serve.history import (
     HISTORY_SCHEMA,
+    ForecastArchiveConflictError,
     append_history,
     forecast_to_rows,
     load_archived_forecast,
@@ -813,3 +814,52 @@ def test_verification_can_scope_evidence_by_served_time(tmp_path):
     )
 
     assert live.is_empty()
+
+
+def offset_alias(path, document):
+    """``document`` archived again under the issue's legacy -07:00 spelling."""
+    offset = ISSUED.astimezone(timezone(timedelta(hours=-7))).isoformat()
+    alias = path.parent / "served_forecasts" / "2026-03-22T10-00-00-07-00.json"
+    alias.write_text(replace(document, issued_at=offset).to_json())
+    return alias
+
+
+def test_a_reissue_retires_equivalent_legacy_aliases(tmp_path):
+    """Rewriting only the canonical name left an equal legacy alias
+    disagreeing with it, so the issue became an archive conflict
+    (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    alias = offset_alias(path, make_forecast())
+    explained = replace(make_forecast(), status_reason="provider outage")
+    assert append_history(explained, path) == 0
+    assert not alias.exists()
+    assert archived(path) == explained
+    assert load_archived_forecast(path, ISSUED.isoformat()) == explained
+
+
+def test_conflicting_aliases_are_left_for_the_reader(tmp_path):
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    alias = offset_alias(path, make_forecast(temp=25.0))
+    before = alias.read_bytes()
+    append_history(replace(make_forecast(), status_reason="provider outage"), path)
+    assert alias.read_bytes() == before
+    with pytest.raises(ForecastArchiveConflictError):
+        load_archived_forecast(path, ISSUED.isoformat())
+
+
+def test_a_linked_archive_is_replaced_not_followed(tmp_path):
+    """The unchanged-document shortcut read through a symbolic link, so the
+    link stood in for the archive (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    (canonical,) = (tmp_path / "served_forecasts").glob("*.json")
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text(make_forecast().to_json())
+    canonical.unlink()
+    canonical.symlink_to(elsewhere)
+    assert append_history(make_forecast(), path) == 0
+    assert not canonical.is_symlink()
+    assert archived(path) == make_forecast()
+    assert elsewhere.read_text() == make_forecast().to_json()

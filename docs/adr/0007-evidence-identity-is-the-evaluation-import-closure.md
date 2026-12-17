@@ -63,9 +63,15 @@ Neither of these changes what a score row contains.
      advances the store. `report` still compares older boards, on a detached
      copy that is never saved, so obsolete evidence cannot seed a reset store.
    - A scoped election (a skip's re-election from its verified scores) bets
-     on an empty scratch store (`EProcessStore.scratch`), never saved. The
-     stored wealth banks every live board, so its cursor would skip the
-     scoped rows and its wealth would carry evaluations the scope excludes.
+     on an empty scratch store, never saved. The stored wealth banks every
+     live board, so its cursor would skip the scoped rows and its wealth
+     would carry evaluations the scope excludes. The scratch store is built
+     in `serve/selection.py::_scratch_store`, not in `reports/eprocess.py`:
+     the persisted store is keyed on that module's source, so a helper added
+     there resets every product's wealth.
+     `tests/test_source_closure.py` pins the module's digest, and checks
+     that the CLI, history, score scan and selection stay outside the
+     store's closure.
 4. **The config fingerprint drops the selection and output settings.**
    - `Config.promotion`, `reports_dir`, `artifacts_dir` and the
      `[predict.methods]` pins (`PredictConfig.methods`) are `repr=False`,

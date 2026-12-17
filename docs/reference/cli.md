@@ -645,7 +645,7 @@ neither claims restoration completed.
 
 | Flag | Choices / type | Default | Meaning |
 |---|---|---|---|
-| `--methods` | CSV or `all` | `all` | method ids to run; `all` means every registered method |
+| `--methods` | CSV or `all` | `all` | method ids to run; `all` means every registered method. A requested variable whose gate references (`[promotion.references]`, or the defaults) are not all listed prints `warning: promotion cannot elect <product>.<variable> from this run: --methods lacks its gate references …` on stderr, on every run including a skip |
 | `--hourly-variables` | CSV | `temp_c,humidity_pct,dew_point_c,wind_speed_ms,wind_gust_ms,pressure_sea_hpa,precip_mm,pop` | hourly variables to score |
 | `--daily-variables` | CSV | `temp_max_c,temp_min_c,pop,precip_sum_mm` | daily variables to score |
 | `--products` | CSV of `hourly`,`daily`,`minutely` | `hourly,daily,minutely` | which products to backtest |
@@ -690,9 +690,16 @@ Notes that matter:
       evaluation ID (another window, or one without a receipt), is not
       considered. Under `seq_mcs` it bets on fresh, unsaved wealth over
       exactly those rows, not on the stored `eprocess/` wealth that later
-      boards advanced. If a verified file changes before it is read, or the
-      files hold no compatible evidence, the run prints `retained scores
-      cannot be elected again: …` and evaluates afresh. A record without the
+      boards advanced. The run prints `retained scores cannot be elected
+      again: …` and evaluates afresh in three cases:
+      - a verified file changes before it is read;
+      - a read fails on a file whose signature changed (a read error on an
+        unchanged file is a failure, not a change);
+      - any `(product, variable)` the files hold has nothing electable, which
+        names the variable and its gate references. This happens, for
+        example, when a gate reference set in `[promotion.references]` was
+        not among the retained run's methods. Electing the rest would record
+        the new election while that variable's old approval kept serving. A record without the
       field elects once. A miss clears the record and evaluates. Legacy records also trigger
       evaluation, as do missing or invalid receipts. An I/O error reading the
       score or receipt returns a failure and retains the skip record for retry.

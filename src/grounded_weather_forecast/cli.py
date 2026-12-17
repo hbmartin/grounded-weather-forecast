@@ -1459,6 +1459,35 @@ def _fatal_backtest(result: BacktestResult, outcome: CommandOutcome) -> CommandO
     )
 
 
+def _warn_missing_references(
+    config: Config,
+    methods: Sequence[str],
+    variables: Mapping[str, Sequence["VariableSpec"]],
+) -> None:
+    """Say when this run cannot elect a variable: its gate references are unscored.
+
+    Promotion holds candidates against the configured references
+    (``[promotion.references]``), so an evaluation without them elects
+    nothing for that variable and its previous approval keeps serving.
+    """
+    from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
+        gate_references,
+    )
+
+    for product, product_variables in variables.items():
+        for variable in product_variables:
+            references = gate_references(
+                variable.name, config.promotion, product=product
+            )
+            if missing := [method for method in references if method not in methods]:
+                print(
+                    f"warning: promotion cannot elect {product}.{variable.name} from "
+                    f"this run: --methods lacks its gate references {', '.join(missing)}"
+                    " ([promotion.references])",
+                    file=sys.stderr,
+                )
+
+
 def _backtest_targets(
     config: Config, args: argparse.Namespace
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -1600,6 +1629,7 @@ def _backtest_products(
     except ValueError as exc:
         print(f"invalid backtest selection: {exc}", file=sys.stderr)
         return CommandOutcome(2, error_detail=str(exc))
+    _warn_missing_references(config, methods, variables)
     promotion_semantics = _semantics_by_variable(
         config, args.semantics, HOURLY_VARIABLES
     )
