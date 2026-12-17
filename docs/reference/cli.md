@@ -659,8 +659,14 @@ Notes that matter:
       are identified by evaluation ID and SHA-256. Live hourly and daily scores
       also require a publication receipt that matches the score's token, product,
       and evaluation ID. Minutely scores have no receipt.
-    - A verified match prints `backtest skipped: …`, pauses election and exits
-      0. A miss clears the record and evaluates. Legacy records also trigger
+    - A verified match prints `backtest skipped: …` and exits 0. The record
+      also notes the election identity (`evaluation.election_identity`: the
+      selection code plus `[promotion]`) its scores last elected under. When
+      that has changed, the match first prints `promotion policy or selection
+      code changed …; electing them again` and promotes from the retained
+      scores, on the dataset fingerprint stamped in them, so a `[promotion]`
+      edit applies without another fit. A record without the field elects
+      once. A miss clears the record and evaluates. Legacy records also trigger
       evaluation, as do missing or invalid receipts. An I/O error reading the
       score or receipt returns a failure and retains the skip record for retry.
       Persistent permission errors and receipt paths that are already nonregular
@@ -1587,7 +1593,11 @@ warning and cannot manufacture original input capsules.
 Prospective records require already-served interval-mean temperature and hourly inputs;
 freezing a future enrollment requires no serving snapshot.
 Incompatible captures abstain with a warning; enabling capture never changes
-production semantics, fitting or method selection.
+production semantics, fitting or method selection. The capsule's
+`production_code_identity` is the serving build (`evaluation.serving_identity()`),
+which covers serving, selection and evidence code, and a frozen enrollment
+accepts only captures from its own build, so a serving-only change no longer
+passes as the enrolled production.
 No truth columns enter the exported future input matrix. Collection timestamps,
 database read/export times and absent receipt/commit ledgers remain distinct.
 

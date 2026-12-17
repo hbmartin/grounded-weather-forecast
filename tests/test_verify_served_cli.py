@@ -603,6 +603,58 @@ def test_report_recalibration_failure_keeps_point_evidence(
     ).rows() == [(6, evaluation_id, 2.0)]
 
 
+@pytest.mark.parametrize("obsolete", [False, True])
+def test_only_current_evidence_advances_eprocess_wealth(
+    tmp_path, report_inputs, monkeypatch, obsolete
+):
+    """2026-12-16 review: report banked 3,168 bets into an empty store from a
+    live board stamped with an obsolete evaluation identity."""
+    config, start = report_inputs
+    set_quality_clock(monkeypatch, lambda: start + timedelta(days=3))
+    directory = config.dataset.dir / "scores"
+    template = scores_path(directory, "hourly", "live")
+    scores = pl.read_parquet(template)
+    template.unlink()
+    reference = scores.filter(pl.col("method_id") == "equal_weight")
+    board = pl.concat(
+        [
+            scores,
+            reference.with_columns(
+                pl.lit("damped_grounded_equal_weight").alias("method_id")
+            ),
+            reference.with_columns(pl.lit("challenger").alias("method_id")),
+        ]
+    )
+    evaluation = add_evaluation(
+        config, board, start + timedelta(days=2), "a" * 16, "expanding", 2.0
+    ).with_columns(
+        pl.when(pl.col("method_id") == "challenger")
+        .then(pl.col("y_true") + 0.5)
+        .otherwise(pl.col("y_pred"))
+        .alias("y_pred")
+    )
+    if obsolete:
+        evaluation = evaluation.with_columns(
+            pl.lit("0.0.0+000000000000").alias("code_version")
+        )
+    write_scores(
+        evaluation,
+        scores_path(directory, "hourly", "live", "expanding", "a" * 16),
+    )
+
+    assert main(["--config", str(tmp_path / "config.toml"), "report"]) == 0
+
+    store = config.artifacts_dir / "eprocess" / "hourly_live.json"
+    entries = json.loads(store.read_text())["entries"] if store.exists() else {}
+    assert any(entry["t"] > 0 for entry in entries.values()) is not obsolete
+    wealth = evidence.ledger_path(config, evidence.EPROCESS_WEALTH_LEDGER)
+    assert wealth.is_file() is not obsolete
+    # The obsolete board is still compared and reported.
+    assert (
+        config.reports_dir / f"leaderboard_hourly_live_expanding_{'a' * 16}.md"
+    ).is_file()
+
+
 @pytest.mark.parametrize(
     ("fault", "first_status", "paused"),
     [

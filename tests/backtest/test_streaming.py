@@ -14,7 +14,7 @@ import pytest
 from conftest import synthetic_hourly_matrix, write_config
 
 from grounded_weather_forecast import cli
-from grounded_weather_forecast.backtest import engine, minutely
+from grounded_weather_forecast.backtest import engine, inputs, minutely
 from grounded_weather_forecast.backtest import scores as score_module
 from grounded_weather_forecast.backtest.engine import (
     BacktestRequest,
@@ -40,7 +40,6 @@ from grounded_weather_forecast.contracts import (
     daily_variable,
     hourly_variable,
 )
-from grounded_weather_forecast.dataset import truth
 from grounded_weather_forecast.evaluation import EvaluationRun
 from grounded_weather_forecast.serve import selection
 
@@ -466,7 +465,7 @@ def test_cli_releases_all_products_before_next_product_and_promotion(
         "iter_minutely_scores",
         lambda *_args, **_kwargs: stream_for("minutely"),
     )
-    monkeypatch.setattr(truth, "truth_minute_grid", lambda frame, _variables: frame)
+    monkeypatch.setattr(inputs, "truth_minute_grid", lambda frame, _variables: frame)
     monkeypatch.setattr(selection, "promote_methods", promote)
     args = cli.build_parser().parse_args(
         [

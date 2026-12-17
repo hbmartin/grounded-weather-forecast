@@ -55,6 +55,7 @@ from grounded_weather_forecast.status import (
 )
 
 if TYPE_CHECKING:
+    from grounded_weather_forecast.backtest.skip import SkipRecord
     from grounded_weather_forecast.reports.approval_report import ApprovalReport
     from grounded_weather_forecast.reports.served_comparison import (
         ServedComparisonCatalog,
@@ -971,7 +972,13 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int:
         activate_served_document(config.artifacts_dir, document.release_ids, target)
         print(f"wrote {out}")
     if not args.no_history:
-        added = append_history(document, config.predict.history_path)
+        from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
+            serving_identity,
+        )
+
+        added = append_history(
+            document, config.predict.history_path, serving_build=serving_identity()
+        )
         print(
             f"appended {added} rows to {config.predict.history_path}",
             file=sys.stderr if args.out == "-" else sys.stdout,
@@ -1091,17 +1098,16 @@ def _run_minutely_backtest(
 
     Missing or unusable inputs are failures, rather than insufficient history.
     """
+    from grounded_weather_forecast.backtest.inputs import (  # noqa: PLC0415
+        UnusableInputs,
+        backtest_matrix_path,
+        minutely_inputs,
+    )
     from grounded_weather_forecast.backtest.minutely import (  # noqa: PLC0415
-        MINUTELY_SCORE_VARIABLES,
-        MinutelyRequest,
         iter_minutely_scores,
     )
     from grounded_weather_forecast.backtest.scores import (  # noqa: PLC0415
         write_score_batches,
-    )
-    from grounded_weather_forecast.dataset.matrix import matrix_path  # noqa: PLC0415
-    from grounded_weather_forecast.dataset.truth import (  # noqa: PLC0415
-        truth_minute_grid,
     )
 
     if args.source != "live":
@@ -1109,7 +1115,7 @@ def _run_minutely_backtest(
         # synthetic archive would be provenance theater.
         print("minutely: backtest is live-only, skipping")
         return ProductBacktestOutcome("minutely", "not_applicable")
-    matrix_file = matrix_path(config.dataset.dir, "hourly", "live")
+    matrix_file = backtest_matrix_path(config.dataset.dir, "minutely", "live")
     truth_file = config.dataset.dir / "truth_minute.parquet"
     matrix = _read_backtest_input(matrix_file, "build-dataset")
     if matrix is None:
@@ -1117,20 +1123,20 @@ def _run_minutely_backtest(
     truth = _read_backtest_input(truth_file, "build-dataset")
     if truth is None:
         return ProductBacktestOutcome("minutely", "failed")
-    grid = truth_minute_grid(truth, MINUTELY_SCORE_VARIABLES)
-    if (
-        not _valid_product_matrix(matrix, daily=False)
-        or matrix["source_kind"].unique().to_list() != ["live"]
-        or grid.is_empty()
-        or not _has_finite_truth(grid, MINUTELY_SCORE_VARIABLES)
-    ):
-        print("minutely: no evaluable inputs or truth")
+    inputs = minutely_inputs(matrix, truth, window=args.window)
+    if isinstance(inputs, UnusableInputs):
+        print(f"minutely: {inputs.reason}")
         return ProductBacktestOutcome("minutely", "failed")
-    request = MinutelyRequest(window=args.window)
     diagnostics = _backtest_diagnostics(config, "hourly", "live", truth_minute=True)
     diagnostics.progress = getattr(args, "_progress", None)
     result = write_score_batches(
-        iter_minutely_scores(matrix, grid, request, config, diagnostics=diagnostics),
+        iter_minutely_scores(
+            inputs.matrix,
+            inputs.grid,
+            inputs.request,
+            config,
+            diagnostics=diagnostics,
+        ),
         config.dataset.dir / "scores",
         "minutely",
         "live",
@@ -1138,13 +1144,6 @@ def _run_minutely_backtest(
     )
     print(f"minutely: {result.row_count} score rows -> {result.path}")
     return _product_outcome("minutely", result.row_count, diagnostics, result.path)
-
-
-def _has_finite_truth(frame: pl.DataFrame, columns: Sequence[str]) -> bool:
-    return any(
-        column in frame.columns and frame[column].is_finite().any()
-        for column in columns
-    )
 
 
 def _product_outcome(
@@ -1210,27 +1209,6 @@ def _applicable_variables(
     )
 
 
-def _valid_product_matrix(matrix: pl.DataFrame, *, daily: bool) -> bool:
-    required = {"issue_time", "source_kind", "lead_bucket"}
-    required.update(
-        ("forecast_date", "lead_days") if daily else ("valid_time", "lead_hours")
-    )
-    if matrix.is_empty() or not required <= set(matrix.columns):
-        return False
-    lead = matrix["lead_days" if daily else "lead_hours"]
-    forecasts = [
-        column for column in matrix.columns if column.startswith(("fx__", "fxd__"))
-    ]
-    return (
-        all(matrix[column].null_count() == 0 for column in required)
-        and isinstance(matrix.schema["issue_time"], pl.Datetime)
-        and lead.dtype.is_numeric()
-        and lead.is_finite().all()
-        and bool(forecasts)
-        and all(matrix.schema[column].is_numeric() for column in forecasts)
-    )
-
-
 def _run_matrix_backtest(
     config: Config,
     args: argparse.Namespace,
@@ -1239,8 +1217,13 @@ def _run_matrix_backtest(
 ) -> ProductBacktestOutcome:
     """Own one product's matrices and generator until its score file is closed."""
     from grounded_weather_forecast.backtest.engine import (  # noqa: PLC0415
-        BacktestRequest,
         iter_backtest_scores,
+    )
+    from grounded_weather_forecast.backtest.inputs import (  # noqa: PLC0415
+        UnusableInputs,
+        backtest_matrix_path,
+        matrix_inputs,
+        product_semantics,
     )
     from grounded_weather_forecast.backtest.score_receipt import (  # noqa: PLC0415
         evaluation_truth_prefixes,
@@ -1249,52 +1232,37 @@ def _run_matrix_backtest(
     from grounded_weather_forecast.backtest.scores import (  # noqa: PLC0415
         write_score_batches,
     )
-    from grounded_weather_forecast.dataset.matrix import (  # noqa: PLC0415
-        matrix_path,
-        truth_column_for,
-    )
 
     daily = product == "daily"
     variables = _applicable_variables(args, product, methods)
     if not variables:
         print(f"{product}: no selected method applies, skipping")
         return ProductBacktestOutcome(product, "not_applicable")
-    matrix_file = matrix_path(config.dataset.dir, product, args.source)
+    matrix_file = backtest_matrix_path(config.dataset.dir, product, args.source)
     source_hint = "backfill" if args.source == "synthetic" else "build-dataset"
     matrix = _read_backtest_input(matrix_file, source_hint)
     if matrix is None:
         return ProductBacktestOutcome(product, "failed")
-    if not _valid_product_matrix(matrix, daily=daily):
-        print(f"{product}: matrix is empty or has invalid forecast schema")
-        return ProductBacktestOutcome(product, "failed")
-    kinds = matrix["source_kind"].unique().to_list()
-    if kinds != [args.source]:
-        print(f"{product}: matrix carries {kinds}, expected [{args.source}]")
-        return ProductBacktestOutcome(product, "failed")
-    semantics = (
-        dict.fromkeys(
-            (variable.name for variable in variables), TruthSemantics.INSTANTANEOUS
-        )
+    semantics = product_semantics(
+        variables,
+        {}
         if daily
         else getattr(args, "_resolved_semantics", None)
-        or _semantics_by_variable(config, args.semantics, variables)
+        or _semantics_by_variable(config, args.semantics, variables),
+        daily=daily,
     )
-    truth_columns = tuple(
-        truth_column_for(variable, semantics[variable.name]) for variable in variables
-    )
-    if any(column not in matrix.columns for column in truth_columns):
-        print(f"{product}: missing truth columns")
-        return ProductBacktestOutcome(product, "failed")
-    if not _has_finite_truth(matrix, truth_columns):
-        print(f"{product}: no finite truth available")
-        return ProductBacktestOutcome(product, "failed")
-    request = BacktestRequest(
-        variables=variables,
-        methods=methods,
+    request = matrix_inputs(
+        matrix,
+        variables,
+        methods,
+        semantics,
+        source=args.source,
         window=args.window,
         daily=daily,
-        semantics=semantics,
     )
+    if isinstance(request, UnusableInputs):
+        print(f"{product}: {request.reason}")
+        return ProductBacktestOutcome(product, "failed")
     diagnostics = _backtest_diagnostics(config, product, args.source)
     diagnostics.progress = getattr(args, "_progress", None)
     prefixes = (
@@ -1649,7 +1617,12 @@ def _skipped_unchanged(
     scope: Mapping[str, frozenset[str]],
     semantics: Mapping[str, TruthSemantics],
 ) -> bool:
-    """Check the prior scores even when this run's scoring inputs changed."""
+    """Check the prior scores even when this run's scoring inputs changed.
+
+    Unchanged inputs make the retained scores reusable, not the approvals
+    they elected: when the election identity (selection code and
+    ``[promotion]``) has changed, they are elected again before the skip.
+    """
     from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
         clear_record,
         read_record,
@@ -1663,6 +1636,7 @@ def _skipped_unchanged(
         and inputs is not None
         and record.inputs == inputs
         and {score.product for score in record.scores} == scope.keys()
+        and _elected_under_current_policy(config, record, semantics)
         and _compatible_approvals(config, scope, semantics)
     ):
         print(
@@ -1672,6 +1646,39 @@ def _skipped_unchanged(
         return True
     clear_record(config)
     return False
+
+
+def _elected_under_current_policy(
+    config: Config, record: "SkipRecord", semantics: Mapping[str, TruthSemantics]
+) -> bool:
+    """Re-elect from verified retained scores when the election identity changed.
+
+    False when the scores do not name the dataset they were evaluated on: the
+    caller then evaluates afresh, which also promotes.
+    """
+    from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415
+        record_election,
+        retained_datasets,
+    )
+    from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
+        election_identity,
+    )
+
+    election = election_identity(config)
+    if record.election == election:
+        return True
+    if (datasets := retained_datasets(config, record)) is None:
+        return False
+    print(
+        "promotion policy or selection code changed since the retained scores"
+        " were elected; electing them again"
+    )
+    for dataset, products in sorted(datasets.items()):
+        _promote_products(
+            config, frozenset(products), dict(semantics), dataset_id=dataset
+        )
+    record_election(config, record, election)
+    return True
 
 
 def _compatible_approvals(
@@ -1697,6 +1704,22 @@ def _promote_evaluated(
     outcomes: Sequence[ProductBacktestOutcome],
     semantics: dict[str, TruthSemantics],
 ) -> None:
+    _promote_products(
+        config,
+        frozenset(
+            outcome.product for outcome in outcomes if outcome.status == "evaluated"
+        ),
+        semantics,
+    )
+
+
+def _promote_products(
+    config: Config,
+    products: frozenset[str],
+    semantics: dict[str, TruthSemantics],
+    *,
+    dataset_id: str | None = None,
+) -> None:
     from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
         promote_methods,
     )
@@ -1705,9 +1728,8 @@ def _promote_evaluated(
         config,
         config.dataset.dir / "scores",
         semantics=semantics,
-        products=frozenset(
-            outcome.product for outcome in outcomes if outcome.status == "evaluated"
-        ),
+        dataset_id=dataset_id,
+        products=products,
     )
     for verdict in promoted.gate_verdicts:
         print(
@@ -1803,8 +1825,14 @@ def _remember_evaluated_run(
         and all(o.status in {"evaluated", "not_applicable"} for o in outcomes)
         and _compatible_approvals(config, scope, semantics)
     ):
+        from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
+            election_identity,
+        )
+
         try:
-            record_evaluated_run(config, inputs, evaluated)
+            record_evaluated_run(
+                config, inputs, evaluated, election=election_identity(config)
+            )
         except (OSError,) as error:  # noqa: B013 -- evaluation and promotion already completed
             print(f"could not record backtest for reuse: {error}", file=sys.stderr)
 
@@ -2341,6 +2369,7 @@ def _cmd_report(config: Config, *, semantics_flag: str = "auto") -> int:
     )
     from grounded_weather_forecast.reports.eprocess import (  # noqa: PLC0415
         EProcessStore,
+        evidence_matches,
         product_eprocess_store,
         promotion_comparison,
     )
@@ -2394,6 +2423,10 @@ def _cmd_report(config: Config, *, semantics_flag: str = "auto") -> int:
         eprocess_store: EProcessStore | None = None
         if is_live:
             eprocess_store = product_eprocess_store(config, product, eprocess_stores)
+            if not evidence_matches(config, scores):
+                # Compared, never banked: obsolete evidence must not seed the
+                # store kept under the current identity.
+                eprocess_store = eprocess_store.detached()
         live_sections: list[tuple[str, pl.DataFrame]] = []
         if eprocess_store is not None:
             # Both promotion rules run every report so the operator can watch
@@ -2406,8 +2439,9 @@ def _cmd_report(config: Config, *, semantics_flag: str = "auto") -> int:
                 promotion=config.promotion,
                 store=eprocess_store,
             )
-            eprocess_store.save()
-            evidence.record_eprocess_wealth(config, product, eprocess_store)
+            if eprocess_store.writable:
+                eprocess_store.save()
+                evidence.record_eprocess_wealth(config, product, eprocess_store)
             # e-BH reads the wealth just banked: the mutually exclusive
             # multiplicity correction beside the DM p-value BH family.
             board = ebh_adjusted(board, eprocess_store, alpha=config.promotion.alpha)

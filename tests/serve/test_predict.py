@@ -2605,7 +2605,9 @@ class TestMinutelyPromotedPlan:
             scores_dir / "scores_minute.parquet",
         )
         monkeypatch.setattr(
-            selection_module, "_live_verification", lambda *_: pl.DataFrame()
+            selection_module,
+            "_live_verification",
+            lambda *_: selection_module._LiveEvidence(pl.DataFrame(), pl.DataFrame()),
         )
         selections = select_methods(la_config, scores_dir, dataset_id="dataset")
         selected = selections[key]
@@ -2647,7 +2649,11 @@ class TestMinutelyPromotedPlan:
         live = verify_history(
             path, pl.DataFrame(), truth_minute=pl.DataFrame(truth_rows)
         )
-        monkeypatch.setattr(selection_module, "_live_verification", lambda *_: live)
+        monkeypatch.setattr(
+            selection_module,
+            "_live_verification",
+            lambda *_: selection_module._LiveEvidence(live, pl.DataFrame()),
+        )
         result = select_methods(la_config, scores_dir, dataset_id="dataset")[key]
         assert result.method_id == "minutely_interp"
         assert result.release_id != selected.release_id

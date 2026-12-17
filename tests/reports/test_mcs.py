@@ -319,6 +319,41 @@ class TestLiveGate:
         assert selected.mae == 1.2
         assert selected.evaluation_id == "eval-reference"
 
+    def test_the_current_serving_build_can_demote_alone(self):
+        """2026-12-16 review: healthy observations served by the previous
+        build diluted a serving-only regression below the gap factor."""
+        key = ("hourly", "temp_c", "24-48h")
+        pooled = pl.concat(
+            [
+                self.live_frame(live_mae=1.0, n=300),
+                self.live_frame(live_mae=2.0, n=30, release="release-b"),
+            ]
+        )
+        current = self.live_frame(live_mae=2.0, n=30, release="release-b")
+
+        def gate(live, current_build):
+            return apply_live_gate(
+                self.make_selection(mae=1.0),
+                live,
+                current_build=current_build,
+                factor=1.5,
+                min_n=24,
+                fallbacks=self.fallback(),
+            )[key]
+
+        assert gate(pooled, None).method_id == "gbm"
+        demoted = gate(pooled, current)
+        assert demoted.method_id == "equal_weight"
+        assert demoted.reason.endswith("in the current serving build")
+        thin = self.live_frame(live_mae=2.0, n=5, release="release-b")
+        assert gate(pooled, thin).method_id == "gbm"
+        # Demote-only: a healthy current build never keeps a pooled failure.
+        healthy = self.live_frame(live_mae=1.0, n=30, release="release-b")
+        failing = self.live_frame(live_mae=2.0, n=300)
+        kept = gate(failing, healthy)
+        assert kept.method_id == "equal_weight"
+        assert not kept.reason.endswith("in the current serving build")
+
     def test_delivering_method_survives(self):
         gated = apply_live_gate(
             self.make_selection(mae=1.0),

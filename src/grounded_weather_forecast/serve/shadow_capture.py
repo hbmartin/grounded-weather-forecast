@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import polars as pl
 
 from grounded_weather_forecast.config import Config, config_fingerprint
-from grounded_weather_forecast.evaluation import code_identity
+from grounded_weather_forecast.evaluation import serving_identity
 from grounded_weather_forecast.serve.schema import Forecast
 from grounded_weather_forecast.shadow_artifacts import (
     ARTIFACT_VERSION,
@@ -91,7 +91,9 @@ def capture_issue(
         completions.write_parquet(folder / COMPLETIONS_FILE)
         (folder / PRODUCTION_FILE).write_text(document.to_json(), encoding="utf-8")
         provenance = {
-            "production_code_identity": code_identity(),
+            # The serving build, which contains the evidence closure: a
+            # serving-only change must not pass as the enrolled production.
+            "production_code_identity": serving_identity(),
             "config_fingerprint": config_fingerprint(config),
             "dataset_fingerprint": document.dataset_fingerprint,
             "availability_assumptions": "hourly truth known at valid time +2h; station collection ts is an availability proxy; no independent receipt/commit ledger is assumed",

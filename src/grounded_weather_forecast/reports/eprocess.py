@@ -87,6 +87,8 @@ class EProcessStore:
     code_version: str
     entries: dict[str, EProcessEntry] = field(default_factory=dict)
     resets: int = 0
+    # False for a ``detached`` copy: its bets are for comparison only.
+    writable: bool = True
 
     @classmethod
     def load(cls, path: Path, config_fingerprint: str, code_version: str) -> Self:
@@ -119,7 +121,17 @@ class EProcessStore:
             )
         return store
 
+    def detached(self) -> Self:
+        """A copy whose bets never reach this store or its file."""
+        return replace(
+            self,
+            entries={key: replace(entry) for key, entry in self.entries.items()},
+            writable=False,
+        )
+
     def save(self) -> None:
+        if not self.writable:
+            raise RuntimeError(f"detached e-process store for {self.path} is read-only")
         payload = {
             "schema_version": _SCHEMA_VERSION,
             "config_fingerprint": self.config_fingerprint,
@@ -203,6 +215,25 @@ class EProcessStore:
     def log_e(self, key: str) -> float:
         entry = self.entries.get(key)
         return entry.log_e if entry is not None else 0.0
+
+
+def evidence_matches(config: "Config", scores: pl.DataFrame) -> bool:
+    """Whether every row of a score board is current evidence.
+
+    Wealth is a running bet under one null hypothesis, keyed by the current
+    evidence code and config. A board scored under another identity (an old
+    file kept for comparison) must not advance it: its rows would be banked
+    under the current key, and the cursor would then skip the matching times
+    when current scores arrive.
+    """
+    columns = {"code_version", "config_fingerprint"}
+    if scores.is_empty() or not columns <= set(scores.columns):
+        return False
+    identities = scores.select(*columns).unique()
+    return identities.height == 1 and identities.row(0, named=True) == {
+        "code_version": code_identity(),
+        "config_fingerprint": config_fingerprint(config),
+    }
 
 
 def product_eprocess_store(

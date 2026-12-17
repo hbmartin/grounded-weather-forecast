@@ -756,3 +756,15 @@ def test_evaluation_audit_hashes_only_the_scored_records(
     assert receipt["record_sha256"] == {
         target.name: shadow.digest(target / "record.json")
     }
+
+
+def test_the_enrolled_production_identity_is_the_serving_build(shadow):
+    """2026-12-16 review: a serve/predict.py change kept validating against a
+    frozen enrollment because only the evidence closure was compared."""
+    from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
+        code_identity,
+        serving_identity,
+    )
+
+    assert shadow.package_identity() == serving_identity()
+    assert shadow.package_identity() != code_identity()
