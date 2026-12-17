@@ -24,7 +24,10 @@ from grounded_weather_forecast.config import config_fingerprint
 from grounded_weather_forecast.contracts import TruthSemantics, hourly_variable
 from grounded_weather_forecast.evaluation import ModelRelease, election_identity
 from grounded_weather_forecast.reports.alerts import _config_alerts
-from grounded_weather_forecast.reports.eprocess import EProcessStore
+from grounded_weather_forecast.reports.eprocess import (
+    EProcessStore,
+    product_eprocess_store,
+)
 from grounded_weather_forecast.reports.leaderboard import (
     leaderboard,
     pooled_daily_scores,
@@ -53,6 +56,8 @@ from grounded_weather_forecast.serve.selection import (
     select_methods,
     selection_report,
 )
+from grounded_weather_forecast.serve.score_scan import VerifiedScoresChangedError
+from grounded_weather_forecast.storage import regular_signature
 
 
 def scored_config(tmp_path, extra=""):
@@ -1563,6 +1568,107 @@ class TestIncumbentRetention:
         assert promote(tmp_path / "newest") == ("cluster_equal_weight", "newer")
         named = promote(tmp_path / "named", evaluations=frozenset({"recorded"}))
         assert named == ("inverse_mse", "recorded")
+
+    def test_a_scoped_election_bets_on_no_banked_wealth(self, tmp_path, monkeypatch):
+        """A scoped election bet on the product's persisted wealth, banked from
+        every live board, whose cursor skipped its rows (2026-12-17 review)."""
+        self._pin_fingerprints(monkeypatch)
+        scoped = frozenset({"recorded"})
+
+        def promote(directory, *, banked, **options):
+            directory.mkdir()
+            config = write_config(
+                directory, extra_toml='\n[promotion]\nrule = "seq_mcs"\n'
+            )
+            scores_dir = directory / "scores"
+            frame = near_tie_scores(
+                utc(2026, 8, 1), "recorded", "inverse_mse", rival_offset=2.0
+            )
+            write_scores(
+                frame,
+                scores_path(scores_dir, "hourly", "live", "expanding", "recorded"),
+            )
+            if banked:
+                # Later boards left no evidence and a cursor past these rows.
+                store = product_eprocess_store(config, "hourly", {})
+                slice_winners(
+                    leaderboard(frame), frame, rule="seq_mcs", eprocess_store=store
+                )
+                assert store.entries
+                for entry in store.entries.values():
+                    entry.log_e = 0.0
+                    entry.cursor_valid_time = utc(2027, 1, 1).isoformat()
+                store.save()
+            chosen = selection_module.promote_methods(
+                config, scores_dir, **options
+            ).selections[self.KEY]
+            return chosen.method_id, chosen.evaluation_id
+
+        expected = ("inverse_mse", "recorded")
+        assert promote(tmp_path / "fresh", banked=False, evaluations=scoped) == expected
+        # The banked wealth governs an unscoped election...
+        assert promote(tmp_path / "live", banked=True)[0] != "inverse_mse"
+        # ...but not a scoped one, which bets once over exactly its rows.
+        store = tmp_path / "scoped" / "artifacts" / "eprocess" / "hourly_live.json"
+        assert promote(tmp_path / "scoped", banked=True, evaluations=scoped) == expected
+        assert json.loads(store.read_text())["entries"]
+
+    def test_a_file_scoped_election_reads_only_the_verified_files(
+        self, tmp_path, monkeypatch
+    ):
+        """A same-ID fragment without a receipt, or a stray file, entered the
+        re-election and voided or crashed it (2026-12-17 review)."""
+        self._pin_fingerprints(monkeypatch)
+        config = write_config(tmp_path)
+        scores_dir = tmp_path / "scores"
+        recorded = scores_path(scores_dir, "hourly", "live", "expanding", "recorded")
+        write_scores(
+            near_tie_scores(
+                utc(2026, 8, 1), "recorded", "inverse_mse", rival_offset=2.0
+            ),
+            recorded,
+        )
+        verified = {recorded: regular_signature(recorded)}
+        unreceipted = near_tie_scores(
+            utc(2026, 8, 1), "recorded", "cluster_equal_weight", rival_offset=2.0
+        ).with_columns(pl.lit("rolling").alias("window"))
+        write_scores(
+            unreceipted,
+            scores_path(scores_dir, "hourly", "live", "rolling", "recorded"),
+        )
+        (scores_dir / "scores_junk.parquet").write_bytes(b"not parquet")
+
+        chosen = selection_module.promote_methods(
+            config, scores_dir, evaluations=frozenset({"recorded"}), files=verified
+        ).selections[self.KEY]
+        assert (chosen.method_id, chosen.evaluation_id) == ("inverse_mse", "recorded")
+
+    @pytest.mark.parametrize("change", ["rewritten", "removed", "no-evidence"])
+    def test_verified_files_that_cannot_elect_raise(
+        self, tmp_path, monkeypatch, change
+    ):
+        self._pin_fingerprints(monkeypatch)
+        config = write_config(tmp_path)
+        scores_dir = tmp_path / "scores"
+        recorded = scores_path(scores_dir, "hourly", "live", "expanding", "recorded")
+        frame = near_tie_scores(
+            utc(2026, 8, 1), "recorded", "inverse_mse", rival_offset=2.0
+        )
+        write_scores(frame, recorded)
+        verified = {recorded: regular_signature(recorded)}
+        match change:
+            case "rewritten":
+                write_scores(frame.head(frame.height - 1), recorded)
+            case "removed":
+                recorded.unlink()
+            case "no-evidence":
+                monkeypatch.setattr(
+                    selection_module, "config_fingerprint", lambda _config: "other"
+                )
+        with pytest.raises(VerifiedScoresChangedError):
+            selection_module.promote_methods(
+                config, scores_dir, evaluations=frozenset({"recorded"}), files=verified
+            )
 
     def _pin_fingerprints(self, monkeypatch):
         monkeypatch.setattr(

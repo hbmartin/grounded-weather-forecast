@@ -498,9 +498,13 @@ only from five scored rows (`reports/verification.py::cohort_quality`), but
 `live_evidence` passes `min_rows=1` and applies `min_live_n` after
 pooling: six day-long releases of four cases are 24 cases. History records a
 served document once. `serve/history.py::append_history` adds nothing when
-every row of a document is already recorded, and `predict --now` never
-appends the archived document it replays, so reissuing a forecast cannot add
-cases or restamp them with the running build.
+every row of a document is already recorded among the rows of the same issue,
+and `predict --now` never appends the archived document it replays, so
+reissuing a forecast cannot add cases or restamp them with the running build.
+Every append, including one that adds no rows, then leaves the issue's archive
+in `served_forecasts/` holding the document it was given. Only rows that match
+the archive count (`station_history`), so after A, then B, then A again at one
+instant the gate scores A's rows, not B's.
 
 Replacement candidates are eligible members of `gate_references`, including
 per-variable overrides and the minutely interpolation/persistence references.

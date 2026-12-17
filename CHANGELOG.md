@@ -68,6 +68,20 @@ adheres to [Semantic Versioning](https://semver.org/).
 - A skip's re-election promotes only from the evaluation IDs its record
   verified. It used to elect the newest evaluation sharing the identity,
   which could be another window or a file without a receipt.
+- A skip's re-election reads only the score files it verified, at the
+  signatures it saw: a same-ID file without a receipt voided the evaluation,
+  and a stray file in `scores/` crashed the scan. A file that changes before
+  it is read, or that holds no evidence, sends the run to a fresh evaluation.
+- Under `seq_mcs`, that re-election bets on fresh wealth over exactly its
+  rows. The stored wealth, advanced by later boards, had a cursor past every
+  retained row, so the retained scores could only fall back to a reference.
+- `append_history` leaves the issue's archive holding the document it was
+  given, even when it adds no rows. After A, B, then A again at one instant,
+  the archive kept B, so the live gate scored B's rows. A `status_reason`
+  change now reaches the archive, and a retry repairs a failed archive write.
+- `append_history` compares a document only with rows of the same issue. On
+  the live 2.78M-row history, one append's peak memory falls from about
+  2 GiB to 0.8 GiB.
 - `predict --now` never appends the archived document it replays, and
   `append_history` adds nothing when every row of a document is already
   recorded. Before, each replay added the old forecast again, stamped with

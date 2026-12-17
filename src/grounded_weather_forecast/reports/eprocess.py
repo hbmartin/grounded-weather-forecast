@@ -121,6 +121,22 @@ class EProcessStore:
             )
         return store
 
+    @classmethod
+    def scratch(cls, path: Path, config_fingerprint: str, code_version: str) -> Self:
+        """An empty store that is never saved.
+
+        A scoped election (a skip's re-election from its verified scores)
+        bets once over only the rows it is shown. The persisted store also
+        banks every other live board, so its cursor would skip these rows
+        and its wealth would carry evaluations the scope excludes.
+        """
+        return cls(
+            path=path,
+            config_fingerprint=config_fingerprint,
+            code_version=code_version,
+            writable=False,
+        )
+
     def detached(self) -> Self:
         """A copy whose bets never reach this store or its file."""
         return replace(
@@ -237,19 +253,22 @@ def evidence_matches(config: "Config", scores: pl.DataFrame) -> bool:
 
 
 def product_eprocess_store(
-    config: "Config", product: str, cache: dict[str, EProcessStore]
+    config: "Config",
+    product: str,
+    cache: dict[str, EProcessStore],
+    *,
+    scratch: bool = False,
 ) -> EProcessStore:
     """Load one product's live wealth per call cache without choosing a rule.
 
     Callers decide whether the product/rule needs wealth. This helper never
-    persists it; ``report`` remains the only writer.
+    persists it; ``report`` remains the only writer. ``scratch`` starts from
+    no wealth instead (``EProcessStore.scratch``).
     """
     if product not in cache:
-        cache[product] = EProcessStore.load(
-            config.artifacts_dir / "eprocess" / f"{product}_live.json",
-            config_fingerprint(config),
-            code_identity(__name__),
-        )
+        path = config.artifacts_dir / "eprocess" / f"{product}_live.json"
+        load = EProcessStore.scratch if scratch else EProcessStore.load
+        cache[product] = load(path, config_fingerprint(config), code_identity(__name__))
     return cache[product]
 
 
