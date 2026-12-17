@@ -151,7 +151,7 @@ def work_key(args_json: object) -> str | None:
         return None
     try:
         arguments = json.loads(args_json)
-    except ValueError:
+    except (ValueError,):  # noqa: B013 -- project exception style
         return None
     if not isinstance(arguments, dict):
         return None
