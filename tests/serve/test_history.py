@@ -19,6 +19,7 @@ from grounded_weather_forecast.serve import history as history_module
 from grounded_weather_forecast.serve.history import (
     HISTORY_SCHEMA,
     ForecastArchiveConflictError,
+    ForecastArchiveUnreadableError,
     append_history,
     forecast_to_rows,
     load_archived_forecast,
@@ -989,6 +990,85 @@ def test_a_transient_alias_read_cannot_split_a_legacy_only_archive(
     assert append_history(explained, path) == 0
     assert not alias.exists()
     assert archived(path) == explained
+
+
+def legacy_only_alias(path, edit):
+    """The issue archived only under its legacy spelling, as ``edit`` leaves
+    the document's JSON object."""
+    append_history(make_forecast(), path)
+    (canonical,) = (path.parent / "served_forecasts").glob("*.json")
+    canonical.unlink()
+    alias = offset_alias(path, make_forecast())
+    raw = json.loads(alias.read_text())
+    edit(raw)
+    alias.write_text(json.dumps(raw, indent=1))
+    return alias
+
+
+def test_the_canonical_seed_keeps_the_alias_bytes(tmp_path, monkeypatch):
+    """The seed reserialized the parsed alias, dropping a top-level field it
+    carried and filling one it omitted; a failed replacement then left that
+    rewrite as the archive (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+
+    def extend(raw):
+        raw["x_note"] = "kept"
+        del raw["status_reason"]
+
+    alias = legacy_only_alias(path, extend)
+    original = alias.read_bytes()
+    canonical = tmp_path / "served_forecasts" / "2026-03-22T17-00-00_00-00.json"
+    real_write = history_module.atomic_write_text
+
+    def fail_the_replacement(text, target, **options):
+        if Path(target) == canonical and canonical.exists():
+            raise OSError(28, "No space left on device")
+        real_write(text, target, **options)
+
+    monkeypatch.setattr(history_module, "atomic_write_text", fail_the_replacement)
+    with pytest.raises(OSError, match="No space"):
+        append_history(make_forecast(21.0), path)
+    assert not alias.exists()
+    assert canonical.read_bytes() == original
+
+
+def test_a_legacy_value_the_parser_coerces_cannot_block_a_revision(tmp_path):
+    """A legacy coordinate written as "NaN" parses, but cannot be serialized
+    again, so seeding from the parsed alias failed on every retry
+    (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    alias = legacy_only_alias(path, lambda raw: raw.update(latitude="NaN"))
+    revised = make_forecast(21.0)
+    assert append_history(revised, path) == 2
+    assert not alias.exists()
+    assert archived(path) == revised
+
+
+def test_an_alias_that_cannot_be_read_defers_the_archive(tmp_path, monkeypatch):
+    """Validation took an EIO on the alias for "no alias", so the revision was
+    written beside it; readable again, the alias disagreed with it and the
+    issue stayed an archive conflict after every retry (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    alias = legacy_only_alias(path, lambda raw: None)
+    real_read = history_module.read_regular_bytes
+
+    def failing_read(target, signature):
+        if Path(target) == alias:
+            raise OSError(5, "Input/output error")
+        return real_read(target, signature)
+
+    monkeypatch.setattr(history_module, "read_regular_bytes", failing_read)
+    revised = make_forecast(21.0)
+    with pytest.raises(ForecastArchiveUnreadableError, match="Input/output"):
+        append_history(revised, path)
+    assert [entry.name for entry in (tmp_path / "served_forecasts").iterdir()] == [
+        alias.name
+    ]
+    monkeypatch.setattr(history_module, "read_regular_bytes", real_read)
+    assert append_history(revised, path) == 0
+    assert not alias.exists()
+    assert archived(path) == revised
+    assert load_archived_forecast(path, ISSUED.isoformat()) == revised
 
 
 def test_a_legacy_only_archive_moves_to_its_canonical_name(tmp_path):

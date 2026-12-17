@@ -99,8 +99,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   is a slice no method wins, or a slice whose gate references the evaluation
   never scored, such as a `[promotion.references]` entry outside
   `--methods`. Missing references are judged per lead bucket: judged per
-  variable, one electable bucket hid another's missing reference. The list is kept in the skip record, and every run, skips
-  included, warns about it on stderr until a policy decides it. Such a
+  variable, one electable bucket hid another's missing reference. Each
+  label says what serves those slices instead: the compatible approval, or
+  without one the degraded fallback; a pinned variable's slices are left
+  out, since the pin serves. The warning used to say the previous approval
+  kept serving, wrong on a first promotion and under a pin. The list is kept
+  in the skip record, and every run, skips included, warns about it on
+  stderr until a policy decides it. Such a
   re-election used to pass silently while the old approvals kept serving. A
   first fix sent it to a fresh fit, but the same inputs elect nothing
   either, so the re-election now proceeds and warns. Verified files whose
@@ -123,8 +128,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   The aliases go before the new document is written, so a failed unlink
   leaves archives that agree, and the next append finishes the job; writing
   first left a disagreement that no later append would resolve. A canonical
-  name missing its document is given the one the aliases were validated to
-  hold, not a second read that could fail on its own. The
+  name missing its document is given the alias's own text, from the read
+  that validated it: a second read could fail on its own, and reserializing
+  the parsed alias dropped fields it carried or failed on a legacy value the
+  parser coerces. An archive that cannot be listed or read stops the write
+  (`ForecastArchiveUnreadableError`) and a retry finishes it; taking an
+  unreadable alias for none wrote the new document beside it, a conflict
+  once the alias read again. The
   unchanged-document shortcut reads only a regular file, so a link in its
   place is replaced rather than followed.
 - `append_history` leaves the issue's archive holding the document it was

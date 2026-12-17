@@ -1468,7 +1468,8 @@ def _warn_missing_references(
 
     Promotion holds candidates against the configured references
     (``[promotion.references]``), so an evaluation without them elects
-    nothing for that variable and its previous approval keeps serving.
+    nothing for that variable: a compatible approval keeps serving it, and
+    without one the degraded fallback does.
     """
     from grounded_weather_forecast.reports.leaderboard import (  # noqa: PLC0415
         gate_references,
@@ -1910,11 +1911,15 @@ def _promote_products(
 
 
 def _warn_undecided(undecided: Sequence[str]) -> None:
-    """Every run says what the current policy left to earlier approvals."""
+    """Every run says what the current policy decided nothing for.
+
+    Each label names what serves its slices instead: a pin or a first
+    promotion leaves no previous approval to keep (2026-12-17 review).
+    """
     if undecided:
         print(
             "warning: the current promotion policy decided nothing for "
-            f"{'; '.join(undecided)}; their previous approvals keep serving",
+            f"{'; '.join(undecided)}",
             file=sys.stderr,
         )
 

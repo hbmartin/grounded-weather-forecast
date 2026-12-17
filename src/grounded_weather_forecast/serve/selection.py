@@ -8,7 +8,7 @@ never to silence.
 
 import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -203,8 +203,9 @@ class PromotionResult:
     disposition: ApprovalDisposition = "none"
     gate_verdicts: tuple[GateVerdict, ...] = ()
     provenance: PromotionProvenance | None = None
-    # Slices and variables in scope the current policy decided nothing for:
-    # their previous approvals keep serving. Labels, for the operator.
+    # Slices in scope the current policy decided nothing for, each with what
+    # serves it instead (its compatible approval or the degraded fallback;
+    # pinned slices are left out). Labels, for the operator.
     undecided: tuple[str, ...] = ()
 
 
@@ -1166,33 +1167,61 @@ def _elect_slices(
     return selected, candidates, undecided
 
 
+_PREVIOUS_APPROVAL = "previous approval serves"
+_DEGRADED_FALLBACK = "degraded fallback serves"
+_NO_WINNER = "no eligible winner"
+
+
+def _undecided_serving(
+    carried: Mapping[SliceKey, Selection], pins: Mapping[tuple[str, str], str]
+) -> Callable[[SliceKey], str | None]:
+    """What serves a slice the current policy decided nothing for.
+
+    ``None`` for a pinned variable: its pin serves, so there is nothing to
+    report. Otherwise a compatible approval keeps serving, and without one
+    the slice serves the degraded fallback (``method_for``). Saying the old
+    approval serves was wrong on a first promotion and under a pin
+    (2026-12-17 review).
+    """
+
+    def serving(key: SliceKey) -> str | None:
+        if key[:2] in pins:
+            return None
+        return _PREVIOUS_APPROVAL if key in carried else _DEGRADED_FALLBACK
+
+    return serving
+
+
 def _undecided_labels(
     undecided: list[SliceKey],
     unelectable: Mapping[SliceKey, tuple[str, ...]],
     products: frozenset[str] | None,
+    *,
+    serving: Callable[[SliceKey], str | None],
 ) -> tuple[str, ...]:
-    """What the current policy decided nothing for, as the operator reads it.
+    """What the current policy decided nothing for, and what serves it instead.
 
-    Unelectable slices are grouped by variable and the references they lack,
-    so one label names every lead bucket missing the same references.
+    Slices are grouped by variable, cause and what serves them, so one label
+    names every lead bucket in the same state. Pinned slices are left out.
     """
-    grouped: dict[tuple[str, str, tuple[str, ...]], list[str]] = {}
-    for key in sorted(unelectable, key=_lead_order):
+    grouped: dict[tuple[str, str, str], list[str]] = {}
+    causes = [
+        (key, f"gate references not scored: {', '.join(unelectable[key])}")
+        for key in unelectable
+    ] + [(key, _NO_WINNER) for key in undecided]
+    for key, cause in sorted(causes, key=lambda item: _lead_order(item[0])):
         product, variable, bucket = key
-        if products is None or product in products:
-            missing = unelectable[key]
-            grouped.setdefault((product, variable, missing), []).append(bucket)
-    references = [
-        f"{product}.{variable} {', '.join(buckets)} "
-        f"(gate references not scored: {', '.join(missing)})"
-        for (product, variable, missing), buckets in grouped.items()
-    ]
-    slices = [
-        f"{product}.{variable} {bucket} (no eligible winner)"
-        for product, variable, bucket in sorted(undecided, key=_lead_order)
-        if products is None or product in products
-    ]
-    return (*references, *slices)
+        if products is not None and product not in products:
+            continue
+        if (served := serving(key)) is None:
+            continue
+        grouped.setdefault((f"{product}.{variable}", cause, served), []).append(bucket)
+    # Missing references first: they name what to backtest again.
+    ordered = sorted(grouped.items(), key=lambda item: item[0][1] == _NO_WINNER)
+    return tuple(
+        f"{name} {', '.join(buckets)} ({cause}; {served})"
+        for (name, cause, served), buckets in ordered
+    )
 
 
 _LEAD_RANK = {
@@ -1342,7 +1371,12 @@ def _promote_methods(
         scoped=evaluations is not None or files is not None,
     )
     selections = carried | elected
-    labels = _undecided_labels(undecided, scanned.unelectable, products)
+    labels = _undecided_labels(
+        undecided,
+        scanned.unelectable,
+        products,
+        serving=_undecided_serving(carried, _pins(config)),
+    )
     contexts: dict[SliceKey, Mapping[str, object] | None] = {
         key: choice.context for key, choice in approved.items()
     }
