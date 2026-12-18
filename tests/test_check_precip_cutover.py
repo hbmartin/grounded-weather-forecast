@@ -573,37 +573,48 @@ def test_a_config_changed_during_the_run_stops(
     assert not (fresh / "elect_fits_identities.json").exists()
 
 
-def test_a_retargeted_config_symlink_stops(tmp_path, monkeypatch, capsys, checker):
-    """The checker resolved ``--config`` at the start and read that target
-    again at the end, so retargeting the symlink to another config during
-    the fits passed (2026-12-18 review). The path given is read too."""
+def test_a_config_link_moved_to_another_checkout_stops(
+    tmp_path, monkeypatch, capsys, checker
+):
+    """Two checkouts with the same config and different datasets: the link
+    moved to the second during the fits, and the run approved the first's
+    dataset, because both configs read alike (2026-12-18 review). A config
+    path that names another file at the end stops the run."""
+    start = on_the_live_dataset(checker, monkeypatch, tmp_path)
     write_config(tmp_path)
-    original = (tmp_path / "config.toml").read_text()
-    (tmp_path / "a.toml").write_text(original)
-    (tmp_path / "b.toml").write_text(
-        original.replace("[dataset]", "[promotion]\nalpha = 0.2\n\n[dataset]")
-    )
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "config.toml").write_text((tmp_path / "config.toml").read_text())
+    assert publish(other / "data", value=2) != start
     link = tmp_path / "link.toml"
-    link.symlink_to(tmp_path / "a.toml")
-    monkeypatch.chdir(tmp_path)
-    current = checker.run_identities(checker.load_config(link), "d")
+    link.symlink_to(tmp_path / "config.toml")
+    backtest = checker.backtest_scores
 
-    def retargeted_meanwhile(_config, _product, _matrix):
+    def moved_meanwhile(config, product, matrix):
         staged = tmp_path / "link.staged"
-        staged.symlink_to(tmp_path / "b.toml")
+        staged.symlink_to(other / "config.toml")
         staged.replace(link)
-        return fits(identity=current)
+        return backtest(config, product, matrix)
 
-    monkeypatch.setattr(checker, "backtest_scores", retargeted_meanwhile)
+    monkeypatch.setattr(checker, "backtest_scores", moved_meanwhile)
     fresh = tmp_path / "fresh"
     args = ("--out", str(fresh), "hourly")
     code = run(
-        checker, monkeypatch, tmp_path, *args, real_identities=True, config="link.toml"
+        checker,
+        monkeypatch,
+        tmp_path,
+        *args,
+        start=start,
+        live=None,
+        config="link.toml",
     )
-    assert code == 1
     out = capsys.readouterr().out
-    assert f"config   {link} -> {tmp_path / 'a.toml'}" in out
-    assert f"problem: the election identity changed during the run at {link}:" in out
+    assert code == 1, out
+    assert f"config   {link} -> {tmp_path / 'config.toml'}" in out
+    assert (
+        f"problem: the config path {link} now names {other / 'config.toml'},"
+        f" not {tmp_path / 'config.toml'}"
+    ) in out
     assert not (fresh / "elect_fits_identities.json").exists()
 
 
