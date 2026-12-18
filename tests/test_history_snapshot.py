@@ -558,4 +558,36 @@ def test_the_inventory_names_every_path(tmp_path, snapshot):
     assert found["served_forecasts"] == "dir"
     archive = found["served_forecasts/2026-03-22T17-00-00_00-00.json"]
     assert archive.startswith("file 2 ")
+    moment = (history.parent / "served_forecasts/2026-03-22T17-00-00_00-00.json").stat()
+    assert archive.endswith(f" mtime {moment.st_mtime_ns}")
+    assert " mtime " not in found[HISTORY_NAME]
     json.dumps(found)  # recorded as JSON
+
+
+def test_restore_gives_archives_their_saved_times(tmp_path, snapshot):
+    """The repair queue reads a later archive time as another build serving
+    the issue: a snapshot whose archive times changed restored as a success,
+    and the next drain dropped the pending forecast (2026-12-18 review)."""
+    history = _runtime(tmp_path)
+    archive = history.parent / "served_forecasts" / "2026-03-22T17-00-00_00-00.json"
+    saved_time = archive.stat().st_mtime_ns
+    snapshot.save(history, tmp_path / "snap")
+    copied = tmp_path / "snap" / "served_forecasts" / archive.name
+    os.utime(copied, ns=(saved_time, saved_time + 1_000_000_000))
+    _roll_back(history)
+    os.utime(archive, ns=(saved_time, saved_time + 2_000_000_000))
+    snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
+    assert archive.stat().st_mtime_ns == saved_time
+
+
+def test_a_staged_archive_without_its_time_restores_nothing(
+    tmp_path, snapshot, monkeypatch
+):
+    history, during = _rolled_back(snapshot, tmp_path)
+    archive = tmp_path / "snap" / "served_forecasts" / "2026-03-22T17-00-00_00-00.json"
+    moment = archive.stat().st_mtime_ns + 1_000_000_000
+    os.utime(archive, ns=(moment, moment))
+    monkeypatch.setattr(snapshot, "_retime", lambda *_: None)
+    with pytest.raises(snapshot.SnapshotError, match="the staged copy does not match"):
+        snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
+    _left_as_it_was(snapshot, history, during, tmp_path / "away")

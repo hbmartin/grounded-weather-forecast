@@ -3,6 +3,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -574,6 +575,24 @@ def _completed(build="a"):
     return f"completed the queued history of {ISSUED.isoformat()} (build {build})"
 
 
+def _recorded_only(settling):
+    return (
+        f"recorded the queued history of {_issue()} without archiving it:"
+        f" {settling.path.name}, served after it with nothing served since,"
+        " archives the issue"
+    )
+
+
+def _follow(held, entry, *, keep=False):
+    """Merge into ``entry`` the JSON the hold message gives: the first to
+    complete it, the second to keep the archive."""
+    complete, keep_archive = (
+        json.loads(fragment) for fragment in re.findall(r'\{"[^{}]*\}', held)
+    )
+    raw = json.loads(entry.path.read_text())
+    entry.path.write_text(json.dumps(raw | (keep_archive if keep else complete)))
+
+
 def _digest(forecast):
     return document_digest(forecast.to_json())
 
@@ -860,13 +879,11 @@ def test_a_round_11_entry_whose_archive_changed_waits_flagged(
         f"held back the queued history of {_issue()}: AmbiguousRepairError:"
         f" {queued.path.name} was queued before legacy-named archives were tracked"
     )
-    assert f"Set its archive_before to {current} to complete it" in held
+    assert f'"archive_before": "{current}"' in held
     (entry,) = queued_repairs(path)
     assert entry.document == served.to_json()
     assert entry.last_error == held.split(": ", 1)[1]
-    # The operator completes it.
-    raw = json.loads(entry.path.read_text())
-    entry.path.write_text(json.dumps(raw | {"archive_before": current}))
+    _follow(held, entry)  # the operator completes it
     assert _next_hour(path) == [_completed()]
     assert _archived(path) == served
 
@@ -1336,7 +1353,7 @@ def test_a_malformed_outcome_holds_its_issue(tmp_path, monkeypatch):
     _set_on_queue(path, outcome="completd")
     (held,) = _next_hour(path)
     assert held.startswith(f"held back the queued history of {_issue()}: unusable")
-    assert "outcome must be completed or dropped, not 'completd'" in held
+    assert "outcome must be one of completed, dropped, recorded, not 'completd'" in held
     assert len(queued_repairs(path)) == 1
     assert _archived(path) == make_forecast()
     for entry in queued_repairs(path):
@@ -1453,15 +1470,13 @@ def test_a_document_served_again_unread_waits_for_an_operator(
     assert _archived(path) == make_forecast(19.0)
     assert queued_repairs(path)[0].outcome == "dropped"
     current = _digest(make_forecast(19.0))
-    assert f"set its archive_before to {current} to complete it" in held
+    assert f'"archive_before": "{current}"' in held
     if older_first:  # the operator knows 21 was served last
-        raw = json.loads(copy.path.read_text())
-        copy.path.write_text(json.dumps(raw | {"archive_before": current}))
+        _follow(held, copy)
         assert _next_hour(path) == [_completed()]
         assert _archived(path) == make_forecast(21.0)
     else:  # the operator keeps the archive
-        raw = json.loads(copy.path.read_text())
-        copy.path.write_text(json.dumps(raw | {"outcome": "dropped"}))
+        _follow(held, copy, keep=True)
         assert _next_hour(path) == [f"removed the finished queue entries of {_issue()}"]
         assert _archived(path) == make_forecast(19.0)
     assert queued_repairs(path) == ()
@@ -1510,8 +1525,10 @@ def test_a_later_serving_read_as_it_is_settles_an_unread_copy(tmp_path, monkeypa
         _digest(make_forecast(19.0)),
     )
     assert Forecast.from_json(target.read_text()) == make_forecast(21.0)
-    # The copy completes, then the entry that settles it.
-    assert _next_hour(path) == [_completed(build), _completed(build)]
+    # The copy records its rows, and the entry that settles it archives.
+    recorded, completed = _next_hour(path)
+    assert recorded == _recorded_only(last)
+    assert completed == _completed(build)
     assert _archived(path) == make_forecast(21.0)
     assert queued_repairs(path) == ()
     issue = station_history(load_history(path), path).filter(
@@ -1565,8 +1582,7 @@ def test_a_byte_identical_republication_keeps_an_unread_copy_waiting(
     assert _archived(path) == make_forecast(19.0)
     # The operator keeps the archive: the later entry then sees the rewrite.
     _, copy, _ = queued_repairs(path)
-    raw = json.loads(copy.path.read_text())
-    copy.path.write_text(json.dumps(raw | {"outcome": "dropped"}))
+    _follow(held, copy, keep=True)
     dropped = _next_hour(path)[0]
     assert dropped == (
         f"dropped the queued history of {_issue()}: {history_module.SERVED_AGAIN}"
@@ -1585,7 +1601,8 @@ def test_a_later_different_document_keeps_the_unread_copys_revision(
     target = tmp_path / "forecast.json"
     build = evaluation_module.serving_identity()
     _unread_then(monkeypatch, path, target, make_forecast(22.0))
-    assert _next_hour(path) == [_completed(build), _completed(build)]
+    *_, last = queued_repairs(path)
+    assert _next_hour(path) == [_recorded_only(last), _completed(build)]
     assert _archived(path) == make_forecast(22.0)
     assert queued_repairs(path) == ()
     issue = load_history(path).filter(
@@ -3178,3 +3195,177 @@ def test_collapsing_compares_only_rows_that_can_repeat(tmp_path):
     assert collapsed.height == history.height - 4
     unrevised = history.filter(pl.col("revision") == 1)
     assert collapse_repeated_rows(unrevised).equals(unrevised)
+
+
+def _predictions(path):
+    """The hourly predictions every revision of the issue recorded."""
+    issue = load_history(path).filter(
+        (pl.col("issued_at") == ISSUED) & (pl.col("product") == "hourly")
+    )
+    return sorted(set(issue["y_pred"].to_list()))
+
+
+def _served_while_waiting(monkeypatch, path, forecast):
+    """Serve ``forecast`` while the queue holds its issue."""
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+        with pytest.raises(HistoryDeferredError) as raised:
+            append_history(forecast, path, serving_build="a")
+    return raised.value
+
+
+def test_a_retry_after_a_byte_identical_republication_queues_again(
+    tmp_path, monkeypatch
+):
+    """21 queued against 19, bf1547e served 19 again byte for byte, then 21
+    again while the queue was held: matched on its digest, the retry kept
+    the entry, the drain dropped it, and readers had 21 while the archive
+    kept 19 (2026-12-18 review). The retry sees the rewrite and queues."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    _republished_as_bf1547e(monkeypatch, make_forecast(19.0), path)
+    retried = _served_while_waiting(monkeypatch, path, make_forecast(21.0))
+    assert retried.queued
+    first, again = queued_repairs(path)
+    assert first.archive_stamp != again.archive_stamp
+    assert _next_hour(path) == [
+        f"dropped the queued history of {_issue()}: {history_module.SERVED_AGAIN}",
+        _completed(),
+    ]
+    assert _archived(path) == make_forecast(21.0)
+    assert queued_repairs(path) == ()
+
+
+def _without_stamps(path):
+    """The queue as a build before archive stamps left it."""
+    for entry in queued_repairs(path):
+        raw = json.loads(entry.path.read_text())
+        raw.pop("archive_stamp", None)
+        entry.path.write_text(json.dumps(raw))
+
+
+def test_a_retry_adds_the_stamp_an_older_entry_lacks(tmp_path, monkeypatch):
+    """Entries queued before stamps hold an unread copy, since none shows
+    nothing served since; serving the newest document again reused the
+    unstamped entry, and the issue stayed held (2026-12-18 review). The
+    retry queues it with a stamp, which settles the copy."""
+    path = tmp_path / "history.parquet"
+    target = tmp_path / "forecast.json"
+    build = evaluation_module.serving_identity()
+    _unread_then(monkeypatch, path, target, make_forecast(21.0))
+    _without_stamps(path)
+    (held,) = _next_hour(path)
+    assert "it recorded no archive time" in held
+    publish_document(make_forecast(21.0), target, path, now=ISSUED)
+    *_, last = queued_repairs(path)
+    assert last.archive_stamp is not None
+    assert _next_hour(path) == [
+        _recorded_only(last),
+        _completed(build),
+        _completed(build),
+    ]
+    assert _archived(path) == make_forecast(21.0)
+
+
+def test_a_stale_entry_does_not_hide_a_later_ones_evidence(tmp_path, monkeypatch):
+    """An unread copy of 21, then 22 queued against 19; bf1547e served 19
+    again, then 23 queued with the new time. The search stopped at 22, so
+    the copy held, and readers had 23 while the archive kept 19 (2026-12-18
+    review). 23 settles the copy; 22, served before 19 again, is dropped."""
+    path = tmp_path / "history.parquet"
+    target = tmp_path / "forecast.json"
+    build = evaluation_module.serving_identity()
+    _unread_then(monkeypatch, path, target, make_forecast(22.0))
+    _republished_as_bf1547e(monkeypatch, make_forecast(19.0), path)
+    publish_document(make_forecast(23.0), target, path, now=ISSUED)
+    *_, last = queued_repairs(path)
+    assert _next_hour(path) == [
+        _recorded_only(last),
+        f"dropped the queued history of {_issue()}: {history_module.SERVED_AGAIN}",
+        _completed(build),
+    ]
+    assert _archived(path) == make_forecast(23.0)
+    assert _predictions(path) == [19.0, 20.0, 21.0, 23.0]
+
+
+def test_a_settled_copy_leaves_the_archive_to_the_entry_after_it(tmp_path, monkeypatch):
+    """The settled copy of 21 completed, writing its archive, then the disk
+    filled on 22's: stations scored 21 while readers had 22, where the
+    archive had kept 19 (2026-12-18 review). The copy records its rows and
+    leaves the archive to 22, which completes once it can be written."""
+    path = tmp_path / "history.parquet"
+    target = tmp_path / "forecast.json"
+    build = evaluation_module.serving_identity()
+    _unread_then(monkeypatch, path, target, make_forecast(22.0))
+    *_, last = queued_repairs(path)
+    real_write = history_module._write_archive
+    refused = make_forecast(22.0).to_json()
+
+    def full_for_22(text, archive):
+        if text == refused:
+            raise OSError(28, "No space left on device")
+        real_write(text, archive)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_write_archive", full_for_22)
+        recorded, held = _next_hour(path)
+    assert recorded == _recorded_only(last)
+    assert "No space left on device" in held
+    assert _archived(path) == make_forecast(19.0)
+    assert _predictions(path) == [19.0, 20.0, 21.0, 22.0]
+    assert _next_hour(path) == [_completed(build)]
+    assert _archived(path) == make_forecast(22.0)
+    assert _predictions(path) == [19.0, 20.0, 21.0, 22.0]
+
+
+def test_the_hold_messages_instructions_release_it(tmp_path, monkeypatch):
+    """With 19 rewritten byte for byte, the archive_before the message gave
+    was already the entry's, its stamp still showed the rewrite, and the
+    hold repeated (2026-12-18 review). Its fields, merged as printed,
+    complete the entry."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    _served_again_unread(monkeypatch, path, make_forecast(21.0))
+    _republished_as_bf1547e(monkeypatch, make_forecast(19.0), path)
+    dropped, held = _next_hour(path)
+    assert dropped == (
+        f"dropped the queued history of {_issue()}: {history_module.SERVED_AGAIN}"
+    )
+    _, copy = queued_repairs(path)
+    assert copy.archive_before == _digest(make_forecast(19.0))
+    assert f'"archive_before": "{copy.archive_before}"' in held
+    assert '"archive_stamp": null' in held
+    _follow(held, copy)
+    assert _next_hour(path) == [_completed()]
+    assert _archived(path) == make_forecast(21.0)
+
+
+def _no_time(descriptor):
+    raise OSError(5, "Input/output error")
+
+
+def test_a_time_that_cannot_be_read_keeps_the_entry(tmp_path, monkeypatch):
+    """A failed lookup of the archive's time compared as a time, and the
+    drain dropped the pending forecast (2026-12-18 review). Without it, a
+    stamped entry waits, and one queued then keeps its baseline."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_file_time", _no_time)
+        (held,) = _next_hour(path)
+        assert "cannot read the time of the archive" in held
+        (entry,) = queued_repairs(path)
+        assert entry.outcome is None
+        assert _archived(path) == make_forecast()
+        retried = _served_while_waiting(monkeypatch, path, make_forecast(22.0))
+    assert retried.queued
+    _, unstamped = queued_repairs(path)
+    assert unstamped.archive_before == _digest(make_forecast())
+    assert unstamped.archive_stamp is None
+    assert _next_hour(path) == [_completed(), _completed()]
+    assert _archived(path) == make_forecast(22.0)

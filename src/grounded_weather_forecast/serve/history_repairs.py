@@ -41,7 +41,8 @@ ARCHIVE_SCOPE = "issue"
 HELD_BACK_NOTES = "history_repairs.notes.json"
 COMPLETED = "completed"
 DROPPED = "dropped"
-OUTCOMES = (COMPLETED, DROPPED)
+RECORDED = "recorded"  # rows recorded; a later entry archives the issue
+OUTCOMES = (COMPLETED, DROPPED, RECORDED)
 _ENTRY_NAME = re.compile(
     r"(?P<sequence>\d{20})--(?P<stem>.+)--(?P<digest>[0-9a-f]{16})\.json"
 )
@@ -369,7 +370,7 @@ def _outcome(value: object) -> str | None:
             return None
         case str() if value in OUTCOMES:
             return value
-    raise ValueError(f"outcome must be {' or '.join(OUTCOMES)}, not {value!r}")
+    raise ValueError(f"outcome must be one of {', '.join(OUTCOMES)}, not {value!r}")
 
 
 def _text(value: object) -> str:

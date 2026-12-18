@@ -15,13 +15,15 @@ resolve it; ``--history`` must be absolute. The set is
 ``served_forecasts/``, ``history_repairs/`` and the notes beside the queue,
 each of which may be absent, and none of which may be a link.
 
-``save`` records the set's exact inventory (every path's type, and every
-file's size and SHA-256; an absent member as absent), copies the members
-that exist, checks the copy, flushes it, and writes ``COMPLETE`` last.
-``restore`` refuses a snapshot without ``COMPLETE``, or whose content
-differs from its inventory in any way, stages a copy beside the live files
-and checks it, then renames every live member into AWAY and the staged
-members into place, and checks the result. A failure or an exception at
+``save`` records the set's exact inventory (every path's type, every
+file's size and SHA-256, and each archive's modification time in
+nanoseconds; an absent member as absent), copies the members that exist,
+checks the copy, flushes it, and writes ``COMPLETE`` last. ``restore``
+refuses a snapshot without ``COMPLETE``, or whose content differs from its
+inventory in any way, stages a copy beside the live files, gives its
+archives their recorded times and checks it, times included, then renames
+every live member into AWAY and the staged members into place, and checks
+the result, times included. A failure or an exception at
 any point of the swap, its check included, undoes every rename, newest
 first; SIGINT, SIGTERM and SIGHUP wait until the swap ends. When an undo
 fails, it stops there and writes the moves that remain to AWAY/RECOVERY.json,
@@ -38,6 +40,7 @@ import argparse
 import errno
 import hashlib
 import json
+import os
 import secrets
 import shlex
 import shutil
@@ -63,6 +66,8 @@ from grounded_weather_forecast.storage import atomic_write_text, locked_path
 INVENTORY = "INVENTORY.json"
 COMPLETE = "COMPLETE"
 ABSENT = "absent"
+ARCHIVES = "served_forecasts/"  # whose files' times repairs compare
+TIMED = " mtime "
 RECOVERY_PLAN = "RECOVERY.json"
 DEFERRED_SIGNALS = tuple(
     getattr(signal, name)
@@ -203,13 +208,42 @@ def _walk(root: Path, relative: str) -> dict[str, str]:
     if stat.S_ISLNK(mode):
         return {relative: f"link {path.readlink()}"}
     if stat.S_ISREG(mode):
-        return {relative: f"file {path.stat().st_size} {_digest(path)}"}
+        return {relative: _file(path, relative)}
     if stat.S_ISDIR(mode):
         entries = {relative: "dir"}
         for child in sorted(entry.name for entry in path.iterdir()):
             entries.update(_walk(root, f"{relative}/{child}"))
         return entries
     raise SnapshotError(f"{path} is not a file, a directory or a link")
+
+
+def _file(path: Path, relative: str) -> str:
+    """A file's inventory: its size and digest, and an archive's time.
+
+    The repair queue compares an archive's modification time with the one
+    its entries recorded, and a later time drops an entry as served again:
+    a snapshot whose archive times changed restored as a success, and the
+    next drain dropped the pending forecast (2026-12-18 review)."""
+    found = path.lstat()
+    kind = f"file {found.st_size} {_digest(path)}"
+    if not relative.startswith(ARCHIVES):
+        return kind
+    return f"{kind}{TIMED}{found.st_mtime_ns}"
+
+
+def _untimed(entries: dict[str, str]) -> dict[str, str]:
+    """The inventory without times: what a snapshot must hold, on any
+    volume and after any copy; restore gives the times back (``_retime``)."""
+    return {path: kind.split(TIMED)[0] for path, kind in entries.items()}
+
+
+def _retime(root: Path, recorded: dict[str, str]) -> None:
+    """Give each archive under ``root`` its recorded modification time."""
+    for relative, kind in recorded.items():
+        if TIMED in kind:
+            target = root / relative
+            moment = int(kind.rsplit(TIMED, 1)[1])
+            os.utime(target, ns=(target.lstat().st_atime_ns, moment))
 
 
 def _digest(path: Path) -> str:
@@ -250,9 +284,17 @@ def _raise_differences(problems: list[str], what: str) -> None:
 
 
 def _check(
-    expected: dict[str, str], root: Path, names: Sequence[str], what: str
+    expected: dict[str, str],
+    root: Path,
+    names: Sequence[str],
+    what: str,
+    *,
+    timed: bool = True,
 ) -> None:
-    _raise_differences(differences(expected, inventory(root, names)), what)
+    found = inventory(root, names)
+    if not timed:
+        expected, found = _untimed(expected), _untimed(found)
+    _raise_differences(differences(expected, found), what)
 
 
 def _check_snapshot(
@@ -266,8 +308,8 @@ def _check_snapshot(
         for entry in sorted(snapshot.iterdir())
         if entry.name not in kept
     ]
-    found = inventory(snapshot, names)
-    _raise_differences(extras + differences(recorded, found), "the snapshot")
+    found = _untimed(inventory(snapshot, names))
+    _raise_differences(extras + differences(_untimed(recorded), found), "the snapshot")
 
 
 def _copy_member(source: Path, target: Path) -> None:
@@ -358,7 +400,7 @@ def _fill(
     for name in names:
         if live[name] != ABSENT:
             _copy_member(root / name, snapshot / name)
-    _check(live, snapshot, names, "the copy")
+    _check(live, snapshot, names, "the copy", timed=False)
     _flush_saved(snapshot, live)
     recorded = json.dumps(live, indent=1, sort_keys=True)
     _publish(snapshot / INVENTORY, recorded)
@@ -403,6 +445,7 @@ def restore(history: Path, snapshot: Path, away: Path) -> Outcome:
             for name in names:
                 if recorded[name] != ABSENT:
                     _copy_member(snapshot / name, staging / name)
+            _retime(staging, recorded)
             _check(recorded, staging, names, "the staged copy")
             swap = Swap(history, staging, away, inventory(root, names))
             away.mkdir(mode=0o700)
