@@ -1821,11 +1821,17 @@ The queue keeps the order documents were served in:
   set its `archive_before` to the digest the message gives if it was served
   last, or its `outcome` to `dropped` to keep the archive. An entry of the
   issue behind it, still to run and queued with the archive read as it is
-  now, settles it: that one was served after both, so the copy drops and
-  it runs (`dropped … : it was served again while its archive could not
-  be read, and …, served after it, found the archive as it is now`).
-  Otherwise the copy held back that entry too, and stations went on
-  scoring the older build's document. Queued with no
+  now, settles it when nothing served the issue since that entry was
+  queued (no archive at all, or the archive's modification time is the one
+  it recorded): that entry was served after both, and completes after the
+  copy whatever the copy does, so the copy completes too, keeping its
+  revision, and then that entry. Otherwise the hold names that entry and
+  why it does not settle the copy (`… read the archive as it is now, but
+  the archive was written again since …`, or it recorded no time). Held
+  regardless, the copy stopped that entry, and stations went on scoring the
+  older build's document; dropped, a different later document lost the
+  copy's revision; settled on the digest alone, the older build serving its
+  document again byte for byte went unseen. Queued with no
   baseline it replaced a document an older build served after it, and
   taken for a retry it was lost when served after one. Any other document, including
   one served again after a newer one of its issue, after its own entry
@@ -1844,11 +1850,22 @@ The queue keeps the order documents were served in:
   something neither it nor the last completed entry ahead of it wrote (a
   dropped one wrote nothing): a writer that ignores the queue (an
   older build, during a rollback) served the issue after it, and that
-  document must not be replaced. Two cases cannot be told apart: an entry
-  queued while the archive was unreadable always completes, and an older
-  build serving again exactly a document the entry expects there (the one
-  archived when it was queued, or the one the last completed entry ahead
-  of it archived) looks like no change. Each entry records its outcome
+  document must not be replaced. Each entry also records `archive_stamp`,
+  `<baseline>@<modification time in ns>` of the canonical archive file
+  when one existed: this build writes an archive only when its text
+  differs, but bf1547e, the build a rollback returns to, rewrites it at
+  every serving, even with the same bytes. So an entry whose archive still
+  holds its baseline, rewritten since, is dropped too (`… served the issue
+  again after it was queued: its archive holds the same bytes, rewritten
+  since`). A stamp counts only for the baseline it names, so setting
+  `archive_before` by hand leaves no evidence rather than stale evidence;
+  archives copied with their times, as the rollback snapshot copies them,
+  keep it. Cases that still cannot be told apart: an entry queued while
+  the archive was unreadable always completes; a writer that leaves an
+  unchanged archive untouched (no build that ignores the queue does)
+  serving the baseline again looks like no change, as does an older build
+  serving again exactly the document the last completed entry ahead of it
+  archived, or the baseline of an entry queued without a stamp. Each entry records its outcome
   (`outcome`: `completed` or `dropped`) durably before the next runs, after
   flushing the history, the issue's archive and both directories (with
   `F_FULLFSYNC` on macOS, whose `fsync` leaves data in the drive's cache;

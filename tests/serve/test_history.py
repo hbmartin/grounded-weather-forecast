@@ -3,6 +3,7 @@ import hashlib
 import inspect
 import json
 import os
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -1509,10 +1510,8 @@ def test_a_later_serving_read_as_it_is_settles_an_unread_copy(tmp_path, monkeypa
         _digest(make_forecast(19.0)),
     )
     assert Forecast.from_json(target.read_text()) == make_forecast(21.0)
-    settled, completed = _next_hour(path)
-    assert settled.startswith(f"dropped the queued history of {_issue()}: it was")
-    assert last.path.name in settled
-    assert completed == _completed(build)
+    # The copy completes, then the entry that settles it.
+    assert _next_hour(path) == [_completed(build), _completed(build)]
     assert _archived(path) == make_forecast(21.0)
     assert queued_repairs(path) == ()
     issue = station_history(load_history(path), path).filter(
@@ -1521,6 +1520,113 @@ def test_a_later_serving_read_as_it_is_settles_an_unread_copy(tmp_path, monkeypa
     assert issue["serving_build"].unique().to_list() == [build]
     hourly = issue.filter(pl.col("product") == "hourly")
     assert hourly["y_pred"].to_list() == [21.0]
+
+
+def _republished_as_bf1547e(monkeypatch, forecast, path):
+    """Serve ``forecast`` as bf1547e does: past the queue, rewriting the
+    archive even when it holds the same bytes."""
+    _older_writer(monkeypatch, forecast, path)
+    canonical = (
+        path.parent / "served_forecasts" / history_module._archive_name(_issue())
+    )
+    before = canonical.stat().st_mtime_ns
+    staged = canonical.with_name(f"{canonical.name}.staged")
+    staged.write_bytes(forecast.to_json().encode("utf-8"))
+    staged.replace(canonical)
+    os.utime(canonical, ns=(before, before + 1_000_000_000))
+
+
+def _unread_then(monkeypatch, path, target, later):
+    """20 archived, 21 queued, an older build serves 19, 21 is published
+    while the archive cannot be read, then ``later`` once reads recover."""
+    append_history(make_forecast(), path, serving_build="a")
+    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_archive_state", lambda *_: None)
+        publish_document(make_forecast(21.0), target, path, now=ISSUED)
+    publish_document(later, target, path, now=ISSUED)
+
+
+def test_a_byte_identical_republication_keeps_an_unread_copy_waiting(
+    tmp_path, monkeypatch
+):
+    """After the later 21 was queued, the older build published 19 again,
+    byte for byte: readers had 19, and settling on the later entry's digest
+    archived 21 for stations (2026-12-18 review). bf1547e rewrites the
+    archive at every serving, so its time moved, and nothing settles."""
+    path = tmp_path / "history.parquet"
+    target = tmp_path / "forecast.json"
+    _unread_then(monkeypatch, path, target, make_forecast(21.0))
+    _republished_as_bf1547e(monkeypatch, make_forecast(19.0), path)
+    (held,) = _next_hour(path)
+    assert "could not be read" in held
+    assert "read the archive as it is now, but the archive was written again" in held
+    assert _archived(path) == make_forecast(19.0)
+    # The operator keeps the archive: the later entry then sees the rewrite.
+    _, copy, _ = queued_repairs(path)
+    raw = json.loads(copy.path.read_text())
+    copy.path.write_text(json.dumps(raw | {"outcome": "dropped"}))
+    dropped = _next_hour(path)[0]
+    assert dropped == (
+        f"dropped the queued history of {_issue()}: {history_module.SERVED_AGAIN}"
+    )
+    assert _archived(path) == make_forecast(19.0)
+    assert queued_repairs(path) == ()
+
+
+def test_a_later_different_document_keeps_the_unread_copys_revision(
+    tmp_path, monkeypatch
+):
+    """With 19 archived, 21 published while reads failed and 22 after they
+    recovered: settling dropped 21, so all-revision verification lost it
+    (2026-12-18 review). The copy completes before 22, keeping both."""
+    path = tmp_path / "history.parquet"
+    target = tmp_path / "forecast.json"
+    build = evaluation_module.serving_identity()
+    _unread_then(monkeypatch, path, target, make_forecast(22.0))
+    assert _next_hour(path) == [_completed(build), _completed(build)]
+    assert _archived(path) == make_forecast(22.0)
+    assert queued_repairs(path) == ()
+    issue = load_history(path).filter(
+        (pl.col("issued_at") == ISSUED) & (pl.col("product") == "hourly")
+    )
+    assert sorted(set(issue["y_pred"].to_list())) == [19.0, 20.0, 21.0, 22.0]
+    scored = station_history(load_history(path), path).filter(
+        (pl.col("issued_at") == ISSUED) & (pl.col("product") == "hourly")
+    )
+    assert scored["y_pred"].to_list() == [22.0]
+    assert scored["serving_build"].to_list() == [build]
+
+
+def test_a_byte_identical_republication_drops_a_queued_document(tmp_path, monkeypatch):
+    """The digest cannot see an older build serving its document again,
+    byte for byte, after a queued one; the archive's time can."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    (entry,) = queued_repairs(path)
+    assert entry.archive_stamp.startswith(f"{_digest(make_forecast(19.0))}@")
+    _republished_as_bf1547e(monkeypatch, make_forecast(19.0), path)
+    assert _next_hour(path)[0] == (
+        f"dropped the queued history of {_issue()}: {history_module.SERVED_AGAIN}"
+    )
+    assert _archived(path) == make_forecast(19.0)
+
+
+def test_an_archive_copied_with_its_times_keeps_the_stamp(tmp_path, monkeypatch):
+    """The rollback snapshot copies archives with their times, so a queued
+    entry restored with them still completes."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    served = path.parent / "served_forecasts"
+    shutil.copytree(served, tmp_path / "copy")
+    served.rename(tmp_path / "away")
+    (tmp_path / "copy").rename(served)
+    assert _next_hour(path)[0] == _completed()
+    assert _archived(path) == make_forecast(21.0)
 
 
 def test_a_retry_of_a_pending_document_keeps_its_entry(tmp_path, monkeypatch):

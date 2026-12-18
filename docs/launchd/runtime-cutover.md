@@ -339,10 +339,12 @@ copied while a publish runs, the history can predate the archives, and an
 issue whose archive no longer matches its rows drops out of station
 verification. An older writer also ignores the repair queue. Each queued
 entry remembers the issue's archive, so the queue drops an entry instead of
-replacing a document the older writer served after it; it cannot tell when
-the entry was queued with an unreadable archive, or when the older writer
-served again exactly a document the entry expects there (the one archived
-at queueing, or the one the last completed entry ahead of it archived).
+replacing a document the older writer served after it, also when the
+older writer serves the very document the entry found there again, since
+bf1547e rewrites the archive at every serving and the entry records its
+modification time. It cannot tell when the entry was queued with an
+unreadable archive, or when the older writer served again exactly the
+document the last completed entry ahead of it archived.
 An entry that ran records its outcome and never runs again, so a later
 drain only removes it. Two or more entries of an issue queued before
 entries were marked `records_outcome` wait for an operator, so drain the

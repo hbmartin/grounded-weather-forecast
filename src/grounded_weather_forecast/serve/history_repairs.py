@@ -67,6 +67,11 @@ class HistoryRepair(NamedTuple):
     queued while the archive could not be read, for the same document as a
     pending entry, whose baseline it keeps: whether it was served before or
     after a document found in the archive later cannot be told.
+    ``archive_stamp`` is ``baseline@time``: the baseline and the
+    modification time, in nanoseconds, of the issue's canonical archive
+    file when it was queued, when that file existed. The build a rollback
+    returns to rewrites the archive at every serving, even with the same
+    bytes, so a later time shows a serving the digest cannot.
     """
 
     path: Path
@@ -84,6 +89,7 @@ class HistoryRepair(NamedTuple):
     outcome: str | None = None
     records_outcome: bool = False
     baseline_unread: bool = False
+    archive_stamp: str | None = None
 
 
 def repair_directory(history_path: Path) -> Path:
@@ -106,6 +112,7 @@ def queue_repair(
     error: str,
     after: int | None,
     baseline_unread: bool = False,
+    archive_stamp: str | None = None,
 ) -> Path:
     """Queue ``document`` after every listed entry; durable once returned.
 
@@ -130,6 +137,8 @@ def queue_repair(
     }
     if baseline_unread:
         entry["baseline_unread"] = True
+    if archive_stamp is not None:
+        entry["archive_stamp"] = archive_stamp
     atomic_write_text(json.dumps(entry, sort_keys=True), target, durable=True)
     return target
 
@@ -335,6 +344,7 @@ def _read_repair(path: Path) -> HistoryRepair:
             _outcome(raw.get("outcome")),
             raw.get("records_outcome") is True,
             raw.get("baseline_unread") is True,
+            _note(raw.get("archive_stamp")),
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         return HistoryRepair(
