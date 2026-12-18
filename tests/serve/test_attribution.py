@@ -9,6 +9,7 @@ from conftest import utc, write_config
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.evaluation import ModelRelease
 from grounded_weather_forecast.serve import attribution
+from grounded_weather_forecast.serve import history as history_module
 from grounded_weather_forecast.serve.approvals import (
     publish_approval,
     read_approval_snapshot,
@@ -628,6 +629,31 @@ def test_an_archive_only_reissue_borrows_no_attribution(tmp_path):
     # Served again, b1's own text is the one its revision recorded.
     append_history(plain, path, serving_build="b1")
     assert history_attribution(path, plain, "b1").problem is None
+
+
+def test_the_archive_is_digested_and_compared_from_one_read(tmp_path, monkeypatch):
+    """Read twice, a publish in between let the digest match the recorded
+    document and the comparison the one served after it (2026-12-18
+    review)."""
+    path = tmp_path / "history.parquet"
+    plain = forecast(daily=[day(1, release=None, method=HOURLY_SUM)])
+    append_history(plain, path, serving_build="b1")
+    overridden = forecast(
+        daily=[day(1, release=None, method=HOURLY_SUM, replaced=RELEASE)]
+    )
+    (archive,) = (tmp_path / "served_forecasts").iterdir()
+    real_read = history_module.read_regular_bytes
+
+    def publish_after_reading(target, signature):
+        payload = real_read(target, signature)
+        if target == archive:
+            archive.write_text(overridden.to_json())  # another build publishes
+        return payload
+
+    monkeypatch.setattr(history_module, "read_regular_bytes", publish_after_reading)
+    assert history_attribution(path, overridden, "b1").problem == (
+        f"the archive for {ISSUED.isoformat()} holds a different document"
+    )
 
 
 @pytest.mark.parametrize("dropped", [False, True])

@@ -336,6 +336,24 @@ def test_new_rows_of_another_identity_get_no_receipt(
     assert not (fresh / "elect_fits_identities.json").exists()
 
 
+def test_a_product_without_scores_names_no_identity(tmp_path, monkeypatch, checker):
+    """Zero daily rows carry no stale identity: they failed the identity
+    check and withheld the receipt of a run whose hourly fits passed
+    (2026-12-18 review). Daily never decides."""
+
+    def backtest(_config, product, _matrix):
+        if product == "daily":
+            empty = fits()[0].clear()
+            return empty, empty
+        return fits()
+
+    monkeypatch.setattr(checker, "backtest_scores", backtest)
+    fresh = tmp_path / "fresh"
+    assert run(checker, monkeypatch, tmp_path, "--out", str(fresh)) == 0
+    assert (fresh / "elect_fits_identities.json").exists()
+    assert checker.row_problems(fits()[0].clear(), CURRENT, "daily") == []
+
+
 def test_missing_saved_scores_stop(tmp_path, monkeypatch, checker, capsys):
     saved = tmp_path / "saved"
     save(saved)

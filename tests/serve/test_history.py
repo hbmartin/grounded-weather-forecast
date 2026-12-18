@@ -800,7 +800,9 @@ def test_a_held_back_issue_records_why_it_waits_now(tmp_path, monkeypatch):
         )
     )
     (pending,) = [alert for alert in alerts if alert.panel_id == "serving-history"]
-    assert pending.message.endswith(f"; held back {entry.last_tried_at}: {cause}")
+    assert pending.message.endswith(
+        f"; {_issue()} held back {entry.last_tried_at}: {cause}"
+    )
 
 
 def test_an_unusable_entry_behind_a_good_one_is_named(tmp_path, monkeypatch):

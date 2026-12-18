@@ -709,6 +709,45 @@ def test_a_served_document_owing_its_history_alerts(tmp_path):
     assert not by_panel(alerts, "serving-refused")
 
 
+def test_an_unreadable_oldest_entry_does_not_hide_why_an_issue_waits(tmp_path):
+    """The hold reason was read from the oldest entry alone, which an
+    unreadable entry never records (2026-12-18 review)."""
+    directory = tmp_path / "history_repairs"
+    unreadable = HistoryRepair(
+        directory / "notes.json",
+        None,
+        None,
+        None,
+        "",
+        None,
+        None,
+        "unreadable repair entry: JSONDecodeError: Expecting value",
+        None,
+    )
+    held = HistoryRepair(
+        directory / "x.json",
+        1,
+        "2026-07-18T11-00-00_00-00",
+        "2026-07-18T11:00:00+00:00",
+        "2026-07-18T11:00:05+00:00",
+        "build-a",
+        "absent",
+        "OSError: [Errno 5] Input/output error",
+        "{}",
+        "PermissionError: [Errno 13] Permission denied",
+        "2026-07-18T12:00:05+00:00",
+    )
+    alerts = evaluate_alerts(make_inputs(tmp_path, history_repairs=(unreadable, held)))
+    (owed,) = by_panel(alerts, "serving-history")
+    assert owed.message.startswith(
+        "history repair pending for 2 served document(s); oldest notes.json"
+    )
+    assert (
+        "; 2026-07-18T11:00:00+00:00 held back 2026-07-18T12:00:05+00:00:"
+        " PermissionError: [Errno 13] Permission denied"
+    ) in owed.message
+
+
 def test_a_history_that_nothing_will_complete_is_red(tmp_path):
     lost = "history deferred: OSError: disk; repair not queued: OSError: disk"
     alerts = evaluate_alerts(
