@@ -1113,13 +1113,30 @@ def test_a_cleanup_retry_never_rewrites_the_archive(tmp_path, monkeypatch):
     assert _archived(path) == make_forecast(22.0)
 
 
+def _queue_without_rows(monkeypatch, path, forecast):
+    """Queue ``forecast`` before any of its rows are recorded: the history
+    cannot be read."""
+    real_load = history_module.load_history
+    loads = iter([OSError(5, "Input/output error")])
+
+    def flaky(history_path):
+        if (error := next(loads, None)) is not None:
+            raise error
+        return real_load(history_path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "load_history", flaky)
+        with pytest.raises(HistoryDeferredError, match="repair queued"):
+            append_history(forecast, path, serving_build="a")
+
+
 def test_a_dropped_entry_stays_dropped_after_a_failed_cleanup(tmp_path, monkeypatch):
     """An older writer superseded A; the drain dropped A and completed B, and
     removal failed. The retry then recorded A as a revision after the newer
     ones (2026-12-18 review). The dropped outcome is kept."""
     path = tmp_path / "history.parquet"
     append_history(make_forecast(), path, serving_build="a")
-    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
     _older_writer(monkeypatch, make_forecast(19.0), path)
     with monkeypatch.context() as patched:
         patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
@@ -1132,6 +1149,7 @@ def test_a_dropped_entry_stays_dropped_after_a_failed_cleanup(tmp_path, monkeypa
         "completed",
     ]
     settled = _settled(path)
+    assert [build for _, build, _ in settled[1]] == ["a", "old", "a"]
     assert _next_hour(path) == [f"removed the finished queue entries of {_issue()}"]
     assert _settled(path) == settled
     assert queued_repairs(path) == ()
