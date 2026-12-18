@@ -1808,7 +1808,10 @@ The queue keeps the order documents were served in:
 - A document identical to its issue's newest queued entry is a retry and
   keeps that entry (`repair already queued`) only while that entry is still
   to run and the archive still holds what it expects to replace (what it
-  held when queued, or the document itself). Any other document, including
+  held when queued, or the document itself), or the archive cannot be read
+  now: a copy queued then would have no baseline, and would replace
+  whatever was archived by the time it ran, so the entry's known baseline
+  stands. Any other document, including
   one served again after a newer one of its issue, after its own entry
   finished but could not be removed, or after an outside writer overtook
   its entry, gets a new entry, so the last one served is the last one
@@ -1850,8 +1853,10 @@ The queue keeps the order documents were served in:
   outcome, were queued by an earlier build; their issue waits (`… entries
   were queued by an earlier build, before entries were marked
   "records_outcome" …`), since nothing in an entry tells which build:
-  - a build that writes `outcome` on the entries it ran but predates the
-    marker (#240) never ran these: set `records_outcome: true` on each;
+  - a build that writes `outcome` on each entry it ran and stops at the
+    first it cannot record, but predates the marker (#240), ran at most the
+    first of these, and running that one again rewrites the document it
+    archived: set `records_outcome: true` on each;
   - a build that records no outcome (#239 and earlier) may have run them
     all and failed only to remove them: drain them with that build until
     the queue is empty before upgrading, or set `outcome` on each that ran
@@ -2271,6 +2276,42 @@ return nonzero. If history append fails after output replacement, the output
 stays visible and recovery scheduling is still attempted.
 
 ---
+
+## Served-history snapshot
+
+`uv run python scripts/history_snapshot.py save --history HISTORY --snapshot
+SNAP` and `uv run python scripts/history_snapshot.py restore --history
+HISTORY --snapshot SNAP --away AWAY` save the served history as one set
+before a rollback and put it back to roll forward
+([runbook](../launchd/runtime-cutover.md#keep-history-across-a-rollback)).
+The set is everything beside `HISTORY`, the configured `[predict]
+history_path`, that the history needs: the history itself, its
+`.surrogate-issues.json` index, `served_forecasts/`, `history_repairs/` and
+`history_repairs.notes.json`; any of them may be absent. Paths are made
+absolute first, so relative ones work from any directory.
+
+- `save` refuses while a job holds the history lock and creates `SNAP`,
+  which must not exist. It records the set's exact inventory in
+  `INVENTORY.json`: every path's type (file, directory or link, with its
+  target), every file's size and SHA-256, and each missing member as
+  absent; only a missing member counts as absent, and any other error
+  reading one stops the save. It copies the members that exist, checks the
+  copy against the inventory, and writes `COMPLETE`, holding the
+  inventory's SHA-256, last.
+- `restore` refuses a snapshot without a `COMPLETE` that names its
+  inventory, or whose content differs from it in any way (a missing,
+  extra, changed or retyped path), before touching a live file, and an
+  `AWAY` that exists or is on another volume than the history. It then
+  takes the history lock, stages the saved members beside the live ones
+  and checks them against the inventory, renames every live member into
+  `AWAY`, then each staged member into place, and checks the restored set.
+  A member recorded absent stays absent. When a rename fails, it undoes
+  the renames before it, newest first, so the live set is as it was, and
+  the restore can run again; when an undo fails too, it prints an `mv` for
+  each member out of place.
+
+Both print what they saved or restored and exit 0, or print `stopped: …`
+on stderr and exit 1.
 
 ## `recover`
 

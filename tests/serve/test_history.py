@@ -1124,7 +1124,8 @@ def test_a_round_11_pair_waits_until_marked_to_run(tmp_path, monkeypatch):
         _as_round_11(entry)
     (held,) = _next_hour(path)[-1:]
     assert 'before entries were marked "records_outcome"' in held
-    assert 'these did not: set "records_outcome": true on each' in held
+    assert "at most the first of these ran" in held
+    assert 'set "records_outcome": true on each' in held
     assert len(queued_repairs(path)) == 2
     _set_on_queue(path, records_outcome=True)
     assert _next_hour(path) == [_completed(), _completed()]
@@ -1400,6 +1401,28 @@ def test_a_document_served_again_is_not_taken_for_an_overtaken_entry(
     monkeypatch.setattr(history_module, "_flush", real_flush)
     assert _next_hour(path) == [_dropped(), _completed()]
     assert _archived(path) == make_forecast(21.0)
+    assert queued_repairs(path) == ()
+
+
+def test_a_retry_while_the_archive_cannot_be_read_keeps_the_known_baseline(
+    tmp_path, monkeypatch
+):
+    """A retry of 21 during an archive read error queued a copy with no
+    baseline; an older build then served 19, the drain dropped the original
+    entry and ran the copy, which replaced 19 with 21 (2026-12-18 review).
+    The pending entry, whose baseline is known, stands for the retry."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+        patched.setattr(history_module, "_archive_state", lambda *_: None)
+        with pytest.raises(HistoryDeferredError, match="repair already queued"):
+            append_history(make_forecast(21.0), path, serving_build="a")
+    assert len(queued_repairs(path)) == 1
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    assert _next_hour(path) == [_dropped()]
+    assert _archived(path) == make_forecast(19.0)
     assert queued_repairs(path) == ()
 
 
