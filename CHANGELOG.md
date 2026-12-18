@@ -255,7 +255,23 @@ adheres to [Semantic Versioning](https://semver.org/).
   build that served it. A revision that repeated a row of the issue's
   earlier document used to count it twice, since both copies matched the
   archive. Keeping one copy instead stamped it with the revision's build, so
-  restoring the earlier document charged its rows to that build.
+  restoring the earlier document charged its rows to that build. An issue
+  whose revisions the archive matches none of is left out of that read: a
+  history read before a publish, beside the archive written after it,
+  credited the older build with the new document's shared rows. Rows from
+  before revisions still count when they hold the whole archived document,
+  since a reissue of such a document appends no revision.
+- `verify-served`, the operator report and the dashboard count each
+  identical history row once. Every revision is appended whole, so a row a
+  revision left unchanged appeared once per revision and was scored, and
+  counted in the degraded share, that many times. Distinct predictions for
+  one issue still count separately. The live history holds one issue
+  (2026-08-05 16:37 UTC) appended twice, 760 rows each; it now counts once.
+- The dashboard names `predict/served_forecasts` when the directory cannot
+  be listed; `Path.glob` swallowed the error and left the panel empty.
+- The cutover runbook saves `predict_history.parquet` and
+  `served_forecasts/` with the restore set, and restores them after a
+  rollback: an older writer rewrites the history file without `revision`.
 
 - The backtest scores hourly leads below 96 h only, the horizon the hourly
   product serves (`[backtest] max_scored_lead_hours`, default 96). The
