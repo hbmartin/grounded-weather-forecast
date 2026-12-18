@@ -327,6 +327,8 @@ def row_problems(
     """Each score row names the dataset, config and code that produced it;
     a saved file from another dataset passed on its receipt alone
     (2026-12-18 review)."""
+    if scores.is_empty():
+        return []  # nothing to reject; missing hourly slices stop the run
     problems: list[str] = []
     for name, column in ROW_IDENTITIES.items():
         if column not in scores.columns:
@@ -609,6 +611,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         case snapshot:
             pass
     current = identities(config, snapshot.fingerprint)
+    # Saved scores need only the verified fingerprint; holding the matrices
+    # too took --scores from 3.2 to 5.5 GB.
+    inputs = None if reuse else snapshot
+    del snapshot
     print(f"config   {config_path}")
     for name, value in current.items():
         print(f"{name:<8} {value}", flush=True)
@@ -622,7 +628,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         current,
         list(dict.fromkeys(args.products)),
         source,
-        None if reuse else snapshot,
+        inputs,
     )
     decision = verdict(results, problems=problems, unchecked=unchecked)
     print()

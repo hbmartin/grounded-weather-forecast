@@ -330,11 +330,6 @@ def recorded_revisions(
     return tuple(found)
 
 
-def archive_fingerprint(history_path: Path, issued_at: str) -> str | None:
-    """The digest of the issue's archived document (``_archive_state``)."""
-    return _archive_state(history_path, _issue_key(issued_at))
-
-
 def recorded_before_revisions(history: pl.DataFrame, forecast: Forecast) -> bool:
     """Whether rows written before revisions were numbered hold every row of
     ``forecast``; they cannot say which document or build wrote them."""
@@ -670,6 +665,15 @@ def _replayable_rows(forecast: Forecast) -> pl.DataFrame:
 
 def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | None:
     """Return the exact served document for an unambiguous archived instant."""
+    archived = load_archived_document(history_path, issued_at)
+    return None if archived is None else archived.forecast
+
+
+def load_archived_document(
+    history_path: Path, issued_at: str
+) -> ArchivedDocument | None:
+    """The archived document of an unambiguous instant, with the text it was
+    read from, so a caller can digest and compare the same read."""
     archived = _archived_forecast(_archive_paths(history_path), _issue_key(issued_at))
     if archived is None:
         return None
@@ -687,7 +691,7 @@ def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | Non
         raise ForecastArchiveError(
             f"invalid archived forecast at {path}: {exc}"
         ) from exc
-    return forecast
+    return archived
 
 
 def _surrogate_issues(path: Path) -> set[str] | None:
