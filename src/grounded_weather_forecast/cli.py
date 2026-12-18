@@ -57,7 +57,7 @@ from grounded_weather_forecast.status import (
 
 if TYPE_CHECKING:
     from grounded_weather_forecast.backtest.score_storage import ScoreTempCleanup
-    from grounded_weather_forecast.backtest.skip import SkipRecord
+    from grounded_weather_forecast.backtest.skip import SkipRecord, UndecidedEntry
     from grounded_weather_forecast.reports.approval_report import ApprovalReport
     from grounded_weather_forecast.reports.eprocess import EProcessStore
     from grounded_weather_forecast.reports.served_comparison import (
@@ -952,7 +952,8 @@ def _forecast_document(
     )
 
 
-def _cmd_predict(config: Config, args: argparse.Namespace) -> int:
+def _cmd_predict(config: Config, args: argparse.Namespace) -> int | CommandOutcome:
+    import polars as pl  # noqa: PLC0415
     from filelock import Timeout  # noqa: PLC0415
 
     from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
@@ -999,7 +1000,17 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int:
         activate_served_document(config.artifacts_dir, document.release_ids, target)
         print(f"wrote {out}")
     if not args.no_history:
-        _record_served_history(config, document, now=args.now, out=args.out)
+        try:
+            _record_served_history(config, document, now=args.now, out=args.out)
+        except (ForecastArchiveError, OSError, pl.exceptions.PolarsError) as exc:
+            # The document is already out, and with --out active. Failing here
+            # stopped the hourly wrapper before it published, so the previous
+            # public forecast kept serving (2026-12-17 review). ``publish``
+            # appends the issue again, which retries the archive and records
+            # a second failure as its history_error.
+            detail = f"history deferred: {type(exc).__name__}: {exc}"
+            print(f"warning: {detail}", file=sys.stderr)
+            return CommandOutcome(0, error_detail=detail)
     return 0
 
 
@@ -1690,11 +1701,11 @@ def _backtest_products(
                 "running", f"product {outcome.status}, score_rows={outcome.row_count}"
             )
     total = sum(outcome.row_count for outcome in outcomes)
-    undecided: tuple[str, ...] = ()
+    undecided: tuple["UndecidedEntry", ...] = ()
     if total and args.source == "live":
         _check_backtest_storage(scores)
         undecided = _promote_evaluated(config, outcomes, promotion_semantics)
-        _warn_undecided(undecided)
+        _warn_undecided(config, undecided, promotion_semantics)
     if skip_inputs is not None:
         _remember_evaluated_run(
             config, skip_inputs, outcomes, scope, promotion_semantics, undecided
@@ -1753,7 +1764,7 @@ def _skipped_unchanged(
             " and approvals are compatible"
         )
         # A re-election above rewrote the record with its own outcome.
-        _warn_undecided((read_record(config) or record).undecided)
+        _warn_undecided(config, (read_record(config) or record).undecided, semantics)
         return True
     clear_record(config)
     return False
@@ -1803,7 +1814,7 @@ def _elected_under_current_policy(
     # Exactly the verified scores: a newer evaluation with the same identity
     # (another window, or a file without a receipt) is not what was skipped to.
     verified = frozenset(score.evaluation_id for score in record.scores)
-    undecided: list[str] = []
+    undecided: list["UndecidedEntry"] = []
     try:
         for dataset, products in sorted(datasets.items()):
             undecided.extend(
@@ -1868,7 +1879,7 @@ def _promote_evaluated(
     config: Config,
     outcomes: Sequence[ProductBacktestOutcome],
     semantics: dict[str, TruthSemantics],
-) -> tuple[str, ...]:
+) -> tuple["UndecidedEntry", ...]:
     return _promote_products(
         config,
         frozenset(
@@ -1886,7 +1897,7 @@ def _promote_products(
     dataset_id: str | None = None,
     evaluations: frozenset[str] | None = None,
     files: Mapping[Path, "FileSignature"] | None = None,
-) -> tuple[str, ...]:
+) -> tuple["UndecidedEntry", ...]:
     """Promote ``products``; what the current policy decided nothing for."""
     from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
         promote_methods,
@@ -1920,16 +1931,30 @@ def _promote_products(
     return promoted.undecided
 
 
-def _warn_undecided(undecided: Sequence[str]) -> None:
+def _warn_undecided(
+    config: Config,
+    undecided: Sequence["UndecidedEntry"],
+    semantics: Mapping[str, TruthSemantics] | None,
+) -> None:
     """Every run says what the current policy decided nothing for.
 
     Each label names what serves its slices instead: a pin or a first
-    promotion leaves no previous approval to keep (2026-12-17 review).
+    promotion leaves no previous approval to keep (2026-12-17 review). It is
+    rendered now, against the approvals now: a skip printed the labels of
+    its election after another backtest had approved those slices
+    (2026-12-17 review).
     """
-    if undecided:
+    from grounded_weather_forecast.serve.selection import (  # noqa: PLC0415
+        UndecidedSlice,
+        undecided_labels,
+    )
+
+    if labels := undecided_labels(
+        config, [UndecidedSlice(*entry) for entry in undecided], semantics
+    ):
         print(
             "warning: the current promotion policy decided nothing for "
-            f"{'; '.join(undecided)}",
+            f"{'; '.join(labels)}",
             file=sys.stderr,
         )
 
@@ -1993,7 +2018,7 @@ def _remember_evaluated_run(
     outcomes: Sequence[ProductBacktestOutcome],
     scope: Mapping[str, frozenset[str]],
     semantics: Mapping[str, TruthSemantics],
-    undecided: tuple[str, ...] = (),
+    undecided: tuple["UndecidedEntry", ...] = (),
 ) -> None:
     """Record a fully evaluated, promoted run; anything less stays retryable."""
     from grounded_weather_forecast.backtest.skip import (  # noqa: PLC0415

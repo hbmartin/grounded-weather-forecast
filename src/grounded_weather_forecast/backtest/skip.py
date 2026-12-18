@@ -71,6 +71,10 @@ class RetainedScore:
     sha256: str | None
 
 
+# dataset, product, variable, lead bucket, cause
+type UndecidedEntry = tuple[str, str, str, str, str]
+
+
 @dataclass(frozen=True, slots=True)
 class SkipRecord:
     inputs: BacktestInputs | None
@@ -78,9 +82,12 @@ class SkipRecord:
     # ``evaluation.election_identity`` of the approvals these scores last
     # elected; ``None`` for a record written before it was tracked.
     election: str | None = None
-    # What that election decided nothing for (``PromotionResult.undecided``),
-    # warned about on every skip; empty for a record written before it.
-    undecided: tuple[str, ...] = ()
+    # What that election decided nothing for (``PromotionResult.undecided``:
+    # dataset, product, variable, bucket, cause), warned about on every skip
+    # with what serves it then; empty for a record written before it. Labels
+    # rendered at the election went stale once another backtest approved
+    # those slices (2026-12-17 review), so records hold only the slices.
+    undecided: tuple[UndecidedEntry, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,14 +243,11 @@ def read_record(config: Config) -> SkipRecord | None:
         ):
             return None
         election = raw.get("election")
-        undecided = raw.get("undecided")
         return SkipRecord(
             raw["inputs"],
             scores,
             election if isinstance(election, str) else None,
-            tuple(str(label) for label in undecided)
-            if isinstance(undecided, list)
-            else (),
+            _undecided_entries(raw.get("undecided")),
         )
     except (FileNotFoundError, KeyError, TypeError, ValueError):
         return None
@@ -450,7 +454,7 @@ def record_evaluated_run(
     score_files: Mapping[str, Path],
     *,
     election: str,
-    undecided: tuple[str, ...] = (),
+    undecided: tuple[UndecidedEntry, ...] = (),
 ) -> None:
     scores = tuple(
         RetainedScore(
@@ -465,10 +469,31 @@ def record_election(
     config: Config,
     record: SkipRecord,
     election: str,
-    undecided: tuple[str, ...] = (),
+    undecided: tuple[UndecidedEntry, ...] = (),
 ) -> None:
     """Note that the retained scores have elected under ``election``."""
     _write_record(config, replace(record, election=election, undecided=undecided))
+
+
+def _undecided_entries(raw: object) -> tuple[UndecidedEntry, ...]:
+    """The record's undecided slices; rendered labels from older records are
+    dropped, since what they said serves may no longer be true."""
+    if not isinstance(raw, list):
+        return ()
+    entries: list[UndecidedEntry] = []
+    for item in raw:
+        match item:
+            case [
+                str() as dataset,
+                str() as product,
+                str() as variable,
+                str() as bucket,
+                str() as cause,
+            ]:
+                entries.append((dataset, product, variable, bucket, cause))
+            case _:
+                continue
+    return tuple(entries)
 
 
 def _write_record(config: Config, record: SkipRecord) -> None:
@@ -480,7 +505,7 @@ def _write_record(config: Config, record: SkipRecord) -> None:
         "inputs": record.inputs,
         "score_files": [asdict(score) for score in record.scores],
         "election": record.election,
-        "undecided": list(record.undecided),
+        "undecided": [list(entry) for entry in record.undecided],
     }
     atomic_write_text(json.dumps(payload, indent=2, sort_keys=True), path)
 

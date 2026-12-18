@@ -9,12 +9,17 @@ import polars as pl
 import pytest
 from conftest import utc, write_config
 
+from grounded_weather_forecast import cli as cli_module
 from grounded_weather_forecast.cli import main
-from grounded_weather_forecast.evaluation import activate_served_document
+from grounded_weather_forecast.evaluation import (
+    activate_served_document,
+    active_release_path,
+)
 from grounded_weather_forecast.reports.verification import (
     compare_to_backtest,
     verify_history,
 )
+from grounded_weather_forecast.runs import read_runs, runs_path
 from grounded_weather_forecast.serve import history as history_module
 from grounded_weather_forecast.serve.history import (
     HISTORY_SCHEMA,
@@ -280,6 +285,50 @@ def test_predict_now_reports_conflicting_archive_paths(tmp_path, capsys):
         for value in (ISSUED.isoformat(), str(canonical), str(alternate))
     )
     assert {path: path.read_bytes() for path in archived} == archived
+
+
+def test_predict_defers_history_and_publish_retries_the_archive(
+    tmp_path, monkeypatch, capsys
+):
+    """An archive read error after predict wrote and activated its document
+    exited nonzero, so the hourly wrapper never published and the previous
+    public forecast kept serving (2026-12-17 review). The document stays
+    written and active, the run records the deferral, and publish, which
+    appends the issue again, completes the archive."""
+    history = tmp_path / "history.parquet"
+    config = write_config(
+        tmp_path, extra_toml=f'[predict]\nhistory_path = "{history}"\n'
+    )
+    append_history(make_forecast(), history)
+    (canonical,) = (tmp_path / "served_forecasts").glob("*.json")
+    revised = make_forecast(21.0)
+    monkeypatch.setattr(cli_module, "_forecast_document", lambda *_, **__: revised)
+    real_read = history_module.read_regular_bytes
+
+    def failing_read(target, signature):
+        if Path(target) == canonical:
+            raise OSError(5, "Input/output error")
+        return real_read(target, signature)
+
+    monkeypatch.setattr(history_module, "read_regular_bytes", failing_read)
+    candidate = tmp_path / "candidate.json"
+    base = ["--config", str(tmp_path / "config.toml")]
+    assert main([*base, "predict", "--out", str(candidate)]) == 0
+    assert (
+        "warning: history deferred: ForecastArchiveUnreadableError"
+        in capsys.readouterr().err
+    )
+    assert Forecast.from_json(candidate.read_text()) == revised
+    active = json.loads(active_release_path(config.artifacts_dir).read_text())
+    assert active["output_path"] == str(candidate.absolute())
+    run = read_runs(runs_path(config)).filter(pl.col("command") == "predict")
+    assert run["exit_code"].to_list() == [0]
+    assert "history deferred" in run["error_detail"].item()
+    assert archived(history) == make_forecast()
+
+    monkeypatch.setattr(history_module, "read_regular_bytes", real_read)
+    assert main([*base, "publish", "--out", str(tmp_path / "public.json")]) == 0
+    assert archived(history) == revised
 
 
 @pytest.mark.parametrize(
@@ -1069,6 +1118,123 @@ def test_an_alias_that_cannot_be_read_defers_the_archive(tmp_path, monkeypatch):
     assert not alias.exists()
     assert archived(path) == revised
     assert load_archived_forecast(path, ISSUED.isoformat()) == revised
+
+
+def test_an_unreadable_canonical_archive_defers_the_write(tmp_path, monkeypatch):
+    """With no alias, nothing read the canonical archive before the unchanged
+    check, which took an EIO for "differs" and replaced the file it could not
+    read (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    (canonical,) = (tmp_path / "served_forecasts").glob("*.json")
+    before = canonical.read_bytes()
+    real_read = history_module.read_regular_bytes
+
+    def failing_read(target, signature):
+        if Path(target) == canonical:
+            raise OSError(5, "Input/output error")
+        return real_read(target, signature)
+
+    monkeypatch.setattr(history_module, "read_regular_bytes", failing_read)
+    revised = make_forecast(21.0)
+    with pytest.raises(ForecastArchiveUnreadableError, match="Input/output"):
+        append_history(revised, path)
+    assert canonical.read_bytes() == before
+    monkeypatch.setattr(history_module, "read_regular_bytes", real_read)
+    assert append_history(revised, path) == 0
+    assert archived(path) == revised
+
+
+def test_a_seeded_nan_alias_stays_retryable_when_removal_fails(tmp_path, monkeypatch):
+    """Seeded from a legacy "NaN" alias, the canonical file holds the alias's
+    text, yet parses unequal to it. When removing the alias failed, the retry
+    took the two for a conflict and replaced the canonical file beside the
+    alias, an issue no later append could read (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    alias = legacy_only_alias(path, lambda raw: raw.update(latitude="NaN"))
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, missing_ok=False):
+        if self == alias:
+            raise OSError(5, "Input/output error")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    revised = make_forecast(21.0)
+    with pytest.raises(OSError, match="Input/output"):
+        append_history(revised, path)
+    assert alias.exists()
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert append_history(revised, path) == 0
+    assert not alias.exists()
+    assert archived(path) == revised
+    # The issue replays: the reader and the gate see the revision.
+    assert load_archived_forecast(path, ISSUED.isoformat()) == revised
+    kept = station_history(load_history(path), path)
+    assert kept.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [21.0]
+
+
+@pytest.mark.parametrize(("readable", "completes"), [(1, False), (2, True)])
+def test_the_canonical_archive_is_read_before_any_alias_goes(
+    tmp_path, monkeypatch, readable, completes
+):
+    """With an equivalent alias, the canonical file was read again after the
+    alias was removed; that read could fail after the aliases had gone
+    (2026-12-17 review). One read now decides the write, before any change:
+    a failure there defers with the alias kept, and nothing reads the file
+    after an alias goes."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    (canonical,) = (tmp_path / "served_forecasts").glob("*.json")
+    alias = offset_alias(path, make_forecast())
+    before = canonical.read_bytes()
+    real_read = history_module.read_regular_bytes
+    reads = []
+
+    def flaky_read(target, signature):
+        if Path(target) == canonical:
+            reads.append(target)
+            if len(reads) > readable:
+                raise OSError(5, "Input/output error")
+        return real_read(target, signature)
+
+    monkeypatch.setattr(history_module, "read_regular_bytes", flaky_read)
+    revised = make_forecast(21.0)
+    if completes:
+        assert append_history(revised, path) == 2
+        assert not alias.exists()
+        assert archived(path) == revised
+        return
+    with pytest.raises(ForecastArchiveUnreadableError, match="Input/output"):
+        append_history(revised, path)
+    assert alias.exists()
+    assert canonical.read_bytes() == before
+
+
+def test_archive_writes_keep_the_text_line_endings(tmp_path, monkeypatch):
+    """The seed went through a stream that translates newlines, so on Windows
+    a CRLF alias became CR-CR-LF in the canonical file, the copy left behind
+    when the revision's write then failed (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    alias = legacy_only_alias(path, lambda raw: None)
+    alias.write_bytes(alias.read_bytes().replace(b"\n", b"\r\n"))
+    original = alias.read_bytes()
+    canonical = tmp_path / "served_forecasts" / "2026-03-22T17-00-00_00-00.json"
+    real_write = history_module.atomic_write_text
+    newlines = []
+
+    def fail_the_replacement(text, target, **options):
+        if Path(target).parent.name == "served_forecasts":
+            newlines.append(options.get("newline"))
+            if canonical.exists():
+                raise OSError(28, "No space left on device")
+        real_write(text, target, **options)
+
+    monkeypatch.setattr(history_module, "atomic_write_text", fail_the_replacement)
+    with pytest.raises(OSError, match="No space"):
+        append_history(make_forecast(21.0), path)
+    assert canonical.read_bytes() == original
+    assert newlines == ["", ""]
 
 
 def test_a_legacy_only_archive_moves_to_its_canonical_name(tmp_path):

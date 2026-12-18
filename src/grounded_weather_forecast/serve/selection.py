@@ -8,7 +8,7 @@ never to silence.
 
 import logging
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -203,10 +203,10 @@ class PromotionResult:
     disposition: ApprovalDisposition = "none"
     gate_verdicts: tuple[GateVerdict, ...] = ()
     provenance: PromotionProvenance | None = None
-    # Slices in scope the current policy decided nothing for, each with what
-    # serves it instead (its compatible approval or the degraded fallback;
-    # pinned slices are left out). Labels, for the operator.
-    undecided: tuple[str, ...] = ()
+    # Slices in scope the current policy decided nothing for, and why.
+    # ``undecided_labels`` renders them, with what serves each, against the
+    # approvals current when they are printed.
+    undecided: tuple["UndecidedSlice", ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1172,8 +1172,76 @@ _DEGRADED_FALLBACK = "degraded fallback serves"
 _NO_WINNER = "no eligible winner"
 
 
+class UndecidedSlice(NamedTuple):
+    """A slice in scope the policy decided nothing for, and why."""
+
+    dataset: str
+    product: str
+    variable: str
+    bucket: str
+    cause: str
+
+
+def _undecided_slices(
+    dataset: str,
+    undecided: list[SliceKey],
+    unelectable: Mapping[SliceKey, tuple[str, ...]],
+    products: frozenset[str] | None,
+) -> tuple[UndecidedSlice, ...]:
+    causes = [
+        (key, f"gate references not scored: {', '.join(unelectable[key])}")
+        for key in unelectable
+    ] + [(key, _NO_WINNER) for key in undecided]
+    return tuple(
+        UndecidedSlice(dataset, *key, cause)
+        for key, cause in causes
+        if products is None or key[0] in products
+    )
+
+
+def undecided_labels(
+    config: Config,
+    undecided: Iterable[UndecidedSlice],
+    semantics: Mapping[str, TruthSemantics] | None,
+) -> tuple[str, ...]:
+    """Labels naming what serves each undecided slice now.
+
+    Rendered when printed, against the approvals current then: a skip
+    printed the labels its election rendered, so after another backtest
+    approved those slices it still named the degraded fallback
+    (2026-12-17 review).
+    """
+    pins = _pins(config)
+    by_dataset: dict[str, list[UndecidedSlice]] = {}
+    for entry in undecided:
+        by_dataset.setdefault(entry.dataset, []).append(entry)
+    labels: list[str] = []
+    for dataset, entries in sorted(by_dataset.items()):
+        try:
+            serving = _undecided_serving(
+                _approved_choices(config, semantics, dataset), pins
+            )
+        except (OSError, ValueError, pl.exceptions.PolarsError) as error:
+            # A warning must not fail the run it warns about, and a skip
+            # reads no approvals otherwise; the slices still print.
+            serving = _unknown_serving(pins, error)
+        labels.extend(_undecided_labels(entries, serving=serving))
+    return tuple(labels)
+
+
+def _unknown_serving(
+    pins: Mapping[tuple[str, str], str], error: Exception
+) -> Callable[[SliceKey], str | None]:
+    unknown = f"what serves it could not be read: {type(error).__name__}"
+
+    def serving(key: SliceKey) -> str | None:
+        return None if key[:2] in pins else unknown
+
+    return serving
+
+
 def _undecided_serving(
-    carried: Mapping[SliceKey, Selection], pins: Mapping[tuple[str, str], str]
+    carried: Container[SliceKey], pins: Mapping[tuple[str, str], str]
 ) -> Callable[[SliceKey], str | None]:
     """What serves a slice the current policy decided nothing for.
 
@@ -1193,11 +1261,7 @@ def _undecided_serving(
 
 
 def _undecided_labels(
-    undecided: list[SliceKey],
-    unelectable: Mapping[SliceKey, tuple[str, ...]],
-    products: frozenset[str] | None,
-    *,
-    serving: Callable[[SliceKey], str | None],
+    undecided: list[UndecidedSlice], *, serving: Callable[[SliceKey], str | None]
 ) -> tuple[str, ...]:
     """What the current policy decided nothing for, and what serves it instead.
 
@@ -1205,17 +1269,16 @@ def _undecided_labels(
     names every lead bucket in the same state. Pinned slices are left out.
     """
     grouped: dict[tuple[str, str, str], list[str]] = {}
-    causes = [
-        (key, f"gate references not scored: {', '.join(unelectable[key])}")
-        for key in unelectable
-    ] + [(key, _NO_WINNER) for key in undecided]
-    for key, cause in sorted(causes, key=lambda item: _lead_order(item[0])):
-        product, variable, bucket = key
-        if products is not None and product not in products:
-            continue
+    for entry in sorted(
+        undecided,
+        key=lambda item: _lead_order((item.product, item.variable, item.bucket)),
+    ):
+        key = (entry.product, entry.variable, entry.bucket)
         if (served := serving(key)) is None:
             continue
-        grouped.setdefault((f"{product}.{variable}", cause, served), []).append(bucket)
+        grouped.setdefault(
+            (f"{entry.product}.{entry.variable}", entry.cause, served), []
+        ).append(entry.bucket)
     # Missing references first: they name what to backtest again.
     ordered = sorted(grouped.items(), key=lambda item: item[0][1] == _NO_WINNER)
     return tuple(
@@ -1371,12 +1434,7 @@ def _promote_methods(
         scoped=evaluations is not None or files is not None,
     )
     selections = carried | elected
-    labels = _undecided_labels(
-        undecided,
-        scanned.unelectable,
-        products,
-        serving=_undecided_serving(carried, _pins(config)),
-    )
+    labels = _undecided_slices(dataset, undecided, scanned.unelectable, products)
     contexts: dict[SliceKey, Mapping[str, object] | None] = {
         key: choice.context for key, choice in approved.items()
     }

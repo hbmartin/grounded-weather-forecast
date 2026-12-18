@@ -239,12 +239,24 @@ def _archive_document(forecast: Forecast, history_path: Path) -> None:
     issue = _issue_key(forecast.issued_at)
     target = directory / _archive_name(issue)
     document = forecast.to_json()
-    _retire_equivalent_aliases(history_path, issue, target)
-    if _regular_text(target) != document:
-        atomic_write_text(document, target)
+    # One read of the canonical file, before anything changes, decides both
+    # the seed and the write: a read after an alias was removed could fail
+    # and turn a deferred write into a replacement (2026-12-17 review).
+    current = _canonical_text(target)
+    current = _retire_equivalent_aliases(history_path, issue, target, current)
+    if current != document:
+        _write_archive(document, target)
 
 
-def _retire_equivalent_aliases(history_path: Path, issue: str, target: Path) -> None:
+def _write_archive(text: str, target: Path) -> None:
+    """The text exactly as given: a translated line ending would change an
+    alias's seeded bytes and make every later comparison differ."""
+    atomic_write_text(text, target, newline="")
+
+
+def _retire_equivalent_aliases(
+    history_path: Path, issue: str, target: Path, current: str | None
+) -> str | None:
     """Leave the canonical name alone holding the document its aliases hold.
 
     Every step keeps the issue's archives agreeing, so an interruption at
@@ -252,28 +264,44 @@ def _retire_equivalent_aliases(history_path: Path, issue: str, target: Path) -> 
     the canonical name gets the old document if it lacks one, then the
     aliases go, and only then may the caller replace the document. Replacing
     first left an interrupted alias disagreeing with the new canonical file,
-    a conflict no later append would resolve (2026-12-17 review).
+    a conflict no later append would resolve (2026-12-17 review). Returns
+    the canonical text afterwards, given ``current`` before.
     """
     if (equivalent := _equivalent_aliases(history_path, issue, target)) is None:
-        return
+        return current
     aliases, held = equivalent
-    if _regular_text(target) is None:
+    if current is None:
         # The alias's own text, from the read that validated it: a second
         # read could fail where validation did not (2026-12-17 review), and
         # reserializing dropped fields the document carried, or failed on a
         # legacy value the parser coerces, on every retry (2026-12-17 review).
-        atomic_write_text(held.text, target)
+        _write_archive(held.text, target)
+        current = held.text
     for alias in aliases:
         alias.unlink(missing_ok=True)
+    return current
 
 
-def _regular_text(path: Path) -> str | None:
-    """A regular file's text; ``None`` for a missing file, link or other kind."""
+def _canonical_text(path: Path) -> str | None:
+    """The canonical archive's text; ``None`` when it is missing, a link or
+    another kind of file, or not text, so that it is replaced.
+
+    Raises ``ForecastArchiveUnreadableError`` when it cannot be read, so
+    nothing is written: an issue archived only under its canonical name
+    skipped every other read, and an unreadable file was replaced
+    (2026-12-17 review).
+    """
     try:
         if (signature := regular_signature(path)) is None:
             return None
-        return read_regular_bytes(path, signature).decode("utf-8")
-    except (OSError, ValueError):
+        payload = read_regular_bytes(path, signature)
+    except (OSError,) as error:  # noqa: B013 -- unknown contents, so defer
+        raise ForecastArchiveUnreadableError(
+            f"cannot read archived forecast {path}: {error}"
+        ) from error
+    try:
+        return payload.decode("utf-8")
+    except (UnicodeDecodeError,):  # noqa: B013 -- not a document, so replace it
         return None
 
 
@@ -379,9 +407,12 @@ def _archived_forecast(
         forecast, text = _read_archived_forecast(path, issue)
         if chosen is None:
             chosen = ArchivedDocument(path, forecast, text)
-        elif replace(chosen.forecast, issued_at=issue) != replace(
-            forecast, issued_at=issue
-        ):
+        elif text != chosen.text and replace(
+            chosen.forecast, issued_at=issue
+        ) != replace(forecast, issued_at=issue):
+            # Identical text is one document even where parsing makes it
+            # unequal to itself (a legacy "NaN" coordinate), so a seeded
+            # alias whose removal failed stays retryable (2026-12-17 review).
             raise ForecastArchiveConflictError(
                 f"conflicting archived forecasts for {issue}: {chosen.path} and {path}"
             )

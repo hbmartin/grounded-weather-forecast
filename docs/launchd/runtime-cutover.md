@@ -138,8 +138,11 @@ could not execute the launcher or its system-disk interpreter.
      served without its approval, backtest again; do not switch on a partial
      set.
    - Check that the ready forecast has hourly temperature and humidity
-     intervals. Exercise an hourly write error
-   and the missing-mount and required-log refusals before installing the agents.
+     intervals. Exercise an hourly write error, including a history archive
+     that cannot be read: `predict` must warn `history deferred` and exit 0,
+     the wrapper must still publish, and the following `publish` must finish
+     the archive. Exercise the missing-mount and required-log refusals before
+     installing the agents.
 4. Rehearse the rollback `ProgramArguments` and `GWF_JOB_LOG_VIA_UV` pairs with
    the migrated runtime settings. For an original `/bin/sh` command, use shell
    redirection if the launcher can write its runtime log. If only uv can write

@@ -64,6 +64,11 @@ from grounded_weather_forecast.serve.score_scan import (
 from grounded_weather_forecast.storage import regular_signature
 
 
+def undecided(config, promoted):
+    """The labels a run prints for ``promoted``, rendered now."""
+    return selection_module.undecided_labels(config, promoted.undecided, None)
+
+
 def scored_config(tmp_path, extra=""):
     config = write_config(
         tmp_path,
@@ -1692,7 +1697,7 @@ class TestIncumbentRetention:
             evaluations=frozenset({"recorded"}),
             files={recorded: regular_signature(recorded)},
         )
-        assert promoted.undecided == (
+        assert undecided(config, promoted) == (
             "hourly.temp_c 24-48h (gate references not scored: equal_weight;"
             " degraded fallback serves)",
         )
@@ -1750,7 +1755,7 @@ class TestIncumbentRetention:
             ),
         )
         assert ("hourly", "temp_c", "24-48h") in promoted.selections
-        assert promoted.undecided == (
+        assert undecided(config, promoted) == (
             "hourly.temp_c 12-24h (gate references not scored: equal_weight;"
             " degraded fallback serves)",
         )
@@ -1785,7 +1790,7 @@ class TestIncumbentRetention:
         promoted = selection_module.promote_methods(
             config, tmp_path / "scores", **scope
         )
-        assert promoted.undecided == (
+        assert undecided(config, promoted) == (
             "hourly.temp_c 12-24h (gate references not scored: equal_weight;"
             " previous approval serves)",
         )
@@ -1794,10 +1799,49 @@ class TestIncumbentRetention:
             extra_toml='\n[predict.methods]\n"hourly.temp_c" = "inverse_mse"\n',
         )
         assert (
-            selection_module.promote_methods(
-                pinned, tmp_path / "scores", **scope
-            ).undecided
+            undecided(
+                pinned,
+                selection_module.promote_methods(pinned, tmp_path / "scores", **scope),
+            )
             == ()
+        )
+
+    def test_undecided_labels_follow_approvals_made_since(self, tmp_path, monkeypatch):
+        """A skip printed the labels its election rendered, so after another
+        backtest approved the slices it still said the degraded fallback
+        served them (2026-12-17 review). Rendered when printed, a label names
+        what serves now."""
+        self._pin_fingerprints(monkeypatch)
+        config = write_config(tmp_path)
+        recorded = self.recorded_scores(tmp_path)
+        frame = pl.read_parquet(recorded)
+        shorter = frame.with_columns(pl.lit("12-24h").alias("lead_bucket"))
+        write_scores(
+            pl.concat([frame, shorter.filter(pl.col("method_id") != "equal_weight")]),
+            recorded,
+        )
+        stale = selection_module.promote_methods(config, tmp_path / "scores")
+        assert undecided(config, stale) == (
+            "hourly.temp_c 12-24h (gate references not scored: equal_weight;"
+            " degraded fallback serves)",
+        )
+        write_scores(pl.concat([frame, shorter]), recorded)
+        approved = selection_module.promote_methods(config, tmp_path / "scores")
+        assert ("hourly", "temp_c", "12-24h") in approved.selections
+        assert undecided(config, stale) == (
+            "hourly.temp_c 12-24h (gate references not scored: equal_weight;"
+            " previous approval serves)",
+        )
+        # Approvals that cannot be read still name the slice; the warning
+        # never fails the run it warns about.
+
+        def unreadable(*_args, **_kwargs):
+            raise OSError(5, "Input/output error")
+
+        monkeypatch.setattr(selection_module, "_approved_choices", unreadable)
+        assert undecided(config, stale) == (
+            "hourly.temp_c 12-24h (gate references not scored: equal_weight;"
+            " what serves it could not be read: OSError)",
         )
 
     def test_a_reference_with_no_predictions_leaves_its_slice_undecided(
@@ -1822,7 +1866,7 @@ class TestIncumbentRetention:
             evaluations=frozenset({"recorded"}),
             files={recorded: regular_signature(recorded)},
         )
-        assert promoted.undecided == (
+        assert undecided(config, promoted) == (
             "hourly.temp_c 24-48h (no eligible winner; degraded fallback serves)",
         )
 
