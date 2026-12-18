@@ -1165,8 +1165,11 @@ dataset lock again and checks every live file against the manifest, as at
 the start, checks that the `--config` path as given still names the file
 it named at the start, whose checkout's dataset it verified (a symlink
 moved to another checkout is a reason, even when both configs read alike),
-reads that file again (its config fingerprint and both election identities
-must be unchanged), and
+reads the config again through both the path as given and that file (its
+config fingerprint and both election identities must be unchanged), then
+checks where the path leads once more, so a switch just before the reads
+is seen too; only a switch after that last check, before the receipt is
+written, is not: do not switch the config while the check runs. It also
 reads the script's own bytes: a dataset
 rebuilt or half-published during the fits, a manifest or config that cannot
 be read, a config whose scoring or election settings changed, or a script
@@ -1802,12 +1805,14 @@ The queue keeps the order documents were served in:
   the queue cannot be listed, nothing is queued, since its place would be a
   guess: the warning ends `repair not queued: the history lock could not be
   taken` or `repair not queued: the repair queue could not be listed: …`.
-- A document identical to its issue's newest queued entry, while that entry
-  is still to run, is a retry and keeps that entry (`repair already
-  queued`); any other document, including one served again after a newer
-  one of its issue, or after its own entry finished but could not be
-  removed, gets a new entry, so the last one served is the last one
-  completed.
+- A document identical to its issue's newest queued entry is a retry and
+  keeps that entry (`repair already queued`) only while that entry is still
+  to run and the archive still holds what it expects to replace (what it
+  held when queued, or the document itself). Any other document, including
+  one served again after a newer one of its issue, after its own entry
+  finished but could not be removed, or after an outside writer overtook
+  its entry, gets a new entry, so the last one served is the last one
+  completed; a second entry for the same document adds no revision.
 - Every append (the next hourly `predict`, or a `publish`) first completes
   the queue, issue by issue, in order: each entry records its rows under its
   own build and archives its exact text. An issue's entries leave together,
@@ -1826,8 +1831,12 @@ The queue keeps the order documents were served in:
   archived when it was queued, or the one the last completed entry ahead
   of it archived) looks like no change. Each entry records its outcome
   (`outcome`: `completed` or `dropped`) durably before the next runs, after
-  flushing the history, the issue's archive and both directories to disk,
-  so a power loss cannot keep the outcome and lose the repair; a flush that
+  flushing the history, the issue's archive and both directories (with
+  `F_FULLFSYNC` on macOS, whose `fsync` leaves data in the drive's cache;
+  `fsync` elsewhere, or where the file system refuses it). A completed
+  repair needs every one of them, opened directly; a dropped one passes
+  over only missing files. So, on storage that honours those flushes, a
+  power loss cannot keep the outcome and lose the repair. A flush that
   fails keeps the entry to run again. Any other `outcome` value makes the
   entry unusable, holding its issue. An entry with an outcome never runs
   again: when an issue's entries ran but could not all be
@@ -1838,11 +1847,15 @@ The queue keeps the order documents were served in:
   outcome cannot be recorded stops its issue and runs again next time, as
   the newest document applied. Entries record `records_outcome: true` when
   queued. Two or more entries of an issue without it, and without an
-  outcome, were queued by a build that records none, which may have run
-  them all and failed only to remove them; their issue waits (`… entries
-  were queued by a build that records no outcome …`). Drain them with that
-  build until the queue is empty before upgrading; otherwise set `outcome`
-  on each that ran, or `records_outcome: true` on each that did not. A
+  outcome, were queued by an earlier build; their issue waits (`… entries
+  were queued by an earlier build, before entries were marked
+  "records_outcome" …`), since nothing in an entry tells which build:
+  - a build that writes `outcome` on the entries it ran but predates the
+    marker (#240) never ran these: set `records_outcome: true` on each;
+  - a build that records no outcome (#239 and earlier) may have run them
+    all and failed only to remove them: drain them with that build until
+    the queue is empty before upgrading, or set `outcome` on each that ran
+    and `records_outcome: true` on each that did not. A
   single such entry runs again harmlessly: its rows are already a revision,
   and it rewrites the document already archived. The rollback procedure keeps older builds
   off the active history files, which avoids both. Round 11 (513dfb5)

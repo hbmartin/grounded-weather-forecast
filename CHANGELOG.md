@@ -547,13 +547,16 @@ adheres to [Semantic Versioning](https://semver.org/).
   documents ahead, and inferring progress from every queued document let a
   retry rewrite a later archive and record a dropped document after newer
   revisions. Retiring notes is best effort throughout. The history, the
-  archive and their directories are flushed to disk before an outcome is
-  recorded; only an entry still to run absorbs a retry of its document;
-  only the last completed entry ahead counts as a queue writer; an
-  unknown `outcome` makes an entry unusable; and two or more entries
-  queued by a build that records no outcome (no `records_outcome`) wait
-  for an operator. The rollback runbook records absent members of the
-  served-history set and restores their absence. `latest_publish_attempt.json`
+  archive and their directories are flushed before an outcome is recorded
+  (`F_FULLFSYNC` on macOS), each opened directly; an identical document
+  keeps a queued entry only while that entry is still to run and the
+  archive holds what it expects to replace; only the last completed entry
+  ahead counts as a queue writer; an unknown `outcome` makes an entry
+  unusable; and two or more entries of an issue queued before entries were
+  marked `records_outcome` wait for an operator, with how to release them.
+  The rollback runbook's save and restore are `sh` scripts that stop at
+  the first failure, check the snapshot against `SHA256SUMS`, move every
+  live member before restoring any, and restore recorded absences. `latest_publish_attempt.json`
   records `history_error`, `history_repairs_pending` and
   `history_repair_notes`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last

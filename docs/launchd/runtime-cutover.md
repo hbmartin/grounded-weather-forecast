@@ -145,8 +145,9 @@ could not execute the launcher or its system-disk interpreter.
      the config's scoring or election settings or the script changed during
      the run: do not rebuild the dataset or edit the config while it runs.
      The receipt names the election identities too, under `mcs` and under
-     the deployed rule; a `--config` path that names another file by the
-     end stops the run, and the config is read again. The receipt names the script bytes that
+     the deployed rule; a `--config` path that names another file at the
+     end stops the run, and the config is read again through the path and
+     its first target. Do not switch the config link while it runs. The receipt names the script bytes that
      ran, so run it from the pinned workspace checkout. The 2026-12-17 scores in
      `runtime/scratch/r7-rain/` were scored on dataset `441d550d10bcbc32`,
      so re-electing them stops (exit 1) and cannot stand for this step.
@@ -343,27 +344,45 @@ the entry was queued with an unreadable archive, or when the older writer
 served again exactly a document the entry expects there (the one archived
 at queueing, or the one the last completed entry ahead of it archived).
 An entry that ran records its outcome and never runs again, so a later
-drain only removes it. Two or more entries queued by a build that records
-no outcome wait for an operator, so drain the queue empty under such a
-build before upgrading from it. Keeping the older
+drain only removes it. Two or more entries of an issue queued before
+entries were marked `records_outcome` wait for an operator, so drain the
+queue empty under the previous build before upgrading from any build that
+does not mark them; see [`predict`](../reference/cli.md#predict) to release
+entries left behind. Keeping the older
 writer on its own copy, as below, avoids both.
 
 1. Before an older writer runs, stop every job that writes the history (the
    hourly predict and publish wrapper, maintenance, and any manual `predict`
    or `publish`) and wait until none is running. With `HISTORY` set to the
    configured `[predict] history_path` and `SNAP` to a new timestamped
-   directory under the runtime root, copy the set together, recording each
-   member that does not exist (the queue directory is created on first use,
-   and the notes file only when a note has nowhere else to go):
+   directory under the runtime root, save the set. The script runs in `sh`,
+   whichever shell it is pasted into, and stops at the first copy or check
+   that fails. It copies each member that exists, lists each that does not
+   in `absent.txt` (the queue directory is created on first use, and the
+   notes file only when a note has nowhere else to go), and checks the copy
+   against `SHA256SUMS`, taken from the live files:
 
    ```sh
-   DIR=$(dirname "$HISTORY"); BASE=$(basename "$HISTORY" .parquet)
-   SET="$BASE.parquet $BASE.surrogate-issues.json served_forecasts history_repairs history_repairs.notes.json"
-   mkdir -m 700 "$SNAP" && : > "$SNAP/absent.txt"
-   for name in $SET; do
-     if [ -e "$DIR/$name" ]; then cp -Rp "$DIR/$name" "$SNAP/"
-     else printf '%s\n' "$name" >> "$SNAP/absent.txt"; fi
+   sh -eu -s -- "$HISTORY" "$SNAP" <<'SH'
+   dir=$(dirname "$1"); base=$(basename "$1" .parquet); snap=$2
+   set -- "$base.parquet" "$base.surrogate-issues.json" served_forecasts \
+     history_repairs history_repairs.notes.json
+   listing=$(ls -A "$dir")
+   mkdir -m 700 "$snap"
+   : > "$snap/absent.txt"; : > "$snap/SHA256SUMS"
+   for name do
+     if [ -e "$dir/$name" ]; then
+       cp -Rp "$dir/$name" "$snap/$name"
+       (cd "$dir" && find "./$name" -type f -exec shasum -a 256 {} +) >> "$snap/SHA256SUMS"
+     elif printf '%s\n' "$listing" | grep -qxF "$name"; then
+       echo "cannot read $dir/$name" >&2; exit 1
+     else
+       printf '%s\n' "$name" >> "$snap/absent.txt"
+     fi
    done
+   (cd "$snap" && shasum -a 256 -c --quiet SHA256SUMS)
+   echo "saved $snap"
+   SH
    ```
 
    Record each issue's station rows by revision and build, from the
@@ -382,32 +401,57 @@ writer on its own copy, as below, avoids both.
    ```
 
 2. Run the older writer.
-3. To roll forward, stop the same jobs again. With `HISTORY`, `SNAP`,
-   `DIR`, `BASE` and `SET` set as in step 1, move every member of the set
-   the rollback period left into its own timestamped directory (`AWAY`),
-   and keep it: the issues the older writer served stay in that copy and
-   out of verification. Then copy back each saved member, directories
-   whole. A member recorded in `absent.txt` stays absent, so nothing the
-   rollback period created, such as a queue or notes file, carries into
-   the restored runtime:
+3. To roll forward, stop the same jobs again. With `HISTORY` and `SNAP` as
+   in step 1 and `AWAY` a new timestamped directory, restore the set. The
+   script checks that the snapshot accounts for every member (saved, or
+   listed absent) and still matches `SHA256SUMS`, then moves every member
+   the rollback period left into `AWAY`, all of them before restoring any,
+   then copies back each saved member, directories whole, and checks the
+   result. It stops at the first failure, before a later step can mix
+   saved files into live ones. Keep `AWAY`: the issues the older writer
+   served stay in it and out of verification. A member listed absent stays
+   absent, so a queue or notes file the rollback period created does not
+   carry into the restored runtime:
 
    ```sh
-   mkdir -m 700 "$AWAY"
-   for name in $SET; do
-     if [ -e "$DIR/$name" ]; then mv "$DIR/$name" "$AWAY/"; fi
-     if [ -e "$SNAP/$name" ]; then cp -Rp "$SNAP/$name" "$DIR/"; fi
+   sh -eu -s -- "$HISTORY" "$SNAP" "$AWAY" <<'SH'
+   dir=$(dirname "$1"); base=$(basename "$1" .parquet); snap=$2; away=$3
+   set -- "$base.parquet" "$base.surrogate-issues.json" served_forecasts \
+     history_repairs history_repairs.notes.json
+   for name do
+     saved=no; [ ! -e "$snap/$name" ] || saved=yes
+     absent=no; ! grep -qxF "$name" "$snap/absent.txt" || absent=yes
+     if [ "$saved" = "$absent" ]; then
+       echo "the snapshot does not account for $name" >&2; exit 1
+     fi
    done
-   while read -r name; do
-     if [ -e "$DIR/$name" ]; then echo "not absent: $name"; fi
-   done < "$SNAP/absent.txt"
+   (cd "$snap" && shasum -a 256 -c --quiet SHA256SUMS)
+   mkdir -m 700 "$away"
+   for name do
+     if [ -e "$dir/$name" ] || [ -L "$dir/$name" ]; then
+       mv "$dir/$name" "$away/$name"
+     fi
+   done
+   listing=$(ls -A "$dir")
+   for name do
+     if printf '%s\n' "$listing" | grep -qxF "$name"; then
+       echo "still live: $dir/$name" >&2; exit 1
+     fi
+   done
+   for name do
+     if [ -e "$snap/$name" ]; then cp -Rp "$snap/$name" "$dir/$name"; fi
+   done
+   (cd "$dir" && shasum -a 256 -c --quiet "$snap/SHA256SUMS")
+   echo "restored $snap; the rollback period's files are in $away"
+   SH
    ```
 
-   The last loop must print nothing. Never copy saved archives over the
-   live directory: an archive the older writer left under another spelling
+   Never copy saved archives over the live directory: an archive the older writer left under another spelling
    of its issue stays beside the restored one, the two disagree, and every
    station row of that issue is lost to the archive conflict.
 4. Before restarting the jobs, confirm that `revision`, `serving_build` and
-   `document_sha256` are back, and run the step 1 command again into `station-rows-after.csv`:
+   `document_sha256` are back, and run the station-rows command of step 1 again into
+   `station-rows-after.csv`:
    `diff station-rows-before.csv station-rows-after.csv` must print nothing,
    so every issue, revised ones included, replays under the build that
    served it.
