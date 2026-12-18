@@ -1056,10 +1056,14 @@ class _Attempt:
             )
         try:
             archive_before = _archive_state(self.path, self.issue)
-            if self._retried(_newest_of_issue(listed, self.issue), archive_before):
+            newest = _newest_of_issue(listed, self.issue)
+            if self._retried(newest, archive_before):
                 return HistoryDeferredError(
                     reason, queued=True, detail="repair already queued"
                 )
+            unread = archive_before is None and self._pending_copy(newest)
+            if unread:
+                archive_before = cast(HistoryRepair, newest).archive_before
             queue_repair(
                 self.path,
                 issue=self.issue,
@@ -1069,6 +1073,7 @@ class _Attempt:
                 archive_before=archive_before,
                 error=reason,
                 after=_last_sequence(listed),
+                baseline_unread=unread,
             )
         except (OSError,) as error:  # noqa: B013 -- report it beside the cause
             return HistoryDeferredError(
@@ -1078,22 +1083,31 @@ class _Attempt:
 
     def _retried(self, newest: HistoryRepair | None, archive: str | None) -> bool:
         """Whether ``newest`` stands for this document: still to run, the
-        same text, and expecting the archive as it is now, or the archive
-        cannot be read now.
-
-        Unread, the archive gives a new entry no baseline, and an entry
-        without one replaces whatever is archived when it runs: a retry
-        during a read error queued such a copy, and it replaced a document
-        an older build served afterwards (2026-12-18 review). The pending
-        entry's known baseline is kept instead.
-        """
-        if newest is None or newest.outcome is not None:
+        same text, and expecting the archive as it is now."""
+        if newest is None or not self._pending_copy(newest):
             return False
-        if newest.document != self.document:
-            return False
-        if newest.archive_before is None or archive is None:
-            return True
+        if newest.archive_before is None:
+            return True  # it completes whatever the archive holds
+        if archive is None:
+            return newest.baseline_unread  # a copy would be the same again
         return archive in {newest.archive_before, document_digest(self.document)}
+
+    def _pending_copy(self, newest: HistoryRepair | None) -> bool:
+        """Whether ``newest`` is still to run with this very text.
+
+        When the archive cannot be read, a document identical to such an
+        entry is queued again, keeping that entry's known baseline and
+        marked ``baseline_unread``: given no baseline, it replaced a
+        document an older build served after it; taken for a retry, it was
+        lost when an older build had served before it (2026-12-18 reviews).
+        Whether it came before or after a document the drain then finds
+        cannot be told, so that waits for an operator (``_superseded``).
+        """
+        return (
+            newest is not None
+            and newest.outcome is None
+            and newest.document == self.document
+        )
 
 
 def _newest_of_issue(
@@ -1375,8 +1389,9 @@ def _unrecorded_leftovers(entries: Sequence[HistoryRepair]) -> str | None:
         f' entries were marked "records_outcome" ({names}), so whether they ran'
         " cannot be told. If that build wrote an outcome on each entry it ran"
         " and stopped at the first it could not record, at most the first of"
-        " these ran, and running it again rewrites the document it archived:"
-        ' set "records_outcome": true on each. Otherwise drain them with that'
+        " these ran, completing or dropping, and running it again decides it"
+        " again from the archive as it is now: set"
+        ' "records_outcome": true on each. Otherwise drain them with that'
         " build until the queue is empty, or set each"
         ' one\'s "outcome" ("completed" or "dropped") if it ran, or'
         ' "records_outcome": true if it did not'
@@ -1446,13 +1461,13 @@ def _sync_issue(history_path: Path, issue: str, *, completed: bool) -> None:
     archive = history_path.parent / "served_forecasts" / _archive_name(issue)
     for target in (history_path, archive, archive.parent, history_path.parent):
         try:
-            _flush(target)
+            flush_to_storage(target)
         except (FileNotFoundError,):  # noqa: B013 -- named alone on purpose
             if completed:
                 raise
 
 
-def _flush(target: Path) -> None:
+def flush_to_storage(target: Path) -> None:
     """Flush ``target`` to stable storage: ``F_FULLFSYNC`` where the system
     offers it, since a plain ``fsync`` on macOS leaves the data in the
     drive's cache; ``fsync`` where the file system refuses it."""
@@ -1566,6 +1581,14 @@ def _superseded(path: Path, repair: HistoryRepair, wrote_last: str | None) -> bo
     } - {None}
     if current in expected:
         return False
+    if repair.baseline_unread:
+        raise AmbiguousRepairError(
+            f"{repair.path.name} was served again while the archive of {issue}"
+            " could not be read, so whether it came before or after the"
+            f" archive's document ({current}) cannot be told. If it was served"
+            f" last, set its archive_before to {current} to complete it;"
+            " otherwise move it aside to keep the archive"
+        )
     if _legacy_absent(repair):
         raise AmbiguousRepairError(
             f"{repair.path.name} was queued before legacy-named archives were"

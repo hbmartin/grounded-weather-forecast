@@ -63,7 +63,10 @@ class HistoryRepair(NamedTuple):
     so an entry that could not be removed is never run again; any other
     value makes the entry unusable, never finished. ``records_outcome`` is
     true for an entry queued by a build that records outcomes: one without
-    it may have run already, unrecorded.
+    it may have run already, unrecorded. ``baseline_unread`` marks an entry
+    queued while the archive could not be read, for the same document as a
+    pending entry, whose baseline it keeps: whether it was served before or
+    after a document found in the archive later cannot be told.
     """
 
     path: Path
@@ -80,6 +83,7 @@ class HistoryRepair(NamedTuple):
     archive_scope: str | None = None
     outcome: str | None = None
     records_outcome: bool = False
+    baseline_unread: bool = False
 
 
 def repair_directory(history_path: Path) -> Path:
@@ -101,6 +105,7 @@ def queue_repair(
     archive_before: str | None,
     error: str,
     after: int | None,
+    baseline_unread: bool = False,
 ) -> Path:
     """Queue ``document`` after every listed entry; durable once returned.
 
@@ -123,6 +128,8 @@ def queue_repair(
         "error": error,
         "document": document,
     }
+    if baseline_unread:
+        entry["baseline_unread"] = True
     atomic_write_text(json.dumps(entry, sort_keys=True), target, durable=True)
     return target
 
@@ -327,6 +334,7 @@ def _read_repair(path: Path) -> HistoryRepair:
             _note(raw.get("archive_scope")),
             _outcome(raw.get("outcome")),
             raw.get("records_outcome") is True,
+            raw.get("baseline_unread") is True,
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         return HistoryRepair(

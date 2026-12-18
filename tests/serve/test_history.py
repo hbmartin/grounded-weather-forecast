@@ -1355,7 +1355,7 @@ def test_the_repair_is_on_disk_before_its_outcome(tmp_path, monkeypatch):
     _fail_archive_once(monkeypatch, path, make_forecast(21.0))
     synced: list[Path] = []
     at_outcome: list[list[Path]] = []
-    real_sync = getattr(history_module, "_flush", None)
+    real_sync = getattr(history_module, "flush_to_storage", None)
     real_outcome = history_module.record_outcome
 
     def tracked_sync(target):
@@ -1367,7 +1367,7 @@ def test_the_repair_is_on_disk_before_its_outcome(tmp_path, monkeypatch):
         at_outcome.append(list(synced))
         real_outcome(*args, **kwargs)
 
-    monkeypatch.setattr(history_module, "_flush", tracked_sync, raising=False)
+    monkeypatch.setattr(history_module, "flush_to_storage", tracked_sync, raising=False)
     monkeypatch.setattr(history_module, "record_outcome", tracked_outcome)
     assert _next_hour(path)[0] == _completed()
     archive = path.parent / "served_forecasts" / "2026-03-22T17-00-00_00-00.json"
@@ -1387,42 +1387,101 @@ def test_a_document_served_again_is_not_taken_for_an_overtaken_entry(
     append_history(make_forecast(), path, serving_build="a")
     _queue_without_rows(monkeypatch, path, make_forecast(21.0))
     _older_writer(monkeypatch, make_forecast(19.0), path)
-    real_flush = history_module._flush
+    real_flush = history_module.flush_to_storage
 
     def failing(_target):
         raise OSError(5, "Input/output error")
 
     with monkeypatch.context() as patched:
-        patched.setattr(history_module, "_flush", failing)
+        patched.setattr(history_module, "flush_to_storage", failing)
         with pytest.raises(HistoryDeferredError) as raised:
             append_history(make_forecast(21.0), path, serving_build="a")
     assert str(raised.value).endswith("; repair queued")
     assert [entry.outcome for entry in queued_repairs(path)] == [None, None]
-    monkeypatch.setattr(history_module, "_flush", real_flush)
+    monkeypatch.setattr(history_module, "flush_to_storage", real_flush)
     assert _next_hour(path) == [_dropped(), _completed()]
     assert _archived(path) == make_forecast(21.0)
     assert queued_repairs(path) == ()
 
 
-def test_a_retry_while_the_archive_cannot_be_read_keeps_the_known_baseline(
-    tmp_path, monkeypatch
-):
-    """A retry of 21 during an archive read error queued a copy with no
-    baseline; an older build then served 19, the drain dropped the original
-    entry and ran the copy, which replaced 19 with 21 (2026-12-18 review).
-    The pending entry, whose baseline is known, stands for the retry."""
-    path = tmp_path / "history.parquet"
-    append_history(make_forecast(), path, serving_build="a")
-    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+def _served_again_unread(monkeypatch, path, forecast):
+    """Serve ``forecast`` again while its archive cannot be read."""
     with monkeypatch.context() as patched:
         patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
         patched.setattr(history_module, "_archive_state", lambda *_: None)
-        with pytest.raises(HistoryDeferredError, match="repair already queued"):
-            append_history(make_forecast(21.0), path, serving_build="a")
-    assert len(queued_repairs(path)) == 1
-    _older_writer(monkeypatch, make_forecast(19.0), path)
-    assert _next_hour(path) == [_dropped()]
+        with pytest.raises(HistoryDeferredError) as raised:
+            append_history(forecast, path, serving_build="a")
+    return raised.value
+
+
+def _unresolved(path):
+    dropped, held = _next_hour(path)  # the first entry expected 20
+    assert dropped == _dropped()
+    assert held.startswith(f"held back the queued history of {_issue()}:")
+    assert "could not be read, so whether it came before or after" in held
+    return held
+
+
+@pytest.mark.parametrize("older_first", [False, True])
+def test_a_document_served_again_unread_waits_for_an_operator(
+    tmp_path, monkeypatch, older_first
+):
+    """With the archive unreadable, 21 served again is either a retry made
+    before an older build served 19 (19 must stay) or a newer serving after
+    it (21 must win), and the drain sees the same queue and archive either
+    way. Queued with no baseline, the copy replaced 19 in the first order;
+    taken for a retry, it was dropped and 19 stayed in the second
+    (2026-12-18 reviews). It keeps the pending entry's baseline and waits."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+    (pending,) = queued_repairs(path)
+    if older_first:
+        _older_writer(monkeypatch, make_forecast(19.0), path)
+    deferred = _served_again_unread(monkeypatch, path, make_forecast(21.0))
+    assert deferred.queued
+    if not older_first:
+        _older_writer(monkeypatch, make_forecast(19.0), path)
+    first, copy = queued_repairs(path)
+    assert (copy.archive_before, copy.baseline_unread) == (
+        pending.archive_before,
+        True,
+    )
+    held = _unresolved(path)
     assert _archived(path) == make_forecast(19.0)
+    assert queued_repairs(path)[0].outcome == "dropped"
+    current = _digest(make_forecast(19.0))
+    assert f"set its archive_before to {current} to complete it" in held
+    if older_first:  # the operator knows 21 was served last
+        raw = json.loads(copy.path.read_text())
+        copy.path.write_text(json.dumps(raw | {"archive_before": current}))
+        assert _next_hour(path) == [_completed()]
+        assert _archived(path) == make_forecast(21.0)
+    else:  # the operator keeps the archive
+        raw = json.loads(copy.path.read_text())
+        copy.path.write_text(json.dumps(raw | {"outcome": "dropped"}))
+        assert _next_hour(path) == [f"removed the finished queue entries of {_issue()}"]
+        assert _archived(path) == make_forecast(19.0)
+    assert queued_repairs(path) == ()
+
+
+def test_another_unread_retry_adds_nothing(tmp_path, monkeypatch):
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+    _served_again_unread(monkeypatch, path, make_forecast(21.0))
+    again = _served_again_unread(monkeypatch, path, make_forecast(21.0))
+    assert "repair already queued" in str(again)
+    assert len(queued_repairs(path)) == 2
+
+
+def test_an_unread_copy_completes_when_nothing_else_served(tmp_path, monkeypatch):
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+    _served_again_unread(monkeypatch, path, make_forecast(21.0))
+    assert _next_hour(path) == [_completed(), _completed()]
+    assert _archived(path) == make_forecast(21.0)
     assert queued_repairs(path) == ()
 
 
@@ -1487,11 +1546,11 @@ def test_a_full_flush_the_file_system_refuses_falls_back(
     monkeypatch.setattr(fcntl, "fcntl", refused)
     monkeypatch.setattr(os, "fsync", synced.append)
     if fallback:
-        history_module._flush(target)
+        history_module.flush_to_storage(target)
         assert len(synced) == 1
     else:
         with pytest.raises(OSError, match="Input/output"):
-            history_module._flush(target)
+            history_module.flush_to_storage(target)
         assert synced == []
 
 
@@ -1499,7 +1558,7 @@ def test_a_repair_that_cannot_be_flushed_runs_again(tmp_path, monkeypatch):
     path = tmp_path / "history.parquet"
     append_history(make_forecast(), path, serving_build="a")
     _fail_archive_once(monkeypatch, path, make_forecast(21.0))
-    real_sync = history_module._flush
+    real_sync = history_module.flush_to_storage
     failures = iter([OSError(5, "Input/output error")])
 
     def flaky(target):
@@ -1508,7 +1567,7 @@ def test_a_repair_that_cannot_be_flushed_runs_again(tmp_path, monkeypatch):
         real_sync(target)
 
     with monkeypatch.context() as patched:
-        patched.setattr(history_module, "_flush", flaky)
+        patched.setattr(history_module, "flush_to_storage", flaky)
         (held,) = _next_hour(path)
     assert held == (
         f"held back the queued history of {_issue()}: OSError: [Errno 5]"

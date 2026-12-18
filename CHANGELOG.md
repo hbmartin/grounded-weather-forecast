@@ -554,14 +554,26 @@ adheres to [Semantic Versioning](https://semver.org/).
   ahead counts as a queue writer; an unknown `outcome` makes an entry
   unusable; and two or more entries of an issue queued before entries were
   marked `records_outcome` wait for an operator, with how to release them.
-  A failed archive read during a retry keeps the pending entry's known
-  baseline instead of queueing a copy without one. The rollback runbook
-  saves and restores the served-history set with the new
-  `scripts/history_snapshot.py`: an exact inventory (types, sizes, SHA-256,
-  absences) and a `COMPLETE` marker written last; a restore refuses an
-  incomplete or altered snapshot before touching live files, verifies a
-  staged copy, swaps by rename with undo, and resolves relative paths
-  first. `latest_publish_attempt.json`
+  A document served again while its archive cannot be read is queued with
+  the pending entry's known baseline, marked `baseline_unread`, and waits
+  for an operator when the archive then holds something else, since it
+  may have been served before or after an older build's document. The
+  rollback runbook finds the jobs' history and saves and restores the
+  served-history set with the new `scripts/history_snapshot.py` (`where`,
+  `save`, `restore`):
+  - an exact inventory (types, sizes, SHA-256, absences) and a `COMPLETE`
+    marker written last, after every copied file and directory is flushed,
+    and removed when its own publication fails;
+  - an absolute `--history`; links in the set, and a snapshot or `AWAY`
+    inside it, are refused;
+  - a restore refuses an incomplete or altered snapshot (top level
+    included) before touching live files, verifies a staged copy, swaps by
+    rename (never onto an existing path) with signals held, undoes every
+    rename on any failure, its final check's included, and when an undo
+    fails prints the remaining moves in order, quoted, and exits 3.
+
+  The README links the runbook by its absolute documentation URL, which
+  the PyPI metadata gate (`pyroma --strict`) requires. `latest_publish_attempt.json`
   records `history_error`, `history_repairs_pending` and
   `history_repair_notes`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last
