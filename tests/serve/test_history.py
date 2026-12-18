@@ -1095,14 +1095,18 @@ def test_a_cleanup_retry_never_rewrites_the_archive(tmp_path, monkeypatch):
     settled = _settled(path)
     written: list[str] = []
     real_write = history_module._write_archive
+    newest = make_forecast(22.0).to_json()
 
-    def failing_for_the_issue(text, target):
+    def newest_fails(text, target):
+        # As reported: rewriting the older document works, restoring the
+        # newer one fails.
         if Path(target).name.startswith("2026-03-22T17"):
             written.append(text)
-            raise OSError(5, "Input/output error")
+            if text == newest:
+                raise OSError(5, "Input/output error")
         real_write(text, target)
 
-    monkeypatch.setattr(history_module, "_write_archive", failing_for_the_issue)
+    monkeypatch.setattr(history_module, "_write_archive", newest_fails)
     assert _next_hour(path) == [f"removed the finished queue entries of {_issue()}"]
     assert written == []
     assert _settled(path) == settled
