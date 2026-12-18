@@ -779,7 +779,7 @@ def _as_round_11(entry):
     fingerprinted the canonical name alone, so an issue archived only under
     an alias was absent."""
     raw = json.loads(entry.path.read_text())
-    raw.pop("archive_scope")
+    raw.pop("archive_scope", None)
     entry.path.write_text(json.dumps(raw | {"archive_before": "absent"}))
 
 
