@@ -12,9 +12,11 @@ re-runs it on the rebuilt dataset:
 
 For each product it backtests the rain amount (precip_mm / precip_sum_mm)
 with every registered method, once as built (residual fit) and once with the
-damped blend fitted to the served expression, writes both score sets and the
-identities they ran under to --out, then elects every slice under ``mcs``
-with the configured references. ``--scores DIR`` re-elects from score files
+damped blend fitted to the served expression, writes both score sets to
+--out (a new or empty directory), then elects every slice under ``mcs`` with
+the configured references. Once every product's scores are written under
+unchanged identities, it records those identities and products last, in
+``elect_fits_identities.json``. ``--scores DIR`` re-elects from score files
 an earlier run wrote, without backtesting. It prints the identities, the
 elected method and gate reason per slice (fallbacks included), each choice's
 MAE on the cases both fits scored, and the verdict:
@@ -25,7 +27,13 @@ MAE on the cases both fits scored, and the verdict:
            to a method with a higher shared-case MAE (the agreed veto holds);
   STOP     a served hourly slice is missing from either fit, a fit elects
            nothing for it, the fits share no cases for it, the two fits ran
-           under different identities, or no hourly election moved.
+           under different identities, saved scores ran under other
+           identities or their receipt does not cover a product, or no
+           hourly election moved (exit 1).
+  UNCHECKED  the rule passes on saved scores that carry no receipt, so
+           nothing says which dataset, config or code produced them
+           (exit 2); only a run with --out, or saved scores whose receipt
+           matches, can PROCEED (exit 0).
 
 Iterating only the slices the fits emitted passed a run holding 48-96 h
 alone (2026-12-18 review), so the served hourly set is required. Daily slices
@@ -96,13 +104,29 @@ class SliceResult(NamedTuple):
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Verdict:
+    """``unchecked`` says why the scores' identities could not be compared
+    with the current ones; the rule alone then cannot ``PROCEED``."""
+
     vetoes: tuple[str, ...]
     problems: tuple[str, ...]
     notes: tuple[str, ...]
+    unchecked: str | None = None
+
+    @property
+    def holds(self) -> bool:
+        """Whether the rule passes on these scores."""
+        return not self.problems and bool(self.vetoes)
 
     @property
     def proceed(self) -> bool:
-        return not self.problems and bool(self.vetoes)
+        return self.holds and self.unchecked is None
+
+    @property
+    def exit_code(self) -> int:
+        """0 ``PROCEED``, 1 ``STOP``, 2 ``UNCHECKED``."""
+        if self.proceed:
+            return 0
+        return 2 if self.holds else 1
 
     @property
     def summary(self) -> str:
@@ -110,6 +134,11 @@ class Verdict:
             return (
                 "PROCEED: the served-expression fit worsens at least one hourly"
                 " election; keep the residual fit"
+            )
+        if self.holds:
+            return (
+                "UNCHECKED: the rule would proceed, but"
+                f" {self.unchecked}; run the check with --out"
             )
         reasons = self.problems or ("no hourly election moved to a higher MAE",)
         return "STOP: " + "; ".join(reasons)
@@ -150,16 +179,20 @@ def _moved(result: SliceResult) -> str | None:
 def verdict(
     results: Mapping[str, Mapping[SliceKey, SliceResult]],
     *,
-    identity_problem: str | None = None,
+    problems: Sequence[str] = (),
+    unchecked: str | None = None,
 ) -> Verdict:
-    """The decision, from each checked product's slices; only hourly decides."""
+    """The decision, from each checked product's slices; only hourly decides.
+
+    ``problems`` come from outside the slices (identities, missing files).
+    """
     vetoes: list[str] = []
-    problems: list[str] = []
+    found_problems: list[str] = []
     notes: list[str] = []
     if "hourly" not in results:
-        problems.append("the hourly product was not checked")
+        found_problems.append("the hourly product was not checked")
     for product, slices in results.items():
-        found = problems if product == "hourly" else notes
+        found = found_problems if product == "hourly" else notes
         moved = vetoes if product == "hourly" else notes
         for key in required_slices(product):
             result = slices.get(key, SliceResult(key, None, None, None))
@@ -167,9 +200,7 @@ def verdict(
                 found.append(problem)
             elif (change := _moved(result)) is not None:
                 moved.append(change)
-    if identity_problem is not None:
-        problems.append(identity_problem)
-    return Verdict(tuple(vetoes), tuple(problems), tuple(notes))
+    return Verdict(tuple(vetoes), (*found_problems, *problems), tuple(notes), unchecked)
 
 
 def served_losses(
@@ -234,6 +265,10 @@ def backtest_scores(
     residual.write_parquet(_score_path(out, product, "residual"))
     served.write_parquet(_score_path(out, product, "served"))
     return residual, served
+
+
+def _has_scores(directory: Path, product: str) -> bool:
+    return all(_score_path(directory, product, fit).is_file() for fit in FITS)
 
 
 def saved_scores(directory: Path, product: str) -> tuple[pl.DataFrame, pl.DataFrame]:
@@ -325,14 +360,57 @@ def print_table(product: str, results: Mapping[SliceKey, SliceResult]) -> None:
         )
 
 
-def _saved_identity_problem(directory: Path, current: Mapping[str, str]) -> str | None:
+class Receipt(NamedTuple):
+    """What a run with ``--out`` recorded beside its scores, written last."""
+
+    identities: dict[str, str]
+    products: tuple[str, ...]
+
+
+def write_receipt(directory: Path, receipt: Receipt) -> None:
+    payload = {**receipt.identities, "products": list(receipt.products)}
+    (directory / IDENTITIES).write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def read_receipt(directory: Path) -> Receipt | None:
     path = directory / IDENTITIES
     if not path.is_file():
-        print(f"saved scores carry no {IDENTITIES}; their identities are unchecked")
         return None
-    saved = json.loads(path.read_text())
-    if saved != dict(current):
-        return f"the saved scores ran under other identities: {saved}"
+    payload = json.loads(path.read_text())
+    products = tuple(payload.pop("products", ()))
+    return Receipt({str(k): str(v) for k, v in payload.items()}, products)
+
+
+def saved_problems(
+    directory: Path, products: Sequence[str], current: Mapping[str, str]
+) -> tuple[list[str], str | None]:
+    """What keeps saved scores from standing for the current identities:
+    the problems, and why their identities are unchecked."""
+    problems = [
+        f"no saved {product} scores in {directory}"
+        for product in products
+        if not _has_scores(directory, product)
+    ]
+    receipt = read_receipt(directory)
+    if receipt is None:
+        return problems, f"the saved scores carry no {IDENTITIES}"
+    if receipt.identities != dict(current):
+        problems.append(
+            f"the saved scores ran under other identities: {receipt.identities}"
+        )
+    problems.extend(
+        f"the saved scores' receipt does not cover {product}"
+        for product in products
+        if product not in receipt.products
+    )
+    return problems, None
+
+
+def empty_destination(directory: Path) -> str | None:
+    """Why ``directory`` cannot take a new run's scores: a receipt must never
+    describe score files an earlier run left there."""
+    if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+        return f"{directory} is not an empty directory; give a new one"
     return None
 
 
@@ -350,30 +428,23 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     return args
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = parse_args(argv)
-    config_path = args.config.resolve()
-    reuse = args.scores is not None
-    source: Path = (args.scores if reuse else args.out).resolve()
-    # Config paths are relative to the checkout, where the jobs run.
-    os.chdir(config_path.parent)
-    config = load_config(config_path)
-    config = dataclasses.replace(
-        config, promotion=dataclasses.replace(config.promotion, rule="mcs")
-    )
-    before = identities(config)
-    print(f"config   {config_path}")
-    for name, value in before.items():
-        print(f"{name:<8} {value}", flush=True)
-    print(f"scores   {source} ({'re-elected' if reuse else 'written'})")
-    identity_problem = None
+def _checked_scores(
+    config: Config,
+    current: Mapping[str, str],
+    products: Sequence[str],
+    source: Path,
+    *,
+    reuse: bool,
+) -> tuple[dict[str, dict[SliceKey, SliceResult]], list[str], str | None]:
+    """Elect every product's slices from saved or new scores."""
+    problems: list[str] = []
+    unchecked = None
     if reuse:
-        identity_problem = _saved_identity_problem(source, before)
-    else:
-        source.mkdir(parents=True, exist_ok=True)
-        (source / IDENTITIES).write_text(json.dumps(before, indent=2) + "\n")
+        problems, unchecked = saved_problems(source, products, current)
     results: dict[str, dict[SliceKey, SliceResult]] = {}
-    for product in dict.fromkeys(args.products):
+    for product in products:
+        if reuse and not _has_scores(source, product):
+            continue
         residual, served = (
             saved_scores(source, product)
             if reuse
@@ -381,9 +452,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         results[product] = compare(residual, served, config, product)
         print_table(product, results[product])
-    if identity_problem is None and identities(config) != before:
-        identity_problem = "identities changed between the fits"
-    decision = verdict(results, identity_problem=identity_problem)
+    if identities(config) != current:
+        problems.append("identities changed between the fits")
+    elif not reuse:
+        write_receipt(source, Receipt(dict(current), tuple(products)))
+    return results, problems, unchecked
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    config_path = args.config.resolve()
+    reuse = args.scores is not None
+    source: Path = (args.scores if reuse else args.out).resolve()
+    if not reuse and (refusal := empty_destination(source)) is not None:
+        print(f"refused: {refusal}", file=sys.stderr)
+        return 1
+    # Config paths are relative to the checkout, where the jobs run.
+    os.chdir(config_path.parent)
+    config = load_config(config_path)
+    config = dataclasses.replace(
+        config, promotion=dataclasses.replace(config.promotion, rule="mcs")
+    )
+    current = identities(config)
+    print(f"config   {config_path}")
+    for name, value in current.items():
+        print(f"{name:<8} {value}", flush=True)
+    print(f"scores   {source} ({'re-elected' if reuse else 'written'})")
+    if not reuse:
+        source.mkdir(parents=True, exist_ok=True)
+    results, problems, unchecked = _checked_scores(
+        config, current, list(dict.fromkeys(args.products)), source, reuse=reuse
+    )
+    decision = verdict(results, problems=problems, unchecked=unchecked)
     print()
     for veto in decision.vetoes:
         print(f"veto: {veto}")
@@ -391,8 +491,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"daily, informational: {note}")
     for problem in decision.problems:
         print(f"problem: {problem}")
+    if decision.unchecked is not None:
+        print(f"unchecked: {decision.unchecked}")
     print(decision.summary)
-    return 0 if decision.proceed else 1
+    return decision.exit_code
 
 
 if __name__ == "__main__":

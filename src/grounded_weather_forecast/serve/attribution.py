@@ -18,7 +18,7 @@ from collections.abc import Container, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import polars as pl
 
@@ -346,14 +346,11 @@ def _pinned(value: ServedValue) -> bool:
     return _pin_chose(value.reason) or _pin_chose(original)
 
 
-def _attribute(
-    key: SliceKey,
-    approved: str | None,
-    values: list[ServedValue],
-    *,
-    pinned: bool = False,
-) -> SliceAttribution:
-    """Count a slice's values by how they relate to its approval.
+type Account = tuple[Literal["attributed", "override", "unexplained"], str]
+
+
+def _account(value: ServedValue, approved: str | None, *, pinned: bool) -> Account:
+    """How one value relates to its slice's approval, and under what label.
 
     In an approved slice an override counts only when it is one serving
     names and it names the release it replaced, or a pin the config sets
@@ -362,26 +359,42 @@ def _attribute(
     loss (2026-12-17 review), and a replaced release alone let any method
     through (2026-12-18 review).
     """
+    override = _override(value)
+    label = override or value.method
+    if approved is not None and value.release_id == approved:
+        return "attributed", label
+    if value.release_id is not None:
+        return "unexplained", f"release {value.release_id}"
+    if approved is None or (
+        override not in {None, "pin"} and value.replaced_release_id == approved
+    ):
+        return "override", label
+    if pinned and _pinned(value):
+        return "override", "pin" if _pin_chose(value.reason) else label
+    if value.replaced_release_id is not None:
+        return "unexplained", f"{label} replacing release {value.replaced_release_id}"
+    return "unexplained", f"{label}: {value.reason or 'no reason'}"
+
+
+def _attribute(
+    key: SliceKey,
+    approved: str | None,
+    values: list[ServedValue],
+    *,
+    pinned: bool = False,
+) -> SliceAttribution:
+    """Count a slice's values by how they relate to its approval (``_account``)."""
     attributed = 0
     overrides: Counter[str] = Counter()
     unexplained: Counter[str] = Counter()
     for value in values:
-        override = _override(value)
-        label = override or value.method
-        if approved is not None and value.release_id == approved:
-            attributed += 1
-        elif value.release_id is not None:
-            unexplained[f"release {value.release_id}"] += 1
-        elif approved is None or (
-            override not in {None, "pin"} and value.replaced_release_id == approved
-        ):
-            overrides[label] += 1
-        elif pinned and _pinned(value):
-            overrides["pin" if _pin_chose(value.reason) else label] += 1
-        elif value.replaced_release_id is not None:
-            unexplained[f"{label} replacing release {value.replaced_release_id}"] += 1
-        else:
-            unexplained[f"{label}: {value.reason or 'no reason'}"] += 1
+        match _account(value, approved, pinned=pinned):
+            case ("attributed", _):
+                attributed += 1
+            case ("override", label):
+                overrides[label] += 1
+            case (_, label):
+                unexplained[label] += 1
     return SliceAttribution(
         key,
         approved,

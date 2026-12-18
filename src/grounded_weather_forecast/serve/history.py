@@ -1125,14 +1125,17 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
                 _complete_repair(path, entry, entries[:place])
                 for place, entry in enumerate(entries)
             ]
-        except _DEFERRABLE:
+        except _DEFERRABLE as error:
+            # Say why each time, or the alert shows only the queue-time error.
             waiting.add(issue)
+            notify(f"held back the queued history of {issue}: {_cause(error)}")
             continue
         try:
             for entry in entries:
                 remove_repair(entry)
-        except (OSError,):  # noqa: B013 -- complete, run again next time
+        except (OSError,) as error:  # noqa: B013 -- complete, run again next time
             waiting.add(issue)
+            notify(f"kept the completed queue entries of {issue}: {_cause(error)}")
         for outcome in outcomes:
             notify(outcome)
     return waiting

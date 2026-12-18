@@ -124,8 +124,8 @@ could not execute the launcher or its system-disk interpreter.
      scored with the pre-cutover providers
      ([combination](../methods/combination.md)), so the decision is checked
      on the cutover dataset. Run the versioned check from the workspace
-     checkout, writing its scores to a new scratch directory under the
-     runtime root:
+     checkout, writing its scores to a new, empty scratch directory under
+     the runtime root:
      `nice -n 10 env POLARS_MAX_THREADS=4 uv run python scripts/check_precip_cutover.py --config <workspace>/config.toml --out <runtime>/scratch/<dir>`.
      It backtests `precip_mm` and `precip_sum_mm` with every registered
      method, once as built and once with the damped blend fitted to the
@@ -135,8 +135,9 @@ could not execute the launcher or its system-disk interpreter.
      slice each fit's elected method and gate reason (fallbacks included) and
      their MAE on the cases both fits scored. `--scores <dir>` re-elects from
      the files a run wrote, without backtesting, and stops when the current
-     identities differ from theirs. The 2026-12-17 receipts and scores are in
-     `runtime/scratch/r7-rain/`.
+     identities differ from the ones it recorded. The 2026-12-17 scores in
+     `runtime/scratch/r7-rain/` predate that record, so re-electing them
+     exits 2 (`UNCHECKED`) and cannot stand for this step.
      - **Proceed** (exit 0) only if every served hourly rain slice (`0-1h`
        through `48-96h`, each bucket starting below 96 h) is elected by both
        fits on shared cases, and the served-expression fit moves at least
