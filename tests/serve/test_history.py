@@ -51,6 +51,7 @@ from grounded_weather_forecast.serve.history_repairs import (
     document_digest,
     pending_repairs,
 )
+from grounded_weather_forecast.serve.publish import publish_document
 from grounded_weather_forecast.serve.schema import (
     DailyPoint,
     Forecast,
@@ -1483,6 +1484,43 @@ def test_an_unread_copy_completes_when_nothing_else_served(tmp_path, monkeypatch
     assert _next_hour(path) == [_completed(), _completed()]
     assert _archived(path) == make_forecast(21.0)
     assert queued_repairs(path) == ()
+
+
+def test_a_later_serving_read_as_it_is_settles_an_unread_copy(tmp_path, monkeypatch):
+    """20 archived, 21 queued, an older build served 19, then 21 was
+    published while the archive could not be read, and once more after
+    reads recovered: that last entry knows it followed 19, but the drain
+    stopped at the unread copy ahead of it, and stations scored 19 under the
+    older build while the published file held 21 (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    target = tmp_path / "forecast.json"
+    build = evaluation_module.serving_identity()  # what publish records
+    append_history(make_forecast(), path, serving_build="a")
+    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_archive_state", lambda *_: None)
+        publish_document(make_forecast(21.0), target, path, now=ISSUED)
+    publish_document(make_forecast(21.0), target, path, now=ISSUED)
+    _, copy, last = queued_repairs(path)
+    assert copy.baseline_unread
+    assert (last.baseline_unread, last.archive_before) == (
+        False,
+        _digest(make_forecast(19.0)),
+    )
+    assert Forecast.from_json(target.read_text()) == make_forecast(21.0)
+    settled, completed = _next_hour(path)
+    assert settled.startswith(f"dropped the queued history of {_issue()}: it was")
+    assert last.path.name in settled
+    assert completed == _completed(build)
+    assert _archived(path) == make_forecast(21.0)
+    assert queued_repairs(path) == ()
+    issue = station_history(load_history(path), path).filter(
+        pl.col("issued_at") == ISSUED
+    )
+    assert issue["serving_build"].unique().to_list() == [build]
+    hourly = issue.filter(pl.col("product") == "hourly")
+    assert hourly["y_pred"].to_list() == [21.0]
 
 
 def test_a_retry_of_a_pending_document_keeps_its_entry(tmp_path, monkeypatch):

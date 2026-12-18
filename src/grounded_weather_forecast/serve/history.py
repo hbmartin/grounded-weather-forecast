@@ -1343,10 +1343,12 @@ def _run_issue(
         return [], _cause(error)
     outcomes: list[str] = []
     wrote_last: str | None = None  # the queue's last write to the archive
-    for entry in entries:
+    for index, entry in enumerate(entries):
         if entry.outcome is None:
             try:
-                kind, message = _complete_repair(path, entry, wrote_last)
+                kind, message = _complete_repair(
+                    path, entry, wrote_last, entries[index + 1 :]
+                )
             except _DEFERRABLE as error:
                 return outcomes, _cause(error)
             outcomes.append(message)
@@ -1408,23 +1410,23 @@ def _by_issue(
 
 
 def _complete_repair(
-    path: Path, repair: HistoryRepair, wrote_last: str | None
+    path: Path,
+    repair: HistoryRepair,
+    wrote_last: str | None,
+    later: Sequence[HistoryRepair] = (),
 ) -> tuple[str, str]:
     """``repair``'s outcome, ``"completed"`` or ``"dropped"``, and what to
     say, once the history and the archive it rests on are on disk.
 
     ``wrote_last`` is the digest of the document the last completed entry
-    ahead of it archived, if any.
+    ahead of it archived, if any; ``later``, its issue's entries behind it.
     """
     document = cast(str, repair.document)
     forecast = Forecast.from_json(document)
     issue = cast(str, repair.issue)
-    if _superseded(path, repair, wrote_last):
+    if (reason := _superseded(path, repair, wrote_last, later)) is not None:
         _sync_issue(path, issue, completed=False)
-        return DROPPED, (
-            f"dropped the queued history of {repair.issue}: a document served "
-            "outside the queue replaced its archive after it was queued"
-        )
+        return DROPPED, f"dropped the queued history of {repair.issue}: {reason}"
     fresh = forecast_to_rows(forecast, serving_build=repair.serving_build)
     existing = load_history(path)
     same_issue = _issue_rows(existing, fresh)
@@ -1534,10 +1536,16 @@ def _legacy_baselines(
     ]
 
 
-def _superseded(path: Path, repair: HistoryRepair, wrote_last: str | None) -> bool:
-    """Whether a writer outside the queue served its issue after ``repair``;
-    ``wrote_last`` is the digest of the document the last completed entry
-    ahead of it archived, if any.
+def _superseded(
+    path: Path,
+    repair: HistoryRepair,
+    wrote_last: str | None,
+    later: Sequence[HistoryRepair] = (),
+) -> str | None:
+    """Why ``repair`` is dropped, if a writer outside the queue served its
+    issue after it; ``wrote_last`` is the digest of the document the last
+    completed entry ahead of it archived, if any, and ``later`` its issue's
+    entries behind it.
 
     Every append completes the queue first, queues a document behind any
     pending one of its issue, and queues under the history lock, so only a
@@ -1570,7 +1578,7 @@ def _superseded(path: Path, repair: HistoryRepair, wrote_last: str | None) -> bo
     (``AmbiguousRepairError``).
     """
     if repair.archive_before is None:
-        return False
+        return None
     issue = cast(str, repair.issue)
     if (current := _archive_state(path, issue)) is None:
         raise ForecastArchiveUnreadableError(f"cannot read the archive of {issue}")
@@ -1580,8 +1588,14 @@ def _superseded(path: Path, repair: HistoryRepair, wrote_last: str | None) -> bo
         wrote_last,
     } - {None}
     if current in expected:
-        return False
+        return None
     if repair.baseline_unread:
+        if (settled := _settled_by(later, current)) is not None:
+            return (
+                "it was served again while its archive could not be read, and"
+                f" {settled.path.name}, served after it, found the archive as"
+                " it is now"
+            )
         raise AmbiguousRepairError(
             f"{repair.path.name} was served again while the archive of {issue}"
             " could not be read, so whether it came before or after the"
@@ -1597,7 +1611,31 @@ def _superseded(path: Path, repair: HistoryRepair, wrote_last: str | None) -> bo
             f" archive_before to {current} to complete it, or move it aside to"
             " keep the archive"
         )
-    return True
+    return OUTSIDE_WRITER
+
+
+OUTSIDE_WRITER = (
+    "a document served outside the queue replaced its archive after it was queued"
+)
+
+
+def _settled_by(later: Sequence[HistoryRepair], current: str) -> HistoryRepair | None:
+    """The entry behind an unread copy that settles it: still to run, and
+    queued with the archive read as it is now, so it was served after the
+    archive's document as well as after the copy, and completes whatever the
+    copy does. The copy then drops: it stopped the issue ahead of that
+    entry, and stations scored the older build's document while the
+    published file held the newer one (2026-12-18 review)."""
+    return next(
+        (
+            entry
+            for entry in later
+            if entry.outcome is None
+            and not entry.baseline_unread
+            and entry.archive_before == current
+        ),
+        None,
+    )
 
 
 def _recorded(same_issue: pl.DataFrame, fresh: pl.DataFrame) -> bool:
