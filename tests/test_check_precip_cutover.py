@@ -618,6 +618,69 @@ def test_a_config_link_moved_to_another_checkout_stops(
     assert not (fresh / "elect_fits_identities.json").exists()
 
 
+@pytest.mark.parametrize("alike", [True, False])
+def test_a_config_link_moved_just_before_the_reread_stops(
+    tmp_path, monkeypatch, capsys, checker, alike
+):
+    """Moved after the target check and before the final read, the link
+    passed: only the first target was read, and it had not changed
+    (2026-12-18 review). Both paths are read, and the target is checked
+    again after the reads, which a config that reads alike needs."""
+    start = on_the_live_dataset(checker, monkeypatch, tmp_path)
+    write_config(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    text = (tmp_path / "config.toml").read_text()
+    if not alike:
+        text = text.replace("[dataset]", "[promotion]\nalpha = 0.2\n\n[dataset]")
+    (other / "config.toml").write_text(text)
+    publish(other / "data", value=2)
+    link = tmp_path / "link.toml"
+    link.symlink_to(tmp_path / "config.toml")
+    monkeypatch.chdir(tmp_path)
+    current = checker.run_identities(checker.load_config(link), start)
+    monkeypatch.setattr(checker, "backtest_scores", backtest_from(current))
+    load = checker.load_config
+    reads: list[Path] = []
+
+    def moved_before_the_reread(path):
+        reads.append(Path(path))
+        if len(reads) == 2:  # the first read after the fits
+            staged = tmp_path / "link.staged"
+            staged.symlink_to(other / "config.toml")
+            staged.replace(link)
+        return load(path)
+
+    monkeypatch.setattr(checker, "load_config", moved_before_the_reread)
+    fresh = tmp_path / "fresh"
+    args = ("--out", str(fresh), "hourly")
+    code = run(
+        checker,
+        monkeypatch,
+        tmp_path,
+        *args,
+        start=start,
+        live=None,
+        config="link.toml",
+        real_identities=True,
+    )
+    out = capsys.readouterr().out
+    assert code == 1, out
+    assert link in reads[1:]
+    problems = [line for line in out.splitlines() if line.startswith("problem:")]
+    if alike:
+        assert problems == [
+            f"problem: the config path {link} now names {other / 'config.toml'},"
+            f" not {tmp_path / 'config.toml'}, whose checkout's dataset the run"
+            " verified"
+        ]
+    else:
+        assert problems, out
+        assert all(f"changed during the run at {link}:" in line for line in problems)
+        assert any("the election identity" in line for line in problems)
+    assert not (fresh / "elect_fits_identities.json").exists()
+
+
 def test_the_receipt_names_the_election_settings(tmp_path, monkeypatch, checker):
     write_config(tmp_path)
     monkeypatch.chdir(tmp_path)

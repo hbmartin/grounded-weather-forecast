@@ -332,28 +332,41 @@ def config_changes(
     verified, even when its config reads the same: comparing identities
     alone approved the first checkout's dataset after the link named the
     second (2026-12-18 review), so a changed target is itself a reason.
+    Both are read again, the path as given too: reading only the first
+    target missed a switch made just before it (2026-12-18 review).
     """
     given, resolved = config_paths
-    problems: list[str] = []
+    if problems := retargeted(given, resolved):
+        return problems
+    for path in dict.fromkeys((given, resolved)):
+        try:
+            reread = run_identities(load_config(path), current["dataset"])
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            problems.append(f"the config at {path} could not be read again: {error}")
+            continue
+        problems.extend(
+            f"the {name} identity changed during the run at {path}:"
+            f" {current.get(name)} is no longer the config's ({reread.get(name)} is)"
+            for name in ("config", "election", "deployed_election")
+            if reread.get(name) != current.get(name)
+        )
+    # Where the path leads is checked again after the reads: switched just
+    # before them, to a config that reads alike, the run passed (2026-12-18
+    # review). A switch after this check, before the receipt, is not seen.
+    return problems or retargeted(given, resolved)
+
+
+def retargeted(given: Path, resolved: Path) -> list[str]:
+    """Why ``given`` no longer names ``resolved``, if it does not."""
     try:
         if (named := given.resolve(strict=True)) != resolved:
-            problems.append(
+            return [
                 f"the config path {given} now names {named}, not {resolved},"
                 " whose checkout's dataset the run verified"
-            )
+            ]
     except (OSError, RuntimeError) as error:
-        problems.append(f"the config path {given} could not be resolved again: {error}")
-    try:
-        reread = run_identities(load_config(resolved), current["dataset"])
-    except (OSError, ValueError, TypeError, KeyError) as error:
-        return [*problems, f"the config at {resolved} could not be read again: {error}"]
-    problems.extend(
-        f"the {name} identity changed during the run: {current.get(name)}"
-        f" is no longer the config's ({reread.get(name)} is)"
-        for name in ("config", "election", "deployed_election")
-        if reread.get(name) != current.get(name)
-    )
-    return problems
+        return [f"the config path {given} could not be resolved again: {error}"]
+    return []
 
 
 def changes(current: Mapping[str, str], live: str, checker: str) -> list[str]:

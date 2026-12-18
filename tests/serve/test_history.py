@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import inspect
 import json
@@ -1100,8 +1101,8 @@ def test_a_finished_pair_from_a_build_without_outcomes_waits(tmp_path, monkeypat
         patched.setattr(history_module, "_write_archive", first_document_fails)
         (held,) = _next_hour(path)
     assert held.startswith(
-        f"held back the queued history of {_issue()}: 2 entries were queued by a"
-        " build that records no outcome"
+        f"held back the queued history of {_issue()}: 2 entries were queued by an"
+        ' earlier build, before entries were marked "records_outcome"'
     )
     assert written == []
     assert _settled(path) == settled
@@ -1122,7 +1123,8 @@ def test_a_round_11_pair_waits_until_marked_to_run(tmp_path, monkeypatch):
     for entry in pending_repairs(path):
         _as_round_11(entry)
     (held,) = _next_hour(path)[-1:]
-    assert "queued by a build that records no outcome" in held
+    assert 'before entries were marked "records_outcome"' in held
+    assert 'these did not: set "records_outcome": true on each' in held
     assert len(queued_repairs(path)) == 2
     _set_on_queue(path, records_outcome=True)
     assert _next_hour(path) == [_completed(), _completed()]
@@ -1352,7 +1354,7 @@ def test_the_repair_is_on_disk_before_its_outcome(tmp_path, monkeypatch):
     _fail_archive_once(monkeypatch, path, make_forecast(21.0))
     synced: list[Path] = []
     at_outcome: list[list[Path]] = []
-    real_sync = getattr(history_module, "_fsync_path", None)
+    real_sync = getattr(history_module, "_flush", None)
     real_outcome = history_module.record_outcome
 
     def tracked_sync(target):
@@ -1364,7 +1366,7 @@ def test_the_repair_is_on_disk_before_its_outcome(tmp_path, monkeypatch):
         at_outcome.append(list(synced))
         real_outcome(*args, **kwargs)
 
-    monkeypatch.setattr(history_module, "_fsync_path", tracked_sync, raising=False)
+    monkeypatch.setattr(history_module, "_flush", tracked_sync, raising=False)
     monkeypatch.setattr(history_module, "record_outcome", tracked_outcome)
     assert _next_hour(path)[0] == _completed()
     archive = path.parent / "served_forecasts" / "2026-03-22T17-00-00_00-00.json"
@@ -1372,11 +1374,109 @@ def test_the_repair_is_on_disk_before_its_outcome(tmp_path, monkeypatch):
     assert {path, archive, archive.parent, path.parent} <= set(before)
 
 
+def test_a_document_served_again_is_not_taken_for_an_overtaken_entry(
+    tmp_path, monkeypatch
+):
+    """An outside writer overtook a queued 21; its drop failed to flush, so
+    the entry still looked pending when 21 was served again, which then
+    kept that entry, and the next drain dropped it: 21 was lost (2026-12-18
+    review). An entry is a retry only while the archive holds what it
+    expects to replace."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    real_flush = history_module._flush
+
+    def failing(_target):
+        raise OSError(5, "Input/output error")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_flush", failing)
+        with pytest.raises(HistoryDeferredError) as raised:
+            append_history(make_forecast(21.0), path, serving_build="a")
+    assert str(raised.value).endswith("; repair queued")
+    assert [entry.outcome for entry in queued_repairs(path)] == [None, None]
+    monkeypatch.setattr(history_module, "_flush", real_flush)
+    assert _next_hour(path) == [_dropped(), _completed()]
+    assert _archived(path) == make_forecast(21.0)
+    assert queued_repairs(path) == ()
+
+
+def test_a_retry_of_a_pending_document_keeps_its_entry(tmp_path, monkeypatch):
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+        with pytest.raises(HistoryDeferredError, match="repair already queued"):
+            append_history(make_forecast(21.0), path, serving_build="a")
+    assert len(queued_repairs(path)) == 1
+
+
+def test_a_history_that_cannot_be_flushed_is_not_skipped(tmp_path, monkeypatch):
+    """On Python 3.14 ``Path.exists`` answers ``False`` for a file it cannot
+    stat, so an I/O error skipped the history's flush, and the repair was
+    recorded as completed without it (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    real_exists = Path.exists
+    real_open = os.open
+
+    def as_on_3_14(self, *args, **kwargs):
+        return False if self == path else real_exists(self, *args, **kwargs)
+
+    def unreadable(target, *args, **kwargs):
+        if Path(target) == path and args == (os.O_RDONLY,):
+            raise OSError(5, "Input/output error")
+        return real_open(target, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "exists", as_on_3_14)
+        patched.setattr(os, "open", unreadable)
+        (held,) = _next_hour(path)
+    assert held.endswith("OSError: [Errno 5] Input/output error")
+    (entry,) = queued_repairs(path)
+    assert entry.outcome is None
+    assert _next_hour(path) == [_completed()]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="flushes only on POSIX")
+@pytest.mark.parametrize(
+    ("refusal", "fallback"), [(errno.ENOTSUP, True), (errno.EIO, False)]
+)
+def test_a_full_flush_the_file_system_refuses_falls_back(
+    tmp_path, monkeypatch, refusal, fallback
+):
+    """``F_FULLFSYNC`` flushes the drive's cache on macOS, where ``fsync``
+    does not; a file system without it gets ``fsync``, and any other error
+    is raised."""
+    fcntl = pytest.importorskip("fcntl")
+    target = tmp_path / "x"
+    target.write_text("x")
+    monkeypatch.setattr(fcntl, "F_FULLFSYNC", 51, raising=False)
+    synced: list[int] = []
+
+    def refused(_descriptor, _command, *_):
+        raise OSError(refusal, os.strerror(refusal))
+
+    monkeypatch.setattr(fcntl, "fcntl", refused)
+    monkeypatch.setattr(os, "fsync", synced.append)
+    if fallback:
+        history_module._flush(target)
+        assert len(synced) == 1
+    else:
+        with pytest.raises(OSError, match="Input/output"):
+            history_module._flush(target)
+        assert synced == []
+
+
 def test_a_repair_that_cannot_be_flushed_runs_again(tmp_path, monkeypatch):
     path = tmp_path / "history.parquet"
     append_history(make_forecast(), path, serving_build="a")
     _fail_archive_once(monkeypatch, path, make_forecast(21.0))
-    real_sync = history_module._fsync_path
+    real_sync = history_module._flush
     failures = iter([OSError(5, "Input/output error")])
 
     def flaky(target):
@@ -1385,7 +1485,7 @@ def test_a_repair_that_cannot_be_flushed_runs_again(tmp_path, monkeypatch):
         real_sync(target)
 
     with monkeypatch.context() as patched:
-        patched.setattr(history_module, "_fsync_path", flaky)
+        patched.setattr(history_module, "_flush", flaky)
         (held,) = _next_hour(path)
     assert held == (
         f"held back the queued history of {_issue()}: OSError: [Errno 5]"
