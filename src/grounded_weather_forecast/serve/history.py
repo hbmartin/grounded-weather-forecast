@@ -6,9 +6,11 @@ history is what turns that estimate into a measurement, and it is the only way
 to catch a live path that has quietly diverged from the backtested one.
 """
 
+import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -19,7 +21,9 @@ import polars as pl
 
 from grounded_weather_forecast.contracts import TruthSemantics
 from grounded_weather_forecast.serve.history_repairs import (
+    ARCHIVE_ABSENT,
     HistoryRepair,
+    document_digest,
     pending_repairs,
     queue_repair,
     remove_repair,
@@ -271,6 +275,33 @@ def unrecorded_rows(
         how="anti",
         nulls_equal=True,
     )
+
+
+def recorded_revision(
+    history: pl.DataFrame, forecast: Forecast, serving_build: str
+) -> int | None:
+    """The numbered revision holding exactly ``forecast``'s rows, all by
+    ``serving_build``; ``None`` when no revision does.
+
+    Matching each row on its own let rows of two revisions certify a
+    document neither of them served (2026-12-18 review).
+    """
+    document = forecast_to_rows(forecast, serving_build=serving_build)
+    revisions = _issue_rows(history, document).drop_nulls("revision")
+    for (revision,), rows in revisions.group_by("revision", maintain_order=True):
+        if set(rows["serving_build"].to_list()) == {serving_build} and _same_rows(
+            rows, document
+        ):
+            return cast(int, revision)
+    return None
+
+
+def recorded_before_revisions(history: pl.DataFrame, forecast: Forecast) -> bool:
+    """Whether rows written before revisions were numbered hold every row of
+    ``forecast``; they cannot say which document or build wrote them."""
+    document = forecast_to_rows(forecast)
+    legacy = _issue_rows(history, document).filter(pl.col("revision").is_null())
+    return _legacy_holds(legacy, document)
 
 
 def _quantiles_json(quantiles: dict[str, float] | None) -> str | None:
@@ -625,11 +656,14 @@ def _surrogate_issues(path: Path) -> set[str] | None:
     index exists. Raises ``HistoryMetadataError`` for one that is malformed."""
     index = _surrogate_index(path)
     try:
-        raw = index.read_text(encoding="utf-8")
+        raw = index.read_bytes()
     except (FileNotFoundError,):  # noqa: B013 -- the index has not been initialized
         return None
     try:
-        values = json.loads(raw)
+        # Decoded here, so bytes that are not UTF-8 are malformed metadata too:
+        # decoded while reading, they escaped as a ``UnicodeDecodeError`` and
+        # stopped the hourly run (2026-12-18 review).
+        values = json.loads(raw.decode("utf-8"))
         if not isinstance(values, list) or any(
             not isinstance(item, str) for item in values
         ):
@@ -855,30 +889,55 @@ def append_history(
     archive changes. Only rows of the same issue are compared, so the check
     does not grow with the history.
 
-    Documents queued by earlier failures are completed first, oldest first
+    Documents queued by earlier failures are completed first, in order
     (``_complete_repairs``); ``notify`` hears each outcome. When this
     document's rows or archive cannot be written, or an earlier document for
     its issue is still queued, it is queued too and ``HistoryDeferredError``
-    is raised, saying whether queueing worked.
+    is raised, saying whether queueing worked. It is queued before the
+    history lock is released, so its place in the queue is its place in the
+    publication order: queued after the lock was released, a document could
+    land behind one another writer recorded in between, and later replace
+    it (2026-12-18 review). Without the lock nothing is queued.
     """
     fresh = forecast_to_rows(forecast, serving_build=serving_build)
     if fresh.is_empty():
         return 0
-    attempt = _Attempt(path, forecast.to_json(), forecast.issued_at, serving_build)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with locked_path(path):
+    attempt = _Attempt(
+        path, forecast.to_json(), _issue_key(forecast.issued_at), serving_build
+    )
+    with ExitStack() as held:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            held.enter_context(locked_path(path))
+        except _DEFERRABLE as error:
+            raise HistoryDeferredError(
+                _cause(error),
+                queued=False,
+                detail="repair not queued: the history lock could not be taken",
+            ) from error
+        try:
             return _append_locked(forecast, fresh, attempt, notify or _quiet)
-    except _DEFERRABLE as error:
-        raise attempt.defer(f"{type(error).__name__}: {error}") from error
+        except _DEFERRABLE as error:
+            raise attempt.defer(_cause(error)) from error
 
 
+# Failures that leave a served document's history to a repair. Value errors
+# include the archive and metadata errors, and undecodable or misshapen
+# data: a decoder or attribute error escaped them and stopped the hourly run
+# (2026-12-18 review).
 _DEFERRABLE = (
     OSError,
-    ForecastArchiveError,
-    HistoryMetadataError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    OverflowError,
     pl.exceptions.PolarsError,
 )
+
+
+def _cause(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"
 
 
 @dataclass(slots=True)
@@ -887,30 +946,62 @@ class _Attempt:
 
     path: Path
     document: str
-    issued_at: str
+    issue: str
     serving_build: str | None
-    revision_floor: int | None = None
 
     def defer(self, reason: str) -> HistoryDeferredError:
-        """Queue the document for a later append to complete."""
-        issue = _issue_key(self.issued_at)
+        """Queue the document after every entry; the caller holds the lock.
+
+        The same document as its issue's newest entry is that publication
+        retried, so it keeps that entry. Any other document gets its own
+        entry, even one queued earlier for its issue: served again after
+        another document, it is the last served (2026-12-18 review).
+        """
         try:
+            listed = _listed_repairs(self.path)
+            newest = _newest_of_issue(listed or (), self.issue)
+            if newest is not None and newest.document == self.document:
+                return HistoryDeferredError(
+                    reason, queued=True, detail="repair already queued"
+                )
             queue_repair(
                 self.path,
-                issue=issue,
-                stem=_archive_name(issue).removesuffix(".json"),
+                issue=self.issue,
+                stem=_archive_name(self.issue).removesuffix(".json"),
                 document=self.document,
                 serving_build=self.serving_build,
-                revision_floor=self.revision_floor,
+                archive_before=_archive_state(self.path, self.issue),
                 error=reason,
+                after=None if listed is None else _last_sequence(listed),
             )
         except (OSError,) as error:  # noqa: B013 -- report it beside the cause
             return HistoryDeferredError(
-                reason,
-                queued=False,
-                detail=f"repair not queued: {type(error).__name__}: {error}",
+                reason, queued=False, detail=f"repair not queued: {_cause(error)}"
             )
         return HistoryDeferredError(reason, queued=True, detail="repair queued")
+
+
+def _listed_repairs(path: Path) -> tuple[HistoryRepair, ...] | None:
+    try:
+        return pending_repairs(path)
+    except (OSError,):  # noqa: B013 -- queue it anyway, ordered by time
+        return None
+
+
+def _newest_of_issue(
+    repairs: Sequence[HistoryRepair], issue: str
+) -> HistoryRepair | None:
+    return next(
+        (repair for repair in reversed(repairs) if _entry_issue(repair) == issue),
+        None,
+    )
+
+
+def _last_sequence(repairs: Sequence[HistoryRepair]) -> int | None:
+    return max(
+        (repair.sequence for repair in repairs if repair.sequence is not None),
+        default=None,
+    )
 
 
 def _quiet(_: str) -> None:
@@ -924,17 +1015,13 @@ def _append_locked(
     notify: Callable[[str], None],
 ) -> int:
     path = attempt.path
-    if _issue_key(forecast.issued_at) in _complete_repairs(path, notify):
+    if attempt.issue in _complete_repairs(path, notify):
         # Appending it now would let the queued, older document land after
         # it and replace the newer archive (2026-12-17 review).
         raise attempt.defer("an earlier document for this issue awaits repair")
-    try:
-        existing = load_history(path)
-        same_issue = _issue_rows(existing, fresh)
-        attempt.revision_floor = _newest_revision(same_issue)
-        return _record(path, existing, same_issue, forecast, fresh, attempt.document)
-    except _DEFERRABLE as error:
-        raise attempt.defer(f"{type(error).__name__}: {error}") from error
+    existing = load_history(path)
+    same_issue = _issue_rows(existing, fresh)
+    return _record(path, existing, same_issue, forecast, fresh, attempt.document)
 
 
 def _issue_rows(existing: pl.DataFrame, fresh: pl.DataFrame) -> pl.DataFrame:
@@ -967,52 +1054,113 @@ def _record(
     return added
 
 
-def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
-    """Complete queued documents, oldest first; returns the issues still queued.
+def _archive_state(history_path: Path, issue: str) -> str | None:
+    """The digest of the issue's archive bytes; ``ARCHIVE_ABSENT`` without
+    one; ``None`` when it cannot be read.
 
-    An entry goes only once its rows and its archive are both complete, or
-    once a writer outside the queue recorded a newer document for its issue
-    (``_superseded``). Later entries for an issue whose earlier entry stays
-    queued wait behind it.
+    Every build since the archive existed writes the issue's canonical name,
+    so this changes whenever any of them serves a document for the issue.
+    """
+    target = history_path.parent / "served_forecasts" / _archive_name(issue)
+    try:
+        if (signature := regular_signature(target)) is None:
+            return ARCHIVE_ABSENT
+        return hashlib.sha256(read_regular_bytes(target, signature)).hexdigest()
+    except (OSError,):  # noqa: B013 -- unknown, which the caller records
+        return None
+
+
+def queued_repairs(history_path: Path) -> tuple[HistoryRepair, ...]:
+    """The repair queue in order, each document checked as a replay checks
+    an archive; raises ``OSError`` when the queue cannot be listed.
+
+    A document that does not parse or cannot give rows is malformed: its
+    entry is returned without it, so it holds back only its own issue. It
+    raised from inside every append, every hour (2026-12-18 review).
+    """
+    return tuple(_checked(repair) for repair in pending_repairs(history_path))
+
+
+def _checked(repair: HistoryRepair) -> HistoryRepair:
+    if repair.document is None:
+        return repair
+    try:
+        forecast = Forecast.from_json(repair.document)
+        validate_forecast_values(forecast)
+        if _issue_key(forecast.issued_at) != repair.issue:
+            raise ValueError(f"the document is not for {repair.issue}")
+    except _DEFERRABLE as error:
+        return repair._replace(
+            document=None, error=f"malformed repair entry: {_cause(error)}"
+        )
+    return repair
+
+
+def _entry_issue(repair: HistoryRepair) -> str | None:
+    """The issue an entry holds back: from its content, else from its name."""
+    if repair.issue is not None or repair.stem is None:
+        return repair.issue
+    return _archived_issue(Path(f"{repair.stem}.json"))
+
+
+def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
+    """Complete queued documents, in order; returns the issues still queued.
+
+    An issue's entries run in order, each completing or, when a writer
+    outside the queue served a document after it, dropped (``_superseded``).
+    They are removed only once every one of them ran, so an entry that
+    waits still finds the entries ahead of it, whose documents its archive
+    may now hold. One that cannot run, is unreadable or malformed holds back
+    its issue alone; running a completed entry again changes nothing.
     """
     waiting: set[str] = set()
-    for repair in pending_repairs(path):
-        issue = repair.issue or _queued_issue(repair.path)
-        if repair.document is None or repair.issue is None or issue in waiting:
-            if issue is not None:
-                waiting.add(issue)
+    for issue, entries in _by_issue(queued_repairs(path)).items():
+        if issue is None:
+            continue  # nothing to hold back; the alert lists it
+        if any(entry.document is None for entry in entries):
+            waiting.add(issue)
             continue
         try:
-            outcome = _complete_repair(path, repair)
-            remove_repair(repair)
+            outcomes = [
+                _complete_repair(path, entry, entries[:place])
+                for place, entry in enumerate(entries)
+            ]
         except _DEFERRABLE:
-            waiting.add(repair.issue)
+            waiting.add(issue)
             continue
-        notify(outcome)
+        try:
+            for entry in entries:
+                remove_repair(entry)
+        except (OSError,):  # noqa: B013 -- complete, run again next time
+            waiting.add(issue)
+        for outcome in outcomes:
+            notify(outcome)
     return waiting
 
 
-def _queued_issue(entry: Path) -> str | None:
-    stem, _, _ = entry.name.partition("--")
-    return _archived_issue(Path(f"{stem}.json"))
+def _by_issue(
+    repairs: Sequence[HistoryRepair],
+) -> dict[str | None, list[HistoryRepair]]:
+    grouped: dict[str | None, list[HistoryRepair]] = {}
+    for repair in repairs:
+        grouped.setdefault(_entry_issue(repair), []).append(repair)
+    return grouped
 
 
-def _complete_repair(path: Path, repair: HistoryRepair) -> str:
-    try:
-        forecast = Forecast.from_json(cast(str, repair.document))
-        fresh = forecast_to_rows(forecast, serving_build=repair.serving_build)
-    except (ValueError, TypeError, KeyError, OverflowError) as error:
-        raise HistoryMetadataError(
-            f"queued repair {repair.path} holds no readable forecast: {error}"
-        ) from error
+def _complete_repair(
+    path: Path, repair: HistoryRepair, ahead: Sequence[HistoryRepair]
+) -> str:
+    document = cast(str, repair.document)
+    forecast = Forecast.from_json(document)
+    if _superseded(path, repair, ahead):
+        return (
+            f"dropped the queued history of {repair.issue}: a document served "
+            "outside the queue replaced its archive after it was queued"
+        )
+    fresh = forecast_to_rows(forecast, serving_build=repair.serving_build)
     existing = load_history(path)
     same_issue = _issue_rows(existing, fresh)
-    if _superseded(same_issue, fresh, repair.revision_floor):
-        return (
-            f"dropped the queued history of {repair.issue}: a newer document "
-            "for that issue was recorded after it"
-        )
-    _record(path, existing, same_issue, forecast, fresh, cast(str, repair.document))
+    _record(path, existing, same_issue, forecast, fresh, document)
     return (
         f"completed the queued history of {repair.issue} "
         f"(build {repair.serving_build or 'not recorded'})"
@@ -1020,30 +1168,36 @@ def _complete_repair(path: Path, repair: HistoryRepair) -> str:
 
 
 def _superseded(
-    same_issue: pl.DataFrame, fresh: pl.DataFrame, floor: int | None
+    path: Path, repair: HistoryRepair, ahead: Sequence[HistoryRepair]
 ) -> bool:
-    """Whether a writer outside the queue recorded a newer document after it.
+    """Whether a writer outside the queue served its issue after ``repair``.
 
-    Every append completes the queue first and queues a document behind any
-    pending one of its issue, so only a writer that ignores the queue (an
-    older build) can record a document after a queued one. That document is
-    a revision above the newest the attempt saw (``floor``) holding other
-    rows; completing the queued one would replace its archive. Where the
-    queued document's rows are an older revision's, it was served again
-    after a newer one and is still the last served, so it completes
-    (2026-12-17 review). Without a floor (the attempt queued behind another
-    entry, or could not read the history) only queued documents can have
-    been recorded since, so it completes.
+    Every append completes the queue first, queues a document behind any
+    pending one of its issue, and queues under the history lock, so only a
+    writer that ignores the queue (an older build) can serve a document
+    after a queued one, and every build rewrites the issue's archive when it
+    does, even for a document that adds no rows. So the archive must still
+    hold what it held when the entry was queued, this document, or the
+    document of an entry ahead of it, which may have completed since.
+    Revision numbers could not see a reissue that added no rows, and an
+    entry without one replaced the newer archive (2026-12-18 review).
+
+    An entry queued while its archive could not be read cannot tell, and
+    completes; the rollback runbook keeps older builds off the queue's
+    history. An older build serving again exactly a document the entry
+    expects there (the one archived when it was queued, or one queued ahead
+    of it) cannot be seen either.
     """
-    if floor is None:
+    if repair.archive_before is None:
         return False
-    revisions = same_issue.drop_nulls("revision")
-    if revisions.is_empty():
-        return False
-    newest = _newest_revision(revisions)
-    return newest > floor and not _same_rows(
-        revisions.filter(pl.col("revision") == newest), fresh
-    )
+    issue = cast(str, repair.issue)
+    if (current := _archive_state(path, issue)) is None:
+        raise ForecastArchiveUnreadableError(f"cannot read the archive of {issue}")
+    expected = {
+        repair.archive_before,
+        *(document_digest(cast(str, entry.document)) for entry in (*ahead, repair)),
+    }
+    return current not in expected
 
 
 def _recorded(same_issue: pl.DataFrame, fresh: pl.DataFrame) -> bool:

@@ -48,6 +48,7 @@ _MIN_BIAS_SAMPLES = 8  # mirrors leaderboard._MIN_DM_SAMPLES
 _SWAP_WINDOW_DAYS = 3.0  # mirrors drift._FAST_WINDOW_DAYS
 _SWAP_MIN_HOLD_DAYS = 0.5  # a crossing shorter than this is a tie, not a swap
 _TRUTH_WINDOW_DAYS = 7.0  # the "trailing week" the message promises
+_NOT_QUEUED = "repair not queued"  # serve/history.py::HistoryDeferredError detail
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,18 +301,20 @@ def _history_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
 
     A run that served its document but deferred its history exits 0, so the
     refusal alert never saw it (2026-12-17 review). Red when nothing will
-    complete the history; amber while the repair queue holds documents.
+    complete the history, from the last serving run or the publish receipt,
+    which keeps the loss after later runs (2026-12-18 review); amber while
+    the repair queue holds documents.
     """
     threshold = "serve/history.py::append_history; predict/history_repairs/"
     detail = _last_serving_warning(inputs.runs)
     alerts: list[Alert] = []
-    if detail is not None and "repair not queued" in detail:
+    if (lost := _history_lost(detail, inputs.latest_publish_attempt)) is not None:
         alerts.append(
             Alert(
                 severity="red",
                 zone="F",
                 panel_id="serving-history",
-                message=f"served history lost, no repair queued: {detail}",
+                message=f"served history lost, no repair queued: {lost}",
                 threshold=threshold,
             )
         )
@@ -352,6 +355,19 @@ def _history_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
             )
         )
     return tuple(alerts)
+
+
+def _history_lost(
+    detail: str | None, attempt: Mapping[str, object] | None
+) -> str | None:
+    """The warning that says a served document's history was not queued."""
+    if detail is not None and _NOT_QUEUED in detail:
+        return f"last serving run: {detail}"
+    receipt = None if attempt is None else attempt.get("history_error")
+    if isinstance(receipt, str) and _NOT_QUEUED in receipt:
+        attempted = attempt.get("attempted_at") if attempt is not None else None
+        return f"publish at {attempted or 'an unknown time'}: {receipt}"
+    return None
 
 
 def _last_serving_warning(runs: pl.DataFrame) -> str | None:

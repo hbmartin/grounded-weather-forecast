@@ -13,14 +13,18 @@ adheres to [Semantic Versioning](https://semver.org/).
   event. It expects each slice serving can emit (hourly below 96 h, daily
   below lead day 10, minutely `minutely_*` constructions) and joins values
   to it through the canonical lead buckets. In an approved slice it accepts
-  an unattributed value only when the override that served it (rainfall
+  an unattributed value only when it is an override serving names (rainfall
   reconciliation or safeguard, row fallback, a minutely construction left
-  unapplied) names the slice's release in the point's new optional
-  `replaced_release_ids`, or a pin chose it: the same overrides also serve
-  a slice whose approval was lost, or whose minutely plan never loaded.
-  Serving records that field, omitted when empty, and a skipped minutely
-  plan says why in `selection_reasons`. The check requires every row of the
-  document in history as served by this build's `serving_identity()`, and
+  unapplied) and names the slice's release in the point's new optional
+  `replaced_release_ids`, or when a pin the config sets chose it, read
+  through a safeguard's `; original selection:`: the same overrides also
+  serve a slice whose approval was lost, or whose minutely plan never
+  loaded. Serving records that field, omitted when empty, and a skipped
+  minutely plan says why in `selection_reasons`. The check requires the
+  document in history as exactly one numbered revision served by this
+  build's `serving_identity()` (rows of several revisions, or rows written
+  before revisions were numbered, do not count), and the issue's archive to
+  hold the document, the only record of its `replaced_release_ids`. It
   fails when an approval ledger entry cannot be read, when the newest
   event's release is missing or is not the one serving would use, or when
   its selections do not all parse. It reads only (no `runs.parquet` row),
@@ -497,19 +501,39 @@ adheres to [Semantic Versioning](https://semver.org/).
   publisher, which appends no history, so the document waits in a new
   repair queue, `history_repairs/`, with its exact text and the serving
   build that produced it. Every append (the next hourly `predict`, or a
-  `publish`) completes queued documents first, oldest first, under their
-  own builds. A document whose issue still has a queued entry queues
-  behind it, so within the queue the last served document wins, including
-  one served again after a newer document of its issue. An entry is dropped
-  only when a writer that ignores the queue (an older build, during a
-  rollback) recorded a newer revision of its issue after the newest the
-  entry saw. `latest_publish_attempt.json`
+  `publish`) completes queued documents first, in serving order, under
+  their own builds. A document is queued only under the history lock, at
+  the tail: a failed queue listing released the lock first, letting another
+  writer record the issue in between. A document identical to its issue's
+  newest entry is a retry and keeps it; any other document, including one
+  served again after a newer document of its issue, gets a new entry, where
+  the first fix reused the old entry's place and served A, B, A as B. An
+  issue's entries leave together, once all have run. Each entry remembers
+  the issue's archive when queued and is dropped when a writer that ignores
+  the queue (an older build, during a rollback) changed it since, which a
+  revision floor missed after a failed history read, behind another entry,
+  and for a reissue that adds no rows. An entry that is not a valid
+  forecast (`values: null`) holds back only its issue, where it raised from
+  every append. `latest_publish_attempt.json`
   records `history_error` and `history_repairs_pending`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last
   serving run warned; red when one could not even be queued. A malformed
-  `predict_history.surrogate-issues.json` now defers history the same way
-  (`HistoryMetadataError`) and is left as found for repair, where its
-  decoder error escaped and stopped the wrapper.
+  `predict_history.surrogate-issues.json`, invalid UTF-8 included, now
+  defers history the same way (`HistoryMetadataError`) and is left as found
+  for repair, where its decoder error escaped and stopped the wrapper. Any
+  other error in `predict`'s history step also exits 0, warning `repair not
+  queued`, since the document is already out.
+- `publish` exits 0 with `history deferred: …` as its run's `error_detail`
+  when the document is out and only its history failed, where it exited 1
+  and the `serving-history` alert, which reads exit-0 runs and the queue,
+  missed it. The alert also turns red from `latest_publish_attempt.json`
+  when its `history_error` says `repair not queued`.
+- The precipitation cutover check is versioned as
+  `scripts/check_precip_cutover.py`, which writes only under `--out` and can
+  re-elect saved scores (`--scores`). It requires every served hourly rain
+  slice (`0-1h` to `48-96h`) under both fits, where the runtime-scratch
+  script iterated only the slices the fits emitted and passed a run holding
+  48-96 h alone.
 - Archive writes keep the text's own line endings, so a seeded CRLF alias
   keeps its bytes on Windows. They are written by the history module
   itself: the first fix added an option to `storage`, which is in the

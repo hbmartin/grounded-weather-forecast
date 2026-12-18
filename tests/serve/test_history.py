@@ -1,6 +1,7 @@
 import inspect
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -17,6 +18,7 @@ from grounded_weather_forecast.evaluation import (
     activate_served_document,
     active_release_path,
 )
+from grounded_weather_forecast.reports.alerts import AlertInputs, evaluate_alerts
 from grounded_weather_forecast.reports.verification import (
     cohort_quality,
     compare_to_backtest,
@@ -36,10 +38,14 @@ from grounded_weather_forecast.serve.history import (
     forecast_to_rows,
     load_archived_forecast,
     load_history,
+    queued_repairs,
     read_station_history,
     station_history,
 )
-from grounded_weather_forecast.serve.history_repairs import pending_repairs
+from grounded_weather_forecast.serve.history_repairs import (
+    document_digest,
+    pending_repairs,
+)
 from grounded_weather_forecast.serve.schema import (
     DailyPoint,
     Forecast,
@@ -545,12 +551,24 @@ def test_a_queued_repair_never_replaces_a_newer_revision(tmp_path, monkeypatch):
         make_forecast(), issued_at=(ISSUED + timedelta(hours=1)).isoformat()
     )
     append_history(other, path, notify=seen.append)
-    assert seen == [
-        f"dropped the queued history of {ISSUED.isoformat()}: a newer document "
-        "for that issue was recorded after it"
-    ]
+    assert seen == [_dropped()]
     assert pending_repairs(path) == ()
     assert load_archived_forecast(path, ISSUED.isoformat()) == make_forecast(21.0)
+
+
+def _dropped():
+    return (
+        f"dropped the queued history of {ISSUED.isoformat()}: a document served "
+        "outside the queue replaced its archive after it was queued"
+    )
+
+
+def _completed(build="a"):
+    return f"completed the queued history of {ISSUED.isoformat()} (build {build})"
+
+
+def _digest(forecast):
+    return document_digest(forecast.to_json())
 
 
 def _fail_archive_once(monkeypatch, path, forecast, build="a"):
@@ -582,10 +600,9 @@ def test_a_queued_reissue_of_an_earlier_revision_completes(tmp_path, monkeypatch
     append_history(make_forecast(), path, serving_build="a")
     append_history(make_forecast(21.0), path, serving_build="a")
     _fail_archive_once(monkeypatch, path, make_forecast())
-    assert pending_repairs(path)[0].revision_floor == 2
-    assert _next_hour(path) == [
-        f"completed the queued history of {ISSUED.isoformat()} (build a)"
-    ]
+    # The archive held the newer document when this one was queued.
+    assert pending_repairs(path)[0].archive_before == _digest(make_forecast(21.0))
+    assert _next_hour(path) == [_completed()]
     assert pending_repairs(path) == ()
     assert load_archived_forecast(path, ISSUED.isoformat()) == make_forecast()
     history = load_history(path)
@@ -595,25 +612,267 @@ def test_a_queued_reissue_of_an_earlier_revision_completes(tmp_path, monkeypatch
 
 
 def test_a_reissue_queued_behind_its_issue_completes_after_it(tmp_path, monkeypatch):
-    """A document queued behind an earlier entry of its issue has no floor:
-    only queued documents can be recorded before it, so it completes after
-    them, even as an older revision's rows."""
+    """A document queued behind an earlier entry of its issue completes after
+    it, even as an older revision's rows: the archive then holds the document
+    of the entry ahead of it."""
     path = tmp_path / "history.parquet"
     append_history(make_forecast(), path, serving_build="a")
     _fail_archive_once(monkeypatch, path, make_forecast(21.0))
     monkeypatch.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
     _fail_archive_once(monkeypatch, path, make_forecast())
     monkeypatch.undo()
-    assert [repair.revision_floor for repair in pending_repairs(path)] == [1, None]
-    assert _next_hour(path) == [
-        f"completed the queued history of {ISSUED.isoformat()} (build a)",
-        f"completed the queued history of {ISSUED.isoformat()} (build a)",
+    assert [repair.archive_before for repair in pending_repairs(path)] == [
+        _digest(make_forecast()),
+        _digest(make_forecast()),
     ]
+    assert _next_hour(path) == [_completed(), _completed()]
     assert load_archived_forecast(path, ISSUED.isoformat()) == make_forecast()
 
 
 def _issue():
     return history_module._issue_key(ISSUED.isoformat())
+
+
+def _older_writer(monkeypatch, forecast, path, build="old"):
+    """Serve ``forecast`` as a build without the queue would: it neither
+    completes queued documents nor queues its own."""
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_complete_repairs", lambda *_: set())
+        append_history(forecast, path, serving_build=build)
+
+
+def _archived(path):
+    return load_archived_forecast(path, ISSUED.isoformat())
+
+
+def test_a_listing_error_queues_the_document_under_the_lock(tmp_path, monkeypatch):
+    """A queue listing that failed released the history lock before the
+    document was queued, so another writer recorded and archived the issue
+    in between, and the next drain replaced its archive with the older
+    document (2026-12-18 review). It is queued while the lock is held."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    held: list[bool] = []
+    real_lock = history_module.locked_path
+
+    @contextmanager
+    def tracked(target, *args, **kwargs):
+        with real_lock(target, *args, **kwargs):
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
+
+    monkeypatch.setattr(history_module, "locked_path", tracked)
+    real_pending = history_module.pending_repairs
+    listings = iter([OSError(5, "Input/output error")])
+
+    def flaky(history_path):
+        if (error := next(listings, None)) is not None:
+            raise error
+        return real_pending(history_path)
+
+    monkeypatch.setattr(history_module, "pending_repairs", flaky)
+    real_queue = history_module.queue_repair
+    later = make_forecast(22.0)
+    queued_while_held: list[bool] = []
+
+    def queue(*args, **kwargs):
+        queued_while_held.append(bool(held))
+        if not held:  # another writer takes the released lock first
+            append_history(later, path, serving_build="b")
+        return real_queue(*args, **kwargs)
+
+    monkeypatch.setattr(history_module, "queue_repair", queue)
+    with pytest.raises(HistoryDeferredError, match="repair queued"):
+        append_history(make_forecast(21.0), path, serving_build="a")
+    if queued_while_held == [True]:
+        append_history(later, path, serving_build="b")
+    _next_hour(path)
+    assert queued_while_held == [True]
+    assert _archived(path) == later
+
+
+def test_a_document_served_again_after_another_is_queued_again(tmp_path, monkeypatch):
+    """A, then B, then A again for one issue while archives cannot be
+    written: the last A reused the first one's entry and its place, so B
+    became the archive though A was served last (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+
+    def full_disk(text, target):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    for forecast in (make_forecast(), make_forecast(21.0), make_forecast()):
+        with pytest.raises(HistoryDeferredError, match="repair queued"):
+            append_history(forecast, path, serving_build="a")
+    queued = pending_repairs(path)
+    assert [repair.document for repair in queued] == [
+        make_forecast().to_json(),
+        make_forecast(21.0).to_json(),
+        make_forecast().to_json(),
+    ]
+    monkeypatch.undo()
+    assert _next_hour(path) == [_completed()] * 3
+    assert _archived(path) == make_forecast()
+    station = station_history(load_history(path), path)
+    assert station.filter(pl.col("issued_at") == ISSUED)[
+        "revision"
+    ].unique().to_list() == [1]
+
+
+def test_the_same_document_retried_keeps_its_entry(tmp_path, monkeypatch):
+    path = tmp_path / "history.parquet"
+
+    def full_disk(text, target):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    with pytest.raises(HistoryDeferredError, match="repair queued"):
+        append_history(make_forecast(), path, serving_build="a")
+    with pytest.raises(HistoryDeferredError, match="repair already queued"):
+        append_history(make_forecast(), path, serving_build="a")
+    assert len(pending_repairs(path)) == 1
+
+
+def test_an_older_writer_after_an_unreadable_history_keeps_its_archive(
+    tmp_path, monkeypatch
+):
+    """A reissue queued while the history could not be read had no
+    revision floor, so it completed over the document an older build served
+    after it (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    real_load = history_module.load_history
+    loads = iter([OSError(5, "Input/output error")])
+
+    def flaky(history_path):
+        if (error := next(loads, None)) is not None:
+            raise error
+        return real_load(history_path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "load_history", flaky)
+        with pytest.raises(HistoryDeferredError, match="repair queued"):
+            append_history(make_forecast(), path, serving_build="a")
+    _older_writer(monkeypatch, make_forecast(21.0), path)
+    assert _next_hour(path) == [_dropped()]
+    assert _archived(path) == make_forecast(21.0)
+
+
+def test_an_older_writer_after_an_entry_queued_behind_keeps_its_archive(
+    tmp_path, monkeypatch
+):
+    """The entry ahead was dropped after an older build served the issue,
+    then the entry queued behind it, which had no floor, replaced that
+    newer archive (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+        with pytest.raises(HistoryDeferredError, match="repair queued"):
+            append_history(make_forecast(22.0), path, serving_build="a")
+    _older_writer(monkeypatch, make_forecast(23.0), path)
+    assert _next_hour(path) == [_dropped(), _dropped()]
+    assert _archived(path) == make_forecast(23.0)
+
+
+def test_an_older_writer_reissue_that_adds_no_rows_keeps_its_archive(
+    tmp_path, monkeypatch
+):
+    """An older build serving again a document already recorded adds no
+    revision, so a revision floor never saw it, and the queued document
+    replaced the archive it had just written (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    append_history(make_forecast(21.0), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(22.0))
+    rows = load_history(path).height
+    _older_writer(monkeypatch, make_forecast(), path)
+    assert load_history(path).height == rows
+    assert _next_hour(path) == [_dropped()]
+    assert _archived(path) == make_forecast()
+
+
+def test_an_issue_waits_whole_so_its_later_entry_finds_the_one_ahead(
+    tmp_path, monkeypatch
+):
+    """The entry ahead completes in a pass where the next one fails; both
+    stay, so the next pass still accepts the archive the first one wrote."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+        with pytest.raises(HistoryDeferredError, match="repair queued"):
+            append_history(make_forecast(22.0), path, serving_build="a")
+    real_write = history_module._write_archive
+    refused = make_forecast(22.0).to_json()
+
+    def refuse_last(text, target):
+        if text == refused:
+            raise OSError(28, "No space left on device")
+        return real_write(text, target)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_write_archive", refuse_last)
+        assert _next_hour(path) == []
+    assert _archived(path) == make_forecast(21.0)
+    assert len(pending_repairs(path)) == 2
+    later = replace(
+        make_forecast(), issued_at=(ISSUED + timedelta(hours=2)).isoformat()
+    )
+    seen: list[str] = []
+    append_history(later, path, serving_build="a", notify=seen.append)
+    assert seen == [_completed(), _completed()]
+    assert _archived(path) == make_forecast(22.0)
+    assert pending_repairs(path) == ()
+
+
+def test_a_malformed_entry_holds_back_only_its_issue(tmp_path):
+    """A queued document that parses but cannot give rows (``values: null``)
+    raised from every append, every hour (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    raw = json.loads(make_forecast().to_json())
+    raw["hourly"][0]["values"] = None
+    document = json.dumps(raw)
+    directory = tmp_path / "history_repairs"
+    directory.mkdir()
+    entry = directory / (
+        f"{1:020d}--2026-03-22T17-00-00_00-00--{document_digest(document)[:16]}.json"
+    )
+    entry.write_text(
+        json.dumps(
+            {
+                "issued_at": ISSUED.isoformat(),
+                "queued_at": ISSUED.isoformat(),
+                "serving_build": "a",
+                "archive_before": "absent",
+                "error": "OSError: earlier",
+                "document": document,
+            }
+        )
+    )
+    assert _next_hour(path) == []
+    assert load_history(path).height > 0
+    (held,) = queued_repairs(path)
+    assert held.document is None
+    assert held.error == (
+        "malformed repair entry: ValueError: hourly values must be an object"
+    )
+    with pytest.raises(HistoryDeferredError, match="awaits repair"):
+        append_history(make_forecast(), path, serving_build="a")
+    alerts = evaluate_alerts(
+        AlertInputs(
+            config=write_config(tmp_path),
+            now=ISSUED + timedelta(hours=2),
+            history_repairs=queued_repairs(path),
+        )
+    )
+    (held_back,) = [alert for alert in alerts if alert.panel_id == "serving-history"]
+    assert "malformed repair entry: ValueError" in held_back.message
 
 
 def test_a_document_that_cannot_be_queued_says_so(tmp_path, monkeypatch):
@@ -660,6 +919,37 @@ def test_a_malformed_surrogate_index_defers_predict_and_is_kept(
     assert pending_repairs(history) == ()
     assert archived(history) == make_forecast()
     assert json.loads(sidecar.read_text()) == []
+
+
+def test_an_undecodable_surrogate_index_defers_predict(tmp_path, monkeypatch, capsys):
+    """Bytes that are not UTF-8 escaped as a ``UnicodeDecodeError`` after
+    predict wrote its document, and the wrapper never published it
+    (2026-12-18 review)."""
+    history = tmp_path / "history.parquet"
+    write_config(tmp_path, extra_toml=f'[predict]\nhistory_path = "{history}"\n')
+    sidecar = history.with_suffix(".surrogate-issues.json")
+    sidecar.write_bytes(b"[\xff\xfe]")
+    monkeypatch.setattr(
+        cli_module, "_forecast_document", lambda *_, **__: make_forecast()
+    )
+    candidate = tmp_path / "candidate.json"
+    assert (
+        main(
+            [
+                "--config",
+                str(tmp_path / "config.toml"),
+                "predict",
+                "--out",
+                str(candidate),
+            ]
+        )
+        == 0
+    )
+    err = capsys.readouterr().err
+    assert "HistoryMetadataError: invalid surrogate issue index" in err
+    assert "repair queued" in err
+    assert sidecar.read_bytes() == b"[\xff\xfe]"
+    assert len(pending_repairs(history)) == 1
 
 
 @pytest.mark.parametrize(

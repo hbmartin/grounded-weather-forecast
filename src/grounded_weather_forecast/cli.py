@@ -953,7 +953,6 @@ def _forecast_document(
 
 
 def _cmd_predict(config: Config, args: argparse.Namespace) -> int | CommandOutcome:
-    import polars as pl  # noqa: PLC0415
     from filelock import Timeout  # noqa: PLC0415
 
     from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
@@ -1003,23 +1002,20 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int | CommandOutco
     if not args.no_history:
         try:
             _record_served_history(config, document, now=args.now, out=args.out)
-        except (
-            HistoryDeferredError,
-            ForecastArchiveError,
-            OSError,
-            pl.exceptions.PolarsError,
-        ) as exc:
+        except (Exception,) as exc:  # noqa: B013 -- the document is already out
             # The document is already out, and with --out active. Failing here
             # stopped the hourly wrapper before it published, so the previous
             # public forecast kept serving (2026-12-17 review). The document
             # waits in the history repair queue, and the next append (the
             # next hourly predict, or a publish) completes it with this
             # build: the wrapper ships through Open Sun, which never appends
-            # (2026-12-17 review).
+            # (2026-12-17 review). Any other failure is reported as not
+            # queued, which the dashboard raises red, rather than stopping
+            # publication as a decoder error did (2026-12-18 review).
             reason = (
                 str(exc)
                 if isinstance(exc, HistoryDeferredError)
-                else f"{type(exc).__name__}: {exc}"
+                else f"{type(exc).__name__}: {exc}; repair not queued"
             )
             detail = f"history deferred: {reason}"
             print(f"warning: {detail}", file=sys.stderr)
@@ -1060,7 +1056,7 @@ def _record_served_history(
     print(f"appended {added} rows to {path}", file=stream)
 
 
-def _cmd_publish(config: Config, args: argparse.Namespace) -> int:
+def _cmd_publish(config: Config, args: argparse.Namespace) -> int | CommandOutcome:
     import polars as pl  # noqa: PLC0415
     from filelock import Timeout  # noqa: PLC0415
 
@@ -1127,10 +1123,6 @@ def _cmd_publish(config: Config, args: argparse.Namespace) -> int:
         return 1
 
     problems: list[str] = []
-    if outcome.history_error:
-        problems.append(
-            f"document published but history failed: {outcome.history_error}"
-        )
     for operation in (
         lambda: activate_served_document(
             config.artifacts_dir,
@@ -1162,7 +1154,27 @@ def _cmd_publish(config: Config, args: argparse.Namespace) -> int:
         print("scheduled detached recovery", file=sys.stderr)
     for problem in problems:
         print(problem, file=sys.stderr)
-    return 1 if problems else 0
+    return _publish_result(problems, outcome.history_error)
+
+
+def _publish_result(
+    problems: list[str], history_error: str | None
+) -> int | CommandOutcome:
+    """Exit 1 for a publication problem; a document that is out with only
+    its history owed exits 0 with the history warning, as predict does, so
+    the serving-history alert sees it (2026-12-18 review)."""
+    if problems:
+        if history_error:
+            print(
+                f"document published but history failed: {history_error}",
+                file=sys.stderr,
+            )
+        return 1
+    if history_error:
+        detail = f"history deferred: {history_error}"
+        print(f"warning: {detail}", file=sys.stderr)
+        return CommandOutcome(0, error_detail=detail)
+    return 0
 
 
 def _run_minutely_backtest(
@@ -2214,6 +2226,7 @@ def _cmd_verify_attribution(config: Config, forecast_path: Path) -> int:
         attribution_report,
         history_attribution,
         report_lines,
+        served_pins,
     )
     from grounded_weather_forecast.serve.history import (  # noqa: PLC0415
         validate_forecast_values,
@@ -2250,6 +2263,7 @@ def _cmd_verify_attribution(config: Config, forecast_path: Path) -> int:
         inventory.slices,
         history,
         approval_issues=inventory.issues,
+        pins=served_pins(config),
     )
     for line in report_lines(report):
         print(line)

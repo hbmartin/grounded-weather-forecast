@@ -1,19 +1,25 @@
 """Served documents whose history could not be completed when they were served.
 
 ``append_history`` queues a document here when its rows or its archive
-cannot be written, and completes every queued document, oldest first, the
-next time any document is appended. The hourly wrapper ships the forecast
+cannot be written, and completes every queued document, in order, the next
+time any document is appended. The hourly wrapper ships the forecast
 through Open Sun's publisher, which never appends history, so without the
 queue nothing retried the issue it had just shipped (2026-12-17 review).
 
 Each entry keeps the exact served text and the serving build that produced
 it, so a repair records the document as it was served, not as the running
-build would render it.
+build would render it. Its name starts with its place in the publication
+order, taken while the history lock is held, so every publication that
+failed keeps its own place: keeping one entry per document let a document
+served again after another one keep its first place, and the other one won
+(2026-12-18 review).
 """
 
 import hashlib
 import json
 import os
+import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -21,22 +27,41 @@ from typing import NamedTuple
 from grounded_weather_forecast.storage import atomic_write_text
 
 REPAIR_DIRECTORY = "history_repairs"
+# ``archive_before`` of an issue that had no archive when its entry was queued.
+ARCHIVE_ABSENT = "absent"
+_ENTRY_NAME = re.compile(
+    r"(?P<sequence>\d{20})--(?P<stem>.+)--(?P<digest>[0-9a-f]{16})\.json"
+)
 
 
 class HistoryRepair(NamedTuple):
-    """One queued document; ``document`` is ``None`` when the entry is unreadable."""
+    """One queued document; ``document`` is ``None`` when it cannot be used.
+
+    ``sequence`` and ``stem`` come from the entry's name (``None`` for a
+    file not named as an entry), so an unreadable entry keeps its place and
+    its issue. ``archive_before`` is the digest of the issue's archive when
+    the entry was queued (``ARCHIVE_ABSENT`` without one, ``None`` when it
+    could not be read).
+    """
 
     path: Path
+    sequence: int | None
+    stem: str | None
     issue: str | None
     queued_at: str
     serving_build: str | None
-    revision_floor: int | None
+    archive_before: str | None
     error: str
     document: str | None
 
 
 def repair_directory(history_path: Path) -> Path:
     return history_path.parent / REPAIR_DIRECTORY
+
+
+def document_digest(text: str) -> str:
+    """The digest of a document's text, as its archive's bytes hash."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def queue_repair(
@@ -46,29 +71,25 @@ def queue_repair(
     stem: str,
     document: str,
     serving_build: str | None,
-    revision_floor: int | None,
+    archive_before: str | None,
     error: str,
+    after: int | None,
 ) -> Path:
-    """Keep ``document`` for a later append to complete; durable once returned.
+    """Queue ``document`` after every listed entry; durable once returned.
 
-    ``revision_floor`` is the issue's newest revision when the document was
-    tried, ``None`` when that was not read. A document already queued keeps
-    its entry, and with it its place in the queue.
+    ``after`` is the newest listed entry's sequence, ``None`` when the
+    queue could not be listed; the caller holds the history lock, so the
+    sequence is the publication order.
     """
-    digest = hashlib.sha256(document.encode("utf-8")).hexdigest()[:16]
-    target = repair_directory(history_path) / f"{stem}--{digest}.json"
-    try:
-        target.lstat()
-    except (FileNotFoundError,):  # noqa: B013 -- not queued yet
-        pass
-    else:
-        return target
+    sequence = max(time.time_ns(), 0 if after is None else after + 1)
+    digest = document_digest(document)[:16]
+    target = repair_directory(history_path) / f"{sequence:020d}--{stem}--{digest}.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     entry = {
         "issued_at": issue,
         "queued_at": datetime.now(UTC).isoformat(timespec="microseconds"),
         "serving_build": serving_build,
-        "revision_floor": revision_floor,
+        "archive_before": archive_before,
         "error": error,
         "document": document,
     }
@@ -77,7 +98,10 @@ def queue_repair(
 
 
 def pending_repairs(history_path: Path) -> tuple[HistoryRepair, ...]:
-    """Queued documents, oldest first; raises ``OSError`` when unlistable."""
+    """Queued documents in publication order; raises ``OSError`` when unlistable.
+
+    Files not named as entries come last: they have no place in the order.
+    """
     directory = repair_directory(history_path)
     try:
         with os.scandir(directory) as entries:
@@ -89,7 +113,11 @@ def pending_repairs(history_path: Path) -> tuple[HistoryRepair, ...]:
     except (FileNotFoundError,):  # noqa: B013 -- nothing was ever queued
         return ()
     repairs = [_read_repair(directory / name) for name in names]
-    return tuple(sorted(repairs, key=lambda repair: (repair.queued_at, repair.path)))
+    return tuple(sorted(repairs, key=_queue_order))
+
+
+def _queue_order(repair: HistoryRepair) -> tuple[bool, int, str]:
+    return repair.sequence is None, repair.sequence or 0, repair.path.name
 
 
 def remove_repair(repair: HistoryRepair) -> None:
@@ -97,22 +125,31 @@ def remove_repair(repair: HistoryRepair) -> None:
 
 
 def _read_repair(path: Path) -> HistoryRepair:
+    named = _ENTRY_NAME.fullmatch(path.name)
+    sequence = None if named is None else int(named["sequence"])
+    stem = None if named is None else named["stem"]
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise TypeError("a repair entry must be a JSON object")
+        if named is None:
+            raise ValueError("not named as a repair entry")
         return HistoryRepair(
             path,
+            sequence,
+            stem,
             _text(raw["issued_at"]),
             _text(raw["queued_at"]),
             _optional_text(raw.get("serving_build")),
-            _optional_count(raw.get("revision_floor")),
+            _optional_text(raw.get("archive_before")),
             str(raw.get("error") or ""),
             _text(raw["document"]),
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         return HistoryRepair(
             path,
+            sequence,
+            stem,
             None,
             "",
             None,
@@ -130,11 +167,3 @@ def _text(value: object) -> str:
 
 def _optional_text(value: object) -> str | None:
     return None if value is None else _text(value)
-
-
-def _optional_count(value: object) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError("expected an integer revision")
-    return value
