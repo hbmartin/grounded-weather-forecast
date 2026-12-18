@@ -5,6 +5,7 @@ drives the corresponding panel's loud "not yet" state instead of an error.
 """
 
 import json
+import os
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -40,7 +41,10 @@ from grounded_weather_forecast.serve.approvals import (
     ApprovalSnapshot,
     read_approval_snapshot,
 )
-from grounded_weather_forecast.serve.history import load_history
+from grounded_weather_forecast.serve.history import (
+    collapse_repeated_rows,
+    load_history,
+)
 from grounded_weather_forecast.serve.observability import (
     OBSERVABILITY_HISTORY_SCHEMA,
     ObservabilitySnapshot,
@@ -189,9 +193,20 @@ def _latest_forecast(config: Config, failures: list[str]) -> Forecast | None:
     directory = config.predict.history_path.parent / "served_forecasts"
     if _absent(directory):
         return None
-    documents = sorted(directory.glob("*.json"))
-    if not documents:
+    try:
+        # ``Path.glob`` swallowed a listing error, so an unreadable archive
+        # directory left the panel empty without naming it (2026-12-17
+        # review).
+        with os.scandir(directory) as entries:
+            names = sorted(
+                entry.name for entry in entries if entry.name.endswith(".json")
+            )
+    except (OSError,):  # noqa: B013 -- project exception style
+        failures.append("predict/served_forecasts")
         return None
+    if not names:
+        return None
+    documents = [directory / name for name in names]
     try:
         return Forecast.from_json(documents[-1].read_text(encoding="utf-8"))
     except (
@@ -314,7 +329,9 @@ def _history(config: Config, failures: list[str]) -> pl.DataFrame | None:
     except (OSError, pl.exceptions.PolarsError):
         failures.append(f"predict/{config.predict.history_path.name}")
         return None
-    return None if frame.is_empty() else frame
+    # Revisions repeat unchanged rows; the panels count each row once, as
+    # verification does (2026-12-17 review).
+    return None if frame.is_empty() else collapse_repeated_rows(frame)
 
 
 def _observability_states(

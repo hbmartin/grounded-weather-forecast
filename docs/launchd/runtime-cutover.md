@@ -144,6 +144,10 @@ could not execute the launcher or its system-disk interpreter.
    the migrated runtime settings. For an original `/bin/sh` command, use shell
    redirection if the launcher can write its runtime log. If only uv can write
    there, rehearse an equivalent direct-uv command with `GWF_JOB_LOG_VIA_UV=1`.
+   Rehearse the history restore too, on a copy of a history that has
+   `revision` values: run the older `predict` against it, restore the saved
+   copy as in [Keep history across a rollback](#keep-history-across-a-rollback),
+   and confirm that `revision` and `serving_build` come back.
 
 ## Switch and verify
 
@@ -169,7 +173,8 @@ and runtime root applied to the restored jobs. Preserve the migrated station
 database, including readings after
 cutover, and keep both station readers on that destination. Use the saved
 configuration and publication state to recover the previous forecast without
-rewinding the public issue time.
+rewinding the public issue time. Before the restored jobs append, save the
+history as in [Keep history across a rollback](#keep-history-across-a-rollback).
 
 ## Diagnose backtest storage failures
 
@@ -250,8 +255,9 @@ job log and system diagnostics at the time of the failure.
    restore the previous plist set as a unit and rebootstrap those agents.
    For a forecast release change, reserve at least 30 minutes before the
    next issue. Save the current checkout, dataset manifest and referenced
-   files, release approvals and active pointer with the plists. Rehearse
-   installing and restoring that set before the switch. Keep the station
+   files, release approvals, active pointer, `predict_history.parquet` and
+   `served_forecasts/` with the plists. Rehearse installing and restoring
+   that set before the switch. Keep the station
    collector running throughout a replacement on the existing runtime.
 4. Verify that the next scheduled forecast advances the public issue time and
    has ordered lower and upper temperature and humidity intervals on every
@@ -259,6 +265,18 @@ job log and system diagnostics at the time of the failure.
    logs. Keep the previous bundle until the new agents have passed these checks.
    Restore the previous launcher and plist set without rolling back the station
    database, publication floor, or release when the switch is launcher-only.
+
+## Keep history across a rollback
+
+A writer older than the history `revision` column rewrites the whole
+`predict_history.parquet` with its own columns on its first append. That
+drops `revision`, which selects the archived document of a revised issue,
+and, before `serving_build` existed, every row's serving build. Before an
+older writer runs, copy the history file and `served_forecasts/` aside under
+a timestamped name with private permissions. On rolling forward, put the
+saved history back and copy the saved archives over `served_forecasts/`.
+Keep the older writer's history file beside it: the issues it served stay
+in that copy and out of verification.
 
 ## Recover an interrupted prediction
 

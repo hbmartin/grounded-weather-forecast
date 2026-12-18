@@ -562,6 +562,20 @@ def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
     return pl.concat(confirmed) if confirmed else history.clear()
 
 
+def collapse_repeated_rows(history: pl.DataFrame) -> pl.DataFrame:
+    """Each document row once, however many revisions of its issue repeat it.
+
+    Every revision of an issue is appended whole, so a row left unchanged by
+    a revision appears once per revision. Scoring every copy weighted such
+    rows by how often their issue was revised (2026-12-17 review). Rows
+    that differ (another prediction, band or attribution) still count
+    separately. The newest copy, and so its build, is kept.
+    """
+    return history.unique(
+        subset=list(_DOCUMENT_COLUMNS), keep="last", maintain_order=True
+    )
+
+
 def _same_rows(left: pl.DataFrame, right: pl.DataFrame) -> bool:
     """Whether two frames hold the same document rows, ignoring order."""
     columns = list(_DOCUMENT_COLUMNS)
@@ -578,22 +592,29 @@ def _archived_revision(rows: pl.DataFrame, expected: pl.DataFrame) -> pl.DataFra
     the build that served it. Matching row by row instead counted a row
     shared by two revisions twice, and keeping one copy per row attributed
     a restored document's rows to the build of the revision in between
-    (2026-12-17 reviews). Rows written before revisions were recorded fall
-    back to that row match, each row once, preferring such a row's own copy.
+    (2026-12-17 reviews). An issue written before revisions were recorded
+    falls back to that row match, each row once. One with revisions, none
+    of them archived, yields nothing.
     """
     revisions = rows.drop_nulls("revision")
     for revision in sorted(revisions["revision"].unique().to_list(), reverse=True):
         candidate = revisions.filter(pl.col("revision") == revision)
         if _same_rows(candidate, expected):
             return candidate
-    matched = rows.with_row_index("_order").join(
-        expected, on=_DOCUMENT_COLUMNS, how="semi", nulls_equal=True
-    )
-    return (
-        matched.sort("revision", descending=True, nulls_last=False)
-        .unique(subset=list(_DOCUMENT_COLUMNS), keep="first")
-        .sort("_order")
-        .drop("_order")
+    if not revisions.is_empty():
+        # A history read before a publish, beside an archive written after
+        # it: the row match credited the older revisions' build with the
+        # new document's shared rows (2026-12-17 review). The issue sits out
+        # this read; the next one finds the archived revision.
+        return rows.clear()
+    return rows.unique(
+        subset=list(_DOCUMENT_COLUMNS), keep="first", maintain_order=True
+    ).join(
+        expected,
+        on=_DOCUMENT_COLUMNS,
+        how="semi",
+        nulls_equal=True,
+        maintain_order="left",
     )
 
 

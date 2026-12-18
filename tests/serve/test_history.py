@@ -12,7 +12,9 @@ from conftest import utc, write_config
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.evaluation import activate_served_document
 from grounded_weather_forecast.reports.verification import (
+    cohort_quality,
     compare_to_backtest,
+    scored_history,
     verify_history,
 )
 from grounded_weather_forecast.serve import history as history_module
@@ -44,6 +46,16 @@ def reissued(forecast, index):
     """
     issued = datetime.fromisoformat(forecast.issued_at) - timedelta(minutes=index)
     return replace(forecast, issued_at=issued.isoformat())
+
+
+def banded_high(forecast, high):
+    """``forecast`` with a daily high of ``high`` inside a ±3 °C band."""
+    day = replace(
+        forecast.daily[0],
+        values={"temp_max_c": high},
+        quantiles={"temp_max_c": {"0.05": high - 3.0, "0.95": high + 3.0}},
+    )
+    return replace(forecast, daily=[day])
 
 
 def make_forecast(temp=20.0):
@@ -188,6 +200,21 @@ def test_restored_issues_give_the_revising_build_no_cases(tmp_path):
     kept = station_history(load_history(path), path)
     assert kept.height == 48
     assert kept["serving_build"].unique().to_list() == ["b1"]
+
+
+def test_a_read_from_before_a_publish_credits_no_build(tmp_path):
+    """A history read just before a publish, scored beside the archive that
+    publish then wrote, matched no revision; the row match credited the
+    older revision's build with the new document's unchanged daily row
+    (2026-12-17 review). That read skips the issue; the next counts it."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    snapshot = load_history(path)
+    append_history(make_forecast(21.0), path, serving_build="b")
+    assert station_history(snapshot, path).is_empty()
+    fresh = station_history(load_history(path), path)
+    assert fresh["serving_build"].to_list() == ["b", "b"]
+    assert fresh.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [21.0]
 
 
 def test_rows_written_before_revisions_count_once(tmp_path):
@@ -618,6 +645,36 @@ class TestVerification:
         row = live.filter(pl.col("product") == "daily").row(0, named=True)
         assert row["n"] == 6
         assert row["live_mae"] == pytest.approx(1.0)
+
+    def test_a_revision_does_not_repeat_its_unchanged_rows(self, tmp_path):
+        """Every revision is appended whole, so an hourly-only revision of the
+        missed issue recorded its daily row again. Verification scored both
+        copies: 5 daily rows, 2.8 °C and 60% coverage, over the reporting
+        floor (2026-12-17 review). Identical rows count once."""
+        path = tmp_path / "history.parquet"
+        forecasts = [
+            reissued(banded_high(make_forecast(), high), index)
+            for index, high in enumerate((22.0, 22.0, 26.0, 28.0))
+        ]
+        for forecast in forecasts:
+            append_history(forecast, path)
+        missed = forecasts[-1]
+        hour = replace(missed.hourly[0], values={"temp_c": 21.0, "wind_speed_ms": None})
+        append_history(replace(missed, hourly=[hour]), path)
+        assert load_history(path).filter(pl.col("product") == "daily").height == 5
+        daily_truth = pl.DataFrame(
+            {"date_local": [date(2026, 3, 23)], "t__temp_max_c": [24.0]}
+        )
+        scored = scored_history(path, self.truth([20.0]), truth_daily=daily_truth)
+        daily = scored.filter(pl.col("product") == "daily")
+        assert daily.height == 4
+        # Distinct predictions for one issue still count separately.
+        assert scored.filter(pl.col("product") == "hourly").height == 5
+        (row,) = cohort_quality(daily, min_rows=1).iter_rows(named=True)
+        assert row["live_mae"] == pytest.approx(2.5)
+        assert row["coverage90"] == pytest.approx(0.75)
+        live = verify_history(path, self.truth([20.0]), truth_daily=daily_truth)
+        assert live.filter(pl.col("product") == "daily").is_empty()
 
     def test_scores_daily_when_hourly_truth_is_empty(self, tmp_path):
         path = tmp_path / "history.parquet"

@@ -1,4 +1,5 @@
 import json
+import os
 import weakref
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -14,11 +15,15 @@ from conftest import (
 
 from grounded_weather_forecast.dashboard import context
 from grounded_weather_forecast.dashboard.context import collect_context
+from grounded_weather_forecast.dashboard.derive import Derived
 from grounded_weather_forecast.dashboard.writer import write_dashboard
+from grounded_weather_forecast.dashboard.zones import serving
 from grounded_weather_forecast.dashboard.zones.liveness import _observation_lag
 from grounded_weather_forecast.dataset.matrix import matrix_path
 from grounded_weather_forecast.reports.approval_report import approval_report
 from grounded_weather_forecast.serve.approvals import read_approval_snapshot
+from grounded_weather_forecast.serve.history import append_history, load_history
+from grounded_weather_forecast.serve.schema import DailyPoint, Forecast, HourlyPoint
 
 NOW = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
 
@@ -309,3 +314,75 @@ class TestEvidenceHistory:
         append_ledger(frame, ledger_path(config, VERDICTS_LEDGER), VERDICTS_LEDGER)
         ctx = collect_context(config)
         assert ctx.evidence_history["verdicts"].height == 1
+
+
+def _served(temp_c: float) -> Forecast:
+    issued = (NOW - timedelta(hours=1)).isoformat()
+    return Forecast(
+        schema_version=1,
+        issued_at=issued,
+        latitude=34.28,
+        longitude=-117.17,
+        dataset_fingerprint="abc123",
+        sources=["nws"],
+        observation_at=issued,
+        minutely=[],
+        hourly=[
+            HourlyPoint(
+                valid_time=NOW.isoformat(),
+                lead_hours=1.0,
+                lead_bucket="1-3h",
+                values={"temp_c": temp_c},
+                methods={"temp_c": "emos"},
+                selection_reasons={"temp_c": "winner: emos"},
+            )
+        ],
+        daily=[
+            DailyPoint(
+                date_local="2026-07-19",
+                lead_days=1,
+                values={"temp_max_c": 30.0},
+                methods={"temp_max_c": "equal_weight"},
+                selection_reasons={"temp_max_c": "degraded fallback: no evidence"},
+            )
+        ],
+        timezone="UTC",
+    )
+
+
+def test_revisions_do_not_repeat_unchanged_rows_in_the_degraded_share(tmp_path):
+    """Revisions are appended whole, so a second hourly version repeated the
+    unchanged degraded daily row and the panel read 50%, red, for a 33%,
+    amber issue (2026-12-17 review). The loader counts each row once."""
+    config = write_config(tmp_path)
+    append_history(_served(20.0), config.predict.history_path)
+    append_history(_served(21.0), config.predict.history_path)
+    assert load_history(config.predict.history_path).height == 4
+    ctx = collect_context(config, now=NOW)
+    assert ctx.history is not None
+    assert ctx.history.height == 3
+    panel = next(p for p in serving.build(ctx, Derived()).panels if p.panel_id == "f2")
+    shares = {stat.label: stat.value for stat in panel.stats}
+    assert shares["degraded share (last 1d)"] == "33%"
+    assert panel.status == "amber"
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs POSIX permissions enforced for this user",
+)
+def test_an_unreadable_archive_directory_is_named(tmp_path):
+    """``Path.glob`` swallowed the listing error, so an unreadable
+    served_forecasts directory left the forecast panel empty without naming
+    it (2026-12-17 review)."""
+    config = write_config(tmp_path)
+    served = config.predict.history_path.parent / "served_forecasts"
+    served.mkdir(parents=True)
+    (served / "2026-07-18T11-00-00+00-00.json").write_text(_served(20.0).to_json())
+    served.chmod(0)
+    try:
+        ctx = collect_context(config, now=NOW)
+    finally:
+        served.chmod(0o755)
+    assert ctx.latest_forecast is None
+    assert "predict/served_forecasts" in ctx.unreadable_artifacts

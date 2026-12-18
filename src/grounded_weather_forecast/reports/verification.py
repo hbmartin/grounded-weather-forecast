@@ -37,7 +37,11 @@ from grounded_weather_forecast.leads import (
 from grounded_weather_forecast.metrics.deterministic import bias, mae, rmse
 from grounded_weather_forecast.metrics.probabilistic import empirical_coverage
 from grounded_weather_forecast.metrics.selection_loss import BRIER, MAE
-from grounded_weather_forecast.serve.history import load_history, station_history
+from grounded_weather_forecast.serve.history import (
+    collapse_repeated_rows,
+    load_history,
+    station_history,
+)
 from grounded_weather_forecast.serve.provenance import selection_truth_semantics
 
 # A report's floor per release cohort. The live gate passes ``min_rows=1``
@@ -154,8 +158,11 @@ def _scoped_history(
         history = history.filter(pl.col("issued_at") >= issued_after)
     if issued_before is not None:
         history = history.filter(pl.col("issued_at") <= issued_before)
-    if station_anchored_only:
-        history = station_history(history, history_path)
+    history = (
+        station_history(history, history_path)
+        if station_anchored_only
+        else collapse_repeated_rows(history)
+    )
     return history.with_columns(
         pl.col("truth_semantics")
         .fill_null(TruthSemantics.INSTANTANEOUS.value)
