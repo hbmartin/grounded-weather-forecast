@@ -725,8 +725,13 @@ Notes that matter:
       them. The record keeps the slices and their causes, not the labels:
       what serves each slice is judged when the warning prints, against the
       approvals in force then, so a skip after another backtest approved a
-      slice names that approval. If the approvals cannot be read then, the
-      label says `what serves it could not be read` and the run goes on. A
+      slice names that approval. That judgment is the one `predict` makes:
+      one read of the approval ledger, against the current dataset, so an
+      approval serving now rejects (a legacy one after the dataset moved on)
+      is not named as serving. Each slice keeps the dataset it was elected
+      on as provenance. If the approvals cannot be read then, or the ledger
+      read reports an unreadable release or listing, the label says `what
+      serves it could not be read` and the run goes on. A
       fresh fit of the same inputs would elect nothing either, so this is a
       warning, not a refit.
     - A record without the election field elects once. A miss clears the record and evaluates. Legacy records also trigger
@@ -1692,12 +1697,27 @@ gap meaningless.
 
 The history is appended after the document is written and, with `--out PATH`,
 recorded as the active release. If that append or its archive write fails
-(`ForecastArchiveError`, an I/O or Polars error), `predict` prints
-`warning: history deferred: …` on stderr, records it as the run's
-`error_detail` in `runs.parquet`, and still exits 0. The hourly wrapper
-publishes only after a zero exit, so the public forecast stays current, and
-`publish` appends the same issue again, which retries the archive write. A
-second failure there is recorded as the publish attempt's `history_error`.
+(`ForecastArchiveError`, an I/O or Polars error, or a malformed
+`predict_history.surrogate-issues.json`), `predict` queues the exact document
+text, with the serving build that produced it, in `history_repairs/` beside the
+history, prints `warning: history deferred: …; repair queued` on stderr,
+records it as the run's `error_detail` in `runs.parquet`, and still exits 0.
+The hourly wrapper publishes only after a zero exit, so the public forecast
+stays current. It ships the document through Open Sun's publisher, which
+appends no history, so the queue is what completes it: every append (the next
+hourly `predict`, or a `publish`) first completes queued documents, oldest
+first, recording each under its own build and archiving its exact text. An
+entry goes only when its rows and archive are both complete, or when a newer
+document for its issue was recorded after it, which it must not replace; a
+document whose issue still has a queued entry queues behind it. Each outcome
+prints a line (`completed the queued history of …` or `dropped the queued
+history of …`). If the document cannot be queued either, the warning ends
+`repair not queued: …` and the dashboard raises a red `serving-history`
+alert; pending entries raise an amber one.
+
+A malformed `predict_history.surrogate-issues.json` is left as found. Move it
+aside: the next append rebuilds the index from the archives and the history
+rows, and completes the queued documents.
 Failures before the document is written still exit 1.
 
 Degraded status and handled prediction errors, including unavailable forecast
@@ -2033,7 +2053,11 @@ On a cold start with no ready document, the degraded candidate is published and
 archived so downstream consumers still receive a valid forecast document.
 
 Every attempt writes `artifacts/latest_publish_attempt.json`, including the
-candidate status, reason, hold decision, and served document. This makes a
+candidate status, reason, hold decision, and served document, plus
+`history_error` (the history failure, or null) and `history_repairs_pending`
+(documents still waiting in the history repair queue, null when it cannot be
+listed). `publish` completes queued history repairs before appending its own
+document, as `predict` does. This makes a
 degraded candidate visible to alerts even while the last ready output is held.
 Every degraded candidate derives a recovery signature from its reason and the
 configuration, election (`[promotion]` and `[predict.methods]` pins), code, and

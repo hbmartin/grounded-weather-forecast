@@ -493,11 +493,52 @@ adheres to [Semantic Versioning](https://semver.org/).
   fails after the document was written and activated. The hourly wrapper
   publishes only after a zero exit, so the previous public forecast kept
   serving. It now warns `history deferred: …`, records that in the run
-  ledger, and exits 0; `publish`, appending the same issue again, retries
-  the archive. Archive writes keep the text's own line endings, so a seeded
-  CRLF alias keeps its bytes on Windows. The canonical archive is read once,
-  before any alias is removed, and that read decides both the seed and the
-  write.
+  ledger, and exits 0. The wrapper ships the document through Open Sun's
+  publisher, which appends no history, so the document waits in a new
+  repair queue, `history_repairs/`, with its exact text and the serving
+  build that produced it. Every append (the next hourly `predict`, or a
+  `publish`) completes queued documents first, oldest first, under their
+  own builds; one is dropped only when a newer document for its issue was
+  recorded after it, which it must not replace, and a document whose issue
+  still has a queued entry queues behind it. `latest_publish_attempt.json`
+  records `history_error` and `history_repairs_pending`, and the dashboard
+  raises a `serving-history` alert: amber while documents wait, or the last
+  serving run warned; red when one could not even be queued. A malformed
+  `predict_history.surrogate-issues.json` now defers history the same way
+  (`HistoryMetadataError`) and is left as found for repair, where its
+  decoder error escaped and stopped the wrapper.
+- Archive writes keep the text's own line endings, so a seeded CRLF alias
+  keeps its bytes on Windows. They are written by the history module
+  itself: the first fix added an option to `storage`, which is in the
+  evidence identity's import closure, so it rotated `code_identity()`
+  (`0.4.0+cac8bcfe79b3` to `0.4.0+1e94398a4a49`) and voided approvals for
+  an archive-only change. It is back to `0.4.0+cac8bcfe79b3`. The canonical
+  archive is read once, before any alias is removed, and that one read
+  decides the seed, the alias comparison and the write.
+- Station evidence admits only an archive the reader can replay. A legacy
+  alias seeded into the canonical name, with its removal failed, held a
+  document `load_archived_forecast` rejects, yet its rows counted until the
+  retry.
+- A station read that straddles a publish is read again. A history loaded
+  before a publish, beside the archive it wrote, credited the older
+  document's build with the newer one's unchanged rows on the issue's first
+  numbered revision. The history file is examined again after the archives
+  are read, and the read repeats, up to three times.
+- Verification gives unrecorded truth semantics the scoring default before
+  collapsing repeated rows, so a row from a history without that column and
+  its copy in a later revision count once. Collapsing compares full rows
+  only among rows sharing an issue, product, variable and time, and the
+  dashboard's verification scores the history its context already read
+  rather than reading and collapsing it again.
+- Undecided-slice warnings judge what serves each slice as `predict` does:
+  one ledger read against the current dataset. An unreadable release now
+  reads `what serves it could not be read`, not `degraded fallback serves`,
+  and a legacy approval that serving rejected after the dataset moved on is
+  no longer named as serving.
+- The rollback runbook copies and restores the history, its index,
+  `served_forecasts/` and `history_repairs/` as one set with the writers
+  stopped, replaces the archive directory whole rather than copying over
+  it, and checks that every issue's station rows return under their builds.
 
 - A station-drift verdict no longer demotes wind, gust or rain alarms. The
   neighbour cross-check judges station temperature, so it now puts truth in

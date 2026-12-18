@@ -1,3 +1,4 @@
+import inspect
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -10,6 +11,7 @@ import pytest
 from conftest import utc, write_config
 
 from grounded_weather_forecast import cli as cli_module
+from grounded_weather_forecast import evaluation as evaluation_module
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.evaluation import (
     activate_served_document,
@@ -26,19 +28,26 @@ from grounded_weather_forecast.serve import history as history_module
 from grounded_weather_forecast.serve.history import (
     HISTORY_SCHEMA,
     ForecastArchiveConflictError,
+    ForecastArchiveError,
     ForecastArchiveUnreadableError,
+    HistoryChangedError,
+    HistoryDeferredError,
     append_history,
+    collapse_repeated_rows,
     forecast_to_rows,
     load_archived_forecast,
     load_history,
+    read_station_history,
     station_history,
 )
+from grounded_weather_forecast.serve.history_repairs import pending_repairs
 from grounded_weather_forecast.serve.schema import (
     DailyPoint,
     Forecast,
     HourlyPoint,
     MinutelyPoint,
 )
+from grounded_weather_forecast.storage import atomic_write_text
 
 ISSUED = utc(2026, 3, 22, 17, 0)
 
@@ -234,6 +243,58 @@ def test_a_read_from_before_a_publish_credits_no_build(tmp_path):
     assert fresh.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [21.0]
 
 
+def test_a_publish_during_the_archive_reads_is_read_again(tmp_path, monkeypatch):
+    """Legacy document A, then B for the same issue with only its hourly
+    value changed, published after the history was loaded and before its
+    archives were read: with no numbered revision in that snapshot, the row
+    match credited A's build with B's unchanged daily row (2026-12-17
+    review). The history is examined again after the archives are read, and
+    the read repeats once it changed."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    load_history(path).with_columns(
+        pl.lit(None, dtype=pl.Int64).alias("revision")
+    ).write_parquet(path)
+    real_paths = history_module._archive_paths
+    reads = []
+    publishing = []
+
+    def publish_first(history_path):
+        if publishing:  # the publish's own archive listing
+            return real_paths(history_path)
+        reads.append(history_path)
+        if len(reads) == 1:
+            publishing.append(True)
+            append_history(make_forecast(21.0), path, serving_build="b")
+            publishing.clear()
+        return real_paths(history_path)
+
+    monkeypatch.setattr(history_module, "_archive_paths", publish_first)
+    kept = read_station_history(path)
+    assert len(reads) == 2
+    assert kept["serving_build"].to_list() == ["b", "b"]
+    assert kept.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [21.0]
+
+
+def test_a_history_that_keeps_changing_is_not_scored(tmp_path, monkeypatch):
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path)
+    real_paths = history_module._archive_paths
+    temps = iter(range(30, 40))
+    publishing = []
+
+    def publish_each_time(history_path):
+        if not publishing:
+            publishing.append(True)
+            append_history(make_forecast(float(next(temps))), path)
+            publishing.clear()
+        return real_paths(history_path)
+
+    monkeypatch.setattr(history_module, "_archive_paths", publish_each_time)
+    with pytest.raises(HistoryChangedError, match="changed during each of 3 reads"):
+        read_station_history(path)
+
+
 def test_a_reissued_legacy_document_keeps_its_rows(tmp_path):
     """Legacy rows of document A, a revision B by the new writer, then A
     reissued: ``append_history`` takes A as recorded and appends nothing, so
@@ -278,22 +339,22 @@ def test_a_document_differing_outside_its_rows_is_archived(tmp_path):
 
 def test_an_identical_retry_repairs_a_failed_archive_write(tmp_path, monkeypatch):
     path = tmp_path / "history.parquet"
-    real_write = history_module.atomic_write_text
+    real_write = history_module._write_archive
 
-    def full_disk(text, target, **options):
-        if target.parent.name == "served_forecasts":
-            raise OSError(28, "No space left on device")
-        real_write(text, target, **options)
+    def full_disk(text, target):
+        raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(history_module, "atomic_write_text", full_disk)
-    with pytest.raises(OSError, match="No space"):
+    monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    with pytest.raises(HistoryDeferredError, match="No space.*; repair queued"):
         append_history(make_forecast(), path)
     assert load_history(path).height == 2
     assert not list((tmp_path / "served_forecasts").glob("*.json"))
-    monkeypatch.setattr(history_module, "atomic_write_text", real_write)
+    assert len(pending_repairs(path)) == 1
+    monkeypatch.setattr(history_module, "_write_archive", real_write)
     assert append_history(make_forecast(), path) == 0
     assert archived(path) == make_forecast()
     assert station_history(load_history(path), path).height == 2
+    assert pending_repairs(path) == ()
 
 
 def test_a_reissue_of_the_archived_document_writes_nothing(tmp_path, monkeypatch):
@@ -305,6 +366,9 @@ def test_a_reissue_of_the_archived_document_writes_nothing(tmp_path, monkeypatch
     )
     monkeypatch.setattr(
         history_module, "atomic_write_parquet", lambda *args, **_: writes.append(args)
+    )
+    monkeypatch.setattr(
+        history_module, "_write_archive", lambda *args, **_: writes.append(args)
     )
     assert append_history(make_forecast(), path) == 0
     assert writes == []
@@ -345,14 +409,17 @@ def test_predict_now_reports_conflicting_archive_paths(tmp_path, capsys):
     assert {path: path.read_bytes() for path in archived} == archived
 
 
-def test_predict_defers_history_and_publish_retries_the_archive(
+def test_the_next_predict_completes_a_deferred_history_with_its_build(
     tmp_path, monkeypatch, capsys
 ):
     """An archive read error after predict wrote and activated its document
-    exited nonzero, so the hourly wrapper never published and the previous
-    public forecast kept serving (2026-12-17 review). The document stays
-    written and active, the run records the deferral, and publish, which
-    appends the issue again, completes the archive."""
+    exited nonzero, so the hourly wrapper never published (2026-12-17
+    review). Deferring it fixed that, but the wrapper ships through Open
+    Sun's publisher, which appends nothing, so nothing retried the issue it
+    shipped; the old test retried through ``publish``, which the wrapper
+    never runs (2026-12-17 review). The document waits in the repair queue,
+    and the next scheduled predict completes it exactly as served, under
+    the build that served it."""
     history = tmp_path / "history.parquet"
     config = write_config(
         tmp_path, extra_toml=f'[predict]\nhistory_path = "{history}"\n'
@@ -360,7 +427,14 @@ def test_predict_defers_history_and_publish_retries_the_archive(
     append_history(make_forecast(), history)
     (canonical,) = (tmp_path / "served_forecasts").glob("*.json")
     revised = make_forecast(21.0)
-    monkeypatch.setattr(cli_module, "_forecast_document", lambda *_, **__: revised)
+    later = replace(
+        make_forecast(22.0), issued_at=(ISSUED + timedelta(hours=1)).isoformat()
+    )
+    documents = iter([revised, later])
+    monkeypatch.setattr(
+        cli_module, "_forecast_document", lambda *_, **__: next(documents)
+    )
+    monkeypatch.setattr(evaluation_module, "serving_identity", lambda: "build-a")
     real_read = history_module.read_regular_bytes
 
     def failing_read(target, signature):
@@ -372,21 +446,158 @@ def test_predict_defers_history_and_publish_retries_the_archive(
     candidate = tmp_path / "candidate.json"
     base = ["--config", str(tmp_path / "config.toml")]
     assert main([*base, "predict", "--out", str(candidate)]) == 0
-    assert (
-        "warning: history deferred: ForecastArchiveUnreadableError"
-        in capsys.readouterr().err
-    )
-    assert Forecast.from_json(candidate.read_text()) == revised
+    err = capsys.readouterr().err
+    assert "warning: history deferred: ForecastArchiveUnreadableError" in err
+    assert "repair queued" in err
+    shipped = candidate.read_text()
+    assert Forecast.from_json(shipped) == revised
     active = json.loads(active_release_path(config.artifacts_dir).read_text())
     assert active["output_path"] == str(candidate.absolute())
     run = read_runs(runs_path(config)).filter(pl.col("command") == "predict")
     assert run["exit_code"].to_list() == [0]
-    assert "history deferred" in run["error_detail"].item()
+    assert "repair queued" in run["error_detail"].item()
+    (queued,) = pending_repairs(history)
+    assert queued.serving_build == "build-a"
+    assert queued.document == shipped
     assert archived(history) == make_forecast()
 
+    # Open Sun publishes the candidate; nothing of ours runs until the next
+    # hour's predict, under a new build.
     monkeypatch.setattr(history_module, "read_regular_bytes", real_read)
-    assert main([*base, "publish", "--out", str(tmp_path / "public.json")]) == 0
-    assert archived(history) == revised
+    monkeypatch.setattr(evaluation_module, "serving_identity", lambda: "build-b")
+    assert main([*base, "predict", "--out", str(candidate)]) == 0
+    out = capsys.readouterr().out
+    assert (
+        f"completed the queued history of {ISSUED.isoformat()} (build build-a)" in out
+    )
+    assert pending_repairs(history) == ()
+    assert canonical.read_text() == shipped
+    rows = load_history(history)
+    assert rows.filter(pl.col("revision") == 2)["serving_build"].unique().to_list() == [
+        "build-a"
+    ]
+    assert rows.filter(pl.col("issued_at") == ISSUED + timedelta(hours=1))[
+        "serving_build"
+    ].unique().to_list() == ["build-b"]
+    kept = station_history(rows, history).filter(pl.col("issued_at") == ISSUED)
+    assert kept["serving_build"].unique().to_list() == ["build-a"]
+    assert kept.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [21.0]
+
+
+def test_a_document_waits_behind_an_earlier_queued_one_of_its_issue(
+    tmp_path, monkeypatch
+):
+    """A late retry must never replace a newer revision of its issue
+    (2026-12-17 review): while an earlier document for the issue stays
+    queued, a newer one queues behind it, and both complete in order."""
+    path = tmp_path / "history.parquet"
+    real_write = history_module._write_archive
+
+    def full_disk(text, target):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    with pytest.raises(HistoryDeferredError, match="No space"):
+        append_history(make_forecast(), path, serving_build="a")
+    with pytest.raises(HistoryDeferredError, match="awaits repair; repair queued"):
+        append_history(make_forecast(21.0), path, serving_build="b")
+    assert load_history(path)["revision"].to_list() == [1, 1]
+    assert [repair.serving_build for repair in pending_repairs(path)] == ["a", "b"]
+
+    monkeypatch.setattr(history_module, "_write_archive", real_write)
+    other = replace(
+        make_forecast(), issued_at=(ISSUED + timedelta(hours=1)).isoformat()
+    )
+    seen = []
+    assert append_history(other, path, serving_build="c", notify=seen.append) == 2
+    assert len(seen) == 2
+    assert pending_repairs(path) == ()
+    assert load_archived_forecast(path, ISSUED.isoformat()) == make_forecast(21.0)
+    rows = load_history(path).filter(pl.col("issued_at") == ISSUED)
+    assert rows.select("revision", "serving_build").unique().sort(
+        "revision"
+    ).rows() == [
+        (1, "a"),
+        (2, "b"),
+    ]
+
+
+def test_a_queued_repair_never_replaces_a_newer_revision(tmp_path, monkeypatch):
+    """A document recorded before a newer one of its issue, or never
+    recorded while the issue gained a revision past the one it saw, is
+    superseded: completing it would replace the newer archive."""
+    path = tmp_path / "history.parquet"
+    real_write = history_module._write_archive
+
+    def full_disk(text, target):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    with pytest.raises(HistoryDeferredError):
+        append_history(make_forecast(), path, serving_build="a")
+    monkeypatch.setattr(history_module, "_write_archive", real_write)
+    # A writer that does not drain the queue (an older build) records a
+    # newer document for the issue.
+    monkeypatch.setattr(history_module, "_complete_repairs", lambda *_: set())
+    assert append_history(make_forecast(21.0), path, serving_build="z") == 2
+    monkeypatch.undo()
+    seen = []
+    other = replace(
+        make_forecast(), issued_at=(ISSUED + timedelta(hours=1)).isoformat()
+    )
+    append_history(other, path, notify=seen.append)
+    assert seen == [
+        f"dropped the queued history of {ISSUED.isoformat()}: a newer document "
+        "for that issue was recorded after it"
+    ]
+    assert pending_repairs(path) == ()
+    assert load_archived_forecast(path, ISSUED.isoformat()) == make_forecast(21.0)
+
+
+def test_a_document_that_cannot_be_queued_says_so(tmp_path, monkeypatch):
+    path = tmp_path / "history.parquet"
+
+    def full_disk(*_, **__):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    monkeypatch.setattr(history_module, "queue_repair", full_disk)
+    with pytest.raises(
+        HistoryDeferredError, match="repair not queued: OSError"
+    ) as error:
+        append_history(make_forecast(), path)
+    assert error.value.queued is False
+
+
+def test_a_malformed_surrogate_index_defers_predict_and_is_kept(
+    tmp_path, monkeypatch, capsys
+):
+    """A malformed sidecar raised a bare JSON decoder error after predict
+    wrote and activated its document, which no handler caught, so the hourly
+    wrapper stopped before publishing (2026-12-17 review). It is a history
+    metadata error now: the run defers, queues the document, and leaves the
+    file for an operator, after which the next append completes it."""
+    history = tmp_path / "history.parquet"
+    write_config(tmp_path, extra_toml=f'[predict]\nhistory_path = "{history}"\n')
+    sidecar = history.with_suffix(".surrogate-issues.json")
+    sidecar.write_text("{")
+    monkeypatch.setattr(
+        cli_module, "_forecast_document", lambda *_, **__: make_forecast()
+    )
+    candidate = tmp_path / "candidate.json"
+    base = ["--config", str(tmp_path / "config.toml")]
+    assert main([*base, "predict", "--out", str(candidate)]) == 0
+    assert (
+        "warning: history deferred: HistoryMetadataError: invalid surrogate issue index"
+        in capsys.readouterr().err
+    )
+    assert sidecar.read_text() == "{"
+    assert len(pending_repairs(history)) == 1
+    sidecar.unlink()
+    assert main([*base, "predict", "--out", str(candidate)]) == 0
+    assert pending_repairs(history) == ()
+    assert archived(history) == make_forecast()
+    assert json.loads(sidecar.read_text()) == []
 
 
 @pytest.mark.parametrize(
@@ -756,6 +967,23 @@ class TestVerification:
         live = verify_history(path, self.truth([20.0]), truth_daily=daily_truth)
         assert live.filter(pl.col("product") == "daily").is_empty()
 
+    def test_a_row_with_implicit_semantics_is_its_revisions_row(self, tmp_path):
+        """A row from a history without ``truth_semantics`` and its copy in
+        a later hourly-only revision differed only in that column, null
+        against the scoring default, so both were scored, each as
+        instantaneous (2026-12-17 review). The default applies first."""
+        path = tmp_path / "history.parquet"
+        append_history(make_forecast(), path)
+        load_history(path).drop("truth_semantics", "revision").write_parquet(path)
+        append_history(make_forecast(21.0), path)
+        stored = load_history(path).filter(pl.col("product") == "daily")
+        assert stored["truth_semantics"].to_list() == [None, "inst"]
+        daily_truth = pl.DataFrame(
+            {"date_local": [date(2026, 3, 23)], "t__temp_max_c": [24.0]}
+        )
+        scored = scored_history(path, self.truth([20.0]), truth_daily=daily_truth)
+        assert scored.filter(pl.col("product") == "daily").height == 1
+
     def test_scores_daily_when_hourly_truth_is_empty(self, tmp_path):
         path = tmp_path / "history.parquet"
         for index in range(6):
@@ -1085,7 +1313,7 @@ def test_an_interrupted_alias_retirement_is_finished_by_the_next_append(
         return unlink(target, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", interrupted)
-    with pytest.raises(PermissionError):
+    with pytest.raises(HistoryDeferredError, match="PermissionError"):
         append_history(explained, path)
     # Interrupted mid-cleanup, the issue still reads, as the old document.
     assert seen == [make_forecast()]
@@ -1155,15 +1383,15 @@ def test_the_canonical_seed_keeps_the_alias_bytes(tmp_path, monkeypatch):
     alias = legacy_only_alias(path, extend)
     original = alias.read_bytes()
     canonical = tmp_path / "served_forecasts" / "2026-03-22T17-00-00_00-00.json"
-    real_write = history_module.atomic_write_text
+    real_write = history_module._write_archive
 
-    def fail_the_replacement(text, target, **options):
+    def fail_the_replacement(text, target):
         if Path(target) == canonical and canonical.exists():
             raise OSError(28, "No space left on device")
-        real_write(text, target, **options)
+        real_write(text, target)
 
-    monkeypatch.setattr(history_module, "atomic_write_text", fail_the_replacement)
-    with pytest.raises(OSError, match="No space"):
+    monkeypatch.setattr(history_module, "_write_archive", fail_the_replacement)
+    with pytest.raises(HistoryDeferredError, match="No space"):
         append_history(make_forecast(21.0), path)
     assert not alias.exists()
     assert canonical.read_bytes() == original
@@ -1196,7 +1424,9 @@ def test_an_alias_that_cannot_be_read_defers_the_archive(tmp_path, monkeypatch):
 
     monkeypatch.setattr(history_module, "read_regular_bytes", failing_read)
     revised = make_forecast(21.0)
-    with pytest.raises(ForecastArchiveUnreadableError, match="Input/output"):
+    with pytest.raises(
+        HistoryDeferredError, match="ForecastArchiveUnreadableError.*Input/output"
+    ):
         append_history(revised, path)
     assert [entry.name for entry in (tmp_path / "served_forecasts").iterdir()] == [
         alias.name
@@ -1225,7 +1455,9 @@ def test_an_unreadable_canonical_archive_defers_the_write(tmp_path, monkeypatch)
 
     monkeypatch.setattr(history_module, "read_regular_bytes", failing_read)
     revised = make_forecast(21.0)
-    with pytest.raises(ForecastArchiveUnreadableError, match="Input/output"):
+    with pytest.raises(
+        HistoryDeferredError, match="ForecastArchiveUnreadableError.*Input/output"
+    ):
         append_history(revised, path)
     assert canonical.read_bytes() == before
     monkeypatch.setattr(history_module, "read_regular_bytes", real_read)
@@ -1249,9 +1481,15 @@ def test_a_seeded_nan_alias_stays_retryable_when_removal_fails(tmp_path, monkeyp
 
     monkeypatch.setattr(Path, "unlink", failing_unlink)
     revised = make_forecast(21.0)
-    with pytest.raises(OSError, match="Input/output"):
+    with pytest.raises(HistoryDeferredError, match="Input/output"):
         append_history(revised, path)
     assert alias.exists()
+    # Between the failed removal and the retry, the issue holds the seeded
+    # legacy document, which the reader cannot replay; station evidence
+    # took its rows anyway (2026-12-17 review).
+    with pytest.raises(ForecastArchiveError):
+        load_archived_forecast(path, ISSUED.isoformat())
+    assert station_history(load_history(path), path).is_empty()
     monkeypatch.setattr(Path, "unlink", real_unlink)
     assert append_history(revised, path) == 0
     assert not alias.exists()
@@ -1262,15 +1500,17 @@ def test_a_seeded_nan_alias_stays_retryable_when_removal_fails(tmp_path, monkeyp
     assert kept.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [21.0]
 
 
-@pytest.mark.parametrize(("readable", "completes"), [(1, False), (2, True)])
+@pytest.mark.parametrize(("readable", "completes"), [(0, False), (1, True)])
 def test_the_canonical_archive_is_read_before_any_alias_goes(
     tmp_path, monkeypatch, readable, completes
 ):
     """With an equivalent alias, the canonical file was read again after the
     alias was removed; that read could fail after the aliases had gone
-    (2026-12-17 review). One read now decides the write, before any change:
-    a failure there defers with the alias kept, and nothing reads the file
-    after an alias goes."""
+    (2026-12-17 review). Then it was still read twice, once for the write
+    and once for the alias comparison, so a second-read error deferred a
+    write the first read had made safe (2026-12-17 review). One read now
+    decides both, before any change: a failure there defers with the alias
+    kept."""
     path = tmp_path / "history.parquet"
     append_history(make_forecast(), path)
     (canonical,) = (tmp_path / "served_forecasts").glob("*.json")
@@ -1292,8 +1532,9 @@ def test_the_canonical_archive_is_read_before_any_alias_goes(
         assert append_history(revised, path) == 2
         assert not alias.exists()
         assert archived(path) == revised
+        assert len(reads) == 1
         return
-    with pytest.raises(ForecastArchiveUnreadableError, match="Input/output"):
+    with pytest.raises(HistoryDeferredError, match="Input/output"):
         append_history(revised, path)
     assert alias.exists()
     assert canonical.read_bytes() == before
@@ -1308,21 +1549,30 @@ def test_archive_writes_keep_the_text_line_endings(tmp_path, monkeypatch):
     alias.write_bytes(alias.read_bytes().replace(b"\n", b"\r\n"))
     original = alias.read_bytes()
     canonical = tmp_path / "served_forecasts" / "2026-03-22T17-00-00_00-00.json"
-    real_write = history_module.atomic_write_text
-    newlines = []
+    real_write = history_module._write_archive
 
-    def fail_the_replacement(text, target, **options):
-        if Path(target).parent.name == "served_forecasts":
-            newlines.append(options.get("newline"))
-            if canonical.exists():
-                raise OSError(28, "No space left on device")
-        real_write(text, target, **options)
+    def fail_the_replacement(text, target):
+        if canonical.exists():
+            raise OSError(28, "No space left on device")
+        real_write(text, target)
 
-    monkeypatch.setattr(history_module, "atomic_write_text", fail_the_replacement)
-    with pytest.raises(OSError, match="No space"):
+    monkeypatch.setattr(history_module, "_write_archive", fail_the_replacement)
+    with pytest.raises(HistoryDeferredError, match="No space"):
         append_history(make_forecast(21.0), path)
     assert canonical.read_bytes() == original
-    assert newlines == ["", ""]
+
+
+def test_an_archive_write_keeps_its_bytes_and_leaves_storage_alone(tmp_path):
+    """The line-ending fix added an option to ``storage``, which is in the
+    evidence identity's import closure, so it rotated that identity and
+    voided approvals for a change to archives alone (2026-12-17 review).
+    The archive writes its own bytes instead."""
+    target = tmp_path / "served_forecasts" / "archive.json"
+    target.parent.mkdir()
+    history_module._write_archive('{"a": 1}\r\n{"b": 2}\n', target)
+    assert target.read_bytes() == b'{"a": 1}\r\n{"b": 2}\n'
+    assert [entry.name for entry in target.parent.iterdir()] == ["archive.json"]
+    assert "newline" not in inspect.signature(atomic_write_text).parameters
 
 
 def test_a_legacy_only_archive_moves_to_its_canonical_name(tmp_path):
@@ -1335,3 +1585,29 @@ def test_a_legacy_only_archive_moves_to_its_canonical_name(tmp_path):
     assert append_history(explained, path) == 0
     assert not alias.exists()
     assert archived(path) == explained
+
+
+def test_collapsing_compares_only_rows_that_can_repeat(tmp_path):
+    """Comparing every column of every row took about three times the
+    memory of the context load (2026-12-17 review). Only rows sharing an
+    issue, product, variable and time are compared, with the same result."""
+    path = tmp_path / "history.parquet"
+    for hour in range(4):
+        issue = (ISSUED + timedelta(hours=hour)).isoformat()
+        append_history(replace(make_forecast(), issued_at=issue), path)
+        if hour % 2:
+            append_history(replace(make_forecast(21.0), issued_at=issue), path)
+            append_history(replace(make_forecast(22.0), issued_at=issue), path)
+    history = load_history(path)
+    expected = history.unique(
+        subset=[
+            name for name in HISTORY_SCHEMA if name not in {"serving_build", "revision"}
+        ],
+        keep="last",
+        maintain_order=True,
+    )
+    collapsed = collapse_repeated_rows(history)
+    assert collapsed.equals(expected)
+    assert collapsed.height == history.height - 4
+    unrevised = history.filter(pl.col("revision") == 1)
+    assert collapse_repeated_rows(unrevised).equals(unrevised)

@@ -38,6 +38,7 @@ from grounded_weather_forecast.run_health import open_run_limits, open_runs
 from grounded_weather_forecast.serve.approvals import approval_sort_key
 
 if TYPE_CHECKING:
+    from grounded_weather_forecast.serve.history_repairs import HistoryRepair
     from grounded_weather_forecast.serve.selection import LiveGateReview
 
 type Severity = Literal["red", "amber", "info"]
@@ -82,6 +83,9 @@ class AlertInputs:
     drift: Mapping[str, object] | None = None
     latest_status: tuple[str, str | None] | None = None
     latest_publish_attempt: Mapping[str, object] | None = None
+    # Served documents waiting for their history; ``None`` when the queue
+    # could not be listed.
+    history_repairs: "tuple[HistoryRepair, ...] | None" = ()
     releases: tuple[Mapping[str, object], ...] = ()
     observability_history: pl.DataFrame = field(default_factory=pl.DataFrame)
     archive_location: tuple[float, float] | None = None
@@ -289,6 +293,83 @@ def _serving_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
             )
         )
     return tuple(alerts)
+
+
+def _history_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
+    """Served documents whose history is still owed, apart from serving itself.
+
+    A run that served its document but deferred its history exits 0, so the
+    refusal alert never saw it (2026-12-17 review). Red when nothing will
+    complete the history; amber while the repair queue holds documents.
+    """
+    threshold = "serve/history.py::append_history; predict/history_repairs/"
+    detail = _last_serving_warning(inputs.runs)
+    alerts: list[Alert] = []
+    if detail is not None and "repair not queued" in detail:
+        alerts.append(
+            Alert(
+                severity="red",
+                zone="F",
+                panel_id="serving-history",
+                message=f"served history lost, no repair queued: {detail}",
+                threshold=threshold,
+            )
+        )
+    repairs = inputs.history_repairs
+    if repairs is None:
+        alerts.append(
+            _not_evaluable(
+                "F",
+                "serving-history",
+                "history repair queue could not be listed",
+                threshold,
+            )
+        )
+    elif repairs:
+        oldest = repairs[0]
+        alerts.append(
+            Alert(
+                severity="amber",
+                zone="F",
+                panel_id="serving-history",
+                message=(
+                    f"history repair pending for {len(repairs)} served "
+                    f"document(s); oldest {oldest.issue or oldest.path.name} "
+                    f"queued {oldest.queued_at or 'at an unknown time'}: "
+                    f"{oldest.error}"
+                ),
+                threshold=threshold,
+            )
+        )
+    elif detail is not None and not alerts:
+        alerts.append(
+            Alert(
+                severity="amber",
+                zone="F",
+                panel_id="serving-history",
+                message=f"last serving run warned: {detail}",
+                threshold=threshold,
+            )
+        )
+    return tuple(alerts)
+
+
+def _last_serving_warning(runs: pl.DataFrame) -> str | None:
+    """The newest serving run's warning, when it exited 0 with one."""
+    if runs.is_empty() or not {"command", "error_detail"} <= set(runs.columns):
+        return None
+    serving = runs.filter(pl.col("command").is_in(["predict", "publish"]))
+    if "record_kind" in serving.columns:
+        serving = serving.filter(
+            pl.col("record_kind").is_null() | (pl.col("record_kind") == "invocation")
+        )
+    if serving.is_empty():
+        return None
+    last = serving.sort("started_at").row(serving.height - 1, named=True)
+    if last.get("exit_code") != 0 or last.get("error") is not None:
+        return None
+    detail = last.get("error_detail")
+    return str(detail) if detail else None
 
 
 def _truth_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
@@ -1077,6 +1158,7 @@ def evaluate_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
         *_divergence_alerts(inputs),
         *_config_alerts(inputs),
         *_serving_alerts(inputs),
+        *_history_alerts(inputs),
         *_abandoned_run_alerts(inputs),
         *_lineage_alerts(inputs),
         *_unreadable_artifact_alerts(inputs),

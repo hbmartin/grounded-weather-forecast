@@ -40,6 +40,7 @@ from grounded_weather_forecast.metrics.selection_loss import BRIER, MAE
 from grounded_weather_forecast.serve.history import (
     collapse_repeated_rows,
     load_history,
+    read_station_history,
     station_history,
 )
 from grounded_weather_forecast.serve.provenance import selection_truth_semantics
@@ -152,17 +153,25 @@ def _scoped_history(
     station_anchored_only: bool,
     history: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    if history is None:
-        history = load_history(history_path)
-    if issued_after is not None:
-        history = history.filter(pl.col("issued_at") >= issued_after)
-    if issued_before is not None:
-        history = history.filter(pl.col("issued_at") <= issued_before)
-    history = (
-        station_history(history, history_path)
-        if station_anchored_only
-        else collapse_repeated_rows(history)
-    )
+    def scope(frame: pl.DataFrame) -> pl.DataFrame:
+        if issued_after is not None:
+            frame = frame.filter(pl.col("issued_at") >= issued_after)
+        if issued_before is not None:
+            frame = frame.filter(pl.col("issued_at") <= issued_before)
+        return frame
+
+    if station_anchored_only:
+        # Read here when not given, so a publish landing among the archive
+        # reads is seen and the read repeats (2026-12-17 review).
+        history = (
+            read_station_history(history_path, scope)
+            if history is None
+            else station_history(scope(history), history_path)
+        )
+    else:
+        history = collapse_repeated_rows(
+            scope(load_history(history_path) if history is None else history)
+        )
     return history.with_columns(
         pl.col("truth_semantics")
         .fill_null(TruthSemantics.INSTANTANEOUS.value)
@@ -389,11 +398,13 @@ def verify_history(
     issued_after: datetime | None = None,
     issued_before: datetime | None = None,
     station_anchored_only: bool = False,
+    history: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Realized skill scoped to the exact served slice and release cohort.
 
     ``station_anchored_only`` drops documents whose observation came from a
     neighbour stand-in: they are reported, but never gate evidence (ADR 0006).
+    ``history`` is a history the caller already read, so it is not read again.
     """
     scored = scored_history(
         history_path,
@@ -404,6 +415,7 @@ def verify_history(
         issued_after=issued_after,
         issued_before=issued_before,
         station_anchored_only=station_anchored_only,
+        history=history,
     )
     return cohort_quality(scored)
 

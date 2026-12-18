@@ -114,12 +114,16 @@ def derive(ctx: DashboardContext) -> Derived:
     verification = pl.DataFrame()
     if ctx.history is not None and ctx.truth_hourly is not None:
         try:
+            # The history the context already read and collapsed: reading it
+            # again doubled the work and could score a different snapshot
+            # from the other panels (2026-12-17 review).
             live = verify_history(
                 ctx.config.predict.history_path,
                 ctx.truth_hourly,
                 truth_minute=ctx.truth_minute,
                 truth_daily=ctx.truth_daily,
                 timezone=ctx.config.station.timezone,
+                history=ctx.history,
             )
             # Each cohort beside its own release's promise: blending every
             # board on disk mixed archived evaluations into it.
