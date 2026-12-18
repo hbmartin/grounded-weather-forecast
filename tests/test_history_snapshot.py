@@ -199,6 +199,46 @@ def test_a_marker_that_cannot_be_confirmed_is_removed(tmp_path, snapshot, monkey
         snapshot.restore(history, saved, tmp_path / "away")
 
 
+def test_a_flush_that_fails_leaves_the_snapshot_incomplete(
+    tmp_path, snapshot, monkeypatch
+):
+    """Walking the copy to flush it skipped a directory it could not list,
+    and the save published ``COMPLETE`` without flushing its archives
+    (2026-12-18 review). The flush follows the checked inventory, and any
+    failure stops the save."""
+    history = _runtime(tmp_path)
+    saved = tmp_path / "snap"
+    real_flush = snapshot.flush_to_storage
+
+    def failing(target):
+        if Path(target) == saved / "served_forecasts":
+            raise OSError(5, "Input/output error")
+        real_flush(target)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(snapshot, "flush_to_storage", failing)
+        patched.setattr(Path, "walk", None)  # no listing is needed
+        with pytest.raises(snapshot.SnapshotError, match="has no COMPLETE"):
+            snapshot.save(history, saved)
+    assert not (saved / "COMPLETE").exists()
+
+
+def test_an_existing_snapshot_is_left_as_it_is(tmp_path, snapshot):
+    """Saving again to a completed snapshot failed, and the docs said to
+    delete a snapshot after a failed save (2026-12-18 review)."""
+    history = _runtime(tmp_path)
+    saved = tmp_path / "snap"
+    snapshot.save(history, saved)
+    complete = (saved / "COMPLETE").read_text()
+    with pytest.raises(snapshot.SnapshotError, match="already exists") as raised:
+        snapshot.save(history, saved)
+    assert "delete" not in str(raised.value)
+    assert (saved / "COMPLETE").read_text() == complete
+    _roll_back(history)
+    snapshot.restore(history, saved, tmp_path / "away")
+    assert history.read_text() == "history before"
+
+
 def test_everything_is_flushed_before_the_marker(tmp_path, snapshot, monkeypatch):
     history = _runtime(tmp_path)
     saved = tmp_path / "snap"
@@ -270,6 +310,28 @@ def test_a_snapshot_inside_the_set_is_refused(tmp_path, snapshot, inside):
     with pytest.raises(snapshot.SnapshotError, match="in the served-history set"):
         snapshot.save(history, history.parent / inside)
     assert _members(snapshot, history) == before
+
+
+def test_a_case_variant_of_an_absent_member_is_refused(tmp_path, snapshot):
+    """On case-insensitive storage, a snapshot at PREDICT HISTORY.PARQUET,
+    with the history absent, became a directory at the history's path, and
+    the next append found snapshot files there (2026-12-18 review)."""
+    history = tmp_path / "data" / HISTORY_NAME
+    history.parent.mkdir()
+    with pytest.raises(snapshot.SnapshotError, match="in the served-history set"):
+        snapshot.save(history, history.parent / HISTORY_NAME.upper())
+    assert list(history.parent.iterdir()) == []
+
+
+def test_a_case_variant_of_the_snapshot_is_refused_as_away(tmp_path, snapshot):
+    """A restore from Snapshot to snapshot/away succeeded, and the next one
+    refused the snapshot, now holding AWAY (2026-12-18 review)."""
+    history, during = _rolled_back(snapshot, tmp_path)
+    (tmp_path / "snap").rename(tmp_path / "Snapshot")
+    away = tmp_path / "snapshot" / "away"
+    with pytest.raises(snapshot.SnapshotError, match="overlap"):
+        snapshot.restore(history, tmp_path / "Snapshot", away)
+    _left_as_it_was(snapshot, history, during, away)
 
 
 def test_away_inside_the_snapshot_is_refused(tmp_path, snapshot):
@@ -367,40 +429,101 @@ def test_a_failed_check_after_the_swap_puts_the_set_back(
     _left_as_it_was(snapshot, history, during, tmp_path / "away")
 
 
-def test_an_undo_that_fails_prints_the_moves_that_put_it_back(
-    tmp_path, snapshot, monkeypatch, capsys
-):
-    """An install failed, one undo failed, a later undo renamed the original
-    onto the path that undo still held, and the printed move then took the
-    original away (2026-12-18 review). The undo stops at its first failure,
-    and the moves printed, in order and quoted, put the set back."""
+def _stuck(source, target, _count):
+    """The third install and then the first undo fail: the set is split."""
+    if source.parent.name.startswith(".restore-") and source.name == "served_forecasts":
+        return OSError(16, "Resource busy")
+    if target.parent.name.startswith(".restore-") and source.name == INDEX_NAME:
+        return OSError(16, "Resource busy")
+    return None
+
+
+def _stranded(snapshot, tmp_path, monkeypatch, capsys):
+    """A restore stranded by ``_stuck``; the history, the set before it, and
+    the recovery plan's path."""
     history, during = _rolled_back(snapshot, tmp_path)
-
-    def stuck(source, target, _count):
-        staged = source.parent.name.startswith(".restore-")
-        if staged and source.name == "served_forecasts":
-            return OSError(16, "Resource busy")
-        if target.parent.name.startswith(".restore-") and source.name == INDEX_NAME:
-            return OSError(16, "Resource busy")
-        return None
-
     arguments = ["--history", str(history), "--snapshot", str(tmp_path / "snap")]
     with monkeypatch.context() as patched:
-        _failing_rename(patched, stuck)
-        code = snapshot.main(["restore", *arguments, "--away", str(tmp_path / "a")])
+        _failing_rename(patched, _stuck)
+        code = snapshot.main(["restore", *arguments, "--away", str(tmp_path / "away")])
     assert code == 3
     printed = capsys.readouterr().err
     assert printed.startswith("RECOVERY NEEDED:")
-    moves = [line.strip() for line in printed.splitlines() if line.startswith("  mv ")]
-    assert moves[0].startswith(f"mv '{history.parent / INDEX_NAME}'")
-    assert len(moves) == 7
-    for move in moves:
-        subprocess.run(["/bin/sh", "-c", move], check=True)  # noqa: S603 -- printed moves
-    (staging,) = history.parent.glob(".restore-*")
-    shutil.rmtree(staging)
+    assert "mv " not in printed
+    plan = tmp_path / "away" / "RECOVERY.json"
+    assert f"recover --plan {plan}" in printed
+    assert _members(snapshot, history) != during
+    return history, during, plan
+
+
+def _recovered(snapshot, history, during, tmp_path):
     assert _members(snapshot, history) == during
-    assert snapshot.main(["restore", *arguments, "--away", str(tmp_path / "b")]) == 0
+    assert not list(history.parent.glob(".restore-*"))
+    assert not (tmp_path / "away").exists()
+    restored = snapshot.main(
+        [
+            "restore",
+            "--history",
+            str(history),
+            "--snapshot",
+            str(tmp_path / "snap"),
+            "--away",
+            str(tmp_path / "away"),
+        ]
+    )
+    assert restored == 0
     assert history.read_text() == "history before"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes where permissions forbid")
+def test_a_recovery_that_fails_stops_and_resumes(
+    tmp_path, snapshot, monkeypatch, capsys
+):
+    """Printed moves run under ``sh`` went on after one failed, the shell
+    exited 0, and running them again lost the live index (2026-12-18
+    review). Recovery stops at the failure, moving nothing after it, and
+    resumes there."""
+    history, during, plan = _stranded(snapshot, tmp_path, monkeypatch, capsys)
+    split = _members(snapshot, history)
+    (staging,) = history.parent.glob(".restore-*")
+    staging.chmod(0o500)
+    try:
+        assert snapshot.main(["recover", "--plan", str(plan)]) == 3
+        assert "recovery stopped moving" in capsys.readouterr().err
+        assert _members(snapshot, history) == split
+    finally:
+        staging.chmod(0o700)
+    assert snapshot.main(["recover", "--plan", str(plan)]) == 0
+    _recovered(snapshot, history, during, tmp_path)
+
+
+def test_a_recovery_cut_short_resumes_where_it_stopped(
+    tmp_path, snapshot, monkeypatch, capsys
+):
+    history, during, plan = _stranded(snapshot, tmp_path, monkeypatch, capsys)
+    with monkeypatch.context() as patched:
+        _failing_rename(
+            patched,
+            lambda *call: OSError(5, "Input/output error") if call[2] == 4 else None,
+        )
+        assert snapshot.main(["recover", "--plan", str(plan)]) == 3
+    assert json.loads(plan.read_text())["done"] == 3
+    assert snapshot.main(["recover", "--plan", str(plan)]) == 0
+    _recovered(snapshot, history, during, tmp_path)
+
+
+def test_a_recovery_never_moves_onto_an_occupied_path(
+    tmp_path, snapshot, monkeypatch, capsys
+):
+    """``mv`` onto an existing directory nests the member inside it."""
+    history, _, plan = _stranded(snapshot, tmp_path, monkeypatch, capsys)
+    now, then = json.loads(plan.read_text())["moves"][0]
+    Path(then).mkdir()
+    split = _members(snapshot, history)
+    assert snapshot.main(["recover", "--plan", str(plan)]) == 3
+    assert "both exist" in capsys.readouterr().err
+    assert _members(snapshot, history) == split
+    assert Path(now).exists()
 
 
 def test_a_job_holding_the_history_lock_stops_both(tmp_path, snapshot):

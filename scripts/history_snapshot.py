@@ -24,12 +24,14 @@ and checks it, then renames every live member into AWAY and the staged
 members into place, and checks the result. A failure or an exception at
 any point of the swap, its check included, undoes every rename, newest
 first; SIGINT, SIGTERM and SIGHUP wait until the swap ends. When an undo
-fails, it stops there and prints the moves that remain, in order. Both take
-the history lock without waiting: a job holding it means the jobs are not
-stopped.
+fails, it stops there and writes the moves that remain to AWAY/RECOVERY.json,
+which ``recover --plan`` makes one at a time, each only onto a vacant path,
+recording each, stopping at the first failure and resuming there. Every
+command takes the history lock without waiting: a job holding it means the
+jobs are not stopped. Paths are compared as the file system compares them.
 
 Exit status: 0 done; 1 stopped, with the live set as it was; 3 stopped with
-the live set split, and the moves to put it back printed.
+the live set split, and how to recover printed.
 """
 
 import argparse
@@ -43,6 +45,7 @@ import signal
 import stat
 import sys
 import threading
+import unicodedata
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
@@ -55,11 +58,12 @@ from grounded_weather_forecast.serve.history import (
     flush_to_storage,
     served_history_set,
 )
-from grounded_weather_forecast.storage import locked_path
+from grounded_weather_forecast.storage import atomic_write_text, locked_path
 
 INVENTORY = "INVENTORY.json"
 COMPLETE = "COMPLETE"
 ABSENT = "absent"
+RECOVERY_PLAN = "RECOVERY.json"
 DEFERRED_SIGNALS = tuple(
     getattr(signal, name)
     for name in ("SIGINT", "SIGTERM", "SIGHUP")
@@ -82,6 +86,16 @@ class Outcome(NamedTuple):
 
 
 Move = tuple[Path, Path]
+
+
+class Swap(NamedTuple):
+    """A restore's swap: where its staged copies and the replaced set go,
+    and the live set's inventory before it, for a recovery plan."""
+
+    history: Path
+    staging: Path
+    away: Path
+    before: dict[str, str]
 
 
 def where(project: Path) -> Path:
@@ -127,17 +141,46 @@ def members(history: Path) -> tuple[str, ...]:
 def _outside(path: Path, history: Path, names: Sequence[str], what: str) -> None:
     """Refuse ``path`` as a member or inside one: a snapshot there copied
     into itself, or created the queue directory (2026-12-18 review)."""
-    resolved = path.resolve()
     for name in names:
-        member = (history.parent / name).resolve()
-        if resolved == member or member in resolved.parents:
-            raise SnapshotError(f"{what} {path} is in the served-history set ({name})")
+        if _within(path, history.parent / name):
+            raise SnapshotError(
+                f"{what} {path} is in the served-history set ({name}), as the"
+                " file system compares names"
+            )
 
 
 def _apart(snapshot: Path, away: Path) -> None:
-    one, other = snapshot.resolve(), away.resolve()
-    if one == other or one in other.parents or other in one.parents:
+    if _within(away, snapshot) or _within(snapshot, away):
         raise SnapshotError(f"{away} and {snapshot} overlap")
+
+
+def _within(path: Path, container: Path) -> bool:
+    """Whether ``path`` is ``container`` or lies inside it, as the file
+    system sees it: one of its existing ancestors is ``container`` itself,
+    however spelt, or, for parts not created yet, its names match without
+    regard to case or Unicode normalization, as macOS volumes compare them.
+    Compared as strings, a case variant of an absent history became a
+    snapshot directory at the live history's path, and ``Snapshot/away``
+    went inside ``snapshot`` (2026-12-18 review)."""
+    path, container = path.resolve(), container.resolve()
+    if _present(container):
+        identity = _identity(container)
+        if any(
+            _present(candidate) and _identity(candidate) == identity
+            for candidate in (path, *path.parents)
+        ):
+            return True
+    folded = _folded(container)
+    return _folded(path)[: len(folded)] == folded
+
+
+def _identity(path: Path) -> tuple[int, int]:
+    found = path.stat()
+    return found.st_dev, found.st_ino
+
+
+def _folded(path: Path) -> tuple[str, ...]:
+    return tuple(unicodedata.normalize("NFC", part).casefold() for part in path.parts)
 
 
 def inventory(root: Path, names: Sequence[str]) -> dict[str, str]:
@@ -234,14 +277,16 @@ def _copy_member(source: Path, target: Path) -> None:
         shutil.copy2(source, target)
 
 
-def _flush_tree(root: Path) -> None:
-    """Flush every file and directory under ``root``, deepest first, and
-    the directory that holds it."""
-    for directory, _, files in root.walk(top_down=False):
-        for name in files:
-            flush_to_storage(directory / name)
-        flush_to_storage(directory)
-    flush_to_storage(root.parent)
+def _flush_saved(snapshot: Path, saved: dict[str, str]) -> None:
+    """Flush every path the checked inventory records, deepest first, then
+    the snapshot and the directory that holds it. Walking the copy instead
+    passed over a directory it could not list, and ``COMPLETE`` followed
+    without its archives on disk (2026-12-18 review)."""
+    copied = [path for path, kind in saved.items() if kind != ABSENT]
+    for relative in sorted(copied, key=lambda path: path.count("/"), reverse=True):
+        flush_to_storage(snapshot / relative)
+    flush_to_storage(snapshot)
+    flush_to_storage(snapshot.parent)
 
 
 def _publish(path: Path, text: str) -> None:
@@ -285,6 +330,11 @@ def save(history: Path, snapshot: Path) -> Outcome:
     history, snapshot = _history(history), snapshot.absolute()
     names = members(history)
     _outside(snapshot, history, names, "the snapshot")
+    if _present(snapshot):
+        raise SnapshotError(
+            f"{snapshot} already exists: save to a new directory. An existing"
+            " one is left as it is: it may be a completed save"
+        )
     with ExitStack() as stack:
         _hold(stack, history)
         live = inventory(history.parent, names)
@@ -296,8 +346,8 @@ def save(history: Path, snapshot: Path) -> Outcome:
             if _present(snapshot / COMPLETE):
                 raise  # it says to delete the snapshot
             raise SnapshotError(
-                f"{error}; {snapshot} has no {COMPLETE} and is never restored:"
-                " delete it and save again"
+                f"{error}; {snapshot}, which this save created, has no"
+                f" {COMPLETE} and is never restored: delete it and save again"
             ) from error
         return Outcome(live)
 
@@ -309,7 +359,7 @@ def _fill(
         if live[name] != ABSENT:
             _copy_member(root / name, snapshot / name)
     _check(live, snapshot, names, "the copy")
-    _flush_tree(snapshot)
+    _flush_saved(snapshot, live)
     recorded = json.dumps(live, indent=1, sort_keys=True)
     _publish(snapshot / INVENTORY, recorded)
     _mark_complete(snapshot, recorded)
@@ -354,9 +404,10 @@ def restore(history: Path, snapshot: Path, away: Path) -> Outcome:
                 if recorded[name] != ABSENT:
                     _copy_member(snapshot / name, staging / name)
             _check(recorded, staging, names, "the staged copy")
+            swap = Swap(history, staging, away, inventory(root, names))
             away.mkdir(mode=0o700)
             with _deferred_signals() as received:
-                _install(root, staging, away, names, recorded)
+                _install(swap, names, recorded)
         except StrandedError:
             raise  # the staging directory may hold a member
         except BaseException:
@@ -394,47 +445,115 @@ def _deferred_signals() -> Iterator[list[int]]:
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
-def _install(
-    root: Path,
-    staging: Path,
-    away: Path,
-    names: Sequence[str],
-    recorded: dict[str, str],
-) -> None:
+def _install(swap: Swap, names: Sequence[str], recorded: dict[str, str]) -> None:
     """Rename every live member into ``away``, every staged one into place,
     and check the result. Any failure or exception, the check's included,
     undoes every rename: a failed check had reported a stop after the set
     was replaced (2026-12-18 review)."""
+    root = swap.history.parent
     moves: list[Move] = []
     try:
         for name in names:
             if _present(root / name):
-                _rename(root / name, away / name, moves)
+                _rename(root / name, swap.away / name, moves)
         for name in names:
             if recorded[name] != ABSENT:
-                _rename(staging / name, root / name, moves)
+                _rename(swap.staging / name, root / name, moves)
         _check(recorded, root, names, "the restored set")
     except BaseException as error:
-        _revert(moves, error, staging)
+        _revert(swap, moves, error)
 
 
-def _revert(moves: list[Move], error: BaseException, staging: Path) -> NoReturn:
+def _revert(swap: Swap, moves: list[Move], error: BaseException) -> NoReturn:
     cause = str(error) or type(error).__name__
     if left := _undo(moves):
-        steps = "\n  ".join(
-            f"mv {shlex.quote(str(now))} {shlex.quote(str(then))}" for now, then in left
-        )
         raise StrandedError(
             f"the restore stopped ({cause}), and so did undoing it, so the live"
-            " set is split. With the jobs still stopped, run in this order:\n"
-            f"  {steps}\nthen remove {shlex.quote(str(staging))}, which holds"
-            " only copies of the snapshot, and run the restore again with a new"
-            " --away"
+            f" set is split. {_recovery(swap, left)}"
         ) from error
     raise SnapshotError(
         f"the restore stopped ({cause}); every rename was undone, so the live"
         " set is as it was: fix the cause and run the restore again"
     ) from error
+
+
+def _recovery(swap: Swap, left: list[Move]) -> str:
+    """Write the plan that puts the set back, and say how to run it.
+
+    Printed ``mv`` commands had no guard: run under ``sh``, a failed move
+    let the later ones go on, the shell exited 0, and running them again
+    lost the live index; an occupied target nests a directory inside it
+    (2026-12-18 review). ``recover`` moves only onto a vacant path, records
+    each move, stops at the first failure, and resumes there."""
+    plan = {
+        "history": str(swap.history),
+        "staging": str(swap.staging),
+        "away": str(swap.away),
+        "before": swap.before,
+        "moves": [[str(now), str(then)] for now, then in left],
+        "done": 0,
+    }
+    text = json.dumps(plan, indent=1)
+    path = swap.away / RECOVERY_PLAN
+    command = "uv run python scripts/history_snapshot.py recover --plan"
+    try:
+        atomic_write_text(text, path, durable=True)
+    except (OSError,) as error:  # noqa: B013 -- the plan goes on stderr instead
+        return (
+            f"Its recovery plan could not be written to {path} ({error}): save"
+            " the plan below as a file outside the history's directory and,"
+            f" with the jobs still stopped, run `{command} FILE`:\n{text}"
+        )
+    return (
+        f"With the jobs still stopped, run:\n  {command} {shlex.quote(str(path))}\n"
+        "It moves each member back only onto a vacant path, stops at the"
+        " first move that fails, and resumes there when run again; then run"
+        " the restore again"
+    )
+
+
+def recover(plan_path: Path) -> Outcome:
+    """Put back the set a stranded restore split, from its plan."""
+    plan_path = plan_path.absolute()
+    plan = json.loads(plan_path.read_text())
+    history = _history(Path(plan["history"]))
+    names = members(history)
+    with ExitStack() as stack:
+        _hold(stack, history)
+        moves = [(Path(now), Path(then)) for now, then in plan["moves"]]
+        for index in range(int(plan["done"]), len(moves)):
+            now, then = moves[index]
+            try:
+                _move_back(now, then)
+                plan["done"] = index + 1
+                atomic_write_text(json.dumps(plan, indent=1), plan_path, durable=True)
+            except (OSError, SnapshotError) as error:
+                raise StrandedError(
+                    f"recovery stopped moving {now} to {then} ({error}); no later"
+                    " move was made: fix the cause and run the same command"
+                    " again, which resumes there"
+                ) from error
+        try:
+            _check(plan["before"], history.parent, names, "the recovered set")
+        except SnapshotError as error:
+            raise StrandedError(f"{error}\n{plan['staging']} is kept") from error
+        shutil.rmtree(plan["staging"])
+        _discard(plan_path)
+        with suppress(OSError):
+            Path(plan["away"]).rmdir()
+    return Outcome(plan["before"])
+
+
+def _move_back(now: Path, then: Path) -> None:
+    """One move of a recovery plan. Its first move left to make may have
+    been made already, before the plan recorded it."""
+    match _present(now), _present(then):
+        case True, False:
+            _rename_new(now, then)
+        case False, True:
+            return
+        case both, _:
+            raise SnapshotError("both exist" if both else "neither exists")
 
 
 def _present(path: Path) -> bool:
@@ -462,8 +581,8 @@ def _undo(moves: list[Move]) -> list[Move]:
     """Undo ``moves``, newest first. At the first that cannot be undone,
     stop, and return it and the older ones as (where it is now, where it
     goes), in the order to move them: going on had put a live member back
-    on a path the failed undo still held, and the printed move then took
-    it away again (2026-12-18 review)."""
+    on a path the failed undo still held, and the move left to make then
+    took it away again (2026-12-18 review)."""
     for index in range(len(moves) - 1, -1, -1):
         source, target = moves[index]
         try:
@@ -484,6 +603,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         command.add_argument("--history", type=Path, required=True)
         command.add_argument("--snapshot", type=Path, required=True)
     restoring.add_argument("--away", type=Path, required=True)
+    recovering = commands.add_parser(
+        "recover", help="put back a set a stranded restore split"
+    )
+    recovering.add_argument("--plan", type=Path, required=True)
     return parser.parse_args(argv)
 
 
@@ -494,6 +617,9 @@ def _run(args: argparse.Namespace) -> str:
         case "save":
             outcome = save(args.history, args.snapshot)
             verb = f"saved {args.snapshot.absolute()}"
+        case "recover":
+            outcome = recover(args.plan)
+            verb = "recovered the set as it was before the restore; run it again"
         case _:
             outcome = restore(args.history, args.snapshot, args.away)
             verb = (

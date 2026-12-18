@@ -376,9 +376,13 @@ writer on its own copy, as below, avoids both.
    copies the members that exist, checks and flushes the copy, and writes
    `COMPLETE` last. It refuses while a job holds the history lock, a
    member that is a link (the older writer would write through it into the
-   snapshot's files too: replace the link with what it names first), and
-   a snapshot inside the set. When it fails it exits 1 and leaves no
-   `COMPLETE`: delete `SNAP` and save again.
+   snapshot's files too: replace the link with what it names first), a
+   snapshot inside the set (names compared as the file system compares
+   them, so a case variant counts), and a `SNAP` that exists, which it
+   leaves as it is: never delete a `SNAP` that holds `COMPLETE`, which may
+   be the only completed save. A save that fails after creating `SNAP`
+   exits 1, leaves no `COMPLETE` there, and says so: delete that directory
+   and save again.
 
    Record each issue's station rows by revision and build, from the
    project directory:
@@ -424,10 +428,24 @@ writer on its own copy, as below, avoids both.
      included. Fix the cause and run the same command again;
    - 3, printing `RECOVERY NEEDED`, when an undo failed too and the live
      set is split. It stops undoing at that failure, so a later undo cannot
-     land on a path it still holds, and prints the remaining moves,
-     quoted. With the jobs still stopped, run them in the order printed,
-     remove the `.restore-*` directory it names (it then holds only copies
-     of the snapshot), and run the restore again with a new `AWAY`.
+     land on a path it still holds, and writes the moves that remain to
+     `AWAY/RECOVERY.json`. With the jobs still stopped, fix the cause and
+     run the command it prints:
+
+     ```sh
+     uv run python scripts/history_snapshot.py recover --plan "$AWAY/RECOVERY.json"
+     ```
+
+     It makes the moves in order, each only onto a vacant path (`mv` onto
+     an existing directory moves into it), records each in the plan, and
+     stops at the first that fails, moving nothing after it (exit 3, with
+     the move it stopped at); run it again to resume there. Once every
+     move is made and the live set matches the plan's record of it before
+     the restore, it removes the `.restore-*` directory, which then holds
+     only copies of the snapshot, the plan and the empty `AWAY`, and exits
+     0: run the restore again. Do not make the moves by hand. When even the
+     plan cannot be written, it is printed instead: save it as a file
+     outside the history's directory and pass that to `--plan`.
 
    Never copy saved files over the live directory by hand: an archive the
    older writer left under another spelling of its issue stays beside the

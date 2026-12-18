@@ -1819,7 +1819,13 @@ The queue keeps the order documents were served in:
   served again while the archive of … could not be read, so whether it
   came before or after the archive's document (…) cannot be told …`):
   set its `archive_before` to the digest the message gives if it was served
-  last, or its `outcome` to `dropped` to keep the archive. Queued with no
+  last, or its `outcome` to `dropped` to keep the archive. An entry of the
+  issue behind it, still to run and queued with the archive read as it is
+  now, settles it: that one was served after both, so the copy drops and
+  it runs (`dropped … : it was served again while its archive could not
+  be read, and …, served after it, found the archive as it is now`).
+  Otherwise the copy held back that entry too, and stations went on
+  scoring the older build's document. Queued with no
   baseline it replaced a document an older build served after it, and
   taken for a retry it was lost when served after one. Any other document, including
   one served again after a newer one of its issue, after its own entry
@@ -2292,9 +2298,9 @@ stays visible and recovery scheduling is still attempted.
 ## Served-history snapshot
 
 `uv run python scripts/history_snapshot.py where --project PROJECT`, `…
-save --history HISTORY --snapshot SNAP` and `… restore --history HISTORY
---snapshot SNAP --away AWAY` save the served history as one set before a
-rollback and put it back to roll forward
+save --history HISTORY --snapshot SNAP`, `… restore --history HISTORY
+--snapshot SNAP --away AWAY` and `… recover --plan PLAN` save the served
+history as one set before a rollback and put it back to roll forward
 ([runbook](../launchd/runtime-cutover.md#keep-history-across-a-rollback)).
 The set is everything beside `HISTORY` that the history needs: the history
 itself, its `.surrogate-issues.json` index, `served_forecasts/`,
@@ -2307,19 +2313,25 @@ absent, and none may be a link.
 - `--history` must be absolute: a relative one, resolved from another
   checkout, named another runtime, whose save recorded every member absent.
   `SNAP` and `AWAY` may be relative; they are made absolute first, and may
-  not be a member or lie inside one, nor overlap each other.
+  not be a member or lie inside one, nor overlap each other, compared as
+  the file system compares them: an existing ancestor that is the other
+  path itself, however spelt, or, for parts not created yet, names equal
+  but for case or Unicode normalization (macOS volumes ignore both).
 - `save` refuses while a job holds the history lock, a member that is a
   link or holds one (the older writer writes through a link into the
-  snapshot's files too), and a `SNAP` that exists. It records the set's
+  snapshot's files too), and a `SNAP` that exists, which it leaves as it
+  is (it may be a completed save). It records the set's
   exact inventory in `INVENTORY.json`: every path's type, every file's size
   and SHA-256, and each missing member as absent; only a missing member
   counts as absent, and any other error reading one stops the save. It
   copies the members that exist, checks the copy against the inventory,
-  flushes every copied file and directory (`F_FULLFSYNC` on macOS), and
-  writes `COMPLETE`, holding the inventory's SHA-256, last, flushed with
-  its directory. A save that fails leaves no `COMPLETE`, also when the
-  marker's own flush fails (it is removed; if even that fails, the message
-  says to delete `SNAP`), and says to delete `SNAP` and save again.
+  flushes every file and directory the inventory records, deepest first,
+  then `SNAP` and its parent (`F_FULLFSYNC` on macOS; any failure stops the
+  save), and writes `COMPLETE`, holding the inventory's SHA-256, last,
+  flushed with its directory. A save that fails after creating `SNAP`
+  leaves no `COMPLETE` there, also when the marker's own flush fails (it is
+  removed; if even that fails, the message says to delete `SNAP`), and
+  says to delete that directory and save again.
 - `restore` refuses a snapshot without a `COMPLETE` that names its
   inventory, or whose content differs from it in any way (a missing,
   extra, changed or retyped path, at its top level too, where only
@@ -2332,16 +2344,24 @@ absent, and none may be a link.
   set. A member recorded absent stays absent. `SIGINT`, `SIGTERM` and
   `SIGHUP` wait until the swap and its check end. Any failure or exception
   in them, the check's included, undoes every rename, newest first. When
-  an undo fails, it stops there and prints the moves that remain, quoted,
-  in the order to run them.
+  an undo fails, it stops there and writes the moves that remain, with
+  the live set's inventory from before the swap, to `AWAY/RECOVERY.json`
+  (printed instead when that fails), and prints the `recover` command.
+- `recover --plan PLAN` takes the history lock and makes the plan's moves
+  in order from the first not yet recorded, each only onto a vacant path,
+  recording each in the plan; a move whose source is gone and whose
+  target exists was made before it could be recorded. It stops at the
+  first move that fails, or whose source and target both exist or neither
+  does, making no later move. Once all are made, it checks the live set
+  against the plan's inventory, then removes the `.restore-*` directory,
+  the plan and the empty `AWAY`.
 
-Exit status: 0 when done (`saved …` or `restored …`, with the absent
-members; a signal held during the swap is noted on stderr); 1 when it
-stopped with the live set as it was (`stopped: …` on stderr): fix the cause
-and run it again; 3 when the live set is split (`RECOVERY NEEDED: …`): with
-the jobs still stopped, run the printed moves in order, remove the
-`.restore-*` directory it names, which then holds only copies, and run the
-restore again with a new `AWAY`.
+Exit status: 0 when done (`saved …`, `restored …` or `recovered …`, with
+the absent members; a signal held during the swap is noted on stderr); 1
+when it stopped with the live set as it was (`stopped: …` on stderr): fix
+the cause and run it again; 3 when the live set is split (`RECOVERY NEEDED:
+…`): with the jobs still stopped, fix the cause and run the `recover`
+command it prints, again until it exits 0, then run the restore again.
 
 ## `recover`
 

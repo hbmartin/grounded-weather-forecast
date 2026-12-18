@@ -557,20 +557,25 @@ adheres to [Semantic Versioning](https://semver.org/).
   A document served again while its archive cannot be read is queued with
   the pending entry's known baseline, marked `baseline_unread`, and waits
   for an operator when the archive then holds something else, since it
-  may have been served before or after an older build's document. The
+  may have been served before or after an older build's document, unless
+  an entry behind it, queued with the archive read as it is now, settles
+  it. The
   rollback runbook finds the jobs' history and saves and restores the
   served-history set with the new `scripts/history_snapshot.py` (`where`,
-  `save`, `restore`):
+  `save`, `restore`, `recover`):
   - an exact inventory (types, sizes, SHA-256, absences) and a `COMPLETE`
-    marker written last, after every copied file and directory is flushed,
-    and removed when its own publication fails;
+    marker written last, after every file and directory the inventory
+    records is flushed, and removed when its own publication fails; an
+    existing snapshot is refused and left as it is;
   - an absolute `--history`; links in the set, and a snapshot or `AWAY`
-    inside it, are refused;
+    inside it, compared as the file system compares names, are refused;
   - a restore refuses an incomplete or altered snapshot (top level
     included) before touching live files, verifies a staged copy, swaps by
     rename (never onto an existing path) with signals held, undoes every
     rename on any failure, its final check's included, and when an undo
-    fails prints the remaining moves in order, quoted, and exits 3.
+    fails writes the remaining moves to a plan and exits 3; `recover`
+    makes them one at a time, each only onto a vacant path, stopping at
+    the first failure and resuming there.
 
   The README links the runbook by its absolute documentation URL, which
   the PyPI metadata gate (`pyroma --strict`) requires. `latest_publish_attempt.json`
