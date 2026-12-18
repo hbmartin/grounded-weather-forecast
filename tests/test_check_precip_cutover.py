@@ -1,15 +1,21 @@
 """The rain cutover checker decides on every served hourly slice."""
 
+import dataclasses
 import hashlib
 import importlib
 import json
+import subprocess
+import sys
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import polars as pl
 import pytest
 from conftest import write_config
+from filelock import FileLock, Timeout
+
+from grounded_weather_forecast.dataset.matrix import DatasetPaths, _publish_dataset
 
 HOURLY = ("0-1h", "1-3h", "3-6h", "6-12h", "12-24h", "24-48h", "48-96h")
 CURRENT = {"dataset": "d", "config": "c", "code": "new"}
@@ -189,11 +195,23 @@ def snapshot(checker, fingerprint="d"):
     return checker.LiveDatasetSnapshot(fingerprint, empty, empty, empty)
 
 
-def run(checker, monkeypatch, tmp_path, *args, code="new", live="d"):
-    """``live`` is what the live manifest names when the run ends."""
+def held(fingerprint):
+    @contextmanager
+    def held_live_dataset(_config):
+        yield fingerprint
+
+    return held_live_dataset
+
+
+def run(checker, monkeypatch, tmp_path, *args, code="new", start="d", live="d"):
+    """``start`` is the dataset the run verifies first, ``live`` the one it
+    verifies at the end (``None``: the real one under ``tmp_path/data``)."""
     write_config(tmp_path)
-    monkeypatch.setattr(checker, "verified_inputs", lambda _config: snapshot(checker))
-    monkeypatch.setattr(checker, "live_fingerprint", lambda _config: live)
+    monkeypatch.setattr(
+        checker, "verified_inputs", lambda _config: snapshot(checker, start)
+    )
+    if live is not None:
+        monkeypatch.setattr(checker, "held_live_dataset", held(live))
     monkeypatch.setattr(
         checker,
         "identities",
@@ -379,32 +397,156 @@ def test_a_dataset_rebuilt_during_the_run_stops(
     assert reuse or not (tmp_path / "fresh" / "elect_fits_identities.json").exists()
 
 
-def test_an_unreadable_manifest_at_the_end_stops(
+def publish(directory, value=1):
+    """A complete live dataset, published by the real publisher."""
+    paths = DatasetPaths.in_dir(directory)
+    frames = {
+        field.name: (getattr(paths, field.name), pl.DataFrame({"x": [value]}))
+        for field in dataclasses.fields(DatasetPaths)
+        if field.name != "manifest"
+    }
+    return _publish_dataset(
+        frames, paths.manifest, sources=("nws",), snapshots=1
+    ).fingerprint
+
+
+def on_the_live_dataset(checker, monkeypatch, tmp_path):
+    """A run that verifies the real dataset under ``tmp_path/data`` at the
+    end; returns its fingerprint, which the run's rows carry."""
+    fingerprint = publish(tmp_path / "data")
+    monkeypatch.setattr(
+        checker, "backtest_scores", backtest_from({**CURRENT, "dataset": fingerprint})
+    )
+    return fingerprint
+
+
+def test_a_half_published_dataset_at_the_end_stops(
     tmp_path, monkeypatch, capsys, checker
 ):
-    def unreadable(_config):
-        raise KeyError("fingerprint")
-
-    monkeypatch.setattr(checker, "backtest_scores", backtest_from())
-    fresh = tmp_path / "fresh"
-    write_config(tmp_path)
-    monkeypatch.setattr(checker, "verified_inputs", lambda _config: snapshot(checker))
-    monkeypatch.setattr(checker, "live_fingerprint", unreadable)
-    monkeypatch.setattr(checker, "elect", only_method)
-    monkeypatch.chdir(tmp_path)
-    argv = ["--config", str(tmp_path / "config.toml"), "--out", str(fresh), "hourly"]
-    assert checker.main(argv) == 1
-    assert "the live manifest could not be read again: 'fingerprint'" in (
-        capsys.readouterr().out
+    """A publication that replaced a member file and failed before the
+    manifest kept the fingerprint, so the run said PROCEED (2026-12-18
+    review). Every file is checked against the manifest again."""
+    start = on_the_live_dataset(checker, monkeypatch, tmp_path)
+    pl.DataFrame({"x": [2]}).write_parquet(
+        DatasetPaths.in_dir(tmp_path / "data").hourly_matrix
     )
+    fresh = tmp_path / "fresh"
+    args = ("--out", str(fresh), "hourly")
+    assert run(checker, monkeypatch, tmp_path, *args, start=start, live=None) == 1
+    assert (
+        "problem: the live dataset could not be verified again: hourly_matrix"
+        " differs from the published manifest"
+    ) in capsys.readouterr().out
     assert not (fresh / "elect_fits_identities.json").exists()
 
 
-def test_the_live_fingerprint_is_the_manifest_s(tmp_path, checker):
-    config = SimpleNamespace(dataset=SimpleNamespace(dir=tmp_path))
-    assert checker.live_fingerprint(config) == "unknown"
-    (tmp_path / "manifest.json").write_text(json.dumps({"fingerprint": "e"}))
-    assert checker.live_fingerprint(config) == "e"
+def test_the_receipt_is_written_under_the_publication_lock(
+    tmp_path, monkeypatch, checker
+):
+    """Released before the receipt, the lock let a newer dataset publish in
+    between, and the receipt named the old one (2026-12-18 review)."""
+    start = on_the_live_dataset(checker, monkeypatch, tmp_path)
+    held: list[bool] = []
+    write = checker.write_receipt
+
+    def under_the_lock(directory, receipt):
+        try:
+            FileLock(tmp_path / "data" / "dataset.lock", timeout=0).acquire()
+        except (Timeout,):  # noqa: B013 -- project convention
+            held.append(True)
+        else:
+            held.append(False)
+        write(directory, receipt)
+
+    monkeypatch.setattr(checker, "write_receipt", under_the_lock)
+    fresh = tmp_path / "fresh"
+    args = ("--out", str(fresh), "hourly")
+    assert run(checker, monkeypatch, tmp_path, *args, start=start, live=None) == 0
+    assert held == [True]
+    assert (fresh / "elect_fits_identities.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("damage", "problem"),
+    [
+        (
+            lambda data: (data / "manifest.json").write_text("[]"),
+            "the live dataset could not be verified again: invalid live dataset"
+            " manifest",
+        ),
+        (
+            lambda data: (data / "manifest.json").unlink(),
+            "the live dataset could not be verified again: live dataset files"
+            " exist without a manifest",
+        ),
+    ],
+)
+def test_a_manifest_damaged_by_the_end_is_a_reason(
+    tmp_path, monkeypatch, capsys, checker, damage, problem
+):
+    """A manifest replaced with other JSON raised a traceback, not the
+    documented STOP (2026-12-18 review)."""
+    start = on_the_live_dataset(checker, monkeypatch, tmp_path)
+    real_backtest = checker.backtest_scores
+
+    def then_damaged(*args):
+        damage(tmp_path / "data")
+        return real_backtest(*args)
+
+    monkeypatch.setattr(checker, "backtest_scores", then_damaged)
+    args = ("--out", str(tmp_path / "fresh"), "hourly")
+    assert run(checker, monkeypatch, tmp_path, *args, start=start, live=None) == 1
+    out = capsys.readouterr().out
+    assert f"problem: {problem}" in out
+    assert out.splitlines()[-1].startswith("STOP: ")
+
+
+def test_a_checker_removed_before_the_end_is_a_reason(
+    tmp_path, monkeypatch, capsys, checker
+):
+    digests = iter(["ran"])
+
+    def removed():
+        if (digest := next(digests, None)) is None:
+            raise FileNotFoundError(2, "No such file or directory")
+        return digest
+
+    monkeypatch.setattr(checker, "checker_digest", removed)
+    monkeypatch.setattr(checker, "backtest_scores", backtest_from())
+    fresh = tmp_path / "fresh"
+    assert run(checker, monkeypatch, tmp_path, "--out", str(fresh), "hourly") == 1
+    assert (
+        "problem: this checker's source could not be read again: [Errno 2] No such"
+        " file or directory"
+    ) in capsys.readouterr().out
+    assert not (fresh / "elect_fits_identities.json").exists()
+
+
+def test_the_digest_names_the_bytes_that_run(tmp_path, checker):
+    """Python loaded the script before ``main`` read it, so a replacement in
+    between was named in a receipt the original code wrote (2026-12-18
+    review): the bytes digested are the bytes executed."""
+    script = tmp_path / "stand_in.py"
+    script.write_text(
+        "def main(argv, *, checker):\n    return list(argv), checker, 'stand-in'\n"
+    )
+    assert checker.run_pinned(script, ["--x"]) == (
+        ["--x"],
+        hashlib.sha256(script.read_bytes()).hexdigest(),
+        "stand-in",
+    )
+
+
+def test_the_script_runs_pinned_from_the_command_line():
+    script = Path(__file__).resolve().parents[1] / "scripts" / "check_precip_cutover.py"
+    done = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "--scores" in done.stdout
 
 
 def test_the_receipt_names_the_checker_that_ran(tmp_path, monkeypatch, capsys, checker):

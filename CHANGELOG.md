@@ -532,7 +532,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   that file, so a retry that copied it to the canonical name no longer
   dropped its own document; an entry round 11 (513dfb5) queued as `absent`
   beside such a file is rebased on it, durably, before the copy, where
-  this build dropped it as superseded. `latest_publish_attempt.json`
+  this build dropped it as superseded; the file is validated by the
+  archive reader first. Entries now record `archive_scope`, and a round-11
+  entry whose canonical file changed since (a round-11 retry's copy and
+  another build's document look alike) waits for an operator
+  (`AmbiguousRepairError`) instead of being dropped. A repair completes
+  only once its archive reads back, where one beside a corrupt legacy file
+  reported completion. A note the queue directory refuses goes to
+  `history_repairs.notes.json`, which the dashboard reads. `latest_publish_attempt.json`
   records `history_error`, `history_repairs_pending` and
   `history_repair_notes`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last
@@ -553,10 +560,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   dataset lock, matched to one manifest (none stops it), requires every
   score row to carry the current identities, creates its `--out`, and
   writes its receipt last and atomically, binding the identities, its own
-  digest, taken before the fits, and each score file's digest. Before the
-  verdict it reads the live manifest again under the lock, and its own
-  source: a dataset rebuilt or a script replaced during the run stops it,
-  where the first version said PROCEED for the superseded dataset. A
+  digest, and each score file's digest. Before the verdict it checks every
+  live file against the manifest again and writes the receipt while
+  holding the dataset lock, and reads its own source: a dataset rebuilt,
+  half-published or unverifiable, or a script replaced during the run
+  stops it, with the reason rather than a traceback, where the first
+  version said PROCEED for the superseded dataset. The script digests its
+  own file and runs exactly those bytes, so the receipt names the code
+  that ran. A
   product whose backtest returns no rows has no identity to check. It can
   re-elect saved scores (`--scores`), parsing exactly the bytes it checked:
   exit 2, `UNCHECKED`, when they carry no receipt.

@@ -136,6 +136,12 @@ class HistoryChangedError(ValueError):
     """The history file was replaced during every read of its archives."""
 
 
+class AmbiguousRepairError(ValueError):
+    """A queued document whose archive changed in a way that cannot say
+    whether another build served the issue since; it waits for an operator.
+    """
+
+
 class HistoryDeferredError(Exception):
     """A served document's history could not be completed now.
 
@@ -1212,7 +1218,7 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
         if cause is not None:
             waiting.add(issue)
             notify(f"held back the queued history of {issue}: {cause}")
-            note_attempt(entries[0], cause)
+            _note(entries[0], cause, notify)
             continue
         if (kept := _remove_entries(entries)) is not None:
             # Complete, so it runs again harmlessly next time; the entry
@@ -1221,13 +1227,20 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
             entry, error = kept
             waiting.add(issue)
             notify(f"kept the completed queue entries of {issue}: {_cause(error)}")
-            note_attempt(
+            _note(
                 entry,
                 f"completed, but its queue entry could not be removed: {_cause(error)}",
+                notify,
             )
         for outcome in outcomes:
             notify(outcome)
     return waiting
+
+
+def _note(entry: HistoryRepair, cause: str, notify: Callable[[str], None]) -> None:
+    """Record why ``entry``'s issue waits, saying so when nothing could."""
+    if (failure := note_attempt(entry, cause)) is not None:
+        notify(f"could not record why {entry.issue} waits: {failure}")
 
 
 def _remove_entries(
@@ -1284,40 +1297,57 @@ def _complete_repair(
     existing = load_history(path)
     same_issue = _issue_rows(existing, fresh)
     _record(path, existing, same_issue, forecast, fresh, document)
+    # Complete only once the archive reads back as the document: beside a
+    # corrupt legacy file, a repair said it completed and removed its entry
+    # while the issue's archive stayed unusable (2026-12-18 review).
+    archived = load_archived_document(path, cast(str, repair.issue))
+    if archived is None or archived.forecast != forecast:
+        raise ForecastArchiveError(
+            f"the archive of {repair.issue} does not read back as its repaired document"
+        )
     return (
         f"completed the queued history of {repair.issue} "
         f"(build {repair.serving_build or 'not recorded'})"
     )
 
 
+def _legacy_absent(entry: HistoryRepair) -> bool:
+    """Queued as absent before legacy-named files were tracked, so a legacy
+    file may have held the issue's archive then (``ARCHIVE_SCOPE``)."""
+    return entry.archive_before == ARCHIVE_ABSENT and entry.archive_scope is None
+
+
 def _legacy_baselines(
     path: Path, entries: Sequence[HistoryRepair]
 ) -> list[HistoryRepair]:
-    """``entries``, those queued as ``ARCHIVE_ABSENT`` beside a legacy alias
-    durably rebased on the alias's digest before anything seeds the
+    """``entries``, those queued as absent before legacy files were tracked
+    durably rebased on the legacy file's digest before anything seeds the
     canonical name.
 
     Round 11 (513dfb5) fingerprinted the canonical name alone, so it queued
-    an issue archived only under an alias as absent. This build reads the
-    alias there, took the difference for an outside writer, and dropped the
-    queued document (2026-12-18 review). Every build writes the canonical
-    name, so while it is still absent nothing served the issue since, and
-    the alias is what was archived when the entry was queued. Seeding then
-    deletes the alias, so the entry must name its digest first; one that
-    cannot be rewritten waits.
+    an issue archived only under a legacy name as absent. This build reads
+    the legacy file there, took the difference for an outside writer, and
+    dropped the queued document (2026-12-18 review). Every build writes the
+    canonical name, so while it is still absent nothing served the issue
+    since, and the legacy file is what was archived when the entry was
+    queued. Seeding then deletes it, so the entry must name its digest
+    first; one that cannot be rewritten waits. The archive reader validates
+    the legacy file first: rebased on a corrupt one, a repair completed
+    beside it and the issue's archive stayed unusable (2026-12-18 review).
+    Once the canonical name exists, ``_superseded`` decides.
     """
-    if all(entry.archive_before != ARCHIVE_ABSENT for entry in entries):
+    if not any(_legacy_absent(entry) for entry in entries):
         return list(entries)
     issue = cast(str, entries[0].issue)
     target = path.parent / "served_forecasts" / _archive_name(issue)
     if target.exists() or target.is_symlink():
-        return list(entries)  # served since: ``_superseded`` decides
-    if (state := _archive_state(path, issue)) is None:
-        raise ForecastArchiveUnreadableError(f"cannot read the archive of {issue}")
-    if state == ARCHIVE_ABSENT:
         return list(entries)
+    if load_archived_document(path, issue) is None:  # raises when unusable
+        return list(entries)
+    if (state := _archive_state(path, issue)) in (None, ARCHIVE_ABSENT):
+        raise ForecastArchiveUnreadableError(f"cannot read the archive of {issue}")
     return [
-        rebaseline(entry, state) if entry.archive_before == ARCHIVE_ABSENT else entry
+        rebaseline(entry, cast(str, state)) if _legacy_absent(entry) else entry
         for entry in entries
     ]
 
@@ -1342,6 +1372,13 @@ def _superseded(
     history. An older build serving again exactly a document the entry
     expects there (the one archived when it was queued, or one queued ahead
     of it) cannot be seen either.
+
+    An entry queued as absent before legacy files were tracked
+    (``_legacy_absent``) cannot tell either, once the canonical name exists:
+    a round-11 retry that copied a legacy file there and then failed looks
+    like another build serving the issue, and dropping it lost the queued
+    document (2026-12-18 review). It waits, flagged, for an operator
+    (``AmbiguousRepairError``).
     """
     if repair.archive_before is None:
         return False
@@ -1352,7 +1389,17 @@ def _superseded(
         repair.archive_before,
         *(document_digest(cast(str, entry.document)) for entry in (*ahead, repair)),
     }
-    return current not in expected
+    if current in expected:
+        return False
+    if _legacy_absent(repair):
+        raise AmbiguousRepairError(
+            f"{repair.path.name} was queued before legacy-named archives were"
+            f" tracked, and the archive of {issue} changed since: a copy of a"
+            " legacy file and another build's document look alike. Set its"
+            f" archive_before to {current} to complete it, or move it aside to"
+            " keep the archive"
+        )
+    return True
 
 
 def _recorded(same_issue: pl.DataFrame, fresh: pl.DataFrame) -> bool:

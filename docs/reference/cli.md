@@ -1156,13 +1156,17 @@ it creates and which must not exist yet, and elects every slice under `mcs`
 with the configured references. Every score row must carry the current
 dataset fingerprint, config fingerprint and code identity; a product whose
 backtest returns no rows has none to check (missing hourly slices stop the
-run below). Before the verdict, it reads the live manifest again under the
-dataset lock, and the script's own bytes: a dataset rebuilt during the
-fits, or a script replaced during them, stops the run. Only then does it
-write `DIR/elect_fits_identities.json`, last and atomically: those
-identities, the SHA-256 of the script taken before the fits (the
-served-expression fit is the script's own code, which the code identity
-leaves out), the products, and the SHA-256 of each score file it wrote. `--scores DIR` instead
+run below). Before the verdict, it takes the dataset lock again and checks
+every live file against the manifest, as at the start, and reads the
+script's own bytes: a dataset rebuilt or half-published during the fits, a
+manifest that cannot be read, or a script replaced or removed during them
+stops the run with that reason. Only then, still holding the lock so
+nothing can publish in between, does it write
+`DIR/elect_fits_identities.json`, last and atomically: those identities,
+the SHA-256 of the script's bytes that ran (the script digests its own file
+and runs exactly those bytes; the served-expression fit is the script's own
+code, which the code identity leaves out), the products, and the SHA-256 of
+each score file it wrote. `--scores DIR` instead
 re-elects the files an earlier run wrote, writing nothing there: each file
 is read once and parsed from the bytes checked against the receipt. Exactly
 one of `--out` and `--scores` is required; with no product named it checks
@@ -1173,7 +1177,8 @@ to a method with a higher shared-case MAE, and the scores are bound to the
 current identities. It exits 1 (`STOP`) for an unverified live dataset; a
 slice missing from either fit, elected by neither, or without shared cases;
 no moved election; score rows of another dataset, config or code; a live
-dataset or a script that changed during the run; a receipt
+dataset that changed or cannot be verified at the end, or a script that
+changed during the run; a receipt
 of other identities, another version of the script, or another format; a
 score file whose bytes differ from its receipt's digest; or saved scores the
 receipt or directory does not cover. It exits 2 (`UNCHECKED`) when the rule
@@ -1810,7 +1815,18 @@ The queue keeps the order documents were served in:
   under a legacy name as `absent`; while the canonical file is still absent
   nothing has served the issue since, and such an entry is first rewritten,
   durably, to remember the legacy file before a repair copies and removes
-  it. An entry that cannot be rewritten waits.
+  it, once the archive reader has validated that file (a corrupt one holds
+  the issue back). An entry that cannot be rewritten waits. Entries now
+  record `archive_scope: "issue"`; one without it, queued as `absent`,
+  whose issue has a canonical file it did not expect cannot tell a round-11
+  retry's copy of the legacy file from another build's document, so it is
+  neither completed nor dropped: it waits with `AmbiguousRepairError: …`,
+  which names the archive's current digest. Set the entry's
+  `archive_before` to that digest to complete it, or move the entry aside
+  to keep the archive.
+- A repair counts as complete only once the issue's archive reads back as
+  its document: beside a corrupt legacy-named file it waits, with the
+  reader's error, until the file is fixed or moved aside.
 - An entry whose payload is not a valid forecast is held back with the error
   `malformed repair entry: …`; it blocks only its own issue, whose new
   documents queue behind it, and the dashboard names it. Move it aside to
@@ -1824,6 +1840,10 @@ entry …`. The cause is also recorded on the issue's oldest entry, as
 `last_error` and `last_tried_at`, rewriting the entry as durably as it was
 queued; so is a completed issue's entry that cannot be removed (`completed,
 but its queue entry could not be removed: …`), which runs again harmlessly.
+When the entry cannot be rewritten (a read-only queue directory), the note
+goes beside the queue, in `history_repairs.notes.json`, and the dashboard
+shows the newer of the two; when neither can be written, the run says so
+(`could not record why … waits: …`).
 If the document cannot be queued, the
 warning ends `repair not queued: …` and the dashboard raises a red
 `serving-history` alert; pending entries raise an amber one, which names the

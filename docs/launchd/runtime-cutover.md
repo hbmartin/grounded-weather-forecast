@@ -138,10 +138,13 @@ could not execute the launcher or its system-disk interpreter.
      method and gate reason (fallbacks included) and their MAE on the cases
      both fits scored. `--scores <dir>` re-elects from the files a run
      wrote, without backtesting, and stops when a score row, the receipt or
-     a file's bytes disagree with the current run. Either way it reads the
-     live manifest and its own source again before the verdict, and stops
-     if the dataset was rebuilt or the script changed during the run: do
-     not rebuild the dataset while it runs. The 2026-12-17 scores in
+     a file's bytes disagree with the current run. Either way it checks
+     every live dataset file against the manifest again before the verdict,
+     and holds the dataset lock while it writes the receipt; it stops if
+     the dataset was rebuilt, half-published or cannot be verified, or if
+     the script changed during the run: do not rebuild the dataset while it
+     runs. The receipt names the script bytes that ran, so run it from the
+     pinned workspace checkout. The 2026-12-17 scores in
      `runtime/scratch/r7-rain/` were scored on dataset `441d550d10bcbc32`,
      so re-electing them stops (exit 1) and cannot stand for this step.
      - **Proceed** (exit 0) only if every served hourly rain slice (`0-1h`
