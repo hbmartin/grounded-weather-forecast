@@ -49,6 +49,7 @@ from grounded_weather_forecast.serve.history import (
 from grounded_weather_forecast.serve.history_repairs import (
     REPAIR_DIRECTORY,
     HistoryRepair,
+    with_held_back_notes,
 )
 from grounded_weather_forecast.serve.observability import (
     OBSERVABILITY_HISTORY_SCHEMA,
@@ -346,7 +347,8 @@ def _history_repairs(
     config: Config, failures: list[str]
 ) -> tuple[HistoryRepair, ...] | None:
     try:
-        return queued_repairs(config.predict.history_path)
+        path = config.predict.history_path
+        return with_held_back_notes(path, queued_repairs(path))
     except (OSError,):  # noqa: B013 -- named, and the alert says it is unknown
         failures.append(f"predict/{REPAIR_DIRECTORY}")
         return None

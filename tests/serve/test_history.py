@@ -46,6 +46,7 @@ from grounded_weather_forecast.serve.history import (
     station_history,
 )
 from grounded_weather_forecast.serve.history_repairs import (
+    HistoryRepair,
     document_digest,
     pending_repairs,
 )
@@ -778,6 +779,7 @@ def _as_round_11(entry):
     fingerprinted the canonical name alone, so an issue archived only under
     an alias was absent."""
     raw = json.loads(entry.path.read_text())
+    raw.pop("archive_scope")
     entry.path.write_text(json.dumps(raw | {"archive_before": "absent"}))
 
 
@@ -820,17 +822,49 @@ def test_a_round_11_entry_beside_a_legacy_alias_completes(
     assert _archived(path) == served
 
 
-def test_a_round_11_entry_still_sees_an_outside_writer(tmp_path, monkeypatch):
-    """The rebase holds only while the canonical name is absent: an older
-    build serving the issue writes it, and the entry is dropped as before."""
+def _round_11_seed(path, alias):
+    """What a round-11 retry did before its write failed: copy the legacy
+    file to the canonical name and delete it."""
+    canonical = path.parent / "served_forecasts" / "2026-03-22T17-00-00_00-00.json"
+    canonical.write_bytes(alias.read_bytes())
+    alias.unlink()
+    return canonical
+
+
+@pytest.mark.parametrize("changed_by", ["round-11 retry", "older build"])
+def test_a_round_11_entry_whose_archive_changed_waits_flagged(
+    tmp_path, monkeypatch, changed_by
+):
+    """A round-11 retry that copied the legacy file to the canonical name and
+    then failed looks like another build serving the issue: dropping it lost
+    the queued document (2026-12-18 review). Neither is dropped; the entry
+    waits for an operator, who can complete it."""
     path = tmp_path / "history.parquet"
-    legacy_only_alias(path, lambda _raw: None)
-    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    alias = legacy_only_alias(path, lambda _raw: None)
+    served = make_forecast(21.0)
+    _fail_archive_once(monkeypatch, path, served)
     (queued,) = pending_repairs(path)
     _as_round_11(queued)
-    _older_writer(monkeypatch, make_forecast(19.0), path)
-    assert _next_hour(path) == [_dropped()]
-    assert _archived(path) == make_forecast(19.0)
+    if changed_by == "round-11 retry":
+        canonical = _round_11_seed(path, alias)
+    else:
+        _older_writer(monkeypatch, make_forecast(19.0), path)
+        (canonical,) = (path.parent / "served_forecasts").glob("*.json")
+    current = hashlib.sha256(canonical.read_bytes()).hexdigest()
+    (held,) = _next_hour(path)
+    assert held.startswith(
+        f"held back the queued history of {_issue()}: AmbiguousRepairError:"
+        f" {queued.path.name} was queued before legacy-named archives were tracked"
+    )
+    assert f"Set its archive_before to {current} to complete it" in held
+    (entry,) = queued_repairs(path)
+    assert entry.document == served.to_json()
+    assert entry.last_error == held.split(": ", 1)[1]
+    # The operator completes it.
+    raw = json.loads(entry.path.read_text())
+    entry.path.write_text(json.dumps(raw | {"archive_before": current}))
+    assert _next_hour(path) == [_completed()]
+    assert _archived(path) == served
 
 
 def test_a_round_11_entry_is_rebased_before_the_seed(tmp_path, monkeypatch):
@@ -852,6 +886,133 @@ def test_a_round_11_entry_is_rebased_before_the_seed(tmp_path, monkeypatch):
     monkeypatch.setattr(history_module, "_retire_equivalent_aliases", note_the_entry)
     assert _next_hour(path) == [_completed()]
     assert seen[0] == alias_digest
+
+
+def _corrupt(raw):
+    raw["hourly"] = "unreadable"
+
+
+def test_a_round_11_entry_is_not_rebased_on_a_corrupt_legacy_file(
+    tmp_path, monkeypatch
+):
+    """The rebase took the legacy file's raw digest: a repair then completed
+    beside the corrupt file, and the issue's archive stayed unusable
+    (2026-12-18 review). The archive reader validates it first."""
+    path = tmp_path / "history.parquet"
+    alias = legacy_only_alias(path, _corrupt)
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    (queued,) = pending_repairs(path)
+    _as_round_11(queued)
+    (held,) = _next_hour(path)
+    assert held.startswith(
+        f"held back the queued history of {_issue()}: ForecastArchiveError:"
+        f" invalid archived forecast at {alias}"
+    )
+    (entry,) = queued_repairs(path)
+    assert (entry.archive_before, entry.archive_scope) == ("absent", None)
+    assert not (path.parent / "served_forecasts" / _CANONICAL).exists()
+
+
+_CANONICAL = "2026-03-22T17-00-00_00-00.json"
+
+
+def test_a_repair_completes_only_when_its_archive_reads_back(tmp_path, monkeypatch):
+    """Beside a corrupt legacy file, a repair wrote the canonical document,
+    reported completion and removed its entry, though the issue's archive
+    could not be read (2026-12-18 review). It waits until it can."""
+    path = tmp_path / "history.parquet"
+    alias = legacy_only_alias(path, _corrupt)
+    served = make_forecast(21.0)
+    _fail_archive_once(monkeypatch, path, served)
+    (held,) = _next_hour(path)
+    assert held.startswith(
+        f"held back the queued history of {_issue()}: ForecastArchiveError:"
+    )
+    assert len(queued_repairs(path)) == 1
+    with pytest.raises(ForecastArchiveError):
+        _archived(path)
+    alias.unlink()  # the operator removes the corrupt file
+    assert _next_hour(path) == [_completed()]
+    assert queued_repairs(path) == ()
+    assert _archived(path) == served
+
+
+def test_a_read_only_queue_keeps_its_cause_beside_it(tmp_path, monkeypatch):
+    """A queue directory that refused both the removal and the note left the
+    alert on the error from when the entry was queued (2026-12-18 review).
+    The note goes beside the queue, and the alert reads it."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    queue = path.parent / "history_repairs"
+    queue.chmod(0o500)
+    try:
+        seen = _next_hour(path)
+    finally:
+        queue.chmod(0o700)
+    (kept, completed) = seen
+    assert kept.startswith(
+        f"kept the completed queue entries of {_issue()}: PermissionError:"
+    )
+    assert completed == _completed()
+    (entry,) = queued_repairs(path)
+    assert entry.last_error is None
+    (noted,) = repairs_module.with_held_back_notes(path, queued_repairs(path))
+    assert noted.last_error == (
+        "completed, but its queue entry could not be removed: " + kept.split(": ", 1)[1]
+    )
+    alerts = evaluate_alerts(
+        AlertInputs(
+            config=write_config(tmp_path),
+            now=ISSUED + timedelta(hours=2),
+            history_repairs=(noted,),
+        )
+    )
+    (pending,) = [alert for alert in alerts if alert.panel_id == "serving-history"]
+    assert f"held back {noted.last_tried_at}: completed, but its queue" in (
+        pending.message
+    )
+
+
+def test_a_note_kept_nowhere_is_said(tmp_path, monkeypatch):
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    queue = path.parent / "history_repairs"
+    (path.parent / repairs_module.HELD_BACK_NOTES).mkdir()  # unwritable as a file
+    queue.chmod(0o500)
+    try:
+        seen = _next_hour(path)
+    finally:
+        queue.chmod(0o700)
+    assert seen[1].startswith(f"could not record why {_issue()} waits: ")
+    assert "beside the queue: " in seen[1]
+
+
+def test_an_older_note_beside_the_queue_does_not_replace_a_newer_one(tmp_path):
+    path = tmp_path / "history.parquet"
+    entry = HistoryRepair(
+        tmp_path / "history_repairs" / "x.json",
+        1,
+        "stem",
+        "issue",
+        "2026-07-18T11:00:05+00:00",
+        "a",
+        "absent",
+        "OSError: disk",
+        "{}",
+        "newer",
+        "2026-07-18T13:00:00+00:00",
+    )
+    (tmp_path / repairs_module.HELD_BACK_NOTES).write_text(
+        json.dumps(
+            {"issue": {"last_error": "older", "last_tried_at": "2026-07-18T12:00:00"}}
+        )
+    )
+    assert repairs_module.with_held_back_notes(path, (entry,)) == (entry,)
+    later = entry._replace(last_error=None, last_tried_at=None)
+    (noted,) = repairs_module.with_held_back_notes(path, (later,))
+    assert noted.last_error == "older"
 
 
 def test_a_retry_note_is_as_durable_as_the_entry(tmp_path, monkeypatch):

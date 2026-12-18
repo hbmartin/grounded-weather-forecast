@@ -29,6 +29,15 @@ from grounded_weather_forecast.storage import atomic_write_text
 REPAIR_DIRECTORY = "history_repairs"
 # ``archive_before`` of an issue that had no archive when its entry was queued.
 ARCHIVE_ABSENT = "absent"
+# ``archive_before`` covers the issue's legacy-named files too. Entries
+# without it were written before that was recorded (round 11, 513dfb5,
+# fingerprinted the canonical name alone), so their ``absent`` may hide a
+# legacy file (2026-12-18 review).
+ARCHIVE_SCOPE = "issue"
+# Why an issue was last held back, beside the queue, when its entry could
+# not be rewritten (a read-only queue directory): the alert otherwise kept
+# the error from when the entry was queued (2026-12-18 review).
+HELD_BACK_NOTES = "history_repairs.notes.json"
 _ENTRY_NAME = re.compile(
     r"(?P<sequence>\d{20})--(?P<stem>.+)--(?P<digest>[0-9a-f]{16})\.json"
 )
@@ -43,7 +52,9 @@ class HistoryRepair(NamedTuple):
     the entry was queued (``ARCHIVE_ABSENT`` without one, ``None`` when it
     could not be read). ``error`` is why it was queued; ``last_error`` why
     its issue was held back at the last attempt, and ``last_tried_at`` when
-    (``note_attempt``).
+    (``note_attempt``). ``archive_scope`` is ``ARCHIVE_SCOPE`` when
+    ``archive_before`` covers the issue's legacy-named files; ``None`` for
+    an entry written before that was recorded.
     """
 
     path: Path
@@ -57,6 +68,7 @@ class HistoryRepair(NamedTuple):
     document: str | None
     last_error: str | None = None
     last_tried_at: str | None = None
+    archive_scope: str | None = None
 
 
 def repair_directory(history_path: Path) -> Path:
@@ -95,6 +107,7 @@ def queue_repair(
         "queued_at": datetime.now(UTC).isoformat(timespec="microseconds"),
         "serving_build": serving_build,
         "archive_before": archive_before,
+        "archive_scope": ARCHIVE_SCOPE,
         "error": error,
         "document": document,
     }
@@ -104,28 +117,86 @@ def queue_repair(
 
 def note_attempt(
     repair: HistoryRepair, cause: str, *, now: datetime | None = None
-) -> bool:
-    """Record on the entry why its issue was held back, and when; best
-    effort, saying whether it was recorded.
+) -> str | None:
+    """Record why its issue was held back, and when; best effort, returning
+    why the note could not be kept anywhere.
 
     The alert showed the error from when the entry was queued, long after
     another cause held it back (2026-12-18 review). Nothing else in the
-    entry changes, and a failure leaves it as it was: the next attempt
-    says why again.
+    entry changes, and a failure leaves it as it was. An entry that cannot
+    be rewritten (a read-only queue directory) gets its note beside the
+    queue instead, in ``HELD_BACK_NOTES``, which ``with_held_back_notes``
+    reads (2026-12-18 review).
     """
     moment = (now or datetime.now(UTC)).isoformat(timespec="microseconds")
     try:
         _rewrite(repair, {"last_error": cause, "last_tried_at": moment})
-    except (OSError, ValueError):  # a note, never a failure
-        return False
-    return True
+    except (OSError, ValueError) as error:  # a note, never a failure
+        entry_error = f"{type(error).__name__}: {error}"
+    else:
+        return None
+    try:
+        _note_beside_queue(repair, cause, moment)
+    except (OSError, ValueError) as error:
+        return f"{entry_error}; beside the queue: {type(error).__name__}: {error}"
+    return None
+
+
+def _note_beside_queue(repair: HistoryRepair, cause: str, moment: str) -> None:
+    notes_path = repair.path.parent.parent / HELD_BACK_NOTES
+    notes = _held_back_notes(notes_path)
+    notes[repair.issue or repair.path.name] = {
+        "last_error": cause,
+        "last_tried_at": moment,
+    }
+    atomic_write_text(json.dumps(notes, sort_keys=True), notes_path)
+
+
+def _held_back_notes(path: Path) -> dict[str, dict[str, str]]:
+    """The notes beside the queue; any that cannot be read count as none."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # none written, or none usable: a note
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: {"last_error": note["last_error"], "last_tried_at": note["last_tried_at"]}
+        for key, note in raw.items()
+        if isinstance(note, dict)
+        and isinstance(note.get("last_error"), str)
+        and isinstance(note.get("last_tried_at"), str)
+    }
+
+
+def with_held_back_notes(
+    history_path: Path, repairs: tuple[HistoryRepair, ...]
+) -> tuple[HistoryRepair, ...]:
+    """``repairs``, each entry's note replaced by a newer one kept beside
+    the queue for its issue (``note_attempt``)."""
+    notes = _held_back_notes(history_path.parent / HELD_BACK_NOTES)
+    if not notes:
+        return repairs
+    return tuple(_newer_note(repair, notes) for repair in repairs)
+
+
+def _newer_note(
+    repair: HistoryRepair, notes: dict[str, dict[str, str]]
+) -> HistoryRepair:
+    note = notes.get(repair.issue or repair.path.name)
+    if note is None or (repair.last_tried_at or "") >= note["last_tried_at"]:
+        return repair
+    return repair._replace(
+        last_error=note["last_error"], last_tried_at=note["last_tried_at"]
+    )
 
 
 def rebaseline(repair: HistoryRepair, archive_before: str) -> HistoryRepair:
-    """The entry, durably rewritten to expect ``archive_before``; raises
-    ``OSError`` or ``ValueError`` when it cannot be."""
-    _rewrite(repair, {"archive_before": archive_before})
-    return repair._replace(archive_before=archive_before)
+    """The entry, durably rewritten to expect ``archive_before`` over the
+    whole issue (``ARCHIVE_SCOPE``); raises ``OSError`` or ``ValueError``
+    when it cannot be."""
+    _rewrite(repair, {"archive_before": archive_before, "archive_scope": ARCHIVE_SCOPE})
+    return repair._replace(archive_before=archive_before, archive_scope=ARCHIVE_SCOPE)
 
 
 def _rewrite(repair: HistoryRepair, changes: dict[str, str]) -> None:
@@ -189,6 +260,7 @@ def _read_repair(path: Path) -> HistoryRepair:
             _text(raw["document"]),
             _note(raw.get("last_error")),
             _note(raw.get("last_tried_at")),
+            _note(raw.get("archive_scope")),
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         return HistoryRepair(

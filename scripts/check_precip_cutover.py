@@ -58,7 +58,9 @@ import io
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+import types
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import NamedTuple, Self
 from unittest.mock import patch
@@ -78,7 +80,6 @@ from grounded_weather_forecast.contracts import (
     HOURLY_VARIABLES,
     SupervisedSlice,
 )
-from grounded_weather_forecast.dataset.matrix import DatasetPaths
 from grounded_weather_forecast.evaluation import code_identity
 from grounded_weather_forecast.leads import (
     DAILY_BUCKETS,
@@ -93,10 +94,11 @@ from grounded_weather_forecast.reports.leaderboard import (
 from grounded_weather_forecast.serve.dataset_snapshot import (
     DatasetIntegrityError,
     LiveDatasetSnapshot,
+    held_live_dataset,
     load_live_snapshot,
 )
 from grounded_weather_forecast.serve.selection import _pool_sibling_scores
-from grounded_weather_forecast.storage import atomic_write_text, dataset_lock
+from grounded_weather_forecast.storage import atomic_write_text
 
 DAMPED = "damped_grounded_equal_weight"
 KEY = ["fold_origin", "issue_time", "valid_time", "lead_hours"]
@@ -257,38 +259,50 @@ def checker_digest() -> str:
     return _digest(Path(__file__).read_bytes())
 
 
-def live_fingerprint(config: Config) -> str:
-    """The fingerprint the live manifest names now, read under the
-    publication lock; ``"unknown"`` without a manifest."""
-    manifest = DatasetPaths.in_dir(config.dataset.dir).manifest
-    with dataset_lock(config.dataset.dir):
-        if not manifest.exists():
-            return "unknown"
-        raw = json.loads(manifest.read_bytes())
-    return str(raw["fingerprint"])
-
-
-def still_current(
-    config: Config, current: Mapping[str, str], checker: str
+def committed(
+    config: Config,
+    current: Mapping[str, str],
+    checker: str,
+    commit: Callable[[], None],
 ) -> list[str]:
-    """What changed while the run fitted: its verdict and receipt stand only
-    for the dataset still live and the code that ran. Without this, a
-    rebuild during the fits left every row naming the superseded snapshot
-    and the run said PROCEED for it, and the receipt named a checker read
-    after the fit (2026-12-18 review)."""
+    """What changed while the run fitted; ``commit`` runs only when nothing
+    did, under the publication lock.
+
+    The verdict and the receipt stand only for the dataset still live and
+    the code that ran. Without this, a rebuild during the fits left every
+    row naming the superseded snapshot and the run said PROCEED for it
+    (2026-12-18 review). The dataset is verified file by file against its
+    manifest, as at the start, and the lock is held through the commit: a
+    fingerprint read alone passed a half-published dataset, and a release
+    before the receipt let a newer one publish in between (2026-12-18
+    review). Every failure is a reason to stop, never a traceback.
+    """
+    with ExitStack() as held:
+        try:
+            live = held.enter_context(held_live_dataset(config))
+        except (DatasetIntegrityError, OSError) as error:
+            return [f"the live dataset could not be verified again: {error}"]
+        problems = changes(current, live, checker)
+        if not problems:
+            commit()
+        return problems
+
+
+def changes(current: Mapping[str, str], live: str, checker: str) -> list[str]:
+    """How the live dataset and this script differ from the run's."""
     problems: list[str] = []
+    if live != current["dataset"]:
+        problems.append(
+            f"the live dataset changed during the run: {current['dataset']}"
+            f" is no longer live ({live} is)"
+        )
     try:
-        live = live_fingerprint(config)
-    except (OSError, ValueError, KeyError) as error:
-        problems.append(f"the live manifest could not be read again: {error}")
+        unchanged = checker_digest() == checker
+    except OSError as error:
+        problems.append(f"this checker's source could not be read again: {error}")
     else:
-        if live != current["dataset"]:
-            problems.append(
-                f"the live dataset changed during the run: {current['dataset']}"
-                f" is no longer live ({live} is)"
-            )
-    if checker_digest() != checker:
-        problems.append("this checker's source changed during the run")
+        if not unchanged:
+            problems.append("this checker's source changed during the run")
     return problems
 
 
@@ -593,7 +607,7 @@ def checked_scores(
     saved ones (without). ``checker`` is this script's digest, taken before
     the fits. The receipt is written only for new scores whose every row
     names the current identities, and only while those identities and the
-    checker are still current (``still_current``)."""
+    checker are still current (``committed``)."""
     receipt, problems, unchecked = (
         receipt_problems(source, products, current, checker)
         if snapshot is None
@@ -613,9 +627,14 @@ def checked_scores(
             problems.extend(row_problems(scores, current, score_name(product, fit)))
         results[product] = compare(*fits, config, product)
         print_table(product, results[product])
-    problems.extend(still_current(config, current, checker))
-    if snapshot is not None and not problems:
-        write_receipt(source, Receipt(dict(current), checker, tuple(products), files))
+
+    def commit() -> None:
+        if snapshot is not None and not problems:
+            write_receipt(
+                source, Receipt(dict(current), checker, tuple(products), files)
+            )
+
+    problems.extend(committed(config, current, checker, commit))
     return results, problems, unchecked
 
 
@@ -629,11 +648,26 @@ def _claim(directory: Path) -> str | None:
     return None
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def run_pinned(script: Path, argv: Sequence[str]) -> int:
+    """Run ``script``'s exact bytes, naming their digest.
+
+    Python loaded the file before ``main`` could read it, so a replacement
+    in between was named in a receipt the original code wrote (2026-12-18
+    review). Everything but this function runs from the bytes digested.
+    """
+    blob = script.read_bytes()
+    module = types.ModuleType(f"{script.stem}_pinned")
+    module.__file__ = str(script)
+    sys.modules[module.__name__] = module
+    exec(compile(blob, str(script), "exec"), module.__dict__)  # noqa: S102 -- this script's own digested bytes
+    return module.main(argv, checker=_digest(blob))
+
+
+def main(argv: Sequence[str] | None = None, *, checker: str | None = None) -> int:
+    """``checker`` is the digest of the bytes running (``run_pinned``);
+    without one, the file's, read now."""
     args = parse_args(argv)
-    # The code about to run, before any fit: read when the receipt was
-    # written, it named a replacement the process never ran.
-    checker = checker_digest()
+    checker = checker or checker_digest()
     config_path = args.config.resolve()
     reuse = args.scores is not None
     source: Path = (args.scores if reuse else args.out).resolve()
@@ -690,4 +724,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_pinned(Path(__file__), sys.argv[1:]))
