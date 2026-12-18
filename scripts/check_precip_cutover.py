@@ -257,12 +257,22 @@ def identities(config: Config, dataset: str) -> dict[str, str]:
     }
 
 
-def cutover_config(path: Path) -> Config:
-    """The config at ``path``, electing under ``mcs`` as the cutover does."""
-    config = load_config(path)
+def cutover(config: Config) -> Config:
+    """``config`` electing under ``mcs``, as the cutover experiment does."""
     return dataclasses.replace(
         config, promotion=dataclasses.replace(config.promotion, rule="mcs")
     )
+
+
+def run_identities(deployed: Config, dataset: str) -> dict[str, str]:
+    """The run's identities: those of the experiment (``identities`` of the
+    config electing under ``mcs``), and the election identity of the config
+    as deployed, whose rule production selection reads. Forcing ``mcs``
+    before both hid an edit of the deployed rule (2026-12-18 review)."""
+    return {
+        **identities(cutover(deployed), dataset),
+        "deployed_election": election_identity(deployed),
+    }
 
 
 def checker_digest() -> str:
@@ -273,7 +283,7 @@ def checker_digest() -> str:
 
 def committed(
     config: Config,
-    config_path: Path,
+    config_paths: Sequence[Path],
     current: Mapping[str, str],
     checker: str,
     commit: Callable[[], None],
@@ -299,7 +309,7 @@ def committed(
             return [f"the live dataset could not be verified again: {error}"]
         problems = [
             *changes(current, live, checker),
-            *config_changes(config_path, current),
+            *config_changes(config_paths, current),
         ]
         if not problems:
             try:
@@ -309,20 +319,29 @@ def committed(
         return problems
 
 
-def config_changes(config_path: Path, current: Mapping[str, str]) -> list[str]:
+def config_changes(
+    config_paths: Sequence[Path], current: Mapping[str, str]
+) -> list[str]:
     """How the config on disk now scores or elects otherwise than the run
     did: replaced during the fits, it left a PROCEED and a receipt for
-    settings no longer deployed (2026-12-18 review)."""
-    try:
-        reread = identities(cutover_config(config_path), current["dataset"])
-    except (OSError, ValueError, TypeError, KeyError) as error:
-        return [f"the config could not be read again: {error}"]
-    return [
-        f"the {name} identity changed during the run: {current.get(name)}"
-        f" is no longer the config's ({reread.get(name)} is)"
-        for name in ("config", "election")
-        if reread.get(name) != current.get(name)
-    ]
+    settings no longer deployed (2026-12-18 review). Both the path given and
+    the file it named at the start are read: a symlink retargeted during the
+    fits passed when only the first target was read again (2026-12-18
+    review)."""
+    problems: list[str] = []
+    for path in dict.fromkeys(config_paths):
+        try:
+            reread = run_identities(load_config(path), current["dataset"])
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            problems.append(f"the config at {path} could not be read again: {error}")
+            continue
+        problems.extend(
+            f"the {name} identity changed during the run at {path}:"
+            f" {current.get(name)} is no longer the config's ({reread.get(name)} is)"
+            for name in ("config", "election", "deployed_election")
+            if reread.get(name) != current.get(name)
+        )
+    return problems
 
 
 def changes(current: Mapping[str, str], live: str, checker: str) -> list[str]:
@@ -639,7 +658,7 @@ def checked_scores(
     source: Path,
     snapshot: LiveDatasetSnapshot | None,
     checker: str,
-    config_path: Path,
+    config_paths: Sequence[Path],
 ) -> tuple[dict[str, dict[SliceKey, SliceResult]], list[str], str | None]:
     """Elect every product's slices from new scores (with ``snapshot``) or
     saved ones (without). ``checker`` is this script's digest, taken before
@@ -672,7 +691,7 @@ def checked_scores(
                 source, Receipt(dict(current), checker, tuple(products), files)
             )
 
-    problems.extend(committed(config, config_path, current, checker, commit))
+    problems.extend(committed(config, config_paths, current, checker, commit))
     return results, problems, unchecked
 
 
@@ -706,7 +725,10 @@ def main(argv: Sequence[str] | None = None, *, checker: str | None = None) -> in
     without one, the file's, read now."""
     args = parse_args(argv)
     checker = checker or checker_digest()
-    config_path = args.config.resolve()
+    # The path as given, and the file it names now: a symlink can be
+    # retargeted, so both are read again at the end.
+    given = args.config.absolute()
+    config_path = given.resolve()
     reuse = args.scores is not None
     source: Path = (args.scores if reuse else args.out).resolve()
     if not reuse and source.exists():
@@ -716,19 +738,20 @@ def main(argv: Sequence[str] | None = None, *, checker: str | None = None) -> in
         return 1
     # Config paths are relative to the checkout, where the jobs run.
     os.chdir(config_path.parent)
-    config = cutover_config(config_path)
+    deployed = load_config(config_path)
+    config = cutover(deployed)
     match verified_inputs(config):
         case str() as refusal:
             print(f"STOP: {refusal}")
             return 1
         case snapshot:
             pass
-    current = identities(config, snapshot.fingerprint)
+    current = run_identities(deployed, snapshot.fingerprint)
     # Saved scores need only the verified fingerprint; holding the matrices
     # too took --scores from 3.2 to 5.5 GB.
     inputs = None if reuse else snapshot
     del snapshot
-    print(f"config   {config_path}")
+    print(f"config   {given}" + (f" -> {config_path}" if config_path != given else ""))
     for name, value in current.items():
         print(f"{name:<8} {value}", flush=True)
     print(f"checker  {checker}")
@@ -743,7 +766,7 @@ def main(argv: Sequence[str] | None = None, *, checker: str | None = None) -> in
         source,
         inputs,
         checker,
-        config_path,
+        (given, config_path),
     )
     decision = verdict(results, problems=problems, unchecked=unchecked)
     print()
