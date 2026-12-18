@@ -203,7 +203,16 @@ def held(fingerprint):
     return held_live_dataset
 
 
-def run(checker, monkeypatch, tmp_path, *args, code="new", start="d", live="d"):
+def run(
+    checker,
+    monkeypatch,
+    tmp_path,
+    *args,
+    code="new",
+    start="d",
+    live="d",
+    real_identities=False,
+):
     """``start`` is the dataset the run verifies first, ``live`` the one it
     verifies at the end (``None``: the real one under ``tmp_path/data``)."""
     write_config(tmp_path)
@@ -212,11 +221,12 @@ def run(checker, monkeypatch, tmp_path, *args, code="new", start="d", live="d"):
     )
     if live is not None:
         monkeypatch.setattr(checker, "held_live_dataset", held(live))
-    monkeypatch.setattr(
-        checker,
-        "identities",
-        lambda _config, dataset: {"dataset": dataset, "config": "c", "code": code},
-    )
+    if not real_identities:
+        monkeypatch.setattr(
+            checker,
+            "identities",
+            lambda _config, dataset: {"dataset": dataset, "config": "c", "code": code},
+        )
     monkeypatch.setattr(checker, "elect", only_method)
     monkeypatch.chdir(tmp_path)
     return checker.main(["--config", str(tmp_path / "config.toml"), *args])
@@ -520,6 +530,73 @@ def test_a_checker_removed_before_the_end_is_a_reason(
         " file or directory"
     ) in capsys.readouterr().out
     assert not (fresh / "elect_fits_identities.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "identity"),
+    [
+        ("min_hour_coverage = 0.8", "min_hour_coverage = 0.7", "config"),
+        ("[dataset]", "[promotion]\nalpha = 0.2\n\n[dataset]", "election"),
+    ],
+)
+def test_a_config_changed_during_the_run_stops(
+    tmp_path, monkeypatch, capsys, checker, before, after, identity
+):
+    """A config replaced during the fits left a PROCEED and a receipt for
+    settings no longer deployed; the score identity leaves ``[promotion]``
+    out, so an election-only edit needs the election identity (2026-12-18
+    review)."""
+    write_config(tmp_path)
+    config = tmp_path / "config.toml"
+    monkeypatch.chdir(tmp_path)
+    current = checker.identities(checker.cutover_config(config), "d")
+
+    def edited_meanwhile(_config, _product, _matrix):
+        text = config.read_text()
+        assert text.count(before) == 1
+        config.write_text(text.replace(before, after))
+        return fits(identity=current)
+
+    monkeypatch.setattr(checker, "backtest_scores", edited_meanwhile)
+    fresh = tmp_path / "fresh"
+    args = ("--out", str(fresh), "hourly")
+    assert run(checker, monkeypatch, tmp_path, *args, real_identities=True) == 1
+    out = capsys.readouterr().out
+    assert f"problem: the {identity} identity changed during the run" in out
+    assert not (fresh / "elect_fits_identities.json").exists()
+
+
+def test_the_receipt_names_the_election_settings(tmp_path, monkeypatch, checker):
+    write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    current = checker.identities(checker.cutover_config(tmp_path / "config.toml"), "d")
+    monkeypatch.setattr(checker, "backtest_scores", backtest_from(current))
+    fresh = tmp_path / "fresh"
+    args = ("--out", str(fresh), "hourly")
+    assert run(checker, monkeypatch, tmp_path, *args, real_identities=True) == 0
+    receipt = json.loads((fresh / "elect_fits_identities.json").read_text())
+    assert receipt["identities"] == current
+    assert set(current) == {"dataset", "config", "election", "code"}
+
+
+def test_a_receipt_that_cannot_be_written_is_a_reason(
+    tmp_path, monkeypatch, capsys, checker
+):
+    """A full disk at the receipt raised a traceback after the fits, not the
+    documented STOP (2026-12-18 review)."""
+
+    def full(_directory, _receipt):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(checker, "write_receipt", full)
+    monkeypatch.setattr(checker, "backtest_scores", backtest_from())
+    fresh = tmp_path / "fresh"
+    assert run(checker, monkeypatch, tmp_path, "--out", str(fresh), "hourly") == 1
+    out = capsys.readouterr().out
+    assert (
+        "problem: the receipt could not be written: [Errno 28] No space left on device"
+    ) in out
+    assert out.splitlines()[-1].startswith("STOP: ")
 
 
 def test_the_digest_names_the_bytes_that_run(tmp_path, checker):

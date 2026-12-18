@@ -80,7 +80,7 @@ from grounded_weather_forecast.contracts import (
     HOURLY_VARIABLES,
     SupervisedSlice,
 )
-from grounded_weather_forecast.evaluation import code_identity
+from grounded_weather_forecast.evaluation import code_identity, election_identity
 from grounded_weather_forecast.leads import (
     DAILY_BUCKETS,
     HOURLY_BUCKETS,
@@ -245,12 +245,24 @@ class ServedExpression(DampedBlend):
 
 
 def identities(config: Config, dataset: str) -> dict[str, str]:
-    """``dataset`` is the fingerprint of the snapshot the run verified."""
+    """``dataset`` is the fingerprint of the snapshot the run verified.
+    ``config`` names what scores a row; ``election`` what elects from the
+    scores (``[promotion]``, the pins and the selection code), which the
+    score identity leaves out by design (2026-12-18 review)."""
     return {
         "dataset": dataset,
         "config": config_fingerprint(config),
+        "election": election_identity(config),
         "code": code_identity(),
     }
+
+
+def cutover_config(path: Path) -> Config:
+    """The config at ``path``, electing under ``mcs`` as the cutover does."""
+    config = load_config(path)
+    return dataclasses.replace(
+        config, promotion=dataclasses.replace(config.promotion, rule="mcs")
+    )
 
 
 def checker_digest() -> str:
@@ -261,6 +273,7 @@ def checker_digest() -> str:
 
 def committed(
     config: Config,
+    config_path: Path,
     current: Mapping[str, str],
     checker: str,
     commit: Callable[[], None],
@@ -275,17 +288,41 @@ def committed(
     manifest, as at the start, and the lock is held through the commit: a
     fingerprint read alone passed a half-published dataset, and a release
     before the receipt let a newer one publish in between (2026-12-18
-    review). Every failure is a reason to stop, never a traceback.
+    review). The config is read again too (``config_changes``). Every
+    failure is a reason to stop, never a traceback, a receipt that cannot
+    be written included (2026-12-18 review).
     """
     with ExitStack() as held:
         try:
             live = held.enter_context(held_live_dataset(config))
         except (DatasetIntegrityError, OSError) as error:
             return [f"the live dataset could not be verified again: {error}"]
-        problems = changes(current, live, checker)
+        problems = [
+            *changes(current, live, checker),
+            *config_changes(config_path, current),
+        ]
         if not problems:
-            commit()
+            try:
+                commit()
+            except OSError as error:
+                problems.append(f"the receipt could not be written: {error}")
         return problems
+
+
+def config_changes(config_path: Path, current: Mapping[str, str]) -> list[str]:
+    """How the config on disk now scores or elects otherwise than the run
+    did: replaced during the fits, it left a PROCEED and a receipt for
+    settings no longer deployed (2026-12-18 review)."""
+    try:
+        reread = identities(cutover_config(config_path), current["dataset"])
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return [f"the config could not be read again: {error}"]
+    return [
+        f"the {name} identity changed during the run: {current.get(name)}"
+        f" is no longer the config's ({reread.get(name)} is)"
+        for name in ("config", "election")
+        if reread.get(name) != current.get(name)
+    ]
 
 
 def changes(current: Mapping[str, str], live: str, checker: str) -> list[str]:
@@ -602,6 +639,7 @@ def checked_scores(
     source: Path,
     snapshot: LiveDatasetSnapshot | None,
     checker: str,
+    config_path: Path,
 ) -> tuple[dict[str, dict[SliceKey, SliceResult]], list[str], str | None]:
     """Elect every product's slices from new scores (with ``snapshot``) or
     saved ones (without). ``checker`` is this script's digest, taken before
@@ -634,7 +672,7 @@ def checked_scores(
                 source, Receipt(dict(current), checker, tuple(products), files)
             )
 
-    problems.extend(committed(config, current, checker, commit))
+    problems.extend(committed(config, config_path, current, checker, commit))
     return results, problems, unchecked
 
 
@@ -678,10 +716,7 @@ def main(argv: Sequence[str] | None = None, *, checker: str | None = None) -> in
         return 1
     # Config paths are relative to the checkout, where the jobs run.
     os.chdir(config_path.parent)
-    config = load_config(config_path)
-    config = dataclasses.replace(
-        config, promotion=dataclasses.replace(config.promotion, rule="mcs")
-    )
+    config = cutover_config(config_path)
     match verified_inputs(config):
         case str() as refusal:
             print(f"STOP: {refusal}")
@@ -708,6 +743,7 @@ def main(argv: Sequence[str] | None = None, *, checker: str | None = None) -> in
         source,
         inputs,
         checker,
+        config_path,
     )
     decision = verdict(results, problems=problems, unchecked=unchecked)
     print()

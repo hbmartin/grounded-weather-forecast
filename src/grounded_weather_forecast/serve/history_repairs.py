@@ -36,7 +36,8 @@ ARCHIVE_ABSENT = "absent"
 ARCHIVE_SCOPE = "issue"
 # Why an issue was last held back, beside the queue, when its entry could
 # not be rewritten (a read-only queue directory): the alert otherwise kept
-# the error from when the entry was queued (2026-12-18 review).
+# the error from when the entry was queued (2026-12-18 review). Keyed by the
+# entry's file name, so a later entry of the issue starts without one.
 HELD_BACK_NOTES = "history_repairs.notes.json"
 _ENTRY_NAME = re.compile(
     r"(?P<sequence>\d{20})--(?P<stem>.+)--(?P<digest>[0-9a-f]{16})\.json"
@@ -143,13 +144,45 @@ def note_attempt(
 
 
 def _note_beside_queue(repair: HistoryRepair, cause: str, moment: str) -> None:
+    """Keep the note under the entry's own name: keyed by issue, a later
+    entry of the issue showed an earlier entry's note (2026-12-18 review)."""
     notes_path = repair.path.parent.parent / HELD_BACK_NOTES
-    notes = _held_back_notes(notes_path)
-    notes[repair.issue or repair.path.name] = {
-        "last_error": cause,
-        "last_tried_at": moment,
+    queued = _entry_names(repair.path.parent)
+    notes = {
+        name: note
+        for name, note in _held_back_notes(notes_path).items()
+        if name in queued
     }
+    notes[repair.path.name] = {"last_error": cause, "last_tried_at": moment}
     atomic_write_text(json.dumps(notes, sort_keys=True), notes_path)
+
+
+def _entry_names(directory: Path) -> set[str]:
+    with os.scandir(directory) as entries:
+        return {entry.name for entry in entries if entry.name.endswith(".json")}
+
+
+def retire_held_back_notes(history_path: Path) -> None:
+    """Drop the notes beside the queue whose entries are gone, and the file
+    once none is left; best effort."""
+    notes_path = history_path.parent / HELD_BACK_NOTES
+    if not notes_path.exists():
+        return
+    try:
+        queued = _entry_names(repair_directory(history_path))
+    except (FileNotFoundError,):  # noqa: B013 -- the queue is empty
+        queued = set()
+    except (OSError,):  # noqa: B013 -- a note, never a failure
+        return
+    notes = _held_back_notes(notes_path)
+    kept = {name: note for name, note in notes.items() if name in queued}
+    try:
+        if not kept:
+            notes_path.unlink(missing_ok=True)
+        elif kept != notes:
+            atomic_write_text(json.dumps(kept, sort_keys=True), notes_path)
+    except (OSError,):  # noqa: B013 -- a note, never a failure
+        return
 
 
 def _held_back_notes(path: Path) -> dict[str, dict[str, str]]:
@@ -173,7 +206,7 @@ def with_held_back_notes(
     history_path: Path, repairs: tuple[HistoryRepair, ...]
 ) -> tuple[HistoryRepair, ...]:
     """``repairs``, each entry's note replaced by a newer one kept beside
-    the queue for its issue (``note_attempt``)."""
+    the queue for that entry (``note_attempt``)."""
     notes = _held_back_notes(history_path.parent / HELD_BACK_NOTES)
     if not notes:
         return repairs
@@ -183,7 +216,7 @@ def with_held_back_notes(
 def _newer_note(
     repair: HistoryRepair, notes: dict[str, dict[str, str]]
 ) -> HistoryRepair:
-    note = notes.get(repair.issue or repair.path.name)
+    note = notes.get(repair.path.name)
     if note is None or (repair.last_tried_at or "") >= note["last_tried_at"]:
         return repair
     return repair._replace(
