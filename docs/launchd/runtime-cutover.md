@@ -142,8 +142,9 @@ could not execute the launcher or its system-disk interpreter.
      every live dataset file against the manifest again before the verdict,
      and holds the dataset lock while it writes the receipt; it stops if
      the dataset was rebuilt, half-published or cannot be verified, or if
-     the script changed during the run: do not rebuild the dataset while it
-     runs. The receipt names the script bytes that ran, so run it from the
+     the config's scoring or election settings or the script changed during
+     the run: do not rebuild the dataset or edit the config while it runs.
+     The receipt names the election identity too. The receipt names the script bytes that ran, so run it from the
      pinned workspace checkout. The 2026-12-17 scores in
      `runtime/scratch/r7-rain/` were scored on dataset `441d550d10bcbc32`,
      so re-electing them stops (exit 1) and cannot stand for this step.
@@ -339,7 +340,8 @@ writer on its own copy, as below, avoids both.
    hourly predict and publish wrapper, maintenance, and any manual `predict`
    or `publish`) and wait until none is running. Copy
    `predict_history.parquet`, `predict_history.surrogate-issues.json`,
-   `served_forecasts/` and `history_repairs/` together into one timestamped
+   `served_forecasts/`, `history_repairs/` and, if present,
+   `history_repairs.notes.json` together into one timestamped
    directory with private permissions. Record each issue's station rows by
    revision and build, from the project directory, with `HISTORY` set to the
    configured `[predict] history_path`:
@@ -358,10 +360,12 @@ writer on its own copy, as below, avoids both.
 
 2. Run the older writer.
 3. To roll forward, stop the same jobs again. Move the rollback period's
-   history, index, `served_forecasts/` and `history_repairs/` together into
-   their own timestamped directory, and keep it: the issues the older writer
-   served stay in that copy and out of verification. Then put the saved
-   history and index back, and the saved `served_forecasts/` and
+   history, index, `served_forecasts/`, `history_repairs/` and
+   `history_repairs.notes.json` together into their own timestamped
+   directory, and keep it: the issues the older writer served stay in that
+   copy and out of verification. Then put the saved history, index and
+   notes file back (removing any notes file the rollback period left when
+   none was saved), and the saved `served_forecasts/` and
    `history_repairs/` back as whole directories. Never copy saved archives
    over the live directory: an archive the older writer left under another
    spelling of its issue stays beside the restored one, the two disagree,

@@ -29,6 +29,7 @@ from grounded_weather_forecast.serve.history_repairs import (
     queue_repair,
     rebaseline,
     remove_repair,
+    retire_held_back_notes,
 )
 from grounded_weather_forecast.serve.schema import DailyPoint, Forecast, HourlyPoint
 from grounded_weather_forecast.storage import (
@@ -1196,9 +1197,10 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
     An issue's entries run in order, each completing or, when a writer
     outside the queue served a document after it, dropped (``_superseded``).
     They are removed only once every one of them ran, so an entry that
-    waits still finds the entries ahead of it, whose documents its archive
+    waits still finds the issue's other entries, whose documents its archive
     may now hold. One that cannot run, is unreadable or malformed holds back
-    its issue alone; running a completed entry again changes nothing.
+    its issue alone; running a completed entry again changes nothing: its
+    rows are already a revision, and the issue's last entry archives last.
 
     Each attempt says why an issue waits, and records it on the issue's
     oldest entry for the alert: it showed only the error from when the
@@ -1234,6 +1236,7 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
             )
         for outcome in outcomes:
             notify(outcome)
+    retire_held_back_notes(path)
     return waiting
 
 
@@ -1266,9 +1269,9 @@ def _run_issue(
     except _DEFERRABLE as error:
         return [], _cause(error)
     outcomes: list[str] = []
-    for place, entry in enumerate(entries):
+    for entry in entries:
         try:
-            outcomes.append(_complete_repair(path, entry, entries[:place]))
+            outcomes.append(_complete_repair(path, entry, entries))
         except _DEFERRABLE as error:
             return outcomes, _cause(error)
     return outcomes, None
@@ -1284,11 +1287,11 @@ def _by_issue(
 
 
 def _complete_repair(
-    path: Path, repair: HistoryRepair, ahead: Sequence[HistoryRepair]
+    path: Path, repair: HistoryRepair, queued: Sequence[HistoryRepair]
 ) -> str:
     document = cast(str, repair.document)
     forecast = Forecast.from_json(document)
-    if _superseded(path, repair, ahead):
+    if _superseded(path, repair, queued):
         return (
             f"dropped the queued history of {repair.issue}: a document served "
             "outside the queue replaced its archive after it was queued"
@@ -1353,25 +1356,31 @@ def _legacy_baselines(
 
 
 def _superseded(
-    path: Path, repair: HistoryRepair, ahead: Sequence[HistoryRepair]
+    path: Path, repair: HistoryRepair, queued: Sequence[HistoryRepair]
 ) -> bool:
-    """Whether a writer outside the queue served its issue after ``repair``.
+    """Whether a writer outside the queue served its issue after ``repair``;
+    ``queued`` holds every entry of its issue.
 
     Every append completes the queue first, queues a document behind any
     pending one of its issue, and queues under the history lock, so only a
     writer that ignores the queue (an older build) can serve a document
     after a queued one, and every build rewrites the issue's archive when it
     does, even for a document that adds no rows. So the archive must still
-    hold what it held when the entry was queued, this document, or the
-    document of an entry ahead of it, which may have completed since.
-    Revision numbers could not see a reissue that added no rows, and an
-    entry without one replaced the newer archive (2026-12-18 review).
+    hold what it held when the entry was queued, or the document of one of
+    its issue's entries: one ahead of it, or this one, may have completed
+    since, and so may one behind it, when an earlier attempt completed them
+    all but could not remove them. Counting only those ahead took the later
+    document for an outside writer, and a round-11 entry then waited for
+    good (2026-12-18 review). Revision numbers could not see a reissue that
+    added no rows, and an entry without one replaced the newer archive
+    (2026-12-18 review).
 
     An entry queued while its archive could not be read cannot tell, and
     completes; the rollback runbook keeps older builds off the queue's
     history. An older build serving again exactly a document the entry
-    expects there (the one archived when it was queued, or one queued ahead
-    of it) cannot be seen either.
+    expects there (the one archived when it was queued, or one of its
+    issue's queued documents) cannot be seen either; the issue's last entry
+    archives last, so it then ends as the last one queued.
 
     An entry queued as absent before legacy files were tracked
     (``_legacy_absent``) cannot tell either, once the canonical name exists:
@@ -1387,7 +1396,7 @@ def _superseded(
         raise ForecastArchiveUnreadableError(f"cannot read the archive of {issue}")
     expected = {
         repair.archive_before,
-        *(document_digest(cast(str, entry.document)) for entry in (*ahead, repair)),
+        *(document_digest(cast(str, entry.document)) for entry in queued),
     }
     if current in expected:
         return False

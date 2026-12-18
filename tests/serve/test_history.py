@@ -974,6 +974,77 @@ def test_a_read_only_queue_keeps_its_cause_beside_it(tmp_path, monkeypatch):
     )
 
 
+def test_a_later_entry_starts_without_an_earlier_entry_s_note(tmp_path, monkeypatch):
+    """Keyed by issue, a note an earlier entry left beside the queue showed
+    on a later entry of the issue (2026-12-18 review). Notes are keyed by
+    entry and retired with it."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    queue = path.parent / "history_repairs"
+    queue.chmod(0o500)
+    try:
+        _next_hour(path)
+    finally:
+        queue.chmod(0o700)
+    notes = path.parent / repairs_module.HELD_BACK_NOTES
+    (earlier,) = queued_repairs(path)
+    assert list(json.loads(notes.read_text())) == [earlier.path.name]
+    assert _next_hour(path) == [_completed()]
+    assert not notes.exists()
+    _fail_archive_once(monkeypatch, path, make_forecast(22.0))
+    (later,) = repairs_module.with_held_back_notes(path, queued_repairs(path))
+    assert later.last_error is None
+    # A note left by an entry that is gone is retired by the next drain.
+    notes.write_text(
+        json.dumps({earlier.path.name: {"last_error": "old", "last_tried_at": "t"}})
+    )
+    assert _next_hour(path) == [_completed()]
+    assert not notes.exists()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_entries_completed_together_survive_a_failed_cleanup(
+    tmp_path, monkeypatch, legacy
+):
+    """Two entries of an issue completed, the first could not be removed,
+    and the next drain took the later document in the archive for an
+    outside writer: a round-11 pair then waited for good, and a newer pair
+    reported its first entry dropped (2026-12-18 review). Every document of
+    the issue's entries is expected."""
+    path = tmp_path / "history.parquet"
+    # Nothing archived yet: both entries are queued as absent.
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+        _fail_archive_once(monkeypatch, path, make_forecast(22.0))
+    assert [entry.archive_before for entry in pending_repairs(path)] == [
+        "absent",
+        "absent",
+    ]
+    if legacy:
+        for entry in pending_repairs(path):
+            _as_round_11(entry)
+    real_remove = history_module.remove_repair
+    failures = iter([PermissionError(13, "Permission denied")])
+
+    def once(repair):
+        if (error := next(failures, None)) is not None:
+            raise error
+        real_remove(repair)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "remove_repair", once)
+        assert _next_hour(path)[1:] == [_completed(), _completed()]
+    assert len(queued_repairs(path)) == 2
+    assert _archived(path) == make_forecast(22.0)
+    assert _next_hour(path) == [_completed(), _completed()]
+    assert queued_repairs(path) == ()
+    assert _archived(path) == make_forecast(22.0)
+    history = load_history(path).filter(pl.col("issued_at") == ISSUED)
+    assert history["revision"].max() == 2
+
+
 def test_a_note_kept_nowhere_is_said(tmp_path, monkeypatch):
     path = tmp_path / "history.parquet"
     append_history(make_forecast(), path, serving_build="a")
@@ -1006,7 +1077,7 @@ def test_an_older_note_beside_the_queue_does_not_replace_a_newer_one(tmp_path):
     )
     (tmp_path / repairs_module.HELD_BACK_NOTES).write_text(
         json.dumps(
-            {"issue": {"last_error": "older", "last_tried_at": "2026-07-18T12:00:00"}}
+            {"x.json": {"last_error": "older", "last_tried_at": "2026-07-18T12:00:00"}}
         )
     )
     assert repairs_module.with_held_back_notes(path, (entry,)) == (entry,)
