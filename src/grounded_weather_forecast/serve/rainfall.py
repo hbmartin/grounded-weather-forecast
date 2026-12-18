@@ -35,6 +35,9 @@ HOURLY_SUM = "hourly_rainfall_sum"
 ACCUMULATION_FLOOR = "rainfall_accumulation_floor"
 PROBABILITY_FLOOR = "hourly_rainfall_probability_floor"
 OBSERVED_OCCURRENCE = "observed_daily_occurrence"
+# Joins a reason to the selection it overrode, so what chose the value first
+# (a pin, say) stays readable after a safeguard or reconciliation.
+ORIGINAL_SELECTION = "; original selection: "
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +161,7 @@ def rainfall_selections(
     return [
         Selection(
             fallback,
-            reason=f"rainfall fallback: {len(counts[bucket])} wet local days in {bucket}; need {MIN_WET_DAYS}; {description}; original selection: {selection.reason}",
+            reason=f"rainfall fallback: {len(counts[bucket])} wet local days in {bucket}; need {MIN_WET_DAYS}; {description}{ORIGINAL_SELECTION}{selection.reason}",
             degraded=True,
             truth_semantics=selection.truth_semantics,
         )
@@ -242,7 +245,7 @@ def _set_rain(
     point.values[variable] = value
     point.methods[variable] = method
     point.selection_reasons[variable] = (
-        f"{reason}; original selection: {previous}" if previous else reason
+        f"{reason}{ORIGINAL_SELECTION}{previous}" if previous else reason
     )
     # The original distribution/release did not produce this reconciled value.
     point.quantiles.pop(variable, None)

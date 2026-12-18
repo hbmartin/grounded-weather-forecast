@@ -5,13 +5,16 @@ document is the union over its points, so one attributed point made it
 non-empty while whole products served unattributed. This joins each served
 value to the newest approval through the lead buckets serving uses
 (``leads``). In an approved slice, a value without the slice's release
-passes only when its ``replaced_release_ids`` names that release (an
-override that stood in for it) or a config pin chose it; elsewhere a named
-override is enough.
+passes only when a named override stood in for that release and its
+``replaced_release_ids`` says so, or when a pin the config sets chose it;
+elsewhere a named override is enough. The history check wants one numbered
+revision of the issue holding exactly the document's rows, by this build,
+and the issue's archive holding the document itself, which alone keeps its
+override provenance.
 """
 
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Container, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,9 +36,12 @@ from grounded_weather_forecast.serve.approvals import (
     read_approval_snapshot,
 )
 from grounded_weather_forecast.serve.history import (
+    ForecastArchiveError,
     forecast_to_rows,
+    load_archived_forecast,
     load_history,
-    unrecorded_rows,
+    recorded_before_revisions,
+    recorded_revision,
 )
 from grounded_weather_forecast.serve.predict import DAILY_HORIZON_DAYS
 from grounded_weather_forecast.serve.rainfall import (
@@ -44,10 +50,11 @@ from grounded_weather_forecast.serve.rainfall import (
     HOURLY_SUM,
     MINUTELY_FLOOR,
     OBSERVED_OCCURRENCE,
+    ORIGINAL_SELECTION,
     PROBABILITY_FLOOR,
 )
 from grounded_weather_forecast.serve.schema import Forecast
-from grounded_weather_forecast.serve.selection import _selections_from_release
+from grounded_weather_forecast.serve.selection import _pins, _selections_from_release
 
 type SliceKey = tuple[str, str, str]
 
@@ -132,12 +139,18 @@ class SliceAttribution:
 
 @dataclass(frozen=True, slots=True)
 class HistoryAttribution:
-    """Whether this build recorded every row of the document for its issue.
+    """Whether this build recorded the document for its issue, and archived it.
 
     Counting the issue's rows and their builds passed a history holding a
-    few of the document's rows, or another document's (2026-12-17 review).
-    ``missing`` counts the document's rows no row by ``expected_build``
-    reproduces; other revisions of the issue may sit beside them.
+    few of the document's rows, or another document's (2026-12-17 review);
+    matching each row on its own passed rows of two revisions that together
+    looked like a document neither served (2026-12-18 review). ``revision``
+    is the numbered revision holding exactly the document's rows, all by
+    ``expected_build``; other revisions of the issue may sit beside it.
+    ``legacy`` says the rows were found only among rows written before
+    revisions were numbered, which cannot say who served them. ``archive``
+    is what is wrong with the issue's archive, which alone keeps the
+    document's override provenance (``replaced_release_ids``).
     """
 
     issued_at: datetime
@@ -145,18 +158,26 @@ class HistoryAttribution:
     builds: tuple[str | None, ...]
     expected_build: str
     document_rows: int = 0
-    missing: int = 0
+    revision: int | None = None
+    legacy: bool = False
+    archive: str | None = None
 
     @property
     def problem(self) -> str | None:
+        issue = self.issued_at.isoformat()
         if self.rows == 0:
-            return f"no history rows for {self.issued_at.isoformat()}"
-        if self.missing:
+            return f"no history rows for {issue}"
+        if self.revision is None and self.legacy:
             return (
-                f"history lacks {self.missing} of the document's"
-                f" {self.document_rows} rows as served by {self.expected_build}"
+                f"the document's rows for {issue} are recorded only in rows"
+                " written before revisions were numbered"
             )
-        return None
+        if self.revision is None:
+            return (
+                f"no revision of {issue} by {self.expected_build} holds exactly"
+                f" the document's {self.document_rows} rows"
+            )
+        return self.archive
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +269,11 @@ def approved_slices(config: Config) -> ApprovedSlices:
     return ApprovedSlices(release_id, slices, tuple(issues))
 
 
+def served_pins(config: Config) -> frozenset[tuple[str, str]]:
+    """The ``(product, variable)`` pairs whose pin serving honours."""
+    return frozenset(_pins(config))
+
+
 def _event_order(event: ApprovalEvent) -> tuple[int, str]:
     return event.sequence, event.approval_id
 
@@ -305,35 +331,53 @@ def _override(value: ServedValue) -> str | None:
     return None
 
 
+def _pin_chose(reason: str) -> bool:
+    return reason == _PIN_REASON or any(marker in reason for marker in _PINNED_MARKERS)
+
+
 def _pinned(value: ServedValue) -> bool:
-    return value.reason == _PIN_REASON or any(
-        marker in value.reason for marker in _PINNED_MARKERS
-    )
+    """Whether a pin chose the value, or the selection an override replaced.
+
+    A safeguard or reconciliation keeps the selection it overrode after
+    ``ORIGINAL_SELECTION``; reading only the outer reason failed a pinned
+    daily rain amount the observed-rain floor had raised (2026-12-18 review).
+    """
+    original = value.reason.rpartition(ORIGINAL_SELECTION)[2]
+    return _pin_chose(value.reason) or _pin_chose(original)
 
 
 def _attribute(
-    key: SliceKey, approved: str | None, values: list[ServedValue]
+    key: SliceKey,
+    approved: str | None,
+    values: list[ServedValue],
+    *,
+    pinned: bool = False,
 ) -> SliceAttribution:
     """Count a slice's values by how they relate to its approval.
 
-    In an approved slice an override counts only when it names the release
-    it replaced, or a pin chose it: the row fallback and the rainfall
-    safeguard are also what serves a slice whose approval was lost, so a
-    reason alone hid that loss (2026-12-17 review).
+    In an approved slice an override counts only when it is one serving
+    names and it names the release it replaced, or a pin the config sets
+    chose the value: the row fallback and the rainfall safeguard are also
+    what serves a slice whose approval was lost, so a reason alone hid that
+    loss (2026-12-17 review), and a replaced release alone let any method
+    through (2026-12-18 review).
     """
     attributed = 0
     overrides: Counter[str] = Counter()
     unexplained: Counter[str] = Counter()
     for value in values:
-        label = _override(value) or value.method
+        override = _override(value)
+        label = override or value.method
         if approved is not None and value.release_id == approved:
             attributed += 1
         elif value.release_id is not None:
             unexplained[f"release {value.release_id}"] += 1
-        elif approved is None or value.replaced_release_id == approved:
+        elif approved is None or (
+            override not in {None, "pin"} and value.replaced_release_id == approved
+        ):
             overrides[label] += 1
-        elif _pinned(value):
-            overrides["pin"] += 1
+        elif pinned and _pinned(value):
+            overrides["pin" if _pin_chose(value.reason) else label] += 1
         elif value.replaced_release_id is not None:
             unexplained[f"{label} replacing release {value.replaced_release_id}"] += 1
         else:
@@ -355,15 +399,28 @@ def attribution_report(
     history: HistoryAttribution | None = None,
     *,
     approval_issues: tuple[str, ...] = (),
+    pins: Container[tuple[str, str]] = frozenset(),
 ) -> AttributionReport:
-    """Every approved slice, served or not, then every other served slice."""
+    """Every approved slice, served or not, then every other served slice.
+
+    ``pins`` are the ``(product, variable)`` pairs the config pins; only
+    those may explain a value by a pin.
+    """
     served: dict[SliceKey, list[ServedValue]] = {}
     for value in served_values(forecast):
         served.setdefault(value.key, []).append(value)
     keys = sorted(approved.keys() | served.keys())
     return AttributionReport(
         release_id,
-        tuple(_attribute(key, approved.get(key), served.get(key, [])) for key in keys),
+        tuple(
+            _attribute(
+                key,
+                approved.get(key),
+                served.get(key, []),
+                pinned=key[:2] in pins,
+            )
+            for key in keys
+        ),
         history,
         approval_issues,
     )
@@ -386,11 +443,15 @@ def report_lines(report: AttributionReport) -> list[str]:
         )
     if (history := report.history) is not None:
         builds = ", ".join(str(build) for build in history.builds) or "none"
+        held = (
+            "no revision holds the document"
+            if history.revision is None
+            else f"revision {history.revision} holds the document"
+        )
         lines.append(
             f"history {history.issued_at.isoformat()}: {history.rows} rows,"
-            f" served by {builds}; {history.document_rows - history.missing}"
-            f" of the document's {history.document_rows} rows as served by"
-            f" {history.expected_build}"
+            f" served by {builds}; {held} as served by {history.expected_build};"
+            f" archive {history.archive or 'holds the document'}"
         )
     return lines
 
@@ -398,7 +459,8 @@ def report_lines(report: AttributionReport) -> list[str]:
 def history_attribution(
     path: Path, forecast: Forecast, expected_build: str
 ) -> HistoryAttribution:
-    """Whether every row of the document was recorded by ``expected_build``."""
+    """Whether ``expected_build`` recorded the document as one revision, and
+    the issue's archive holds it."""
     issued_at = datetime.fromisoformat(forecast.issued_at).astimezone(UTC)
     rows = load_history(path).filter(pl.col("issued_at") == issued_at)
     builds = tuple(sorted(set(rows["serving_build"].to_list()), key=str))
@@ -408,5 +470,21 @@ def history_attribution(
         builds,
         expected_build,
         forecast_to_rows(forecast).height,
-        unrecorded_rows(rows, forecast, expected_build).height,
+        recorded_revision(rows, forecast, expected_build),
+        recorded_before_revisions(rows, forecast),
+        _archive_problem(path, forecast, issued_at),
     )
+
+
+def _archive_problem(path: Path, forecast: Forecast, issued_at: datetime) -> str | None:
+    """What keeps the issue's archive from showing this document was served."""
+    issue = issued_at.isoformat()
+    try:
+        archived = load_archived_forecast(path, forecast.issued_at)
+    except (ForecastArchiveError,) as error:  # noqa: B013 -- reported, not raised
+        return f"the archive for {issue} cannot be used: {error}"
+    if archived is None:
+        return f"no archive for {issue}"
+    if archived != forecast:
+        return f"the archive for {issue} holds a different document"
+    return None

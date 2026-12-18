@@ -2,13 +2,17 @@ import json
 from dataclasses import replace
 from datetime import timedelta
 
+import polars as pl
 import pytest
 from conftest import utc, write_config
 
 import grounded_weather_forecast.cli as cli_module
 import grounded_weather_forecast.serve.history as history_module
+import grounded_weather_forecast.serve.history_repairs as repairs_module
 import grounded_weather_forecast.serve.publish as publish_module
 from grounded_weather_forecast.cli import main
+from grounded_weather_forecast.reports.alerts import AlertInputs, evaluate_alerts
+from grounded_weather_forecast.runs import read_runs, runs_path
 from grounded_weather_forecast.serve.history import load_history
 from grounded_weather_forecast.serve.publish import (
     publish_document,
@@ -369,10 +373,10 @@ def test_publish_history_failure_still_records_attempt_and_schedules_recovery(
             str(destination),
         ]
     )
-    assert code == 1
+    assert code == 0
     assert destination.exists()
     assert scheduled
-    assert "document published but history failed" in capsys.readouterr().err
+    assert "warning: history deferred: OSError" in capsys.readouterr().err
     assert (config.artifacts_dir / "latest_publish_attempt.json").exists()
 
 
@@ -399,13 +403,58 @@ def test_publish_records_its_history_error_and_the_repair_queue(tmp_path, monkey
             str(destination),
         ]
     )
-    assert code == 1
+    assert code == 0
     attempt = json.loads(
         (config.artifacts_dir / "latest_publish_attempt.json").read_text()
     )
     assert attempt["action"] == "published_ready"
     assert "No space left on device; repair queued" in attempt["history_error"]
     assert attempt["history_repairs_pending"] == 1
+
+
+def test_publish_that_cannot_queue_its_history_raises_the_history_alert(
+    tmp_path, monkeypatch, capsys
+):
+    """Archive and queue writes both failed; publish exited 1 and the
+    serving-history alert read only exit-0 runs and the queue, so the lost
+    history raised only a generic failure (2026-12-18 review)."""
+    config = write_config(tmp_path)
+    monkeypatch.setattr(
+        cli_module, "_forecast_document", lambda *_args, **_kwargs: forecast()
+    )
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    monkeypatch.setattr(repairs_module, "atomic_write_text", full_disk)
+    destination = tmp_path / "forecast.json"
+    base = ["--config", str(tmp_path / "config.toml")]
+    assert main([*base, "publish", "--out", str(destination)]) == 0
+    assert destination.exists()
+    assert "repair not queued" in capsys.readouterr().err
+    receipt = json.loads(
+        (config.artifacts_dir / "latest_publish_attempt.json").read_text()
+    )
+    assert "repair not queued" in receipt["history_error"]
+    run = read_runs(runs_path(config)).filter(pl.col("command") == "publish")
+    assert run["exit_code"].to_list() == [0]
+    # A later serving run without a warning does not hide the loss.
+    later = run.with_columns(
+        pl.col("started_at") + pl.duration(hours=1), error_detail=pl.lit(None)
+    )
+    alerts = evaluate_alerts(
+        AlertInputs(
+            config=config,
+            now=utc(2026, 12, 18, 12),
+            runs=pl.concat([run, later]),
+            history_repairs=(),
+            latest_publish_attempt=receipt,
+        )
+    )
+    (lost,) = [alert for alert in alerts if alert.panel_id == "serving-history"]
+    assert lost.severity == "red"
+    assert lost.message.startswith("served history lost, no repair queued: publish at ")
 
 
 def test_publish_corrupt_dataset_schedules_repair(tmp_path, monkeypatch):

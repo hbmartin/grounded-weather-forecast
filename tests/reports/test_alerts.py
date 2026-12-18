@@ -690,10 +690,12 @@ def test_a_served_document_owing_its_history_alerts(tmp_path):
     the serving alert never saw it (2026-12-17 review)."""
     repair = HistoryRepair(
         tmp_path / "history_repairs" / "x.json",
+        1,
+        "2026-07-18T11-00-00_00-00",
         "2026-07-18T11:00:00+00:00",
         "2026-07-18T11:00:05+00:00",
         "build-a",
-        3,
+        "absent",
         "OSError: [Errno 5] Input/output error",
         "{}",
     )

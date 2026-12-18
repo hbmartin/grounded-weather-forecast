@@ -123,21 +123,29 @@ could not execute the launcher or its system-disk interpreter.
      The damped precipitation blend keeps its residual α fit on a replay
      scored with the pre-cutover providers
      ([combination](../methods/combination.md)), so the decision is checked
-     on the cutover dataset. The script is kept with its earlier inputs and
-     receipts in `runtime/scratch/r7-rain/`:
-     `elect_fits.py --config <workspace>/config.toml`. It backtests
-     `precip_mm` and `precip_sum_mm` with every registered method, once as
-     built and once with the damped blend fitted to the served expression,
-     and elects every slice under `mcs` with the configured references. It
-     prints the dataset, config and code identities, and per slice each fit's
-     elected method and gate reason (fallbacks included) and their MAE on the
-     cases both fits scored.
-     - **Proceed** only if the served-expression fit moves at least one
-       hourly election to a method with a higher shared-case MAE. That is
-       the agreed veto, so the residual fit stays. Daily slices are printed
-       but do not veto: they score raw daily amounts, while readers receive
-       amounts reconciled with the hourly path, so the decision rests on the
-       hourly elections.
+     on the cutover dataset. Run the versioned check from the workspace
+     checkout, writing its scores to a new scratch directory under the
+     runtime root:
+     `nice -n 10 env POLARS_MAX_THREADS=4 uv run python scripts/check_precip_cutover.py --config <workspace>/config.toml --out <runtime>/scratch/<dir>`.
+     It backtests `precip_mm` and `precip_sum_mm` with every registered
+     method, once as built and once with the damped blend fitted to the
+     served expression, writes both score sets and the identities they ran
+     under, and elects every slice under `mcs` with the configured
+     references. It prints the dataset, config and code identities, and per
+     slice each fit's elected method and gate reason (fallbacks included) and
+     their MAE on the cases both fits scored. `--scores <dir>` re-elects from
+     the files a run wrote, without backtesting, and stops when the current
+     identities differ from theirs. The 2026-12-17 receipts and scores are in
+     `runtime/scratch/r7-rain/`.
+     - **Proceed** (exit 0) only if every served hourly rain slice (`0-1h`
+       through `48-96h`, each bucket starting below 96 h) is elected by both
+       fits on shared cases, and the served-expression fit moves at least
+       one of them to a method with a higher shared-case MAE. That is the
+       agreed veto, so the residual fit stays. A slice missing from either
+       fit, one a fit elects nothing for, or one without shared cases stops
+       the check (exit 1). Daily slices are printed but never decide: they
+       score raw daily amounts, while readers receive amounts reconciled with
+       the hourly path, so the decision rests on the hourly elections.
      - **Stop and report** if no hourly slice does, if either fit elects
        nothing or shares no cases for a slice, or if the identities change
        between the fits. The script exits 1 and names the reason.
@@ -151,9 +159,10 @@ could not execute the launcher or its system-disk interpreter.
      approval that serving can emit (hourly below 96 h, daily below lead day
      10, minutely `minutely_*` constructions), joins served values to it
      through the canonical lead buckets, and names every override, inside
-     approved slices too. It also requires every history row of the issue to
-     carry the workspace checkout's `serving_identity()`; print that value
-     with
+     approved slices too. It also requires the issue's history to hold the
+     document as one numbered revision, every row carrying the workspace
+     checkout's `serving_identity()`, and the issue's archive to hold the
+     document; print that identity with
      `uv run python -c "from grounded_weather_forecast.evaluation import serving_identity; print(serving_identity())"`
      rather than quoting one. See [`verify-attribution`](../reference/cli.md#verify-attribution)
      for the overrides it accepts. If it reports an approved slice missing or
@@ -305,7 +314,13 @@ and, before `serving_build` existed, every row's serving build. The history,
 its surrogate-issue index, its archives and its repair queue are one set:
 copied while a publish runs, the history can predate the archives, and an
 issue whose archive no longer matches its rows drops out of station
-verification.
+verification. An older writer also ignores the repair queue. Each queued
+entry remembers the issue's archive, so the queue drops an entry instead of
+replacing a document the older writer served after it; it cannot tell when
+the entry was queued with an unreadable archive, or when the older writer
+served again exactly a document the entry expects there (the one archived
+at queueing, or one queued ahead of it). Keeping the older
+writer on its own copy, as below, avoids both.
 
 1. Before an older writer runs, stop every job that writes the history (the
    hourly predict and publish wrapper, maintenance, and any manual `predict`

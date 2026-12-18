@@ -19,8 +19,8 @@ from grounded_weather_forecast.evaluation import (
 from grounded_weather_forecast.serve.history import (
     HistoryDeferredError,
     append_history,
+    queued_repairs,
 )
-from grounded_weather_forecast.serve.history_repairs import pending_repairs
 from grounded_weather_forecast.serve.schema import Forecast
 from grounded_weather_forecast.storage import (
     atomic_write_text,
@@ -246,6 +246,6 @@ def record_publish_attempt(
 def _pending_count(history_path: Path) -> int | None:
     """Documents waiting in the history repair queue; ``None`` when unlistable."""
     try:
-        return len(pending_repairs(history_path))
+        return len(queued_repairs(history_path))
     except (OSError,):  # noqa: B013 -- unknown, which the alert reports
         return None

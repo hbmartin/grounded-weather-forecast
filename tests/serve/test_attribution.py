@@ -19,8 +19,8 @@ from grounded_weather_forecast.serve.attribution import (
     history_attribution,
     servable,
 )
-from grounded_weather_forecast.serve.history import append_history
-from grounded_weather_forecast.serve.rainfall import HOURLY_SUM
+from grounded_weather_forecast.serve.history import append_history, load_history
+from grounded_weather_forecast.serve.rainfall import ACCUMULATION_FLOOR, HOURLY_SUM
 from grounded_weather_forecast.serve.schema import (
     DailyPoint,
     Forecast,
@@ -31,6 +31,7 @@ from grounded_weather_forecast.storage import locked_path
 
 ISSUED = utc(2026, 12, 17, 20, 45)
 RELEASE = "r1"
+PINNED = frozenset({("hourly", "temp_c"), ("daily", "precip_sum_mm")})
 
 
 def forecast(*, hourly=(), daily=(), minutely=()):
@@ -271,7 +272,9 @@ def test_a_pin_and_an_unapproved_fallback_are_accounted_for():
     approved = {("hourly", "temp_c", "0-1h"): RELEASE}
     pinned = hour(0.5, release=None, method="gbm", reason="pinned in config")
     beyond = hour(30.0, release=None, method="degraded_mean", reason="none")
-    report = attribution_report(forecast(hourly=[pinned, beyond]), RELEASE, approved)
+    report = attribution_report(
+        forecast(hourly=[pinned, beyond]), RELEASE, approved, pins=PINNED
+    )
     assert report.problems == ()
     assert [item.overrides for item in report.slices] == [
         (("pin", 1),),
@@ -365,10 +368,45 @@ def test_a_pinned_fallback_is_a_pin():
         " served equal_weight",
     )
     report = attribution_report(
-        forecast(hourly=[pinned]), RELEASE, {("hourly", "temp_c", "0-1h"): RELEASE}
+        forecast(hourly=[pinned]),
+        RELEASE,
+        {("hourly", "temp_c", "0-1h"): RELEASE},
+        pins=PINNED,
     )
     assert report.problems == ()
     assert report.slices[0].overrides == (("pin", 1),)
+
+
+def test_an_unknown_method_naming_the_release_is_not_an_override():
+    """A replaced release alone let any method through, with no reason at
+    all (2026-12-18 review); it must be an override serving names."""
+    unknown = hour(0.5, release=None, method="mystery", reason="")
+    unknown.replaced_release_ids["temp_c"] = RELEASE
+    assert problems(
+        forecast(hourly=[unknown]), {("hourly", "temp_c", "0-1h"): RELEASE}
+    ) == (
+        "hourly.temp_c.0-1h: served without its approval:"
+        f" mystery replacing release {RELEASE} (1)",
+    )
+
+
+def test_a_reconciled_pinned_value_is_the_pin():
+    """The observed-rain floor raised a pinned daily amount; the pin
+    survives only inside the original selection, which failed the check
+    (2026-12-18 review). Without the config pin it is not explained."""
+    floored = day(
+        1,
+        release=None,
+        method=ACCUMULATION_FLOOR,
+        reason="observed rain floor; original selection: pinned in config",
+    )
+    approved = {("daily", "precip_sum_mm", "D1"): RELEASE}
+    document = forecast(daily=[floored])
+    report = attribution_report(document, RELEASE, approved, pins=PINNED)
+    assert report.problems == ()
+    assert report.slices[0].overrides == ((ACCUMULATION_FLOOR, 1),)
+    (problem,) = attribution_report(document, RELEASE, approved).problems
+    assert problem.startswith("daily.precip_sum_mm.D1: served without its approval")
 
 
 def test_a_slice_that_lost_its_approval_still_fails():
@@ -436,7 +474,7 @@ def test_history_rows_must_come_from_this_build(tmp_path):
     )
     append_history(document, path, serving_build="b0")
     assert history_attribution(path, document, "b1").problem == (
-        "history lacks 1 of the document's 1 rows as served by b1"
+        f"no revision of {ISSUED.isoformat()} by b1 holds exactly the document's 1 rows"
     )
     assert history_attribution(path, document, "b0").problem is None
 
@@ -449,10 +487,59 @@ def test_every_document_row_must_be_recorded(tmp_path):
     full = forecast(hourly=[hour(lead) for lead in (0.5, 2.0, 4.0, 8.0)])
     append_history(forecast(hourly=full.hourly[:1]), path, serving_build="b1")
     partial = history_attribution(path, full, "b1")
-    assert (partial.document_rows, partial.missing) == (4, 3)
-    assert partial.problem == "history lacks 3 of the document's 4 rows as served by b1"
+    assert (partial.document_rows, partial.revision) == (4, None)
+    assert partial.problem == (
+        f"no revision of {ISSUED.isoformat()} by b1 holds exactly the document's 4 rows"
+    )
     changed = forecast(hourly=[hour(0.5, value=25.0)])
-    assert history_attribution(path, changed, "b1").missing == 1
+    assert history_attribution(path, changed, "b1").revision is None
+
+
+def test_rows_of_two_revisions_do_not_make_a_document(tmp_path):
+    """[10, 20] and [30, 40] recorded as two revisions certified [10, 40],
+    which neither served (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    for first, second in ((10.0, 20.0), (30.0, 40.0)):
+        served = forecast(hourly=[hour(0.5, value=first), hour(2.0, value=second)])
+        append_history(served, path, serving_build="b1")
+    mixed = forecast(hourly=[hour(0.5, value=10.0), hour(2.0, value=40.0)])
+    checked = history_attribution(path, mixed, "b1")
+    assert checked.problem == (
+        f"no revision of {ISSUED.isoformat()} by b1 holds exactly the document's 2 rows"
+    )
+    assert checked.revision is None
+
+
+def test_rows_written_before_revisions_prove_nothing(tmp_path):
+    path = tmp_path / "history.parquet"
+    document = forecast(hourly=[hour(0.5)])
+    append_history(document, path, serving_build="b1")
+    load_history(path).with_columns(revision=None).write_parquet(path)
+    assert history_attribution(path, document, "b1").problem == (
+        f"the document's rows for {ISSUED.isoformat()} are recorded only in rows"
+        " written before revisions were numbered"
+    )
+
+
+def test_the_archive_must_hold_the_document_and_its_provenance(tmp_path):
+    """History rows do not carry ``replaced_release_ids``; only the archived
+    text proves the override provenance was kept (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    plain = forecast(daily=[day(1, release=None, method=HOURLY_SUM)])
+    append_history(plain, path, serving_build="b1")
+    overridden = forecast(
+        daily=[day(1, release=None, method=HOURLY_SUM, replaced=RELEASE)]
+    )
+    checked = history_attribution(path, overridden, "b1")
+    assert checked.problem == (
+        f"the archive for {ISSUED.isoformat()} holds a different document"
+    )
+    assert checked.revision == 1
+    for archive in (tmp_path / "served_forecasts").iterdir():
+        archive.unlink()
+    assert history_attribution(path, plain, "b1").problem == (
+        f"no archive for {ISSUED.isoformat()}"
+    )
 
 
 def test_a_complete_revision_passes_beside_another_build(tmp_path):
