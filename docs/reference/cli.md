@@ -722,8 +722,11 @@ Notes that matter:
       scored: equal_weight; degraded fallback serves)`. Each run, skips
       included, then prints `warning: the current promotion policy decided
       nothing for …` on stderr with these labels, until a policy decides
-      them. A fresh fit of the same inputs would elect nothing
-      either, so this is a warning, not a refit.
+      them. The record keeps the slices and their causes, not the labels:
+      what serves each slice is judged when the warning prints, against the
+      approvals in force then, so a skip after another backtest approved a
+      slice names that approval. A fresh fit of the same inputs would elect
+      nothing either, so this is a warning, not a refit.
     - A record without the election field elects once. A miss clears the record and evaluates. Legacy records also trigger
       evaluation, as do missing or invalid receipts. An I/O error reading the
       score or receipt returns a failure and retains the skip record for retry.
@@ -1668,6 +1671,16 @@ strictly.
 ad-hoc or experimental runs, because self-verification scores whatever is in that
 file — polluting it with `--method` experiments makes the live-versus-backtest
 gap meaningless.
+
+The history is appended after the document is written and, with `--out PATH`,
+recorded as the active release. If that append or its archive write fails
+(`ForecastArchiveError`, an I/O or Polars error), `predict` prints
+`warning: history deferred: …` on stderr, records it as the run's
+`error_detail` in `runs.parquet`, and still exits 0. The hourly wrapper
+publishes only after a zero exit, so the public forecast stays current, and
+`publish` appends the same issue again, which retries the archive write. A
+second failure there is recorded as the publish attempt's `history_error`.
+Failures before the document is written still exit 1.
 
 Degraded status and handled prediction errors, including unavailable forecast
 data and unsupported methods, print to **stderr**. With `--out -`, stdout

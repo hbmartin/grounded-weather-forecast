@@ -239,12 +239,24 @@ def _archive_document(forecast: Forecast, history_path: Path) -> None:
     issue = _issue_key(forecast.issued_at)
     target = directory / _archive_name(issue)
     document = forecast.to_json()
-    _retire_equivalent_aliases(history_path, issue, target)
-    if _canonical_text(target) != document:
-        atomic_write_text(document, target)
+    # One read of the canonical file, before anything changes, decides both
+    # the seed and the write: a read after an alias was removed could fail
+    # and turn a deferred write into a replacement (2026-12-17 review).
+    current = _canonical_text(target)
+    current = _retire_equivalent_aliases(history_path, issue, target, current)
+    if current != document:
+        _write_archive(document, target)
 
 
-def _retire_equivalent_aliases(history_path: Path, issue: str, target: Path) -> None:
+def _write_archive(text: str, target: Path) -> None:
+    """The text exactly as given: a translated line ending would change an
+    alias's seeded bytes and make every later comparison differ."""
+    atomic_write_text(text, target, newline="")
+
+
+def _retire_equivalent_aliases(
+    history_path: Path, issue: str, target: Path, current: str | None
+) -> str | None:
     """Leave the canonical name alone holding the document its aliases hold.
 
     Every step keeps the issue's archives agreeing, so an interruption at
@@ -252,19 +264,22 @@ def _retire_equivalent_aliases(history_path: Path, issue: str, target: Path) -> 
     the canonical name gets the old document if it lacks one, then the
     aliases go, and only then may the caller replace the document. Replacing
     first left an interrupted alias disagreeing with the new canonical file,
-    a conflict no later append would resolve (2026-12-17 review).
+    a conflict no later append would resolve (2026-12-17 review). Returns
+    the canonical text afterwards, given ``current`` before.
     """
     if (equivalent := _equivalent_aliases(history_path, issue, target)) is None:
-        return
+        return current
     aliases, held = equivalent
-    if _canonical_text(target) is None:
+    if current is None:
         # The alias's own text, from the read that validated it: a second
         # read could fail where validation did not (2026-12-17 review), and
         # reserializing dropped fields the document carried, or failed on a
         # legacy value the parser coerces, on every retry (2026-12-17 review).
-        atomic_write_text(held.text, target)
+        _write_archive(held.text, target)
+        current = held.text
     for alias in aliases:
         alias.unlink(missing_ok=True)
+    return current
 
 
 def _canonical_text(path: Path) -> str | None:

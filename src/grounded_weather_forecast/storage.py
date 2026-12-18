@@ -197,11 +197,17 @@ def stage_parquet(frame: pl.DataFrame, path: Path) -> Path:
     return temporary
 
 
-def stage_text(text: str, path: Path, *, durable: bool = False) -> Path:
-    """Write text to a uniquely named sibling without replacing ``path``."""
+def stage_text(
+    text: str, path: Path, *, durable: bool = False, newline: str | None = None
+) -> Path:
+    """Write text to a uniquely named sibling without replacing ``path``.
+
+    ``newline`` is ``open``'s: ``""`` writes the text's own line endings,
+    where the default translates ``\n`` to the platform's separator.
+    """
     temporary = temporary_sibling(path)
     try:
-        with temporary.open("w", encoding="utf-8") as stream:
+        with temporary.open("w", encoding="utf-8", newline=newline) as stream:
             stream.write(text)
             stream.flush()
             _preserve_mode(temporary, path)
@@ -241,9 +247,11 @@ def publish_parquet(temporary: Path, path: Path) -> None:
     temporary.replace(path)
 
 
-def atomic_write_text(text: str, path: Path, *, durable: bool = False) -> None:
+def atomic_write_text(
+    text: str, path: Path, *, durable: bool = False, newline: str | None = None
+) -> None:
     """Write text beside its destination, then replace it atomically."""
-    _replace_staged(stage_text(text, path, durable=durable), path)
+    _replace_staged(stage_text(text, path, durable=durable, newline=newline), path)
     if durable and os.name == "posix":
         directory = os.open(path.parent, os.O_RDONLY)
         try:

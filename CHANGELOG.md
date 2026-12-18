@@ -114,9 +114,12 @@ adheres to [Semantic Versioning](https://semver.org/).
   label says what serves those slices instead: the compatible approval, or
   without one the degraded fallback; a pinned variable's slices are left
   out, since the pin serves. The warning used to say the previous approval
-  kept serving, wrong on a first promotion and under a pin. The list is kept
-  in the skip record, and every run, skips included, warns about it on
-  stderr until a policy decides it. Such a
+  kept serving, wrong on a first promotion and under a pin. The slices and
+  their causes are kept in the skip record, and every run, skips included,
+  warns about them on stderr until a policy decides them. What serves each
+  is judged when the warning prints: a skip used to repeat the labels its
+  election rendered, naming the degraded fallback after another backtest
+  had approved those slices. Such a
   re-election used to pass silently while the old approvals kept serving. A
   first fix sent it to a fresh fit, but the same inputs elect nothing
   either, so the re-election now proceeds and warns. Verified files whose
@@ -456,6 +459,16 @@ adheres to [Semantic Versioning](https://semver.org/).
   feature-schema identity are ignored by selection.
 
 ### Fixed
+
+- `predict` no longer exits 1 when the history append or its archive write
+  fails after the document was written and activated. The hourly wrapper
+  publishes only after a zero exit, so the previous public forecast kept
+  serving. It now warns `history deferred: …`, records that in the run
+  ledger, and exits 0; `publish`, appending the same issue again, retries
+  the archive. Archive writes keep the text's own line endings, so a seeded
+  CRLF alias keeps its bytes on Windows. The canonical archive is read once,
+  before any alias is removed, and that read decides both the seed and the
+  write.
 
 - A station-drift verdict no longer demotes wind, gust or rain alarms. The
   neighbour cross-check judges station temperature, so it now puts truth in
