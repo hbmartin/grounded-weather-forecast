@@ -1162,9 +1162,11 @@ the config fingerprint leaves out by design, both as the experiment elects
 (under `mcs`) and as deployed (`deployed_election`, under the configured
 rule, which production selection reads). Before the verdict, it takes the
 dataset lock again and checks every live file against the manifest, as at
-the start, reads the config again through both the `--config` path as given
-and the file it named at the start, so a retargeted symlink is seen (its
-config fingerprint and both election identities must be unchanged), and
+the start, checks that the `--config` path as given still names the file
+it named at the start, whose checkout's dataset it verified (a symlink
+moved to another checkout is a reason, even when both configs read alike),
+reads that file again (its config fingerprint and both election identities
+must be unchanged), and
 reads the script's own bytes: a dataset
 rebuilt or half-published during the fits, a manifest or config that cannot
 be read, a config whose scoring or election settings changed, or a script
@@ -1800,10 +1802,12 @@ The queue keeps the order documents were served in:
   the queue cannot be listed, nothing is queued, since its place would be a
   guess: the warning ends `repair not queued: the history lock could not be
   taken` or `repair not queued: the repair queue could not be listed: …`.
-- A document identical to its issue's newest queued entry is a retry and
-  keeps that entry (`repair already queued`); any other document, including
-  one served again after a newer one of its issue, gets a new entry, so the
-  last one served is the last one completed.
+- A document identical to its issue's newest queued entry, while that entry
+  is still to run, is a retry and keeps that entry (`repair already
+  queued`); any other document, including one served again after a newer
+  one of its issue, or after its own entry finished but could not be
+  removed, gets a new entry, so the last one served is the last one
+  completed.
 - Every append (the next hourly `predict`, or a `publish`) first completes
   the queue, issue by issue, in order: each entry records its rows under its
   own build and archives its exact text. An issue's entries leave together,
@@ -1813,25 +1817,34 @@ The queue keeps the order documents were served in:
   of its canonical file or, without one, of the legacy-named file a repair
   would copy to the canonical name, so that copy is no change. An entry is
   dropped instead of completed when the archive has since changed to
-  something no entry at or ahead of it wrote: a writer that ignores the
-  queue (an
+  something neither it nor the last completed entry ahead of it wrote (a
+  dropped one wrote nothing): a writer that ignores the queue (an
   older build, during a rollback) served the issue after it, and that
   document must not be replaced. Two cases cannot be told apart: an entry
   queued while the archive was unreadable always completes, and an older
   build serving again exactly a document the entry expects there (the one
-  archived when it was queued, or one queued ahead of it) looks like no
-  change. Each entry records its outcome (`outcome`: `completed` or
-  `dropped`) durably before the next runs, and an entry with an outcome
-  never runs again: when an issue's entries ran but could not all be
+  archived when it was queued, or the one the last completed entry ahead
+  of it archived) looks like no change. Each entry records its outcome
+  (`outcome`: `completed` or `dropped`) durably before the next runs, after
+  flushing the history, the issue's archive and both directories to disk,
+  so a power loss cannot keep the outcome and lose the repair; a flush that
+  fails keeps the entry to run again. Any other `outcome` value makes the
+  entry unusable, holding its issue. An entry with an outcome never runs
+  again: when an issue's entries ran but could not all be
   removed, the next drain only removes them, and leaves the archive and the
   revisions alone. A digest alone cannot say how far a queue got (a valid
   A, B, A sequence starts with A archived), and inferring it let a retry
   rewrite a later archive or record a dropped document. An entry whose
   outcome cannot be recorded stops its issue and runs again next time, as
-  the newest document applied. Entries a build that records no outcome ran
-  but could not remove are run again by the same rule: an earlier one whose
-  archive now holds a later entry's document is reported dropped, harmlessly,
-  and a round-11 one waits for an operator, as below. The rollback procedure keeps older builds
+  the newest document applied. Entries record `records_outcome: true` when
+  queued. Two or more entries of an issue without it, and without an
+  outcome, were queued by a build that records none, which may have run
+  them all and failed only to remove them; their issue waits (`… entries
+  were queued by a build that records no outcome …`). Drain them with that
+  build until the queue is empty before upgrading; otherwise set `outcome`
+  on each that ran, or `records_outcome: true` on each that did not. A
+  single such entry runs again harmlessly: its rows are already a revision,
+  and it rewrites the document already archived. The rollback procedure keeps older builds
   off the active history files, which avoids both. Round 11 (513dfb5)
   remembered only the canonical file, so it queued an issue archived only
   under a legacy name as `absent`; while the canonical file is still absent
