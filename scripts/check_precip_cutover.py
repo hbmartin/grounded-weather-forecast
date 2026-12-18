@@ -78,6 +78,7 @@ from grounded_weather_forecast.contracts import (
     HOURLY_VARIABLES,
     SupervisedSlice,
 )
+from grounded_weather_forecast.dataset.matrix import DatasetPaths
 from grounded_weather_forecast.evaluation import code_identity
 from grounded_weather_forecast.leads import (
     DAILY_BUCKETS,
@@ -95,7 +96,7 @@ from grounded_weather_forecast.serve.dataset_snapshot import (
     load_live_snapshot,
 )
 from grounded_weather_forecast.serve.selection import _pool_sibling_scores
-from grounded_weather_forecast.storage import atomic_write_text
+from grounded_weather_forecast.storage import atomic_write_text, dataset_lock
 
 DAMPED = "damped_grounded_equal_weight"
 KEY = ["fold_origin", "issue_time", "valid_time", "lead_hours"]
@@ -256,6 +257,41 @@ def checker_digest() -> str:
     return _digest(Path(__file__).read_bytes())
 
 
+def live_fingerprint(config: Config) -> str:
+    """The fingerprint the live manifest names now, read under the
+    publication lock; ``"unknown"`` without a manifest."""
+    manifest = DatasetPaths.in_dir(config.dataset.dir).manifest
+    with dataset_lock(config.dataset.dir):
+        if not manifest.exists():
+            return "unknown"
+        raw = json.loads(manifest.read_bytes())
+    return str(raw["fingerprint"])
+
+
+def still_current(
+    config: Config, current: Mapping[str, str], checker: str
+) -> list[str]:
+    """What changed while the run fitted: its verdict and receipt stand only
+    for the dataset still live and the code that ran. Without this, a
+    rebuild during the fits left every row naming the superseded snapshot
+    and the run said PROCEED for it, and the receipt named a checker read
+    after the fit (2026-12-18 review)."""
+    problems: list[str] = []
+    try:
+        live = live_fingerprint(config)
+    except (OSError, ValueError, KeyError) as error:
+        problems.append(f"the live manifest could not be read again: {error}")
+    else:
+        if live != current["dataset"]:
+            problems.append(
+                f"the live dataset changed during the run: {current['dataset']}"
+                f" is no longer live ({live} is)"
+            )
+    if checker_digest() != checker:
+        problems.append("this checker's source changed during the run")
+    return problems
+
+
 def _digest(blob: bytes) -> str:
     return hashlib.sha256(blob).hexdigest()
 
@@ -327,6 +363,8 @@ def row_problems(
     """Each score row names the dataset, config and code that produced it;
     a saved file from another dataset passed on its receipt alone
     (2026-12-18 review)."""
+    if scores.is_empty():
+        return []  # nothing to reject; missing hourly slices stop the run
     problems: list[str] = []
     for name, column in ROW_IDENTITIES.items():
         if column not in scores.columns:
@@ -462,7 +500,10 @@ def read_receipt(directory: Path) -> Receipt | None:
 
 
 def receipt_problems(
-    directory: Path, products: Sequence[str], current: Mapping[str, str]
+    directory: Path,
+    products: Sequence[str],
+    current: Mapping[str, str],
+    checker: str,
 ) -> tuple[Receipt | None, list[str], str | None]:
     """The receipt, what keeps it from standing for the current run, and why
     the scores are unchecked when there is none."""
@@ -477,7 +518,7 @@ def receipt_problems(
         problems.append(
             f"the saved scores ran under other identities: {receipt.identities}"
         )
-    if receipt.checker != checker_digest():
+    if receipt.checker != checker:
         problems.append("another version of this checker wrote the saved scores")
     problems.extend(
         f"the saved scores' receipt does not cover {product}"
@@ -546,12 +587,15 @@ def checked_scores(
     products: Sequence[str],
     source: Path,
     snapshot: LiveDatasetSnapshot | None,
+    checker: str,
 ) -> tuple[dict[str, dict[SliceKey, SliceResult]], list[str], str | None]:
     """Elect every product's slices from new scores (with ``snapshot``) or
-    saved ones (without); the receipt is written only for new scores whose
-    every row names the current identities."""
+    saved ones (without). ``checker`` is this script's digest, taken before
+    the fits. The receipt is written only for new scores whose every row
+    names the current identities, and only while those identities and the
+    checker are still current (``still_current``)."""
     receipt, problems, unchecked = (
-        receipt_problems(source, products, current)
+        receipt_problems(source, products, current, checker)
         if snapshot is None
         else (None, [], None)
     )
@@ -569,10 +613,9 @@ def checked_scores(
             problems.extend(row_problems(scores, current, score_name(product, fit)))
         results[product] = compare(*fits, config, product)
         print_table(product, results[product])
+    problems.extend(still_current(config, current, checker))
     if snapshot is not None and not problems:
-        write_receipt(
-            source, Receipt(dict(current), checker_digest(), tuple(products), files)
-        )
+        write_receipt(source, Receipt(dict(current), checker, tuple(products), files))
     return results, problems, unchecked
 
 
@@ -588,6 +631,9 @@ def _claim(directory: Path) -> str | None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    # The code about to run, before any fit: read when the receipt was
+    # written, it named a replacement the process never ran.
+    checker = checker_digest()
     config_path = args.config.resolve()
     reuse = args.scores is not None
     source: Path = (args.scores if reuse else args.out).resolve()
@@ -609,10 +655,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         case snapshot:
             pass
     current = identities(config, snapshot.fingerprint)
+    # Saved scores need only the verified fingerprint; holding the matrices
+    # too took --scores from 3.2 to 5.5 GB.
+    inputs = None if reuse else snapshot
+    del snapshot
     print(f"config   {config_path}")
     for name, value in current.items():
         print(f"{name:<8} {value}", flush=True)
-    print(f"checker  {checker_digest()}")
+    print(f"checker  {checker}")
     print(f"scores   {source} ({'re-elected' if reuse else 'written'})")
     if not reuse and (refusal := _claim(source)) is not None:
         print(f"refused: {refusal}", file=sys.stderr)
@@ -622,7 +672,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         current,
         list(dict.fromkeys(args.products)),
         source,
-        None if reuse else snapshot,
+        inputs,
+        checker,
     )
     decision = verdict(results, problems=problems, unchecked=unchecked)
     print()

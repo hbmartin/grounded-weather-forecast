@@ -104,25 +104,40 @@ def queue_repair(
 
 def note_attempt(
     repair: HistoryRepair, cause: str, *, now: datetime | None = None
-) -> None:
-    """Record on the entry why its issue was held back, and when; best effort.
+) -> bool:
+    """Record on the entry why its issue was held back, and when; best
+    effort, saying whether it was recorded.
 
     The alert showed the error from when the entry was queued, long after
     another cause held it back (2026-12-18 review). Nothing else in the
     entry changes, and a failure leaves it as it was: the next attempt
     says why again.
     """
+    moment = (now or datetime.now(UTC)).isoformat(timespec="microseconds")
     try:
-        raw = json.loads(repair.path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return
-        raw["last_error"] = cause
-        raw["last_tried_at"] = (now or datetime.now(UTC)).isoformat(
-            timespec="microseconds"
-        )
-        atomic_write_text(json.dumps(raw, sort_keys=True), repair.path)
-    except (OSError, ValueError):
-        return
+        _rewrite(repair, {"last_error": cause, "last_tried_at": moment})
+    except (OSError, ValueError):  # a note, never a failure
+        return False
+    return True
+
+
+def rebaseline(repair: HistoryRepair, archive_before: str) -> HistoryRepair:
+    """The entry, durably rewritten to expect ``archive_before``; raises
+    ``OSError`` or ``ValueError`` when it cannot be."""
+    _rewrite(repair, {"archive_before": archive_before})
+    return repair._replace(archive_before=archive_before)
+
+
+def _rewrite(repair: HistoryRepair, changes: dict[str, str]) -> None:
+    """Replace the entry with ``changes`` applied, as durably as it was
+    queued: the entry is the only copy of its document, and a note written
+    without a sync could lose it in a crash (2026-12-18 review)."""
+    raw = json.loads(repair.path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{repair.path} is not a repair entry")
+    atomic_write_text(
+        json.dumps(raw | changes, sort_keys=True), repair.path, durable=True
+    )
 
 
 def pending_repairs(history_path: Path) -> tuple[HistoryRepair, ...]:

@@ -38,13 +38,13 @@ from grounded_weather_forecast.serve.approvals import (
 )
 from grounded_weather_forecast.serve.history import (
     ForecastArchiveError,
-    archive_fingerprint,
     forecast_to_rows,
-    load_archived_forecast,
+    load_archived_document,
     load_history,
     recorded_before_revisions,
     recorded_revisions,
 )
+from grounded_weather_forecast.serve.history_repairs import document_digest
 from grounded_weather_forecast.serve.predict import DAILY_HORIZON_DAYS
 from grounded_weather_forecast.serve.rainfall import (
     ACCUMULATION_FLOOR,
@@ -520,7 +520,7 @@ def history_attribution(
     issued_at = datetime.fromisoformat(forecast.issued_at).astimezone(UTC)
     rows = load_history(path).filter(pl.col("issued_at") == issued_at)
     builds = tuple(sorted(set(rows["serving_build"].to_list()), key=str))
-    archived = archive_fingerprint(path, forecast.issued_at)
+    problem, archived = _archive_check(path, forecast, issued_at)
     revisions = recorded_revisions(rows, forecast, expected_build)
     # The revision that recorded the archived text, else the newest.
     chosen = next(
@@ -535,21 +535,27 @@ def history_attribution(
         forecast_to_rows(forecast).height,
         None if chosen is None else chosen.revision,
         recorded_before_revisions(rows, forecast),
-        _archive_problem(path, forecast, issued_at),
+        problem,
         None if chosen is None else chosen.document_sha256,
         archived,
     )
 
 
-def _archive_problem(path: Path, forecast: Forecast, issued_at: datetime) -> str | None:
-    """What keeps the issue's archive from showing this document was served."""
+def _archive_check(
+    path: Path, forecast: Forecast, issued_at: datetime
+) -> tuple[str | None, str | None]:
+    """What keeps the issue's archive from showing this document was served,
+    and the digest of the archived text, both from one read: read twice, a
+    publish in between let the digest match one document and the
+    comparison another (2026-12-18 review)."""
     issue = issued_at.isoformat()
     try:
-        archived = load_archived_forecast(path, forecast.issued_at)
+        archived = load_archived_document(path, forecast.issued_at)
     except (ForecastArchiveError,) as error:  # noqa: B013 -- reported, not raised
-        return f"the archive for {issue} cannot be used: {error}"
+        return f"the archive for {issue} cannot be used: {error}", None
     if archived is None:
-        return f"no archive for {issue}"
-    if archived != forecast:
-        return f"the archive for {issue} holds a different document"
-    return None
+        return f"no archive for {issue}", None
+    digest = document_digest(archived.text)
+    if archived.forecast != forecast:
+        return f"the archive for {issue} holds a different document", digest
+    return None, digest

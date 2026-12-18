@@ -1,6 +1,7 @@
 import hashlib
 import inspect
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -772,6 +773,148 @@ def test_a_seeded_alias_is_not_an_outside_writer(tmp_path, monkeypatch):
     assert _archived(path) == served
 
 
+def _as_round_11(entry):
+    """Rewrite ``entry`` as round 11 (513dfb5) queued it: that build
+    fingerprinted the canonical name alone, so an issue archived only under
+    an alias was absent."""
+    raw = json.loads(entry.path.read_text())
+    entry.path.write_text(json.dumps(raw | {"archive_before": "absent"}))
+
+
+@pytest.mark.parametrize("seed_fails", [False, True])
+def test_a_round_11_entry_beside_a_legacy_alias_completes(
+    tmp_path, monkeypatch, seed_fails
+):
+    """Round 11 queued an issue archived only under a legacy alias as absent;
+    this build read the alias there, took it for an outside writer and
+    dropped the queued document (2026-12-18 review). The entry is rebased
+    on the alias before a seed deletes it, so a seed that then fails to
+    replace it keeps the entry too."""
+    path = tmp_path / "history.parquet"
+    alias = legacy_only_alias(path, lambda _raw: None)
+    alias_digest = hashlib.sha256(alias.read_bytes()).hexdigest()
+    served = make_forecast(21.0)
+    _fail_archive_once(monkeypatch, path, served)
+    (queued,) = pending_repairs(path)
+    _as_round_11(queued)
+    if seed_fails:
+        real_write = history_module._write_archive
+
+        def full_disk(text, target):
+            if text == served.to_json():
+                raise OSError(28, "No space left on device")
+            real_write(text, target)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(history_module, "_write_archive", full_disk)
+            assert _next_hour(path) == [
+                f"held back the queued history of {_issue()}:"
+                " OSError: [Errno 28] No space left on device"
+            ]
+        assert not alias.exists()
+        assert pending_repairs(path)[0].archive_before == alias_digest
+    else:
+        assert pending_repairs(path)[0].archive_before == "absent"
+    assert _next_hour(path) == [_completed()]
+    assert pending_repairs(path) == ()
+    assert _archived(path) == served
+
+
+def test_a_round_11_entry_still_sees_an_outside_writer(tmp_path, monkeypatch):
+    """The rebase holds only while the canonical name is absent: an older
+    build serving the issue writes it, and the entry is dropped as before."""
+    path = tmp_path / "history.parquet"
+    legacy_only_alias(path, lambda _raw: None)
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    (queued,) = pending_repairs(path)
+    _as_round_11(queued)
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    assert _next_hour(path) == [_dropped()]
+    assert _archived(path) == make_forecast(19.0)
+
+
+def test_a_round_11_entry_is_rebased_before_the_seed(tmp_path, monkeypatch):
+    """The entry names the alias's digest before the seed deletes the alias,
+    or a crash between them left nothing to recognise the seed by."""
+    path = tmp_path / "history.parquet"
+    alias = legacy_only_alias(path, lambda _raw: None)
+    alias_digest = hashlib.sha256(alias.read_bytes()).hexdigest()
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    (queued,) = pending_repairs(path)
+    _as_round_11(queued)
+    seen: list[str | None] = []
+    real_retire = history_module._retire_equivalent_aliases
+
+    def note_the_entry(*args):
+        seen.extend(entry.archive_before for entry in pending_repairs(path))
+        return real_retire(*args)
+
+    monkeypatch.setattr(history_module, "_retire_equivalent_aliases", note_the_entry)
+    assert _next_hour(path) == [_completed()]
+    assert seen[0] == alias_digest
+
+
+def test_a_retry_note_is_as_durable_as_the_entry(tmp_path, monkeypatch):
+    """The note replaced the only copy of the queued document without a sync,
+    where the queue had synced the file and its directory (2026-12-18
+    review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    (entry,) = queued_repairs(path)
+    synced: list[int] = []
+    real_fsync = os.fsync
+
+    def counted(fd):
+        synced.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", counted)
+    repairs_module.note_attempt(entry, "PermissionError: denied")
+    assert len(synced) >= 2  # the entry, then its directory
+    (noted,) = queued_repairs(path)
+    assert (noted.document, noted.last_error) == (
+        entry.document,
+        "PermissionError: denied",
+    )
+
+
+def test_a_completed_entry_that_stays_says_why(tmp_path, monkeypatch):
+    """A completed repair whose entry could not be removed told stderr and
+    the publish receipt why, while the alert kept the error from when it was
+    queued (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    denied = "PermissionError: [Errno 13] Permission denied"
+
+    def undeletable(_repair):
+        raise PermissionError(13, "Permission denied")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "remove_repair", undeletable)
+        assert _next_hour(path) == [
+            f"kept the completed queue entries of {_issue()}: {denied}",
+            _completed(),
+        ]
+    (entry,) = queued_repairs(path)
+    cause = f"completed, but its queue entry could not be removed: {denied}"
+    assert entry.last_error == cause
+    alerts = evaluate_alerts(
+        AlertInputs(
+            config=write_config(tmp_path),
+            now=ISSUED + timedelta(hours=2),
+            history_repairs=queued_repairs(path),
+        )
+    )
+    (pending,) = [alert for alert in alerts if alert.panel_id == "serving-history"]
+    assert pending.message.endswith(
+        f"; {_issue()} held back {entry.last_tried_at}: {cause}"
+    )
+    assert _next_hour(path) == [_completed()]
+    assert queued_repairs(path) == ()
+
+
 def test_a_held_back_issue_records_why_it_waits_now(tmp_path, monkeypatch):
     """The alert showed the error from when the entry was queued, whatever
     held it back since (2026-12-18 review)."""
@@ -800,7 +943,9 @@ def test_a_held_back_issue_records_why_it_waits_now(tmp_path, monkeypatch):
         )
     )
     (pending,) = [alert for alert in alerts if alert.panel_id == "serving-history"]
-    assert pending.message.endswith(f"; held back {entry.last_tried_at}: {cause}")
+    assert pending.message.endswith(
+        f"; {_issue()} held back {entry.last_tried_at}: {cause}"
+    )
 
 
 def test_an_unusable_entry_behind_a_good_one_is_named(tmp_path, monkeypatch):

@@ -361,10 +361,14 @@ def _pending_message(repairs: "Sequence[HistoryRepair]") -> str:
         f"{oldest.issue or oldest.path.name} queued "
         f"{oldest.queued_at or 'at an unknown time'}: {oldest.error}"
     )
-    if oldest.last_error is not None:
+    # The first issue with a recorded cause: an unreadable oldest entry
+    # carries none, and hid why a later issue waits (2026-12-18 review).
+    if (
+        held := next((r for r in repairs if r.last_error is not None), None)
+    ) is not None:
         message += (
-            f"; held back {oldest.last_tried_at or 'at an unknown time'}:"
-            f" {oldest.last_error}"
+            f"; {held.issue or held.path.name} held back"
+            f" {held.last_tried_at or 'at an unknown time'}: {held.last_error}"
         )
     if unusable := [repair for repair in repairs if repair.document is None]:
         message += (

@@ -5,6 +5,7 @@ import importlib
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
@@ -188,9 +189,11 @@ def snapshot(checker, fingerprint="d"):
     return checker.LiveDatasetSnapshot(fingerprint, empty, empty, empty)
 
 
-def run(checker, monkeypatch, tmp_path, *args, code="new"):
+def run(checker, monkeypatch, tmp_path, *args, code="new", live="d"):
+    """``live`` is what the live manifest names when the run ends."""
     write_config(tmp_path)
     monkeypatch.setattr(checker, "verified_inputs", lambda _config: snapshot(checker))
+    monkeypatch.setattr(checker, "live_fingerprint", lambda _config: live)
     monkeypatch.setattr(
         checker,
         "identities",
@@ -333,6 +336,89 @@ def test_new_rows_of_another_identity_get_no_receipt(
     fresh = tmp_path / "fresh"
     assert run(checker, monkeypatch, tmp_path, "--out", str(fresh), "hourly") == 1
     assert "ran under dataset_fingerprint 441d550d10bcbc32" in capsys.readouterr().out
+    assert not (fresh / "elect_fits_identities.json").exists()
+
+
+def test_a_product_without_scores_names_no_identity(tmp_path, monkeypatch, checker):
+    """Zero daily rows carry no stale identity: they failed the identity
+    check and withheld the receipt of a run whose hourly fits passed
+    (2026-12-18 review). Daily never decides."""
+
+    def backtest(_config, product, _matrix):
+        if product == "daily":
+            empty = fits()[0].clear()
+            return empty, empty
+        return fits()
+
+    monkeypatch.setattr(checker, "backtest_scores", backtest)
+    fresh = tmp_path / "fresh"
+    assert run(checker, monkeypatch, tmp_path, "--out", str(fresh)) == 0
+    assert (fresh / "elect_fits_identities.json").exists()
+    assert checker.row_problems(fits()[0].clear(), CURRENT, "daily") == []
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_a_dataset_rebuilt_during_the_run_stops(
+    tmp_path, monkeypatch, capsys, checker, reuse
+):
+    """A rebuild after the snapshot left every row naming the superseded
+    dataset, and the run said PROCEED for it (2026-12-18 review)."""
+    if reuse:
+        source = ["--scores", str(written(checker, monkeypatch, tmp_path))]
+    else:
+        monkeypatch.setattr(checker, "backtest_scores", backtest_from())
+        source = ["--out", str(tmp_path / "fresh")]
+    capsys.readouterr()
+    assert run(checker, monkeypatch, tmp_path, *source, "hourly", live="e") == 1
+    out = capsys.readouterr().out
+    assert (
+        "problem: the live dataset changed during the run: d is no longer live (e is)"
+        in out
+    )
+    assert out.splitlines()[-1].startswith("STOP: ")
+    assert reuse or not (tmp_path / "fresh" / "elect_fits_identities.json").exists()
+
+
+def test_an_unreadable_manifest_at_the_end_stops(
+    tmp_path, monkeypatch, capsys, checker
+):
+    def unreadable(_config):
+        raise KeyError("fingerprint")
+
+    monkeypatch.setattr(checker, "backtest_scores", backtest_from())
+    fresh = tmp_path / "fresh"
+    write_config(tmp_path)
+    monkeypatch.setattr(checker, "verified_inputs", lambda _config: snapshot(checker))
+    monkeypatch.setattr(checker, "live_fingerprint", unreadable)
+    monkeypatch.setattr(checker, "elect", only_method)
+    monkeypatch.chdir(tmp_path)
+    argv = ["--config", str(tmp_path / "config.toml"), "--out", str(fresh), "hourly"]
+    assert checker.main(argv) == 1
+    assert "the live manifest could not be read again: 'fingerprint'" in (
+        capsys.readouterr().out
+    )
+    assert not (fresh / "elect_fits_identities.json").exists()
+
+
+def test_the_live_fingerprint_is_the_manifest_s(tmp_path, checker):
+    config = SimpleNamespace(dataset=SimpleNamespace(dir=tmp_path))
+    assert checker.live_fingerprint(config) == "unknown"
+    (tmp_path / "manifest.json").write_text(json.dumps({"fingerprint": "e"}))
+    assert checker.live_fingerprint(config) == "e"
+
+
+def test_the_receipt_names_the_checker_that_ran(tmp_path, monkeypatch, capsys, checker):
+    """The digest was read again for the receipt, so replacing the script
+    during a fit named the replacement, which the process never ran
+    (2026-12-18 review). The run stops instead."""
+    digests = iter(["ran", "replaced"])
+    monkeypatch.setattr(checker, "checker_digest", lambda: next(digests, "replaced"))
+    monkeypatch.setattr(checker, "backtest_scores", backtest_from())
+    fresh = tmp_path / "fresh"
+    assert run(checker, monkeypatch, tmp_path, "--out", str(fresh), "hourly") == 1
+    out = capsys.readouterr().out
+    assert "checker  ran" in out
+    assert "problem: this checker's source changed during the run" in out
     assert not (fresh / "elect_fits_identities.json").exists()
 
 
