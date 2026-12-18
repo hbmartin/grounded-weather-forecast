@@ -1355,7 +1355,7 @@ def test_the_repair_is_on_disk_before_its_outcome(tmp_path, monkeypatch):
     _fail_archive_once(monkeypatch, path, make_forecast(21.0))
     synced: list[Path] = []
     at_outcome: list[list[Path]] = []
-    real_sync = getattr(history_module, "_flush", None)
+    real_sync = getattr(history_module, "flush_to_storage", None)
     real_outcome = history_module.record_outcome
 
     def tracked_sync(target):
@@ -1367,7 +1367,7 @@ def test_the_repair_is_on_disk_before_its_outcome(tmp_path, monkeypatch):
         at_outcome.append(list(synced))
         real_outcome(*args, **kwargs)
 
-    monkeypatch.setattr(history_module, "_flush", tracked_sync, raising=False)
+    monkeypatch.setattr(history_module, "flush_to_storage", tracked_sync, raising=False)
     monkeypatch.setattr(history_module, "record_outcome", tracked_outcome)
     assert _next_hour(path)[0] == _completed()
     archive = path.parent / "served_forecasts" / "2026-03-22T17-00-00_00-00.json"
@@ -1387,18 +1387,18 @@ def test_a_document_served_again_is_not_taken_for_an_overtaken_entry(
     append_history(make_forecast(), path, serving_build="a")
     _queue_without_rows(monkeypatch, path, make_forecast(21.0))
     _older_writer(monkeypatch, make_forecast(19.0), path)
-    real_flush = history_module._flush
+    real_flush = history_module.flush_to_storage
 
     def failing(_target):
         raise OSError(5, "Input/output error")
 
     with monkeypatch.context() as patched:
-        patched.setattr(history_module, "_flush", failing)
+        patched.setattr(history_module, "flush_to_storage", failing)
         with pytest.raises(HistoryDeferredError) as raised:
             append_history(make_forecast(21.0), path, serving_build="a")
     assert str(raised.value).endswith("; repair queued")
     assert [entry.outcome for entry in queued_repairs(path)] == [None, None]
-    monkeypatch.setattr(history_module, "_flush", real_flush)
+    monkeypatch.setattr(history_module, "flush_to_storage", real_flush)
     assert _next_hour(path) == [_dropped(), _completed()]
     assert _archived(path) == make_forecast(21.0)
     assert queued_repairs(path) == ()
@@ -1546,11 +1546,11 @@ def test_a_full_flush_the_file_system_refuses_falls_back(
     monkeypatch.setattr(fcntl, "fcntl", refused)
     monkeypatch.setattr(os, "fsync", synced.append)
     if fallback:
-        history_module._flush(target)
+        history_module.flush_to_storage(target)
         assert len(synced) == 1
     else:
         with pytest.raises(OSError, match="Input/output"):
-            history_module._flush(target)
+            history_module.flush_to_storage(target)
         assert synced == []
 
 
@@ -1558,7 +1558,7 @@ def test_a_repair_that_cannot_be_flushed_runs_again(tmp_path, monkeypatch):
     path = tmp_path / "history.parquet"
     append_history(make_forecast(), path, serving_build="a")
     _fail_archive_once(monkeypatch, path, make_forecast(21.0))
-    real_sync = history_module._flush
+    real_sync = history_module.flush_to_storage
     failures = iter([OSError(5, "Input/output error")])
 
     def flaky(target):
@@ -1567,7 +1567,7 @@ def test_a_repair_that_cannot_be_flushed_runs_again(tmp_path, monkeypatch):
         real_sync(target)
 
     with monkeypatch.context() as patched:
-        patched.setattr(history_module, "_flush", flaky)
+        patched.setattr(history_module, "flush_to_storage", flaky)
         (held,) = _next_hour(path)
     assert held == (
         f"held back the queued history of {_issue()}: OSError: [Errno 5]"

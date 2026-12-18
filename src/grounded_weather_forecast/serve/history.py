@@ -1461,13 +1461,13 @@ def _sync_issue(history_path: Path, issue: str, *, completed: bool) -> None:
     archive = history_path.parent / "served_forecasts" / _archive_name(issue)
     for target in (history_path, archive, archive.parent, history_path.parent):
         try:
-            _flush(target)
+            flush_to_storage(target)
         except (FileNotFoundError,):  # noqa: B013 -- named alone on purpose
             if completed:
                 raise
 
 
-def _flush(target: Path) -> None:
+def flush_to_storage(target: Path) -> None:
     """Flush ``target`` to stable storage: ``F_FULLFSYNC`` where the system
     offers it, since a plain ``fsync`` on macOS leaves the data in the
     drive's cache; ``fsync`` where the file system refuses it."""

@@ -354,21 +354,31 @@ writer on its own copy, as below, avoids both.
 1. Before an older writer runs, stop every job that writes the history (the
    hourly predict and publish wrapper, maintenance, and any manual `predict`
    or `publish`) and wait until none is running. From this build's
-   checkout, with `HISTORY` set to the configured `[predict] history_path`
-   and `SNAP` to a new timestamped directory under the runtime root, save
-   the set:
+   checkout, with `PROJECT` the project directory the jobs run in (their
+   `--project`) and `SNAP` a new timestamped directory under the runtime
+   root, outside the history's directory, find the history and save the
+   set:
 
    ```sh
+   HISTORY=$(uv run python scripts/history_snapshot.py where --project "$PROJECT")
+   echo "$HISTORY"
    uv run python scripts/history_snapshot.py save --history "$HISTORY" --snapshot "$SNAP"
    ```
 
-   It records the set's exact inventory (every path's type, and every
-   file's size and SHA-256; a member that does not exist as absent: the
-   queue directory is created on first use, and the notes file only when a
-   note has nowhere else to go), copies the members that exist, checks the
-   copy against the inventory, and writes `COMPLETE` last. It exits 1 at
-   the first failure, without `COMPLETE`, and refuses while a job holds the
-   history lock.
+   `where` resolves the configured `[predict] history_path` as the jobs do,
+   a relative one from `PROJECT`, and prints it absolute: check it names
+   the live history before going on. Keep `HISTORY` for every step below;
+   `--history` must be absolute, since a relative path resolved from
+   another checkout names another runtime. `save` records the set's exact
+   inventory (every path's type, and every file's size and SHA-256; a
+   member that does not exist as absent: the queue directory is created on
+   first use, and the notes file only when a note has nowhere else to go),
+   copies the members that exist, checks and flushes the copy, and writes
+   `COMPLETE` last. It refuses while a job holds the history lock, a
+   member that is a link (the older writer would write through it into the
+   snapshot's files too: replace the link with what it names first), and
+   a snapshot inside the set. When it fails it exits 1 and leaves no
+   `COMPLETE`: delete `SNAP` and save again.
 
    Record each issue's station rows by revision and build, from the
    project directory:
@@ -388,7 +398,8 @@ writer on its own copy, as below, avoids both.
 2. Run the older writer.
 3. To roll forward, stop the same jobs again. From this build's checkout,
    with `HISTORY` and `SNAP` as in step 1 and `AWAY` a new timestamped
-   directory on the same volume, restore the set:
+   directory on the same volume, outside the history's directory and
+   `SNAP`, restore the set:
 
    ```sh
    uv run python scripts/history_snapshot.py restore --history "$HISTORY" \
@@ -396,21 +407,32 @@ writer on its own copy, as below, avoids both.
    ```
 
    It refuses a snapshot without `COMPLETE`, or whose content differs from
-   its inventory in any way (a missing, extra, changed or retyped path),
-   before touching a live file. It stages the copy beside the live files
-   and checks it against the inventory again, renames every member the
-   rollback period left into `AWAY`, then the staged members into place,
-   and checks the restored set. A member recorded absent stays absent, so
-   a queue or notes file the rollback period created does not carry into
-   the restored runtime. Keep `AWAY`: the issues the older writer served
-   stay in it and out of verification. If a rename fails, it undoes the
-   ones before it, so the live set is as it was, and you can fix the cause
-   and run it again with the jobs still stopped; if the undo fails too, it
-   prints an `mv` for each member out of place: run them, then run the
-   restore again. Never copy saved files over the live directory by hand:
-   an archive the older writer left under another spelling of its issue
-   stays beside the restored one, the two disagree, and every station row
-   of that issue is lost to the archive conflict.
+   its inventory in any way (a missing, extra, changed or retyped path, at
+   its top level too), before touching a live file. It stages the copy
+   beside the live files and checks it against the inventory again,
+   renames every member the rollback period left into `AWAY`, then the
+   staged members into place, and checks the restored set. A member
+   recorded absent stays absent, so a queue or notes file the rollback
+   period created does not carry into the restored runtime. Keep `AWAY`:
+   the issues the older writer served stay in it and out of verification.
+   Interrupts (`SIGINT`, `SIGTERM`, `SIGHUP`) wait until the swap and its
+   check end. It exits:
+
+   - 0 when the set is restored and checked;
+   - 1 when it stopped with the live set as it was: before the swap, or
+     with every rename of the swap undone after a failure, its check's
+     included. Fix the cause and run the same command again;
+   - 3, printing `RECOVERY NEEDED`, when an undo failed too and the live
+     set is split. It stops undoing at that failure, so a later undo cannot
+     land on a path it still holds, and prints the remaining moves,
+     quoted. With the jobs still stopped, run them in the order printed,
+     remove the `.restore-*` directory it names (it then holds only copies
+     of the snapshot), and run the restore again with a new `AWAY`.
+
+   Never copy saved files over the live directory by hand: an archive the
+   older writer left under another spelling of its issue stays beside the
+   restored one, the two disagree, and every station row of that issue is
+   lost to the archive conflict.
 4. Before restarting the jobs, confirm that `revision`, `serving_build` and
    `document_sha256` are back, and run the station-rows command of step 1 again into
    `station-rows-after.csv`:
