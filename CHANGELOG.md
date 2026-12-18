@@ -498,9 +498,12 @@ adheres to [Semantic Versioning](https://semver.org/).
   repair queue, `history_repairs/`, with its exact text and the serving
   build that produced it. Every append (the next hourly `predict`, or a
   `publish`) completes queued documents first, oldest first, under their
-  own builds; one is dropped only when a newer document for its issue was
-  recorded after it, which it must not replace, and a document whose issue
-  still has a queued entry queues behind it. `latest_publish_attempt.json`
+  own builds. A document whose issue still has a queued entry queues
+  behind it, so within the queue the last served document wins, including
+  one served again after a newer document of its issue. An entry is dropped
+  only when a writer that ignores the queue (an older build, during a
+  rollback) recorded a newer revision of its issue after the newest the
+  entry saw. `latest_publish_attempt.json`
   records `history_error` and `history_repairs_pending`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last
   serving run warned; red when one could not even be queued. A malformed

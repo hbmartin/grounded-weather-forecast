@@ -971,8 +971,9 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
     """Complete queued documents, oldest first; returns the issues still queued.
 
     An entry goes only once its rows and its archive are both complete, or
-    once a newer document for its issue has been recorded. Later entries
-    for an issue whose earlier entry stays queued wait behind it.
+    once a writer outside the queue recorded a newer document for its issue
+    (``_superseded``). Later entries for an issue whose earlier entry stays
+    queued wait behind it.
     """
     waiting: set[str] = set()
     for repair in pending_repairs(path):
@@ -1021,19 +1022,28 @@ def _complete_repair(path: Path, repair: HistoryRepair) -> str:
 def _superseded(
     same_issue: pl.DataFrame, fresh: pl.DataFrame, floor: int | None
 ) -> bool:
-    """Whether a newer document for the issue was recorded after ``fresh``.
+    """Whether a writer outside the queue recorded a newer document after it.
 
-    A document recorded under an older revision than the newest, or one
-    never recorded while the issue gained revisions past the newest it had
-    when it was tried, would otherwise replace the newer archive.
+    Every append completes the queue first and queues a document behind any
+    pending one of its issue, so only a writer that ignores the queue (an
+    older build) can record a document after a queued one. That document is
+    a revision above the newest the attempt saw (``floor``) holding other
+    rows; completing the queued one would replace its archive. Where the
+    queued document's rows are an older revision's, it was served again
+    after a newer one and is still the last served, so it completes
+    (2026-12-17 review). Without a floor (the attempt queued behind another
+    entry, or could not read the history) only queued documents can have
+    been recorded since, so it completes.
     """
+    if floor is None:
+        return False
     revisions = same_issue.drop_nulls("revision")
     if revisions.is_empty():
         return False
     newest = _newest_revision(revisions)
-    if _same_rows(revisions.filter(pl.col("revision") == newest), fresh):
-        return False
-    return _recorded(same_issue, fresh) or (floor is not None and newest > floor)
+    return newest > floor and not _same_rows(
+        revisions.filter(pl.col("revision") == newest), fresh
+    )
 
 
 def _recorded(same_issue: pl.DataFrame, fresh: pl.DataFrame) -> bool:

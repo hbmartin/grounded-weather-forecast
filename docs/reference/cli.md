@@ -1707,9 +1707,12 @@ stays current. It ships the document through Open Sun's publisher, which
 appends no history, so the queue is what completes it: every append (the next
 hourly `predict`, or a `publish`) first completes queued documents, oldest
 first, recording each under its own build and archiving its exact text. An
-entry goes only when its rows and archive are both complete, or when a newer
-document for its issue was recorded after it, which it must not replace; a
-document whose issue still has a queued entry queues behind it. Each outcome
+entry goes only when its rows and archive are both complete, or when a writer
+that ignores the queue (an older build, during a rollback) recorded a newer
+document for its issue after it was tried, which it must not replace. A
+document whose issue still has a queued entry queues behind it, so within the
+queue the last served document's archive always wins, including a document
+served again after a newer one of its issue. Each outcome
 prints a line (`completed the queued history of …` or `dropped the queued
 history of …`). If the document cannot be queued either, the warning ends
 `repair not queued: …` and the dashboard raises a red `serving-history`

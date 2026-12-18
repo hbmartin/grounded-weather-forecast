@@ -29,7 +29,6 @@ from grounded_weather_forecast.serve.history import (
     HISTORY_SCHEMA,
     ForecastArchiveConflictError,
     ForecastArchiveError,
-    ForecastArchiveUnreadableError,
     HistoryChangedError,
     HistoryDeferredError,
     append_history,
@@ -523,9 +522,9 @@ def test_a_document_waits_behind_an_earlier_queued_one_of_its_issue(
 
 
 def test_a_queued_repair_never_replaces_a_newer_revision(tmp_path, monkeypatch):
-    """A document recorded before a newer one of its issue, or never
-    recorded while the issue gained a revision past the one it saw, is
-    superseded: completing it would replace the newer archive."""
+    """A writer outside the queue that records a newer document for the
+    issue supersedes the queued one: completing it would replace the newer
+    archive."""
     path = tmp_path / "history.parquet"
     real_write = history_module._write_archive
 
@@ -552,6 +551,69 @@ def test_a_queued_repair_never_replaces_a_newer_revision(tmp_path, monkeypatch):
     ]
     assert pending_repairs(path) == ()
     assert load_archived_forecast(path, ISSUED.isoformat()) == make_forecast(21.0)
+
+
+def _fail_archive_once(monkeypatch, path, forecast, build="a"):
+    real_write = history_module._write_archive
+
+    def full_disk(text, target):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    with pytest.raises(HistoryDeferredError):
+        append_history(forecast, path, serving_build=build)
+    monkeypatch.setattr(history_module, "_write_archive", real_write)
+
+
+def _next_hour(path):
+    seen = []
+    other = replace(
+        make_forecast(), issued_at=(ISSUED + timedelta(hours=1)).isoformat()
+    )
+    append_history(other, path, serving_build="a", notify=seen.append)
+    return seen
+
+
+def test_a_queued_reissue_of_an_earlier_revision_completes(tmp_path, monkeypatch):
+    """A document served again after a newer one of its issue is the last
+    served, though its rows are an older revision's: its queued archive
+    completes, and nothing newer was recorded after it."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    append_history(make_forecast(21.0), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast())
+    assert pending_repairs(path)[0].revision_floor == 2
+    assert _next_hour(path) == [
+        f"completed the queued history of {ISSUED.isoformat()} (build a)"
+    ]
+    assert pending_repairs(path) == ()
+    assert load_archived_forecast(path, ISSUED.isoformat()) == make_forecast()
+    history = load_history(path)
+    assert history.filter(pl.col("issued_at") == ISSUED)["revision"].max() == 2
+    station = station_history(history, path).filter(pl.col("issued_at") == ISSUED)
+    assert station["revision"].unique().to_list() == [1]
+
+
+def test_a_reissue_queued_behind_its_issue_completes_after_it(tmp_path, monkeypatch):
+    """A document queued behind an earlier entry of its issue has no floor:
+    only queued documents can be recorded before it, so it completes after
+    them, even as an older revision's rows."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    monkeypatch.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+    _fail_archive_once(monkeypatch, path, make_forecast())
+    monkeypatch.undo()
+    assert [repair.revision_floor for repair in pending_repairs(path)] == [1, None]
+    assert _next_hour(path) == [
+        f"completed the queued history of {ISSUED.isoformat()} (build a)",
+        f"completed the queued history of {ISSUED.isoformat()} (build a)",
+    ]
+    assert load_archived_forecast(path, ISSUED.isoformat()) == make_forecast()
+
+
+def _issue():
+    return history_module._issue_key(ISSUED.isoformat())
 
 
 def test_a_document_that_cannot_be_queued_says_so(tmp_path, monkeypatch):
