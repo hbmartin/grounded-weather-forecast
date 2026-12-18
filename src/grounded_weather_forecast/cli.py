@@ -2197,10 +2197,16 @@ def _cmd_verify_attribution(config: Config, forecast_path: Path) -> int:
         history_attribution,
         report_lines,
     )
+    from grounded_weather_forecast.serve.history import (  # noqa: PLC0415
+        validate_forecast_values,
+    )
     from grounded_weather_forecast.serve.schema import Forecast  # noqa: PLC0415
 
     try:
         forecast = Forecast.from_json(forecast_path.read_text(encoding="utf-8"))
+        # A point with ``values: null`` parsed, then escaped as a traceback
+        # from the report (2026-12-17 review).
+        validate_forecast_values(forecast)
         inventory = approved_slices(config)
         history = history_attribution(
             config.predict.history_path, forecast, serving_identity()
@@ -2210,6 +2216,8 @@ def _cmd_verify_attribution(config: Config, forecast_path: Path) -> int:
         ValueError,
         TypeError,
         KeyError,
+        AttributeError,
+        OverflowError,
         pl.exceptions.PolarsError,
     ) as error:
         print(
@@ -3252,8 +3260,6 @@ def _run_command(
             return _cmd_report(config, semantics_flag=args.semantics)
         case "verify-served":
             return _cmd_verify_served(config)
-        case "verify-attribution":
-            return _cmd_verify_attribution(config, args.forecast)
         case "alignment":
             return _cmd_alignment(config)
         case "backfill":
@@ -3458,6 +3464,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if args.command == "import-public-forecasts":
         return _cmd_import_public_forecasts(config, args)
+    if args.command == "verify-attribution":
+        # Read-only: checking a candidate wrote its run ledger (2026-12-17
+        # review), so it bypasses the recorder like the importer above.
+        return _cmd_verify_attribution(config, args.forecast)
     _record_start(config, args, started_at=started_at)
     with diagnostic_progress() as progress:
         outcome: CommandOutcome | None = None

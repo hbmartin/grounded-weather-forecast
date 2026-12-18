@@ -248,6 +248,10 @@ def _set_rain(
     point.quantiles.pop(variable, None)
     point.quantiles_source.pop(variable, None)
     release = point.release_ids.pop(variable, None)
+    if release:
+        # Kept, so a verifier can tell this override of an approved value
+        # from a value that never had its approval (2026-12-17 review).
+        point.replaced_release_ids.setdefault(variable, release)
     if effects is not None and release and _finite(old) is not None:
         effects.reconciled_release_removed = True
 

@@ -215,6 +215,18 @@ def forecast_to_rows(
     )
 
 
+def unrecorded_rows(
+    history: pl.DataFrame, forecast: Forecast, serving_build: str
+) -> pl.DataFrame:
+    """The document's rows that no history row by ``serving_build`` reproduces."""
+    return forecast_to_rows(forecast, serving_build=serving_build).join(
+        history,
+        on=[*_DOCUMENT_COLUMNS, "serving_build"],
+        how="anti",
+        nulls_equal=True,
+    )
+
+
 def _quantiles_json(quantiles: dict[str, float] | None) -> str | None:
     if not quantiles:
         return None
@@ -436,7 +448,13 @@ def _validate_point_values(values: object, name: str) -> None:
 def _validate_point_metadata(
     point: "MinutelyPoint | HourlyPoint | DailyPoint",
 ) -> None:
-    fields = ("methods", "release_ids", "selection_reasons", "truth_semantics")
+    fields = (
+        "methods",
+        "release_ids",
+        "selection_reasons",
+        "truth_semantics",
+        "replaced_release_ids",
+    )
     if isinstance(point, (HourlyPoint, DailyPoint)):
         fields = (*fields, "quantiles_source")
     for name in fields:
@@ -451,7 +469,14 @@ def _validate_point_metadata(
         _validate_point_values(quantiles, "quantile grid")
 
 
-def _validate_archived_replay(forecast: Forecast) -> None:
+def validate_forecast_values(forecast: Forecast) -> None:
+    """Raise when a parsed document holds a value of the wrong type or shape.
+
+    ``Forecast.from_json`` checks only the top level, so a point with
+    ``values: null`` parses and fails later, wherever it is first read.
+    Raises ``ValueError``, ``TypeError``, ``KeyError``, ``AttributeError``,
+    ``OverflowError`` or a Polars error.
+    """
     ZoneInfo(forecast.timezone)
     for point in forecast.minutely:
         _issue_key(point.valid_time)
@@ -487,7 +512,7 @@ def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | Non
         return None
     path, forecast, _ = archived
     try:
-        _validate_archived_replay(forecast)
+        validate_forecast_values(forecast)
     except (
         ValueError,
         TypeError,

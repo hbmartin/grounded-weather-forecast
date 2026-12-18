@@ -9,15 +9,23 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `verify-attribution --forecast PATH` checks a served forecast slice by
-  slice against the newest approval. It expects each slice serving can emit
-  (hourly below 96 h, daily below lead day 10, minutely `minutely_*`
-  constructions), joins values to it through the canonical lead buckets, and
-  accepts an unattributed value only as a named override: rainfall
-  reconciliation or safeguard, row fallback, pin, or a minutely construction
-  that did not apply. It also requires the issue's history rows to carry
-  this build's `serving_identity()`, and fails when any approval ledger
-  entry cannot be read, since the newest approval may be the one left out.
-  It exits 1 on any problem.
+  slice against the newest approval, the release of the highest approval
+  event. It expects each slice serving can emit (hourly below 96 h, daily
+  below lead day 10, minutely `minutely_*` constructions) and joins values
+  to it through the canonical lead buckets. In an approved slice it accepts
+  an unattributed value only when the override that served it (rainfall
+  reconciliation or safeguard, row fallback, a minutely construction left
+  unapplied) names the slice's release in the point's new optional
+  `replaced_release_ids`, or a pin chose it: the same overrides also serve
+  a slice whose approval was lost, or whose minutely plan never loaded.
+  Serving records that field, omitted when empty, and a skipped minutely
+  plan says why in `selection_reasons`. The check requires every row of the
+  document in history as served by this build's `serving_identity()`, and
+  fails when an approval ledger entry cannot be read, when the newest
+  event's release is missing or is not the one serving would use, or when
+  its selections do not all parse. It reads only (no `runs.parquet` row),
+  exits 1 with `cannot check` on a malformed point, and exits 1 on any
+  problem.
 - `launch-grounded` accepts a `neighbors` mode for a runtime-root
   `ingest-neighbors` agent, logging to `logs/neighbors.log`.
 - Research note: [assessment of the comprehensive review](docs/research/review-assessment-2026-12-16.md).

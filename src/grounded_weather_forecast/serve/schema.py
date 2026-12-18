@@ -22,6 +22,7 @@ class MinutelyPoint:
     release_ids: dict[str, str] = field(default_factory=dict)
     selection_reasons: dict[str, str] = field(default_factory=dict)
     truth_semantics: dict[str, str] = field(default_factory=dict)
+    replaced_release_ids: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +41,10 @@ class HourlyPoint:
     # attributed to the promotion that actually served it.
     release_ids: dict[str, str] = field(default_factory=dict)
     truth_semantics: dict[str, str] = field(default_factory=dict)
+    # The approved release a named override stood in for, per variable: a
+    # row fallback, the rainfall safeguard or reconciliation, a skipped
+    # minutely plan. Omitted from the JSON when empty.
+    replaced_release_ids: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +58,7 @@ class DailyPoint:
     selection_reasons: dict[str, str] = field(default_factory=dict)
     release_ids: dict[str, str] = field(default_factory=dict)
     truth_semantics: dict[str, str] = field(default_factory=dict)
+    replaced_release_ids: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +86,12 @@ class Forecast:
         payload = asdict(self)
         if payload["observation_source"] is None:
             del payload["observation_source"]
+        # Optional, like observation_source: a document with no override
+        # provenance stays byte-identical to one written before it existed.
+        for product in ("minutely", "hourly", "daily"):
+            for point in payload[product]:
+                if not point["replaced_release_ids"]:
+                    del point["replaced_release_ids"]
         return json.dumps(payload, indent=indent, default=_encode, allow_nan=False)
 
     @classmethod

@@ -169,6 +169,8 @@ class VariableBlend:
     # Per-row residual-dressing provenance; None means native (or no) quantiles.
     quantile_sources: tuple[str | None, ...] | None = None
     guarded_release_ids: tuple[str | None, ...] = ()
+    # Per row, the release a rainfall safeguard or row fallback replaced.
+    replaced_release_ids: tuple[str | None, ...] = ()
 
 
 def _latest_observation(
@@ -788,6 +790,7 @@ def _blend_variable(
             truth_semantics=semantics.value,
         )
     results, _ = fitted
+    guarded = chosen
     if force_method is None:
         chosen = _with_fallbacks(
             results,
@@ -857,6 +860,26 @@ def _blend_variable(
         truth_semantics=semantics.value,
         quantile_sources=quantile_sources,
         guarded_release_ids=guarded_releases,
+        replaced_release_ids=_replaced_releases(guarded, chosen, guarded_releases),
+    )
+
+
+def _replaced_releases(
+    before: Sequence[Selection],
+    after: Sequence[Selection],
+    removed: Sequence[str | None],
+) -> tuple[str | None, ...]:
+    """Per row, the approved release the served selection stands in for.
+
+    The rainfall safeguard reports the release it removed; a row fallback
+    replaces a selection, and with it that selection's release. Without
+    this the document could not tell either from a slice that never had its
+    approval (2026-12-17 review).
+    """
+    removed = removed or (None,) * len(before)
+    return tuple(
+        guard or (prior.release_id if served.release_id is None else None)
+        for prior, served, guard in zip(before, after, removed, strict=True)
     )
 
 
@@ -1168,6 +1191,13 @@ def _point_fields(
         },
         "truth_semantics": {
             name: result.truth_semantics for name, result in blended.items()
+        },
+        "replaced_release_ids": {
+            name: release
+            for name, result in blended.items()
+            if values[name] is not None
+            and result.replaced_release_ids
+            and (release := result.replaced_release_ids[index]) is not None
         },
     }
 
@@ -1610,6 +1640,35 @@ def _minutely_provenance(
     return plan.selection if method == plan.selection.method_id else None
 
 
+def _skipped_plan(
+    plan: MinutelyPlan | None, method: str, value: float | None
+) -> tuple[str | None, str] | None:
+    """A plan serving deliberately left unapplied: its release, and why.
+
+    ``anchored_hourly_blend`` with a plan means the hourly path was already
+    anchored; ``minutely_interp`` from another plan means no observation was
+    fresh enough. Both used to read like a slice with no plan at all, so a
+    plan that failed to load passed as a deliberate skip (2026-12-17
+    review).
+    """
+    if plan is None or plan.selection is None or value is None:
+        return None
+    if method == plan.method_id:
+        return None
+    match method:
+        case "anchored_hourly_blend":
+            why = "the hourly path is already anchored, so the minutes only interpolate it"
+        case "minutely_interp":
+            why = "no observation is fresh enough, so the minutes only interpolate"
+        case _:
+            return None
+    kind = "pinned" if plan.selection.pinned else "approved"
+    return (
+        plan.selection.release_id,
+        f"{kind} minutely plan {plan.method_id} not applied: {why}",
+    )
+
+
 def minutely_product(
     snapshot: Snapshot,
     hourly_blend: dict[str, VariableBlend],
@@ -1641,6 +1700,7 @@ def minutely_product(
         values: dict[str, float | None] = {}
         applied: dict[str, str] = {}
         provenance: dict[str, Selection] = {}
+        skips: dict[str, tuple[str | None, str]] = {}
         for name in _MINUTELY_VARIABLES:
             blend = hourly_blend.get(name)
             if blend is None or not np.isfinite(blend.point).any():
@@ -1681,6 +1741,10 @@ def minutely_product(
                 selected := _minutely_provenance(plan, method_label, values[name])
             ) is not None:
                 provenance[name] = selected
+            elif (
+                skipped := _skipped_plan(plan, method_label, values[name])
+            ) is not None:
+                skips[name] = skipped
         temperature = values.get("temp_c")
         dew_point = values.get("dew_point_c")
         if temperature is not None and dew_point is not None:
@@ -1718,7 +1782,13 @@ def minutely_product(
                     if selected.release_id is not None
                 },
                 selection_reasons={
-                    name: selected.reason for name, selected in provenance.items()
+                    **{name: why for name, (_, why) in skips.items()},
+                    **{name: selected.reason for name, selected in provenance.items()},
+                },
+                replaced_release_ids={
+                    name: release
+                    for name, (release, _) in skips.items()
+                    if release is not None
                 },
                 truth_semantics={
                     name: selected.truth_semantics or "inst"

@@ -1050,10 +1050,12 @@ uv run grounded-weather-forecast --config config.toml verify-attribution \
 Checks, slice by slice, that a served forecast carries the approvals it
 should. A document's top-level `release_ids` is the union over its points, so
 one attributed point makes it non-empty while whole products serve without
-their approval. This command reads only; it writes nothing.
+their approval. This command reads only; it writes nothing, not even its own
+row in `runs.parquet`.
 
 - **Expected slices.** The newest approved release under
-  `[artifacts].dir/releases`, each of its slices that serving can emit: hourly
+  `[artifacts].dir/releases`: the release the approval event with the highest
+  sequence names. Each of its slices that serving can emit counts: hourly
   buckets starting below 96 h, daily buckets starting below lead day 10, and
   minutely slices whose approved method is a `minutely_*` construction (any
   other minutely approval leaves the anchored hourly path in place).
@@ -1064,37 +1066,48 @@ their approval. This command reads only; it writes nothing.
   `lead_days` (`D1` covers lead days 0 and 1), minutely by `minutes_ahead`
   (five buckets, `0-5m` to `45-60m`).
 - **Per slice.** Values that carry exactly the approval's release ID are
-  attributed. A value without one is accounted for when it is one of these
-  named overrides:
+  attributed. In an expected slice, a value without one is accounted for
+  only when its point's `replaced_release_ids` names that release (see
+  [Forecast JSON](forecast-json.md)). Serving records it when one of these
+  overrides stands in for an approved value:
   - a rainfall reconciliation (`hourly_rainfall_sum`,
     `rainfall_accumulation_floor`, `hourly_rainfall_probability_floor`,
     `observed_daily_occurrence`, `minutely_rainfall_floor`,
     `hourly_rainfall_fallback`), which drops the release it replaced;
   - the rainfall safeguard (`rainfall fallback: …`);
   - a row fallback (`degraded fallback: … gave no value for this row`);
-  - a `[predict.methods]` pin (`pinned in config`);
   - in a minutely slice, `anchored_hourly_blend` or `minutely_interp`, where
-    the approved construction did not apply (the hourly path was already
-    anchored, or no observation was fresh enough).
-- **Problems.** An approval ledger entry that cannot be read or is invalid
-  (the newest approval may be the one left out, so the check would compare
-  against an older one); no approved release; an expected slice with no
-  served value (a null value does not count); a value carrying any other
-  release ID; or an unattributed value in an expected slice that is none of
-  the overrides above, such as the whole-slice fallback `no backtest evidence
-  for this slice`.
-  Slices outside the approval are listed with the methods that served them,
-  and fail only when they carry a release ID.
-- **History.** `[predict] history_path` must hold rows for the document's
-  issue, and every one must carry this checkout's
-  `evaluation.serving_identity()` as `serving_build`. A `--now` replay or an
-  exact reissue appends no rows, and rows written before builds were recorded
-  carry none, so run it on a fresh issue's `predict`.
+    serving left the approved construction unapplied: the hourly path was
+    already anchored, or no observation was fresh enough. The reason says
+    which (`approved minutely plan … not applied: …`).
+
+  The same override without that release is also what serves a slice whose
+  approval was lost, or whose minutely plan never loaded, so it is a
+  problem. A `[predict.methods]` pin (`pinned in config`, or a row fallback
+  or skipped plan of a pinned method) is accounted for without one. Slices
+  outside the approval are listed with the methods that served them, and
+  fail only when they carry a release ID.
+- **Problems.** An approval ledger entry that cannot be read or is invalid;
+  a newest approval event whose release is missing, unreadable, or not the
+  release serving would use; a newest release with selections that do not
+  parse, or none that do. Each would leave the check comparing against an
+  older or partial approval. Also: no approved release; an expected slice
+  with no served value (a null value does not count); a value carrying any
+  other release ID; or an unattributed value in an expected slice that the
+  rule above does not account for, such as the whole-slice fallback `no
+  backtest evidence for this slice`.
+- **History.** `[predict] history_path` must hold every row of the document
+  (as `predict` would append it) for the document's issue, each recorded
+  with this checkout's `evaluation.serving_identity()` as `serving_build`.
+  Other revisions of the issue, by any build, may sit beside them. A `--now`
+  replay or an exact reissue appends no rows, and rows written before builds
+  were recorded carry none, so run it on a fresh issue's `predict`.
 
 It prints one line per slice (approved or not, served and attributed counts,
 then overrides and unexplained values), the history line, and the problems on
 stderr. It exits 0 when there are none and 1 otherwise, including when the
-forecast, the approvals or the history cannot be read.
+forecast, the approvals or the history cannot be read, and when a point of
+the forecast holds a value of the wrong shape (`values: null`, say).
 
 ---
 

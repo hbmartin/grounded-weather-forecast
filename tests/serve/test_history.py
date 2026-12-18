@@ -94,6 +94,18 @@ def make_forecast(temp=20.0):
     )
 
 
+def test_override_provenance_is_optional_in_the_json():
+    """A document with no override provenance stays byte-identical to one
+    written before ``replaced_release_ids`` existed; a point with it keeps
+    it through a round trip."""
+    plain = make_forecast()
+    assert "replaced_release_ids" not in plain.to_json()
+    hour = replace(plain.hourly[0], replaced_release_ids={"temp_c": "r1"})
+    marked = replace(plain, hourly=[hour])
+    assert '"replaced_release_ids": {' in marked.to_json()
+    assert Forecast.from_json(marked.to_json()) == marked
+
+
 @pytest.mark.parametrize(
     "spelling",
     ["2026-03-22T10:00:00-07:00", "2026-03-22T22:30:00+05:30", "2026-03-22T17:00:00Z"],

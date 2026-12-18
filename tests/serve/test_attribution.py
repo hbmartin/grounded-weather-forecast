@@ -1,3 +1,5 @@
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -5,7 +7,12 @@ import pytest
 from conftest import utc, write_config
 
 from grounded_weather_forecast.cli import main
+from grounded_weather_forecast.evaluation import ModelRelease
 from grounded_weather_forecast.serve import attribution
+from grounded_weather_forecast.serve.approvals import (
+    publish_approval,
+    read_approval_snapshot,
+)
 from grounded_weather_forecast.serve.attribution import (
     approved_slices,
     attribution_report,
@@ -20,6 +27,7 @@ from grounded_weather_forecast.serve.schema import (
     HourlyPoint,
     MinutelyPoint,
 )
+from grounded_weather_forecast.storage import locked_path
 
 ISSUED = utc(2026, 12, 17, 20, 45)
 RELEASE = "r1"
@@ -54,7 +62,13 @@ def hour(
     )
 
 
-def day(lead_days, release: str | None = RELEASE, method="damped", reason="mcs"):
+def day(
+    lead_days,
+    release: str | None = RELEASE,
+    method="damped",
+    reason="mcs",
+    replaced: str | None = None,
+):
     return DailyPoint(
         date_local="2026-12-18",
         lead_days=lead_days,
@@ -62,6 +76,15 @@ def day(lead_days, release: str | None = RELEASE, method="damped", reason="mcs")
         methods={"precip_sum_mm": method},
         release_ids={"precip_sum_mm": release} if release else {},
         selection_reasons={"precip_sum_mm": reason},
+        replaced_release_ids={"precip_sum_mm": replaced} if replaced else {},
+    )
+
+
+def snapshot_of(release):
+    return SimpleNamespace(
+        records=lambda: [SimpleNamespace(release=release, approval_id="a1")],
+        diagnostics=(),
+        events=(),
     )
 
 
@@ -73,7 +96,8 @@ def test_a_reconciled_value_in_an_approved_slice_is_a_named_override():
     """D1 served one value under its release and one reconciled from the
     hourly path, which drops the release; the jq rule failed that slice
     (2026-12-17 review)."""
-    document = forecast(daily=[day(0), day(1, release=None, method=HOURLY_SUM)])
+    reconciled = day(1, release=None, method=HOURLY_SUM, replaced=RELEASE)
+    document = forecast(daily=[day(0), reconciled])
     report = attribution_report(
         document, RELEASE, {("daily", "precip_sum_mm", "D1"): RELEASE}
     )
@@ -109,15 +133,86 @@ def test_the_inventory_is_the_newest_approval_within_the_horizon(tmp_path, monke
             "hourly.temp_c.96-168h": {"method_id": "equal_weight", "reason": "mcs"},
         },
     }
-    snapshot = SimpleNamespace(
-        records=lambda: [SimpleNamespace(release=release)], diagnostics=()
-    )
+    snapshot = snapshot_of(release)
     monkeypatch.setattr(attribution, "read_approval_snapshot", lambda _: snapshot)
     assert approved_slices(write_config(tmp_path)) == (
         RELEASE,
         {("hourly", "temp_c", "0-1h"): RELEASE},
         (),
     )
+
+
+def approve(directory, selections, hour):
+    """Commit one approval to a real ledger; its release ID."""
+    model = ModelRelease.create(
+        dataset="abc123",
+        configuration="config",
+        evaluation_ids=(f"e{hour}",),
+        evaluation_contexts=(),
+        training_cutoff=None,
+        selections=selections,
+        promoted_at=datetime(2026, 12, 1, hour, tzinfo=UTC),
+    )
+    with locked_path(directory / ".approval-ledger"):
+        existing = read_approval_snapshot(directory).records()
+        publish_approval(model, directory, existing[0] if existing else None)
+    return model.release_id
+
+
+def release_file(directory, release_id):
+    return next(
+        path
+        for path in directory.glob("*.json")
+        if json.loads(path.read_text())["release_id"] == release_id
+    )
+
+
+GOOD = {"hourly.temp_c.0-1h": {"method_id": "equal_weight", "reason": "mcs"}}
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "missing", "malformed", "empty"])
+def test_the_newest_approval_must_be_readable_and_whole(tmp_path, damage):
+    """Records skip an event whose release is missing or unreadable, and
+    selections skip malformed entries, so the check compared against an
+    older or partial approval and passed (2026-12-17 review)."""
+    config = write_config(tmp_path)
+    directory = config.artifacts_dir / "releases"
+    older = approve(directory, GOOD, 1)
+    newest_selections = {
+        "malformed": {**GOOD, "hourly.temp_c.1-3h": {"method_id": 5}},
+        "empty": {"hourly.temp_c.1-3h": {"method_id": 5}},
+    }.get(damage, {"hourly.temp_c.1-3h": {"method_id": "gbm", "reason": "mcs"}})
+    newest = approve(directory, newest_selections, 2)
+    match damage:
+        case "corrupt":
+            release_file(directory, newest).write_text("{", encoding="utf-8")
+        case "missing":
+            release_file(directory, newest).unlink()
+    inventory = approved_slices(config)
+    expected = {
+        "corrupt": (older, "which the ledger cannot supply"),
+        "missing": (older, "which the ledger cannot supply"),
+        "malformed": (newest, "1 of 2 selections cannot be read"),
+        "empty": (newest, "has no readable selections"),
+    }[damage]
+    assert inventory.release_id == expected[0]
+    assert any(expected[1] in issue for issue in inventory.issues)
+
+
+def test_an_intact_ledger_has_no_issues(tmp_path):
+    config = write_config(tmp_path)
+    directory = config.artifacts_dir / "releases"
+    approve(directory, GOOD, 1)
+    newest = approve(
+        directory, {**GOOD, "hourly.temp_c.1-3h": GOOD["hourly.temp_c.0-1h"]}, 2
+    )
+    inventory = approved_slices(config)
+    assert inventory.release_id == newest
+    assert inventory.issues == ()
+    assert set(inventory.slices) == {
+        ("hourly", "temp_c", "0-1h"),
+        ("hourly", "temp_c", "1-3h"),
+    }
 
 
 def test_an_unreadable_approval_ledger_entry_fails(tmp_path):
@@ -184,43 +279,96 @@ def test_a_pin_and_an_unapproved_fallback_are_accounted_for():
     ]
 
 
-@pytest.mark.parametrize(
-    ("product", "method", "reason", "override"),
-    [
-        (
-            "daily",
-            "grounded_equal_weight",
-            "degraded fallback: daily_path_extreme gave no value for this row;"
-            " served grounded_equal_weight",
-            "row fallback",
-        ),
-        ("minutely", "anchored_hourly_blend", "", "anchored_hourly_blend"),
-        ("minutely", "minutely_interp", "", "minutely_interp"),
-    ],
-)
+SAFEGUARDS = [
+    (
+        "daily",
+        "grounded_equal_weight",
+        "degraded fallback: daily_path_extreme gave no value for this row;"
+        " served grounded_equal_weight",
+        "row fallback",
+    ),
+    (
+        "daily",
+        "climatology",
+        "rainfall fallback: 2 wet local days in D3-4; need 5; climatology;"
+        " original selection: mcs",
+        "rainfall safeguard",
+    ),
+    ("daily", HOURLY_SUM, "sum of complete local-day hourly path", HOURLY_SUM),
+    (
+        "minutely",
+        "anchored_hourly_blend",
+        "approved minutely plan minutely_anchor_full not applied: the hourly"
+        " path is already anchored, so the minutes only interpolate it",
+        "anchored_hourly_blend",
+    ),
+    (
+        "minutely",
+        "minutely_interp",
+        "approved minutely plan minutely_anchor_full not applied: no"
+        " observation is fresh enough, so the minutes only interpolate",
+        "minutely_interp",
+    ),
+]
+
+
+def safeguarded(product, method, reason, replaced):
+    if product == "daily":
+        point = day(3, release=None, method=method, reason=reason, replaced=replaced)
+        return forecast(daily=[point]), ("daily", "precip_sum_mm", "D3-4")
+    minute = MinutelyPoint(
+        valid_time=ISSUED.isoformat(),
+        minutes_ahead=1,
+        temp_c=20.0,
+        methods={"temp_c": method},
+        selection_reasons={"temp_c": reason},
+        replaced_release_ids={"temp_c": replaced} if replaced else {},
+    )
+    return forecast(minutely=[minute]), ("minutely", "temp_c", "0-5m")
+
+
+@pytest.mark.parametrize(("product", "method", "reason", "override"), SAFEGUARDS)
 def test_serving_safeguards_inside_an_approved_slice_are_named(
     product, method, reason, override
 ):
     """Seen on the live 2026-12-17 21:45 forecast: a row the approved method
-    left empty, and minutely slices whose plan did not apply."""
-    if product == "daily":
-        document = forecast(daily=[day(3, release=None, method=method, reason=reason)])
-        key = ("daily", "precip_sum_mm", "D3-4")
-    else:
-        document = forecast(
-            minutely=[
-                MinutelyPoint(
-                    valid_time=ISSUED.isoformat(),
-                    minutes_ahead=1,
-                    temp_c=20.0,
-                    methods={"temp_c": method},
-                )
-            ]
-        )
-        key = ("minutely", "temp_c", "0-5m")
+    left empty, and minutely slices whose plan did not apply. Each names
+    the release it stood in for."""
+    document, key = safeguarded(product, method, reason, RELEASE)
     report = attribution_report(document, RELEASE, {key: RELEASE})
     assert report.problems == ()
     assert report.slices[0].overrides == ((override, 1),)
+
+
+@pytest.mark.parametrize(("product", "method", "reason", "override"), SAFEGUARDS)
+def test_a_safeguard_without_the_approved_release_fails(
+    product, method, reason, override
+):
+    """A row fallback, safeguard or skipped plan is also what serves a slice
+    whose approval was lost (or whose minutely plan never loaded), so the
+    reason alone passed it (2026-12-17 review). Without the replaced release,
+    or with another one, the slice fails."""
+    approved = {safeguarded(product, method, reason, None)[1]: RELEASE}
+    for replaced, shown in ((None, f"{override}: {reason}"), ("r0", None)):
+        document, key = safeguarded(product, method, reason, replaced)
+        (problem,) = attribution_report(document, RELEASE, approved).problems
+        assert problem.startswith(f"{'.'.join(key)}: served without its approval:")
+        assert (shown or f"{override} replacing release r0") in problem
+
+
+def test_a_pinned_fallback_is_a_pin():
+    pinned = hour(
+        0.5,
+        release=None,
+        method="equal_weight",
+        reason="degraded fallback: gbm (pinned) gave no value for this row;"
+        " served equal_weight",
+    )
+    report = attribution_report(
+        forecast(hourly=[pinned]), RELEASE, {("hourly", "temp_c", "0-1h"): RELEASE}
+    )
+    assert report.problems == ()
+    assert report.slices[0].overrides == (("pin", 1),)
 
 
 def test_a_slice_that_lost_its_approval_still_fails():
@@ -288,9 +436,35 @@ def test_history_rows_must_come_from_this_build(tmp_path):
     )
     append_history(document, path, serving_build="b0")
     assert history_attribution(path, document, "b1").problem == (
-        "history rows served by b0, not b1"
+        "history lacks 1 of the document's 1 rows as served by b1"
     )
     assert history_attribution(path, document, "b0").problem is None
+
+
+def test_every_document_row_must_be_recorded(tmp_path):
+    """Counting the issue's rows and their builds passed a history holding 8
+    of 33 rows, and one holding another document's rows (2026-12-17
+    review)."""
+    path = tmp_path / "history.parquet"
+    full = forecast(hourly=[hour(lead) for lead in (0.5, 2.0, 4.0, 8.0)])
+    append_history(forecast(hourly=full.hourly[:1]), path, serving_build="b1")
+    partial = history_attribution(path, full, "b1")
+    assert (partial.document_rows, partial.missing) == (4, 3)
+    assert partial.problem == "history lacks 3 of the document's 4 rows as served by b1"
+    changed = forecast(hourly=[hour(0.5, value=25.0)])
+    assert history_attribution(path, changed, "b1").missing == 1
+
+
+def test_a_complete_revision_passes_beside_another_build(tmp_path):
+    """An older revision of the issue by another build is not this
+    document's problem, once this build recorded every row of it."""
+    path = tmp_path / "history.parquet"
+    append_history(forecast(hourly=[hour(0.5, value=18.0)]), path, serving_build="b0")
+    document = forecast(hourly=[hour(0.5)])
+    append_history(document, path, serving_build="b1")
+    checked = history_attribution(path, document, "b1")
+    assert checked.builds == ("b0", "b1")
+    assert checked.problem is None
 
 
 def test_the_command_exits_nonzero_on_a_problem(tmp_path, monkeypatch, capsys):
@@ -303,9 +477,7 @@ def test_the_command_exits_nonzero_on_a_problem(tmp_path, monkeypatch, capsys):
             "hourly.temp_c.0-1h": {"method_id": "equal_weight", "reason": "mcs"}
         },
     }
-    snapshot = SimpleNamespace(
-        records=lambda: [SimpleNamespace(release=release)], diagnostics=()
-    )
+    snapshot = snapshot_of(release)
     monkeypatch.setattr(attribution, "read_approval_snapshot", lambda _: snapshot)
     monkeypatch.setattr(
         "grounded_weather_forecast.evaluation.serving_identity", lambda: "b1"
@@ -323,3 +495,12 @@ def test_the_command_exits_nonzero_on_a_problem(tmp_path, monkeypatch, capsys):
     path.write_text("{}", encoding="utf-8")
     assert main(argv) == 1
     assert "cannot check" in capsys.readouterr().err
+    # A point whose values are not an object escaped as a traceback from
+    # the report (2026-12-17 review).
+    payload = json.loads(document.to_json())
+    payload["hourly"][0]["values"] = None
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert main(argv) == 1
+    assert "cannot check" in capsys.readouterr().err
+    # A read-only check wrote the run ledger (2026-12-17 review).
+    assert not (config.dataset.dir / "runs.parquet").exists()

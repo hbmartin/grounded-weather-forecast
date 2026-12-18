@@ -599,6 +599,9 @@ def test_daily_reconciliation_records_only_actual_attribution_loss():
     assert effects.reconciled_release_removed
     assert parent.values["precip_sum_mm"] == 2.0
     assert "precip_sum_mm" not in parent.release_ids
+    # The reconciled value names the approved release it replaced, so a
+    # verifier can tell it from a value that never had one (2026-12-17 review).
+    assert parent.replaced_release_ids == {"precip_sum_mm": "daily-release"}
 
 
 def test_native_probability_crossing_half_hour_midnight_floors_following_day():
