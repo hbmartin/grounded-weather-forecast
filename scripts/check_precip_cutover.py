@@ -8,32 +8,38 @@ re-runs it on the rebuilt dataset:
 
     nice -n 10 env POLARS_MAX_THREADS=4 uv run python \\
       scripts/check_precip_cutover.py --config <workspace>/config.toml \\
-      --out <scratch dir> [hourly] [daily]
+      --out <new scratch dir> [hourly] [daily]
 
-For each product it backtests the rain amount (precip_mm / precip_sum_mm)
-with every registered method, once as built (residual fit) and once with the
-damped blend fitted to the served expression, writes both score sets to
---out (a new or empty directory), then elects every slice under ``mcs`` with
-the configured references. Once every product's scores are written under
-unchanged identities, it records those identities and products last, in
-``elect_fits_identities.json``. ``--scores DIR`` re-elects from score files
-an earlier run wrote, without backtesting. It prints the identities, the
-elected method and gate reason per slice (fallbacks included), each choice's
-MAE on the cases both fits scored, and the verdict:
+It reads the live matrices once, under the dataset lock, and only when every
+file matches the one manifest that names the dataset (a dataset without a
+manifest names nothing, so it stops). For each product it backtests the rain
+amount (precip_mm / precip_sum_mm) with every registered method, once as
+built (residual fit) and once with the damped blend fitted to the served
+expression, and writes both score sets into --out, a directory this run
+creates. Every score row must carry the current dataset, config and code
+identities. Only then does it write ``elect_fits_identities.json``, last and
+atomically: those identities, this script's own digest, the products, and
+the SHA-256 of every score file it wrote. ``--scores DIR`` re-elects from an
+earlier run's files, without backtesting, reading each file's bytes once and
+parsing exactly the bytes it checked against the receipt. It elects every
+slice under ``mcs`` with the configured references and prints the
+identities, the elected method and gate reason per slice (fallbacks
+included), each choice's MAE on the cases both fits scored, and the verdict:
 
   PROCEED  every served hourly rain slice (each hourly bucket starting
            before HOURLY_HORIZON_HOURS) was elected by both fits on shared
            cases, and the served-expression fit moves at least one of them
            to a method with a higher shared-case MAE (the agreed veto holds);
-  STOP     a served hourly slice is missing from either fit, a fit elects
-           nothing for it, the fits share no cases for it, the two fits ran
-           under different identities, saved scores ran under other
-           identities or their receipt does not cover a product, or no
-           hourly election moved (exit 1).
+  STOP     the live dataset is unverified, a served hourly slice is missing
+           from either fit, a fit elects nothing for it, the fits share no
+           cases for it, a score row or the receipt names other identities,
+           a score file differs from the bytes its receipt recorded, another
+           version of this script wrote the scores, the receipt does not
+           cover a product, or no hourly election moved (exit 1).
   UNCHECKED  the rule passes on saved scores that carry no receipt, so
-           nothing says which dataset, config or code produced them
-           (exit 2); only a run with --out, or saved scores whose receipt
-           matches, can PROCEED (exit 0).
+           nothing binds the files to this script's fit (exit 2); only a
+           run with --out, or saved scores whose receipt matches, can
+           PROCEED (exit 0).
 
 Iterating only the slices the fits emitted passed a run holding 48-96 h
 alone (2026-12-18 review), so the served hourly set is required. Daily slices
@@ -41,11 +47,14 @@ are printed for the record and never decide: they score raw daily amounts,
 while readers receive amounts reconciled with the hourly path
 (docs/methods/combination.md).
 
-Writes only under --out; --scores writes nothing.
+Writes only under --out (and takes the dataset's lock file); --scores writes
+nothing there.
 """
 
 import argparse
 import dataclasses
+import hashlib
+import io
 import json
 import os
 import sys
@@ -69,8 +78,7 @@ from grounded_weather_forecast.contracts import (
     HOURLY_VARIABLES,
     SupervisedSlice,
 )
-from grounded_weather_forecast.dataset.matrix import matrix_path
-from grounded_weather_forecast.evaluation import code_identity, dataset_fingerprint
+from grounded_weather_forecast.evaluation import code_identity
 from grounded_weather_forecast.leads import (
     DAILY_BUCKETS,
     HOURLY_BUCKETS,
@@ -81,16 +89,29 @@ from grounded_weather_forecast.reports.leaderboard import (
     slice_winners,
     union_references,
 )
+from grounded_weather_forecast.serve.dataset_snapshot import (
+    DatasetIntegrityError,
+    LiveDatasetSnapshot,
+    load_live_snapshot,
+)
 from grounded_weather_forecast.serve.selection import _pool_sibling_scores
+from grounded_weather_forecast.storage import atomic_write_text
 
 DAMPED = "damped_grounded_equal_weight"
 KEY = ["fold_origin", "issue_time", "valid_time", "lead_hours"]
 AMOUNT = {"hourly": "precip_mm", "daily": "precip_sum_mm"}
 FITS = ("residual", "served")
 IDENTITIES = "elect_fits_identities.json"
+# The identity each score row carries, by the name the receipt gives it.
+ROW_IDENTITIES = {
+    "dataset": "dataset_fingerprint",
+    "config": "config_fingerprint",
+    "code": "code_version",
+}
 
 type SliceKey = tuple[str, str, str]
 type Election = tuple[str | None, str | None]
+type Fits = tuple[pl.DataFrame, pl.DataFrame]
 
 
 class SliceResult(NamedTuple):
@@ -220,28 +241,53 @@ class ServedExpression(DampedBlend):
             return super().fit(train)
 
 
-def identities(config: Config) -> dict[str, str]:
+def identities(config: Config, dataset: str) -> dict[str, str]:
+    """``dataset`` is the fingerprint of the snapshot the run verified."""
     return {
-        "dataset": dataset_fingerprint(config),
+        "dataset": dataset,
         "config": config_fingerprint(config),
         "code": code_identity(),
     }
 
 
-def _score_path(directory: Path, product: str, fit: str) -> Path:
-    return directory / f"elect_fits_{product}_{fit}.parquet"
+def checker_digest() -> str:
+    """This script's own bytes: the served-expression fit lives here, outside
+    the package that ``code_identity`` names (2026-12-18 review)."""
+    return _digest(Path(__file__).read_bytes())
 
 
-def backtest_scores(
-    config: Config, product: str, out: Path
-) -> tuple[pl.DataFrame, pl.DataFrame]:
+def _digest(blob: bytes) -> str:
+    return hashlib.sha256(blob).hexdigest()
+
+
+def verified_inputs(config: Config) -> LiveDatasetSnapshot | str:
+    """The live matrices, read under the dataset lock and matched to one
+    manifest, or why they cannot stand for a named dataset.
+
+    Reading the matrices and the manifest apart let a run score one dataset
+    and name another, and a missing manifest named ``unknown``
+    (2026-12-18 review).
+    """
+    try:
+        snapshot = load_live_snapshot(config)
+    except (DatasetIntegrityError, OSError) as error:
+        return f"the live dataset could not be verified: {error}"
+    if snapshot.fingerprint == "unknown":
+        return "the live dataset has no manifest, so nothing names what is scored"
+    return snapshot
+
+
+def score_name(product: str, fit: str) -> str:
+    return f"elect_fits_{product}_{fit}.parquet"
+
+
+def backtest_scores(config: Config, product: str, matrix: pl.DataFrame) -> Fits:
     daily = product == "daily"
     spec = next(
         v
         for v in (DAILY_VARIABLES if daily else HOURLY_VARIABLES)
         if v.name == AMOUNT[product]
     )
-    matrix = pl.read_parquet(matrix_path(config.dataset.dir, product, "live"))
     methods = tuple(
         m
         for m in available_methods()
@@ -262,20 +308,37 @@ def backtest_scores(
             served_damped.select(residual.columns),
         ]
     )
-    residual.write_parquet(_score_path(out, product, "residual"))
-    served.write_parquet(_score_path(out, product, "served"))
     return residual, served
 
 
-def _has_scores(directory: Path, product: str) -> bool:
-    return all(_score_path(directory, product, fit).is_file() for fit in FITS)
+def write_scores(scores: pl.DataFrame, path: Path) -> str:
+    """Write ``scores`` as a new file; the digest of exactly those bytes."""
+    buffer = io.BytesIO()
+    scores.write_parquet(buffer)
+    blob = buffer.getvalue()
+    with path.open("xb") as handle:
+        handle.write(blob)
+    return _digest(blob)
 
 
-def saved_scores(directory: Path, product: str) -> tuple[pl.DataFrame, pl.DataFrame]:
-    return (
-        pl.read_parquet(_score_path(directory, product, "residual")),
-        pl.read_parquet(_score_path(directory, product, "served")),
-    )
+def row_problems(
+    scores: pl.DataFrame, current: Mapping[str, str], label: str
+) -> list[str]:
+    """Each score row names the dataset, config and code that produced it;
+    a saved file from another dataset passed on its receipt alone
+    (2026-12-18 review)."""
+    problems: list[str] = []
+    for name, column in ROW_IDENTITIES.items():
+        if column not in scores.columns:
+            problems.append(f"{label} carries no {column}")
+            continue
+        found = sorted(str(value) for value in scores[column].unique().to_list())
+        if found != [current[name]]:
+            problems.append(
+                f"{label} ran under {column} {', '.join(found) or 'none'},"
+                f" not {current[name]}"
+            )
+    return problems
 
 
 def elect(scores: pl.DataFrame, config: Config) -> dict[SliceKey, Election]:
@@ -364,54 +427,103 @@ class Receipt(NamedTuple):
     """What a run with ``--out`` recorded beside its scores, written last."""
 
     identities: dict[str, str]
+    checker: str
     products: tuple[str, ...]
+    files: dict[str, str]
 
 
 def write_receipt(directory: Path, receipt: Receipt) -> None:
-    payload = {**receipt.identities, "products": list(receipt.products)}
-    (directory / IDENTITIES).write_text(json.dumps(payload, indent=2) + "\n")
+    payload = {
+        "identities": receipt.identities,
+        "checker": receipt.checker,
+        "products": list(receipt.products),
+        "files": receipt.files,
+    }
+    atomic_write_text(json.dumps(payload, indent=2) + "\n", directory / IDENTITIES)
 
 
 def read_receipt(directory: Path) -> Receipt | None:
+    """The receipt, ``None`` without one; ``ValueError`` for anything this
+    script did not write, earlier formats included."""
     path = directory / IDENTITIES
-    if not path.is_file():
+    try:
+        payload = json.loads(path.read_bytes())
+    except (FileNotFoundError,):  # noqa: B013 -- project convention
         return None
-    payload = json.loads(path.read_text())
-    products = tuple(payload.pop("products", ()))
-    return Receipt({str(k): str(v) for k, v in payload.items()}, products)
+    try:
+        return Receipt(
+            identities={str(k): str(v) for k, v in payload["identities"].items()},
+            checker=str(payload["checker"]),
+            products=tuple(str(product) for product in payload["products"]),
+            files={str(k): str(v) for k, v in payload["files"].items()},
+        )
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"{path} is not a receipt this checker writes") from error
 
 
-def saved_problems(
+def receipt_problems(
     directory: Path, products: Sequence[str], current: Mapping[str, str]
-) -> tuple[list[str], str | None]:
-    """What keeps saved scores from standing for the current identities:
-    the problems, and why their identities are unchecked."""
-    problems = [
-        f"no saved {product} scores in {directory}"
-        for product in products
-        if not _has_scores(directory, product)
-    ]
-    receipt = read_receipt(directory)
+) -> tuple[Receipt | None, list[str], str | None]:
+    """The receipt, what keeps it from standing for the current run, and why
+    the scores are unchecked when there is none."""
+    try:
+        receipt = read_receipt(directory)
+    except (OSError, ValueError) as error:
+        return None, [f"unreadable receipt: {error}"], None
     if receipt is None:
-        return problems, f"the saved scores carry no {IDENTITIES}"
+        return None, [], f"the saved scores carry no {IDENTITIES}"
+    problems: list[str] = []
     if receipt.identities != dict(current):
         problems.append(
             f"the saved scores ran under other identities: {receipt.identities}"
         )
+    if receipt.checker != checker_digest():
+        problems.append("another version of this checker wrote the saved scores")
     problems.extend(
         f"the saved scores' receipt does not cover {product}"
         for product in products
         if product not in receipt.products
     )
-    return problems, None
+    return receipt, problems, None
 
 
-def empty_destination(directory: Path) -> str | None:
-    """Why ``directory`` cannot take a new run's scores: a receipt must never
-    describe score files an earlier run left there."""
-    if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
-        return f"{directory} is not an empty directory; give a new one"
-    return None
+def saved_fits(
+    directory: Path, product: str, receipt: Receipt | None, problems: list[str]
+) -> Fits | None:
+    """Both fits' saved scores, each parsed from the bytes checked against
+    the receipt: replacing a file after the receipt was written turned it
+    into a different run's evidence (2026-12-18 review)."""
+    frames: list[pl.DataFrame] = []
+    for fit in FITS:
+        name = score_name(product, fit)
+        try:
+            blob = (directory / name).read_bytes()
+        except (FileNotFoundError,):  # noqa: B013 -- project convention
+            problems.append(f"no saved {product} scores in {directory}")
+            return None
+        if receipt is not None and receipt.files.get(name) != _digest(blob):
+            problems.append(f"{name} differs from the bytes its receipt recorded")
+            return None
+        frames.append(pl.read_parquet(io.BytesIO(blob)))
+    return frames[0], frames[1]
+
+
+def new_fits(
+    config: Config,
+    snapshot: LiveDatasetSnapshot,
+    product: str,
+    out: Path,
+    files: dict[str, str],
+) -> Fits:
+    """Both fits' scores on the verified matrix, written into ``out``; each
+    file's digest goes into ``files``."""
+    matrix = snapshot.daily if product == "daily" else snapshot.hourly
+    fits = backtest_scores(config, product, matrix)
+    for fit, scores in zip(FITS, fits, strict=True):
+        files[score_name(product, fit)] = write_scores(
+            scores, out / score_name(product, fit)
+        )
+    return fits
 
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -428,35 +540,50 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     return args
 
 
-def _checked_scores(
+def checked_scores(
     config: Config,
     current: Mapping[str, str],
     products: Sequence[str],
     source: Path,
-    *,
-    reuse: bool,
+    snapshot: LiveDatasetSnapshot | None,
 ) -> tuple[dict[str, dict[SliceKey, SliceResult]], list[str], str | None]:
-    """Elect every product's slices from saved or new scores."""
-    problems: list[str] = []
-    unchecked = None
-    if reuse:
-        problems, unchecked = saved_problems(source, products, current)
+    """Elect every product's slices from new scores (with ``snapshot``) or
+    saved ones (without); the receipt is written only for new scores whose
+    every row names the current identities."""
+    receipt, problems, unchecked = (
+        receipt_problems(source, products, current)
+        if snapshot is None
+        else (None, [], None)
+    )
+    files: dict[str, str] = {}
     results: dict[str, dict[SliceKey, SliceResult]] = {}
     for product in products:
-        if reuse and not _has_scores(source, product):
-            continue
-        residual, served = (
-            saved_scores(source, product)
-            if reuse
-            else backtest_scores(config, product, source)
+        fits = (
+            saved_fits(source, product, receipt, problems)
+            if snapshot is None
+            else new_fits(config, snapshot, product, source, files)
         )
-        results[product] = compare(residual, served, config, product)
+        if fits is None:
+            continue
+        for fit, scores in zip(FITS, fits, strict=True):
+            problems.extend(row_problems(scores, current, score_name(product, fit)))
+        results[product] = compare(*fits, config, product)
         print_table(product, results[product])
-    if identities(config) != current:
-        problems.append("identities changed between the fits")
-    elif not reuse:
-        write_receipt(source, Receipt(dict(current), tuple(products)))
+    if snapshot is not None and not problems:
+        write_receipt(
+            source, Receipt(dict(current), checker_digest(), tuple(products), files)
+        )
     return results, problems, unchecked
+
+
+def _claim(directory: Path) -> str | None:
+    """Create ``directory`` for this run alone, or say why it cannot: a
+    receipt must never describe files another run put there."""
+    try:
+        directory.mkdir(parents=True, exist_ok=False)
+    except (FileExistsError,):  # noqa: B013 -- project convention
+        return f"{directory} already exists; give a new directory"
+    return None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -464,8 +591,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     config_path = args.config.resolve()
     reuse = args.scores is not None
     source: Path = (args.scores if reuse else args.out).resolve()
-    if not reuse and (refusal := empty_destination(source)) is not None:
-        print(f"refused: {refusal}", file=sys.stderr)
+    if not reuse and source.exists():
+        print(
+            f"refused: {source} already exists; give a new directory", file=sys.stderr
+        )
         return 1
     # Config paths are relative to the checkout, where the jobs run.
     os.chdir(config_path.parent)
@@ -473,15 +602,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = dataclasses.replace(
         config, promotion=dataclasses.replace(config.promotion, rule="mcs")
     )
-    current = identities(config)
+    match verified_inputs(config):
+        case str() as refusal:
+            print(f"STOP: {refusal}")
+            return 1
+        case snapshot:
+            pass
+    current = identities(config, snapshot.fingerprint)
     print(f"config   {config_path}")
     for name, value in current.items():
         print(f"{name:<8} {value}", flush=True)
+    print(f"checker  {checker_digest()}")
     print(f"scores   {source} ({'re-elected' if reuse else 'written'})")
-    if not reuse:
-        source.mkdir(parents=True, exist_ok=True)
-    results, problems, unchecked = _checked_scores(
-        config, current, list(dict.fromkeys(args.products)), source, reuse=reuse
+    if not reuse and (refusal := _claim(source)) is not None:
+        print(f"refused: {refusal}", file=sys.stderr)
+        return 1
+    results, problems, unchecked = checked_scores(
+        config,
+        current,
+        list(dict.fromkeys(args.products)),
+        source,
+        None if reuse else snapshot,
     )
     decision = verdict(results, problems=problems, unchecked=unchecked)
     print()

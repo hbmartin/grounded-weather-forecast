@@ -960,7 +960,7 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int | CommandOutco
     )
     from grounded_weather_forecast.serve.history import (  # noqa: PLC0415
         ForecastArchiveError,
-        HistoryDeferredError,
+        history_failure,
     )
     from grounded_weather_forecast.serve.predict import (  # noqa: PLC0415
         NoForecastDataError,
@@ -1012,12 +1012,7 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int | CommandOutco
             # (2026-12-17 review). Any other failure is reported as not
             # queued, which the dashboard raises red, rather than stopping
             # publication as a decoder error did (2026-12-18 review).
-            reason = (
-                str(exc)
-                if isinstance(exc, HistoryDeferredError)
-                else f"{type(exc).__name__}: {exc}; repair not queued"
-            )
-            detail = f"history deferred: {reason}"
+            detail = f"history deferred: {history_failure(exc)}"
             print(f"warning: {detail}", file=sys.stderr)
             return CommandOutcome(0, error_detail=detail)
     return 0
@@ -1148,6 +1143,10 @@ def _cmd_publish(config: Config, args: argparse.Namespace) -> int | CommandOutco
     except (OSError, ValueError) as exc:
         problems.append(f"document published but recovery scheduling failed: {exc}")
     print(f"publish: {outcome.action} -> {args.out}")
+    # The repair queue says what it completed and why an issue still waits;
+    # publish dropped it (2026-12-18 review).
+    for note in outcome.history_notes:
+        print(note, file=sys.stderr)
     if outcome.history_rows:
         print(f"appended {outcome.history_rows} rows to {config.predict.history_path}")
     if scheduled:

@@ -1,3 +1,4 @@
+import hashlib
 import inspect
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,7 @@ from grounded_weather_forecast.reports.verification import (
 )
 from grounded_weather_forecast.runs import read_runs, runs_path
 from grounded_weather_forecast.serve import history as history_module
+from grounded_weather_forecast.serve import history_repairs as repairs_module
 from grounded_weather_forecast.serve.history import (
     HISTORY_SCHEMA,
     ForecastArchiveConflictError,
@@ -695,6 +697,147 @@ def test_a_listing_error_queues_the_document_under_the_lock(tmp_path, monkeypatc
     assert _archived(path) == later
 
 
+def test_a_queue_that_cannot_be_listed_queues_nothing(tmp_path, monkeypatch):
+    """Placed by the clock alone when the queue could not be listed, a
+    document landed ahead of an older one after the clock stepped back, and
+    the older one was archived last (2026-12-18 review). Nothing is queued,
+    and the run says so, which raises the red alert."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    (queued,) = pending_repairs(path)
+
+    def unlistable(_path):
+        raise OSError(5, "Input/output error")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "pending_repairs", unlistable)
+        patched.setattr(repairs_module.time, "time_ns", lambda: 1)
+        with pytest.raises(HistoryDeferredError) as raised:
+            append_history(make_forecast(22.0), path, serving_build="a")
+    assert not raised.value.queued
+    assert str(raised.value).endswith(
+        "; repair not queued: the repair queue could not be listed:"
+        " OSError: [Errno 5] Input/output error"
+    )
+    assert pending_repairs(path) == (queued,)
+
+
+def test_a_clock_stepped_back_keeps_the_publication_order(tmp_path, monkeypatch):
+    """Listed under the lock, the queue places a later document after every
+    entry, whatever the clock says."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    clock = iter([2_000, 1_000])
+    monkeypatch.setattr(repairs_module.time, "time_ns", lambda: next(clock))
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    monkeypatch.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+    _fail_archive_once(monkeypatch, path, make_forecast(22.0))
+    monkeypatch.undo()
+    assert [repair.sequence for repair in pending_repairs(path)] == [2_000, 2_001]
+    assert _next_hour(path) == [_completed(), _completed()]
+    assert _archived(path) == make_forecast(22.0)
+
+
+def test_a_seeded_alias_is_not_an_outside_writer(tmp_path, monkeypatch):
+    """An issue archived only under a legacy alias queued as absent; a retry
+    seeded the canonical name with the alias, then failed to replace it, and
+    the next took the seed for an outside writer and dropped the queued
+    document (2026-12-18 review). The alias stands for the archive."""
+    path = tmp_path / "history.parquet"
+    alias = legacy_only_alias(path, lambda _raw: None)
+    served = make_forecast(21.0)
+    real_write = history_module._write_archive
+    failing = {"every write": True}
+
+    def full_disk(text, target):
+        if failing["every write"] or text == served.to_json():
+            raise OSError(28, "No space left on device")
+        real_write(text, target)
+
+    monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    with pytest.raises(HistoryDeferredError, match="repair queued"):
+        append_history(served, path, serving_build="a")
+    (queued,) = pending_repairs(path)
+    assert queued.archive_before == hashlib.sha256(alias.read_bytes()).hexdigest()
+    # The retry seeds the canonical name, retires the alias, then fails.
+    failing["every write"] = False
+    assert _next_hour(path) == [
+        f"held back the queued history of {_issue()}:"
+        " OSError: [Errno 28] No space left on device"
+    ]
+    assert not alias.exists()
+    monkeypatch.setattr(history_module, "_write_archive", real_write)
+    assert _next_hour(path) == [_completed()]
+    assert _archived(path) == served
+
+
+def test_a_held_back_issue_records_why_it_waits_now(tmp_path, monkeypatch):
+    """The alert showed the error from when the entry was queued, whatever
+    held it back since (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    served = make_forecast(21.0)
+    _fail_archive_once(monkeypatch, path, served)
+    real_write = history_module._write_archive
+
+    def denied(text, target):
+        if text == served.to_json():
+            raise PermissionError(13, "Permission denied")
+        real_write(text, target)
+
+    monkeypatch.setattr(history_module, "_write_archive", denied)
+    cause = "PermissionError: [Errno 13] Permission denied"
+    assert _next_hour(path) == [f"held back the queued history of {_issue()}: {cause}"]
+    (entry,) = queued_repairs(path)
+    assert entry.error == "OSError: [Errno 28] No space left on device"
+    assert (entry.last_error, entry.document) == (cause, served.to_json())
+    alerts = evaluate_alerts(
+        AlertInputs(
+            config=write_config(tmp_path),
+            now=ISSUED + timedelta(hours=2),
+            history_repairs=queued_repairs(path),
+        )
+    )
+    (pending,) = [alert for alert in alerts if alert.panel_id == "serving-history"]
+    assert pending.message.endswith(f"; held back {entry.last_tried_at}: {cause}")
+
+
+def test_an_unusable_entry_behind_a_good_one_is_named(tmp_path, monkeypatch):
+    """A malformed second entry held its issue back without a word, and the
+    alert named only the oldest entry (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    (first,) = pending_repairs(path)
+    raw = json.loads(make_forecast(22.0).to_json())
+    raw["hourly"][0]["values"] = None
+    document = json.dumps(raw)
+    second = first.path.parent / (
+        f"{first.sequence + 1:020d}--2026-03-22T17-00-00_00-00--"
+        f"{document_digest(document)[:16]}.json"
+    )
+    payload = json.loads(first.path.read_text()) | {"document": document}
+    second.write_text(json.dumps(payload))
+    malformed = "malformed repair entry: ValueError: hourly values must be an object"
+    assert _next_hour(path) == [
+        f"held back the queued history of {_issue()}: unusable entry"
+        f" {second.name}: {malformed}"
+    ]
+    alerts = evaluate_alerts(
+        AlertInputs(
+            config=write_config(tmp_path),
+            now=ISSUED + timedelta(hours=2),
+            history_repairs=queued_repairs(path),
+        )
+    )
+    (pending,) = [alert for alert in alerts if alert.panel_id == "serving-history"]
+    assert pending.message.startswith("history repair pending for 2 served document(s)")
+    assert pending.message.endswith(
+        f"; 1 unusable entry, first {second.name}: {malformed}"
+    )
+
+
 def test_a_document_served_again_after_another_is_queued_again(tmp_path, monkeypatch):
     """A, then B, then A again for one issue while archives cannot be
     written: the last A reused the first one's entry and its place, so B
@@ -864,13 +1007,16 @@ def test_a_malformed_entry_holds_back_only_its_issue(tmp_path):
             }
         )
     )
-    assert _next_hour(path) == []
+    malformed = "malformed repair entry: ValueError: hourly values must be an object"
+    # It says why each time, which it did not (2026-12-18 review).
+    assert _next_hour(path) == [
+        f"held back the queued history of {ISSUED.isoformat()}: unusable entry"
+        f" {entry.name}: {malformed}"
+    ]
     assert load_history(path).height > 0
     (held,) = queued_repairs(path)
     assert held.document is None
-    assert held.error == (
-        "malformed repair entry: ValueError: hourly values must be an object"
-    )
+    assert held.error == malformed
     served = make_forecast()
     with pytest.raises(HistoryDeferredError, match="awaits repair"):
         append_history(served, path, serving_build="a")
@@ -1963,7 +2109,9 @@ def test_collapsing_compares_only_rows_that_can_repeat(tmp_path):
     history = load_history(path)
     expected = history.unique(
         subset=[
-            name for name in HISTORY_SCHEMA if name not in {"serving_build", "revision"}
+            name
+            for name in HISTORY_SCHEMA
+            if name not in {"serving_build", "revision", "document_sha256"}
         ],
         keep="last",
         maintain_order=True,

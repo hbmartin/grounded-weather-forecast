@@ -124,20 +124,23 @@ could not execute the launcher or its system-disk interpreter.
      scored with the pre-cutover providers
      ([combination](../methods/combination.md)), so the decision is checked
      on the cutover dataset. Run the versioned check from the workspace
-     checkout, writing its scores to a new, empty scratch directory under
-     the runtime root:
+     checkout, writing its scores to a scratch directory under the runtime
+     root that does not exist yet (the check creates it):
      `nice -n 10 env POLARS_MAX_THREADS=4 uv run python scripts/check_precip_cutover.py --config <workspace>/config.toml --out <runtime>/scratch/<dir>`.
-     It backtests `precip_mm` and `precip_sum_mm` with every registered
-     method, once as built and once with the damped blend fitted to the
-     served expression, writes both score sets and the identities they ran
-     under, and elects every slice under `mcs` with the configured
-     references. It prints the dataset, config and code identities, and per
-     slice each fit's elected method and gate reason (fallbacks included) and
-     their MAE on the cases both fits scored. `--scores <dir>` re-elects from
-     the files a run wrote, without backtesting, and stops when the current
-     identities differ from the ones it recorded. The 2026-12-17 scores in
-     `runtime/scratch/r7-rain/` predate that record, so re-electing them
-     exits 2 (`UNCHECKED`) and cannot stand for this step.
+     It reads the matrices only when they match the workspace dataset's
+     manifest, then backtests `precip_mm` and `precip_sum_mm` with every
+     registered method, once as built and once with the damped blend fitted
+     to the served expression, writes both score sets and, last, a receipt
+     binding them to the identities they ran under, the script's own digest
+     and each file's digest, and elects every slice under `mcs` with the
+     configured references. It prints the dataset, config and code
+     identities and the script digest, and per slice each fit's elected
+     method and gate reason (fallbacks included) and their MAE on the cases
+     both fits scored. `--scores <dir>` re-elects from the files a run
+     wrote, without backtesting, and stops when a score row, the receipt or
+     a file's bytes disagree with the current run. The 2026-12-17 scores in
+     `runtime/scratch/r7-rain/` were scored on dataset `441d550d10bcbc32`,
+     so re-electing them stops (exit 1) and cannot stand for this step.
      - **Proceed** (exit 0) only if every served hourly rain slice (`0-1h`
        through `48-96h`, each bucket starting below 96 h) is elected by both
        fits on shared cases, and the served-expression fit moves at least
@@ -308,10 +311,13 @@ job log and system diagnostics at the time of the failure.
 
 ## Keep history across a rollback
 
-A writer older than the history `revision` column rewrites the whole
+A writer older than any history column rewrites the whole
 `predict_history.parquet` with its own columns on its first append. That
-drops `revision`, which selects the archived document of a revised issue,
-and, before `serving_build` existed, every row's serving build. The history,
+drops `document_sha256`, which `verify-attribution` needs to vouch for an
+archive (a writer from before it leaves every revision `records no
+document digest`), and, from older writers, `revision`, which selects the
+archived document of a revised issue, and, before `serving_build` existed,
+every row's serving build. The history,
 its surrogate-issue index, its archives and its repair queue are one set:
 copied while a publish runs, the history can predate the archives, and an
 issue whose archive no longer matches its rows drops out of station
@@ -354,8 +360,8 @@ writer on its own copy, as below, avoids both.
    over the live directory: an archive the older writer left under another
    spelling of its issue stays beside the restored one, the two disagree,
    and every station row of that issue is lost to the archive conflict.
-4. Before restarting the jobs, confirm that `revision` and `serving_build`
-   are back, and run the step 1 command again into `station-rows-after.csv`:
+4. Before restarting the jobs, confirm that `revision`, `serving_build` and
+   `document_sha256` are back, and run the step 1 command again into `station-rows-after.csv`:
    `diff station-rows-before.csv station-rows-after.csv` must print nothing,
    so every issue, revised ones included, replays under the build that
    served it.

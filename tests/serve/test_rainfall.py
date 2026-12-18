@@ -551,6 +551,25 @@ def test_changed_daily_amount_clears_only_its_own_attribution():
     assert parent.methods["pop"] == "pop_calibration"
 
 
+def test_a_reconciled_value_keeps_the_method_it_replaced():
+    """A reconciled pinned amount kept only its pin's reason, so a pin
+    changed since passed for the one that chose it (2026-12-18 review)."""
+    day = (NOW + timedelta(days=1)).date()
+    start = local_day_start_utc(day, "America/Los_Angeles")
+    parent = DailyPoint(
+        str(day),
+        1,
+        values={"precip_sum_mm": 25.0},
+        methods={"precip_sum_mm": "gbm"},
+        selection_reasons={"precip_sum_mm": "pinned in config"},
+    )
+    reconcile([parent], [hour(start + timedelta(hours=i)) for i in range(24)])
+    assert parent.methods["precip_sum_mm"] == HOURLY_SUM
+    assert parent.selection_reasons["precip_sum_mm"].endswith(
+        "; original selection: gbm: pinned in config"
+    )
+
+
 def test_status_names_wet_guard_before_reconciliation_and_otherwise_abstains():
     parent = hour(NOW, 0.0)
     effects = RainfallEffects()

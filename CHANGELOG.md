@@ -16,15 +16,19 @@ adheres to [Semantic Versioning](https://semver.org/).
   an unattributed value only when it is an override serving names (rainfall
   reconciliation or safeguard, row fallback, a minutely construction left
   unapplied) and names the slice's release in the point's new optional
-  `replaced_release_ids`, or when a pin the config sets chose it, read
-  through a safeguard's `; original selection:`: the same overrides also
+  `replaced_release_ids`, or when the config's pin for that product and
+  variable chose it, by the same method, read through a safeguard's
+  `; original selection: <method>: <reason>`: the same overrides also
   serve a slice whose approval was lost, or whose minutely plan never
   loaded. Serving records that field, omitted when empty, and a skipped
   minutely plan says why in `selection_reasons`. The check requires the
   document in history as exactly one numbered revision served by this
   build's `serving_identity()` (rows of several revisions, or rows written
   before revisions were numbered, do not count), and the issue's archive to
-  hold the document, the only record of its `replaced_release_ids`. It
+  hold the document, the only record of its `replaced_release_ids`, as the
+  very text that revision recorded: history rows gain `document_sha256`,
+  the digest of the archived text, so a reissue that adds no rows cannot
+  borrow another build's revision. It
   fails when an approval ledger entry cannot be read, when the newest
   event's release is missing or is not the one serving would use, or when
   its selections do not all parse. It reads only (no `runs.parquet` row),
@@ -514,8 +518,16 @@ adheres to [Semantic Versioning](https://semver.org/).
   revision floor missed after a failed history read, behind another entry,
   and for a reissue that adds no rows. An entry that is not a valid
   forecast (`values: null`) holds back only its issue, where it raised from
-  every append, and an issue that waits says why on every append. `latest_publish_attempt.json`
-  records `history_error` and `history_repairs_pending`, and the dashboard
+  every append, and an issue that waits says why on every append, an
+  unusable entry included, and records the cause on its oldest entry
+  (`last_error`, `last_tried_at`) for the alert. A queue that cannot be
+  listed queues nothing (`repair not queued`), where a document placed by
+  the clock alone could land ahead of an older one after the clock stepped
+  back. An issue archived only under a legacy name is fingerprinted by
+  that file, so a retry that copied it to the canonical name no longer
+  dropped its own document. `latest_publish_attempt.json`
+  records `history_error`, `history_repairs_pending` and
+  `history_repair_notes`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last
   serving run warned; red when one could not even be queued. A malformed
   `predict_history.surrogate-issues.json`, invalid UTF-8 included, now
@@ -527,11 +539,16 @@ adheres to [Semantic Versioning](https://semver.org/).
   when the document is out and only its history failed, where it exited 1
   and the `serving-history` alert, which reads exit-0 runs and the queue,
   missed it. The alert also turns red from `latest_publish_attempt.json`
-  when its `history_error` says `repair not queued`.
+  when its `history_error` says `repair not queued`, as any history failure
+  before queueing now does. `publish` prints what completing the queue said.
 - The precipitation cutover check is versioned as
-  `scripts/check_precip_cutover.py`, which writes only under a new or empty
-  `--out`, records the identities and products last, and can re-elect saved
-  scores (`--scores`; exit 2, `UNCHECKED`, when they carry no such record).
+  `scripts/check_precip_cutover.py`. It reads the live matrices under the
+  dataset lock, matched to one manifest (none stops it), requires every
+  score row to carry the current identities, creates its `--out`, and
+  writes its receipt last and atomically, binding the identities, its own
+  digest and each score file's digest. It can re-elect saved scores
+  (`--scores`), parsing exactly the bytes it checked: exit 2, `UNCHECKED`,
+  when they carry no receipt.
   It requires every served hourly rain slice (`0-1h` to `48-96h`) under both
   fits, where the runtime-scratch script iterated only the slices the fits
   emitted and passed a run holding 48-96 h alone.

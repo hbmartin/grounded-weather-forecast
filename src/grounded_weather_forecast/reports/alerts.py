@@ -9,7 +9,7 @@ a false alarm.
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from itertools import pairwise
@@ -48,7 +48,7 @@ _MIN_BIAS_SAMPLES = 8  # mirrors leaderboard._MIN_DM_SAMPLES
 _SWAP_WINDOW_DAYS = 3.0  # mirrors drift._FAST_WINDOW_DAYS
 _SWAP_MIN_HOLD_DAYS = 0.5  # a crossing shorter than this is a tie, not a swap
 _TRUTH_WINDOW_DAYS = 7.0  # the "trailing week" the message promises
-_NOT_QUEUED = "repair not queued"  # serve/history.py::HistoryDeferredError detail
+_NOT_QUEUED = "repair not queued"  # serve/history.py::NOT_QUEUED
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,18 +329,12 @@ def _history_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
             )
         )
     elif repairs:
-        oldest = repairs[0]
         alerts.append(
             Alert(
                 severity="amber",
                 zone="F",
                 panel_id="serving-history",
-                message=(
-                    f"history repair pending for {len(repairs)} served "
-                    f"document(s); oldest {oldest.issue or oldest.path.name} "
-                    f"queued {oldest.queued_at or 'at an unknown time'}: "
-                    f"{oldest.error}"
-                ),
+                message=_pending_message(repairs),
                 threshold=threshold,
             )
         )
@@ -355,6 +349,29 @@ def _history_alerts(inputs: AlertInputs) -> tuple[Alert, ...]:
             )
         )
     return tuple(alerts)
+
+
+def _pending_message(repairs: "Sequence[HistoryRepair]") -> str:
+    """The queue's oldest entry and why it waits now, then its unusable
+    entries: the queue-time error alone hid the current cause, and an
+    unusable entry behind the oldest went unnamed (2026-12-18 review)."""
+    oldest = repairs[0]
+    message = (
+        f"history repair pending for {len(repairs)} served document(s); oldest "
+        f"{oldest.issue or oldest.path.name} queued "
+        f"{oldest.queued_at or 'at an unknown time'}: {oldest.error}"
+    )
+    if oldest.last_error is not None:
+        message += (
+            f"; held back {oldest.last_tried_at or 'at an unknown time'}:"
+            f" {oldest.last_error}"
+        )
+    if unusable := [repair for repair in repairs if repair.document is None]:
+        message += (
+            f"; {len(unusable)} unusable entr{'y' if len(unusable) == 1 else 'ies'},"
+            f" first {unusable[0].path.name}: {unusable[0].error}"
+        )
+    return message
 
 
 def _history_lost(

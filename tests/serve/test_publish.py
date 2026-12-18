@@ -13,7 +13,11 @@ import grounded_weather_forecast.serve.publish as publish_module
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.reports.alerts import AlertInputs, evaluate_alerts
 from grounded_weather_forecast.runs import read_runs, runs_path
-from grounded_weather_forecast.serve.history import load_history
+from grounded_weather_forecast.serve.history import (
+    HistoryDeferredError,
+    append_history,
+    load_history,
+)
 from grounded_weather_forecast.serve.publish import (
     publish_document,
     record_publish_attempt,
@@ -455,6 +459,80 @@ def test_publish_that_cannot_queue_its_history_raises_the_history_alert(
     (lost,) = [alert for alert in alerts if alert.panel_id == "serving-history"]
     assert lost.severity == "red"
     assert lost.message.startswith("served history lost, no repair queued: publish at ")
+
+
+def test_a_history_failure_before_queueing_says_so(tmp_path, monkeypatch):
+    """A failure before anything could be queued, the serving identity
+    here, was recorded without "repair not queued", so the history alert
+    stayed amber for a document no repair would complete (2026-12-18
+    review)."""
+    config = write_config(tmp_path)
+    monkeypatch.setattr(
+        cli_module, "_forecast_document", lambda *_args, **_kwargs: forecast()
+    )
+
+    def unidentified():
+        raise RuntimeError("identity unavailable")
+
+    monkeypatch.setattr(publish_module, "serving_identity", unidentified)
+    destination = tmp_path / "forecast.json"
+    base = ["--config", str(tmp_path / "config.toml")]
+    assert main([*base, "publish", "--out", str(destination)]) == 0
+    receipt = json.loads(
+        (config.artifacts_dir / "latest_publish_attempt.json").read_text()
+    )
+    assert receipt["history_error"] == (
+        "RuntimeError: identity unavailable; repair not queued"
+    )
+    alerts = evaluate_alerts(
+        AlertInputs(
+            config=config,
+            now=utc(2026, 12, 18, 12),
+            history_repairs=(),
+            latest_publish_attempt=receipt,
+        )
+    )
+    (lost,) = [alert for alert in alerts if alert.panel_id == "serving-history"]
+    assert lost.severity == "red"
+
+
+def test_publish_says_why_a_queued_issue_still_waits(tmp_path, monkeypatch, capsys):
+    """Publish completed the queue without listening, so why an issue still
+    waited reached neither its output nor its receipt (2026-12-18 review)."""
+    config = write_config(tmp_path)
+    earlier = forecast(issued_at=NOW - timedelta(hours=1))
+    real_write = history_module._write_archive
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    with pytest.raises(HistoryDeferredError, match="repair queued"):
+        append_history(earlier, config.predict.history_path, serving_build="a")
+
+    def denied(text, target):
+        if text == earlier.to_json():
+            raise PermissionError(13, "Permission denied")
+        real_write(text, target)
+
+    monkeypatch.setattr(history_module, "_write_archive", denied)
+    monkeypatch.setattr(
+        cli_module, "_forecast_document", lambda *_args, **_kwargs: forecast()
+    )
+    destination = tmp_path / "forecast.json"
+    base = ["--config", str(tmp_path / "config.toml")]
+    assert main([*base, "publish", "--out", str(destination)]) == 0
+    note = (
+        "held back the queued history of 2026-08-09T11:00:00+00:00:"
+        " PermissionError: [Errno 13] Permission denied"
+    )
+    assert note in capsys.readouterr().err.splitlines()
+    receipt = json.loads(
+        (config.artifacts_dir / "latest_publish_attempt.json").read_text()
+    )
+    assert receipt["history_error"] is None
+    assert receipt["history_repair_notes"] == [note]
+    assert receipt["history_repairs_pending"] == 1
 
 
 def test_publish_corrupt_dataset_schedules_repair(tmp_path, monkeypatch):

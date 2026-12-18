@@ -1,5 +1,6 @@
 """The rain cutover checker decides on every served hourly slice."""
 
+import hashlib
 import importlib
 import json
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,8 @@ import pytest
 from conftest import write_config
 
 HOURLY = ("0-1h", "1-3h", "3-6h", "6-12h", "12-24h", "24-48h", "48-96h")
+CURRENT = {"dataset": "d", "config": "c", "code": "new"}
+STALE = {"dataset": "441d550d10bcbc32", "config": "c", "code": "new"}
 
 
 @pytest.fixture
@@ -129,7 +132,7 @@ def test_scores_of_unknown_identities_are_unchecked(checker):
     assert stopped.exit_code == 1
 
 
-def scores(method, buckets, error):
+def scores(method, buckets, error, identity=CURRENT):
     start = datetime(2026, 12, 1, tzinfo=UTC)
     rows = []
     for bucket in buckets:
@@ -146,9 +149,24 @@ def scores(method, buckets, error):
                     "method_id": method,
                     "y_pred": 1.0 + error(bucket),
                     "y_true": 1.0,
+                    "dataset_fingerprint": identity["dataset"],
+                    "config_fingerprint": identity["config"],
+                    "code_version": identity["code"],
                 }
             )
     return pl.DataFrame(rows)
+
+
+def fits(buckets=HOURLY, identity=CURRENT):
+    return (
+        scores("equal_weight", buckets, lambda _: 0.2, identity),
+        scores(
+            "damped",
+            buckets,
+            lambda bucket: 0.3 if bucket == "48-96h" else 0.2,
+            identity,
+        ),
+    )
 
 
 def only_method(frame, _config):
@@ -156,6 +174,44 @@ def only_method(frame, _config):
         (row["product"], row["variable"], row["lead_bucket"]): (row["method_id"], "mcs")
         for row in frame.unique(["lead_bucket"]).iter_rows(named=True)
     }
+
+
+def save(directory, buckets=HOURLY, identity=CURRENT):
+    directory.mkdir()
+    residual, served = fits(buckets, identity)
+    residual.write_parquet(directory / "elect_fits_hourly_residual.parquet")
+    served.write_parquet(directory / "elect_fits_hourly_served.parquet")
+
+
+def snapshot(checker, fingerprint="d"):
+    empty = pl.DataFrame()
+    return checker.LiveDatasetSnapshot(fingerprint, empty, empty, empty)
+
+
+def run(checker, monkeypatch, tmp_path, *args, code="new"):
+    write_config(tmp_path)
+    monkeypatch.setattr(checker, "verified_inputs", lambda _config: snapshot(checker))
+    monkeypatch.setattr(
+        checker,
+        "identities",
+        lambda _config, dataset: {"dataset": dataset, "config": "c", "code": code},
+    )
+    monkeypatch.setattr(checker, "elect", only_method)
+    monkeypatch.chdir(tmp_path)
+    return checker.main(["--config", str(tmp_path / "config.toml"), *args])
+
+
+def backtest_from(identity=CURRENT, failing=()):
+    def backtest(_config, product, _matrix):
+        if product in failing:
+            raise OSError("matrix unreadable")
+        return fits(identity=identity)
+
+    return backtest
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 @pytest.mark.parametrize(
@@ -168,21 +224,10 @@ def only_method(frame, _config):
 def test_saved_scores_are_re_elected_without_writing(
     tmp_path, monkeypatch, capsys, checker, buckets, code, verdict_line
 ):
-    write_config(tmp_path)
     saved = tmp_path / "saved"
-    saved.mkdir()
-    scores("equal_weight", buckets, lambda _: 0.2).write_parquet(
-        saved / "elect_fits_hourly_residual.parquet"
-    )
-    scores(
-        "damped", buckets, lambda bucket: 0.3 if bucket == "48-96h" else 0.2
-    ).write_parquet(saved / "elect_fits_hourly_served.parquet")
+    save(saved, buckets)
     before = sorted(saved.iterdir())
-    monkeypatch.setattr(checker, "identities", lambda _config: {"code": "x"})
-    monkeypatch.setattr(checker, "elect", only_method)
-    monkeypatch.chdir(tmp_path)
-    argv = ["--config", str(tmp_path / "config.toml"), "--scores", str(saved)]
-    assert checker.main([*argv, "hourly"]) == code
+    assert run(checker, monkeypatch, tmp_path, "--scores", str(saved), "hourly") == code
     out = capsys.readouterr().out
     assert out.splitlines()[-1].startswith(verdict_line)
     table = [
@@ -193,39 +238,102 @@ def test_saved_scores_are_re_elected_without_writing(
     assert sorted(saved.iterdir()) == before
 
 
-def save(directory, buckets=HOURLY):
-    directory.mkdir()
-    scores("equal_weight", buckets, lambda _: 0.2).write_parquet(
-        directory / "elect_fits_hourly_residual.parquet"
-    )
-    scores(
-        "damped", buckets, lambda bucket: 0.3 if bucket == "48-96h" else 0.2
-    ).write_parquet(directory / "elect_fits_hourly_served.parquet")
-
-
-def run(checker, monkeypatch, tmp_path, *args, code="new"):
-    write_config(tmp_path)
-    monkeypatch.setattr(checker, "identities", lambda _config: {"code": code})
-    monkeypatch.setattr(checker, "elect", only_method)
-    monkeypatch.chdir(tmp_path)
-    return checker.main(["--config", str(tmp_path / "config.toml"), *args])
+def written(checker, monkeypatch, tmp_path, name="fresh"):
+    """A complete new run's directory, receipt included."""
+    monkeypatch.setattr(checker, "backtest_scores", backtest_from())
+    fresh = tmp_path / name
+    assert run(checker, monkeypatch, tmp_path, "--out", str(fresh), "hourly") == 0
+    return fresh
 
 
 @pytest.mark.parametrize(
-    ("receipt", "code"),
+    ("change", "code", "problem"),
     [
-        ({"code": "new", "products": ["hourly"]}, 0),
-        ({"code": "old", "products": ["hourly"]}, 1),
-        ({"code": "new", "products": ["daily"]}, 1),
+        ({}, 0, None),
+        ({"identities": STALE}, 1, "the saved scores ran under other identities"),
+        ({"products": ["daily"]}, 1, "the saved scores' receipt does not cover hourly"),
+        ({"checker": "0" * 64}, 1, "another version of this checker wrote"),
     ],
 )
 def test_saved_scores_stand_only_under_their_receipt(
-    tmp_path, monkeypatch, checker, receipt, code
+    tmp_path, monkeypatch, capsys, checker, change, code, problem
 ):
+    saved = written(checker, monkeypatch, tmp_path)
+    receipt = saved / "elect_fits_identities.json"
+    receipt.write_text(json.dumps(json.loads(receipt.read_text()) | change))
+    capsys.readouterr()
+    assert run(checker, monkeypatch, tmp_path, "--scores", str(saved), "hourly") == code
+    out = capsys.readouterr().out
+    assert problem is None or f"problem: {problem}" in out
+
+
+def test_another_checker_version_stops(tmp_path, monkeypatch, capsys, checker):
+    """The served-expression fit is this script's code, which the package
+    identity leaves out (2026-12-18 review)."""
+    saved = written(checker, monkeypatch, tmp_path)
+    monkeypatch.setattr(checker, "checker_digest", lambda: "edited")
+    assert run(checker, monkeypatch, tmp_path, "--scores", str(saved), "hourly") == 1
+    assert "another version of this checker" in capsys.readouterr().out
+
+
+def test_a_replaced_score_file_stops(tmp_path, monkeypatch, capsys, checker):
+    """Replacing one score file after the receipt turned the receipt into a
+    false PROCEED for other scores (2026-12-18 review)."""
+    saved = written(checker, monkeypatch, tmp_path)
+    served = saved / "elect_fits_hourly_served.parquet"
+    # The same scores in other bytes: only the receipt can tell them apart.
+    fits()[1].write_parquet(served, compression="uncompressed")
+    assert run(checker, monkeypatch, tmp_path, "--scores", str(saved), "hourly") == 1
+    out = capsys.readouterr().out
+    assert (
+        "problem: elect_fits_hourly_served.parquet differs from the bytes its"
+        " receipt recorded"
+    ) in out
+
+
+def test_an_earlier_receipt_format_stops(tmp_path, monkeypatch, capsys, checker):
     saved = tmp_path / "saved"
     save(saved)
-    (saved / "elect_fits_identities.json").write_text(json.dumps(receipt))
-    assert run(checker, monkeypatch, tmp_path, "--scores", str(saved), "hourly") == code
+    (saved / "elect_fits_identities.json").write_text(
+        json.dumps({**CURRENT, "products": ["hourly"]})
+    )
+    assert run(checker, monkeypatch, tmp_path, "--scores", str(saved), "hourly") == 1
+    assert "is not a receipt this checker writes" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("receipt", [False, True])
+def test_rows_of_another_dataset_stop(tmp_path, monkeypatch, capsys, checker, receipt):
+    """Saved rows name the dataset they scored; scores from the 2026-12-17
+    dataset passed against today's (2026-12-18 review)."""
+    saved = tmp_path / "saved"
+    save(saved, identity=STALE)
+    if receipt:
+        (saved / "elect_fits_identities.json").write_text(
+            json.dumps(
+                {
+                    "identities": CURRENT,
+                    "checker": checker.checker_digest(),
+                    "products": ["hourly"],
+                    "files": {path.name: digest(path) for path in saved.iterdir()},
+                }
+            )
+        )
+    assert run(checker, monkeypatch, tmp_path, "--scores", str(saved), "hourly") == 1
+    out = capsys.readouterr().out
+    assert (
+        "problem: elect_fits_hourly_residual.parquet ran under dataset_fingerprint"
+        " 441d550d10bcbc32, not d"
+    ) in out
+
+
+def test_new_rows_of_another_identity_get_no_receipt(
+    tmp_path, monkeypatch, capsys, checker
+):
+    monkeypatch.setattr(checker, "backtest_scores", backtest_from(STALE))
+    fresh = tmp_path / "fresh"
+    assert run(checker, monkeypatch, tmp_path, "--out", str(fresh), "hourly") == 1
+    assert "ran under dataset_fingerprint 441d550d10bcbc32" in capsys.readouterr().out
+    assert not (fresh / "elect_fits_identities.json").exists()
 
 
 def test_missing_saved_scores_stop(tmp_path, monkeypatch, checker, capsys):
@@ -236,40 +344,96 @@ def test_missing_saved_scores_stop(tmp_path, monkeypatch, checker, capsys):
     assert f"problem: no saved daily scores in {saved}" in out
 
 
-def test_new_scores_need_an_empty_destination(tmp_path, monkeypatch, checker, capsys):
+@pytest.mark.parametrize("held", [False, True])
+def test_new_scores_need_a_new_destination(
+    tmp_path, monkeypatch, checker, capsys, held
+):
     """A receipt written into a directory of older scores labelled them with
-    the new identities (2026-12-18 review)."""
+    the new identities (2026-12-18 review); an empty directory is no
+    exclusive claim either."""
     old = tmp_path / "old"
-    save(old)
+    if held:
+        save(old)
+    else:
+        old.mkdir()
     before = sorted(old.iterdir())
     assert run(checker, monkeypatch, tmp_path, "--out", str(old), "hourly") == 1
-    assert "is not an empty directory" in capsys.readouterr().err
+    assert "already exists; give a new directory" in capsys.readouterr().err
     assert sorted(old.iterdir()) == before
 
 
-def test_the_receipt_is_written_last(tmp_path, monkeypatch, checker):
-    saved = tmp_path / "saved"
-    save(saved)
+def test_a_destination_claimed_meanwhile_is_refused(
+    tmp_path, monkeypatch, checker, capsys
+):
     fresh = tmp_path / "fresh"
 
-    def backtest(_config, product, out):
-        if product == "daily":
-            raise OSError("matrix unreadable")
-        for fit in ("residual", "served"):
-            name = f"elect_fits_{product}_{fit}.parquet"
-            (out / name).write_bytes((saved / name).read_bytes())
-        return checker.saved_scores(out, product)
+    def claimed(_config):
+        fresh.mkdir()
+        return snapshot(checker)
 
-    monkeypatch.setattr(checker, "backtest_scores", backtest)
+    write_config(tmp_path)
+    monkeypatch.setattr(checker, "verified_inputs", claimed)
+    monkeypatch.chdir(tmp_path)
+    argv = ["--config", str(tmp_path / "config.toml"), "--out", str(fresh)]
+    assert checker.main(argv) == 1
+    assert "already exists" in capsys.readouterr().err
+    assert list(fresh.iterdir()) == []
+
+
+def test_the_receipt_is_written_last_and_atomically(tmp_path, monkeypatch, checker):
+    fresh = tmp_path / "fresh"
+    monkeypatch.setattr(checker, "backtest_scores", backtest_from(failing=("daily",)))
     with pytest.raises(OSError, match="matrix unreadable"):
         run(checker, monkeypatch, tmp_path, "--out", str(fresh), "hourly", "daily")
     assert not (fresh / "elect_fits_identities.json").exists()
-    complete = tmp_path / "complete"
-    assert run(checker, monkeypatch, tmp_path, "--out", str(complete), "hourly") == 0
+    writes = []
+    publish = checker.atomic_write_text
+
+    def atomic(text, path):
+        writes.append(sorted(item.name for item in path.parent.iterdir()))
+        publish(text, path)
+
+    monkeypatch.setattr(checker, "atomic_write_text", atomic)
+    complete = written(checker, monkeypatch, tmp_path, "complete")
+    names = ["elect_fits_hourly_residual.parquet", "elect_fits_hourly_served.parquet"]
+    assert writes == [names]
     assert json.loads((complete / "elect_fits_identities.json").read_text()) == {
-        "code": "new",
+        "identities": CURRENT,
+        "checker": checker.checker_digest(),
         "products": ["hourly"],
+        "files": {name: digest(complete / name) for name in names},
     }
+
+
+@pytest.mark.parametrize(
+    ("dataset", "reason"),
+    [
+        ({}, "the live dataset has no manifest"),
+        (
+            {"hourly_matrix_live.parquet": b"PAR1"},
+            "live dataset files exist without a manifest",
+        ),
+    ],
+)
+def test_an_unverified_dataset_stops_before_scoring(
+    tmp_path, monkeypatch, capsys, checker, dataset, reason
+):
+    """Matrices read apart from the manifest, or with none, let a receipt
+    name a dataset other than the one scored (2026-12-18 review)."""
+    write_config(tmp_path)
+    data = tmp_path / "data"
+    data.mkdir()
+    for name, blob in dataset.items():
+        (data / name).write_bytes(blob)
+    monkeypatch.setattr(checker, "backtest_scores", backtest_from())
+    monkeypatch.chdir(tmp_path)
+    fresh = tmp_path / "fresh"
+    argv = ["--config", str(tmp_path / "config.toml"), "--out", str(fresh)]
+    assert checker.main(argv) == 1
+    out = capsys.readouterr().out
+    assert out.splitlines()[-1].startswith("STOP: ")
+    assert reason in out
+    assert not fresh.exists()
 
 
 def test_a_destination_or_saved_scores_is_required(checker, capsys):

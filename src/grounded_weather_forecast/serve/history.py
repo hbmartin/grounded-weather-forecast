@@ -24,6 +24,7 @@ from grounded_weather_forecast.serve.history_repairs import (
     ARCHIVE_ABSENT,
     HistoryRepair,
     document_digest,
+    note_attempt,
     pending_repairs,
     queue_repair,
     remove_repair,
@@ -72,12 +73,23 @@ HISTORY_SCHEMA: pl.Schema = pl.Schema(
         # for rows written before it was recorded. Each document is appended
         # whole, so the archived one's rows are found as one revision.
         "revision": pl.Int64(),
+        # SHA-256 of the exact text the revision's document was archived
+        # as; null for rows written before it was recorded. A reissue with
+        # the same rows adds no revision yet may replace the archive with
+        # other text, which the rows alone let another build's revision
+        # vouch for (2026-12-18 review).
+        "document_sha256": pl.String(),
     }
 )
+# Columns of who recorded a row and how, which no archived document carries.
+_RECORDING_COLUMNS = frozenset({"serving_build", "revision", "document_sha256"})
 # Columns an archived document reproduces exactly (not who appended it).
 _DOCUMENT_COLUMNS: tuple[str, ...] = tuple(
-    name for name in HISTORY_SCHEMA if name not in {"serving_build", "revision"}
+    name for name in HISTORY_SCHEMA if name not in _RECORDING_COLUMNS
 )
+# ``HistoryDeferredError`` detail when nothing will complete the history;
+# the serving-history alert raises red on it.
+NOT_QUEUED = "repair not queued"
 
 _HOURS_PER_DAY = 24.0
 # Columns that place a row: only rows equal in all of them can repeat.
@@ -133,6 +145,24 @@ class HistoryDeferredError(Exception):
     def __init__(self, reason: str, *, queued: bool, detail: str) -> None:
         super().__init__(f"{reason}; {detail}")
         self.queued = queued
+
+
+def history_failure(error: BaseException) -> str:
+    """How a failed history step reads in a run's warning or a publish
+    receipt. Anything but a deferral escaped before queueing, so it says
+    ``NOT_QUEUED``: publish recorded it without, and the alert stayed amber
+    for a document no repair would complete (2026-12-18 review)."""
+    if isinstance(error, HistoryDeferredError):
+        return str(error)
+    return f"{_cause(error)}; {NOT_QUEUED}"
+
+
+class RecordedRevision(NamedTuple):
+    """A numbered revision, and the document digest its rows carry: ``None``
+    when they carry none, or disagree."""
+
+    revision: int
+    document_sha256: str | None
 
 
 class ArchivedDocument(NamedTuple):
@@ -259,6 +289,7 @@ def forecast_to_rows(
             ),
             pl.lit(serving_build, dtype=pl.String()).alias("serving_build"),
             pl.lit(None, dtype=pl.Int64()).alias("revision"),
+            pl.lit(None, dtype=pl.String()).alias("document_sha256"),
         )
         .select(HISTORY_SCHEMA.names())
         .cast(HISTORY_SCHEMA)
@@ -277,23 +308,31 @@ def unrecorded_rows(
     )
 
 
-def recorded_revision(
+def recorded_revisions(
     history: pl.DataFrame, forecast: Forecast, serving_build: str
-) -> int | None:
-    """The numbered revision holding exactly ``forecast``'s rows, all by
-    ``serving_build``; ``None`` when no revision does.
+) -> tuple[RecordedRevision, ...]:
+    """Each numbered revision holding exactly ``forecast``'s rows, all by
+    ``serving_build``, with the document digest it recorded.
 
     Matching each row on its own let rows of two revisions certify a
     document neither of them served (2026-12-18 review).
     """
     document = forecast_to_rows(forecast, serving_build=serving_build)
     revisions = _issue_rows(history, document).drop_nulls("revision")
+    found: list[RecordedRevision] = []
     for (revision,), rows in revisions.group_by("revision", maintain_order=True):
         if set(rows["serving_build"].to_list()) == {serving_build} and _same_rows(
             rows, document
         ):
-            return cast(int, revision)
-    return None
+            digests = set(rows["document_sha256"].to_list())
+            digest = digests.pop() if len(digests) == 1 else None
+            found.append(RecordedRevision(cast(int, revision), digest))
+    return tuple(found)
+
+
+def archive_fingerprint(history_path: Path, issued_at: str) -> str | None:
+    """The digest of the issue's archived document (``_archive_state``)."""
+    return _archive_state(history_path, _issue_key(issued_at))
 
 
 def recorded_before_revisions(history: pl.DataFrame, forecast: Forecast) -> bool:
@@ -955,11 +994,25 @@ class _Attempt:
         The same document as its issue's newest entry is that publication
         retried, so it keeps that entry. Any other document gets its own
         entry, even one queued earlier for its issue: served again after
-        another document, it is the last served (2026-12-18 review).
+        another document, it is the last served (2026-12-18 review). A
+        queue that cannot be listed queues nothing: placed by the clock
+        alone, a document could land ahead of an older one after the clock
+        stepped back, and the older one was archived last (2026-12-18
+        review).
         """
         try:
-            listed = _listed_repairs(self.path)
-            newest = _newest_of_issue(listed or (), self.issue)
+            listed = pending_repairs(self.path)
+        except (OSError,) as error:  # noqa: B013 -- its place would be a guess
+            return HistoryDeferredError(
+                reason,
+                queued=False,
+                detail=(
+                    f"{NOT_QUEUED}: the repair queue could not be listed:"
+                    f" {_cause(error)}"
+                ),
+            )
+        try:
+            newest = _newest_of_issue(listed, self.issue)
             if newest is not None and newest.document == self.document:
                 return HistoryDeferredError(
                     reason, queued=True, detail="repair already queued"
@@ -972,20 +1025,13 @@ class _Attempt:
                 serving_build=self.serving_build,
                 archive_before=_archive_state(self.path, self.issue),
                 error=reason,
-                after=None if listed is None else _last_sequence(listed),
+                after=_last_sequence(listed),
             )
         except (OSError,) as error:  # noqa: B013 -- report it beside the cause
             return HistoryDeferredError(
-                reason, queued=False, detail=f"repair not queued: {_cause(error)}"
+                reason, queued=False, detail=f"{NOT_QUEUED}: {_cause(error)}"
             )
         return HistoryDeferredError(reason, queued=True, detail="repair queued")
-
-
-def _listed_repairs(path: Path) -> tuple[HistoryRepair, ...] | None:
-    try:
-        return pending_repairs(path)
-    except (OSError,):  # noqa: B013 -- queue it anyway, ordered by time
-        return None
 
 
 def _newest_of_issue(
@@ -1040,13 +1086,23 @@ def _record(
     fresh: pl.DataFrame,
     document: str,
 ) -> int:
-    """Record ``fresh`` unless its issue already holds it, then archive it."""
+    """Record ``fresh`` unless its issue already holds it, then archive it.
+
+    A new revision carries the digest of ``document``, the exact text it is
+    archived as. A reissue with the same rows adds no revision, so a
+    revision's digest differs from its archive's once a different text for
+    the same rows replaced it; ``verify-attribution`` then vouches for
+    neither.
+    """
     added = 0
     if not _recorded(same_issue, fresh):
         _record_surrogate_issue(path, existing, forecast)
         revision = _newest_revision(same_issue) + 1
         stamped = fresh.with_columns(
-            pl.lit(revision, dtype=pl.Int64()).alias("revision")
+            pl.lit(revision, dtype=pl.Int64()).alias("revision"),
+            pl.lit(document_digest(document), dtype=pl.String()).alias(
+                "document_sha256"
+            ),
         )
         atomic_write_parquet(pl.concat([existing, stamped]), path)
         added = fresh.height
@@ -1055,19 +1111,39 @@ def _record(
 
 
 def _archive_state(history_path: Path, issue: str) -> str | None:
-    """The digest of the issue's archive bytes; ``ARCHIVE_ABSENT`` without
-    one; ``None`` when it cannot be read.
+    """The digest of the issue's archived document; ``ARCHIVE_ABSENT``
+    without one; ``None`` when it cannot be read.
 
     Every build since the archive existed writes the issue's canonical name,
     so this changes whenever any of them serves a document for the issue.
+    Without a canonical file, the legacy alias a seed would copy stands for
+    it, the first by name (``_archived_forecast``): seeding copies its exact
+    bytes, so the issue's state stays the same. Fingerprinting the canonical
+    name alone took that seed for an outside writer, and a repair dropped
+    its own document (2026-12-18 review).
     """
     target = history_path.parent / "served_forecasts" / _archive_name(issue)
     try:
-        if (signature := regular_signature(target)) is None:
-            return ARCHIVE_ABSENT
-        return hashlib.sha256(read_regular_bytes(target, signature)).hexdigest()
-    except (OSError,):  # noqa: B013 -- unknown, which the caller records
+        if (canonical := _regular_digest(target)) is not None:
+            return canonical
+        aliases = [
+            path
+            for path in _archive_paths(history_path).get(issue, ())
+            if path != target
+        ]
+        for alias in sorted(aliases, key=lambda path: path.name):
+            if (digest := _regular_digest(alias)) is not None:
+                return digest
+    except (OSError, ForecastArchiveUnreadableError):
+        return None  # unknown, which the caller records
+    return ARCHIVE_ABSENT
+
+
+def _regular_digest(path: Path) -> str | None:
+    """The digest of a regular file's bytes; ``None`` when it is not one."""
+    if (signature := regular_signature(path)) is None:
         return None
+    return hashlib.sha256(read_regular_bytes(path, signature)).hexdigest()
 
 
 def queued_repairs(history_path: Path) -> tuple[HistoryRepair, ...]:
@@ -1112,23 +1188,26 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
     waits still finds the entries ahead of it, whose documents its archive
     may now hold. One that cannot run, is unreadable or malformed holds back
     its issue alone; running a completed entry again changes nothing.
+
+    Each attempt says why an issue waits, and records it on the issue's
+    oldest entry for the alert: it showed only the error from when the
+    entry was queued, and an unusable entry waited silently
+    (2026-12-18 review).
     """
     waiting: set[str] = set()
     for issue, entries in _by_issue(queued_repairs(path)).items():
         if issue is None:
-            continue  # nothing to hold back; the alert lists it
-        if any(entry.document is None for entry in entries):
-            waiting.add(issue)
+            # Nothing to hold back; the alert lists it.
+            for entry in entries:
+                notify(
+                    f"cannot use history repair entry {entry.path.name}: {entry.error}"
+                )
             continue
-        try:
-            outcomes = [
-                _complete_repair(path, entry, entries[:place])
-                for place, entry in enumerate(entries)
-            ]
-        except _DEFERRABLE as error:
-            # Say why each time, or the alert shows only the queue-time error.
+        outcomes, cause = _run_issue(path, entries)
+        if cause is not None:
             waiting.add(issue)
-            notify(f"held back the queued history of {issue}: {_cause(error)}")
+            notify(f"held back the queued history of {issue}: {cause}")
+            note_attempt(entries[0], cause)
             continue
         try:
             for entry in entries:
@@ -1139,6 +1218,21 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
         for outcome in outcomes:
             notify(outcome)
     return waiting
+
+
+def _run_issue(
+    path: Path, entries: Sequence[HistoryRepair]
+) -> tuple[list[str], str | None]:
+    """Each entry's outcome, in order, and what stopped them, if anything."""
+    if (unusable := next((e for e in entries if e.document is None), None)) is not None:
+        return [], f"unusable entry {unusable.path.name}: {unusable.error}"
+    outcomes: list[str] = []
+    for place, entry in enumerate(entries):
+        try:
+            outcomes.append(_complete_repair(path, entry, entries[:place]))
+        except _DEFERRABLE as error:
+            return outcomes, _cause(error)
+    return outcomes, None
 
 
 def _by_issue(

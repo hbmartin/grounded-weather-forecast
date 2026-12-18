@@ -18,6 +18,7 @@ from grounded_weather_forecast.serve.attribution import (
     attribution_report,
     history_attribution,
     servable,
+    served_values,
 )
 from grounded_weather_forecast.serve.history import append_history, load_history
 from grounded_weather_forecast.serve.rainfall import ACCUMULATION_FLOOR, HOURLY_SUM
@@ -31,7 +32,8 @@ from grounded_weather_forecast.storage import locked_path
 
 ISSUED = utc(2026, 12, 17, 20, 45)
 RELEASE = "r1"
-PINNED = frozenset({("hourly", "temp_c"), ("daily", "precip_sum_mm")})
+PINNED = {("hourly", "temp_c"): "gbm", ("daily", "precip_sum_mm"): "gbm"}
+REPINNED = dict.fromkeys(PINNED, "equal_weight")
 
 
 def forecast(*, hourly=(), daily=(), minutely=()):
@@ -294,7 +296,7 @@ SAFEGUARDS = [
         "daily",
         "climatology",
         "rainfall fallback: 2 wet local days in D3-4; need 5; climatology;"
-        " original selection: mcs",
+        " original selection: gbm: mcs",
         "rainfall safeguard",
     ),
     ("daily", HOURLY_SUM, "sum of complete local-day hourly path", HOURLY_SUM),
@@ -398,7 +400,7 @@ def test_a_reconciled_pinned_value_is_the_pin():
         1,
         release=None,
         method=ACCUMULATION_FLOOR,
-        reason="observed rain floor; original selection: pinned in config",
+        reason="observed rain floor; original selection: gbm: pinned in config",
     )
     approved = {("daily", "precip_sum_mm", "D1"): RELEASE}
     document = forecast(daily=[floored])
@@ -406,6 +408,67 @@ def test_a_reconciled_pinned_value_is_the_pin():
     assert report.problems == ()
     assert report.slices[0].overrides == ((ACCUMULATION_FLOOR, 1),)
     (problem,) = attribution_report(document, RELEASE, approved).problems
+    assert problem.startswith("daily.precip_sum_mm.D1: served without its approval")
+
+
+CHANGED_PINS = [
+    (
+        "hourly",
+        hour(0.5, release=None, method="gbm", reason="pinned in config"),
+        "hourly.temp_c.0-1h: served without its approval:"
+        " pin: pinned gbm, config pins equal_weight (1)",
+    ),
+    (
+        "hourly",
+        hour(
+            0.5,
+            release=None,
+            method="equal_weight",
+            reason="degraded fallback: gbm (pinned) gave no value for this row;"
+            " served equal_weight",
+        ),
+        "hourly.temp_c.0-1h: served without its approval:"
+        " row fallback: pinned gbm, config pins equal_weight (1)",
+    ),
+    (
+        "daily",
+        day(
+            1,
+            release=None,
+            method=ACCUMULATION_FLOOR,
+            reason="observed rain floor; original selection: gbm: pinned in config",
+        ),
+        "daily.precip_sum_mm.D1: served without its approval:"
+        f" {ACCUMULATION_FLOOR}: pinned gbm, config pins equal_weight (1)",
+    ),
+]
+
+
+@pytest.mark.parametrize(("product", "point", "problem"), CHANGED_PINS)
+def test_a_value_another_pin_chose_fails(product, point, problem):
+    """Only the configured pairs were checked, not their methods: a document
+    served under a ``gbm`` pin passed after the pin moved to another method
+    (2026-12-18 review), directly, through a fallback, or reconciled."""
+    document = forecast(**{product: [point]})
+    approved = {served.key: RELEASE for served in served_values(document)}
+    assert attribution_report(document, RELEASE, approved, pins=PINNED).problems == ()
+    assert attribution_report(document, RELEASE, approved, pins=REPINNED).problems == (
+        problem,
+    )
+
+
+def test_a_reconciled_value_without_its_original_method_is_not_a_pin():
+    """Reconciliations before the method was kept recorded only the pin's
+    reason, which cannot say which pin chose the value."""
+    floored = day(
+        1,
+        release=None,
+        method=ACCUMULATION_FLOOR,
+        reason="observed rain floor; original selection: pinned in config",
+    )
+    document = forecast(daily=[floored])
+    approved = {("daily", "precip_sum_mm", "D1"): RELEASE}
+    (problem,) = attribution_report(document, RELEASE, approved, pins=PINNED).problems
     assert problem.startswith("daily.precip_sum_mm.D1: served without its approval")
 
 
@@ -539,6 +602,50 @@ def test_the_archive_must_hold_the_document_and_its_provenance(tmp_path):
         archive.unlink()
     assert history_attribution(path, plain, "b1").problem == (
         f"no archive for {ISSUED.isoformat()}"
+    )
+
+
+def test_an_archive_only_reissue_borrows_no_attribution(tmp_path):
+    """Build b2 served b1's rows again with a replaced release: no rows were
+    added, the archive was replaced, and b1's revision vouched for b2's
+    document (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    plain = forecast(daily=[day(1, release=None, method=HOURLY_SUM)])
+    append_history(plain, path, serving_build="b1")
+    overridden = forecast(
+        daily=[day(1, release=None, method=HOURLY_SUM, replaced=RELEASE)]
+    )
+    assert append_history(overridden, path, serving_build="b2") == 0
+    checked = history_attribution(path, overridden, "b1")
+    assert checked.revision == 1
+    assert checked.problem == (
+        f"the archive for {ISSUED.isoformat()} holds a document that no revision"
+        " by b1 recorded"
+    )
+    assert history_attribution(path, overridden, "b2").problem == (
+        f"no revision of {ISSUED.isoformat()} by b2 holds exactly the document's 1 rows"
+    )
+    # Served again, b1's own text is the one its revision recorded.
+    append_history(plain, path, serving_build="b1")
+    assert history_attribution(path, plain, "b1").problem is None
+
+
+@pytest.mark.parametrize("dropped", [False, True])
+def test_a_revision_without_a_digest_proves_nothing(tmp_path, dropped):
+    """Rows numbered before revisions recorded their document's digest
+    cannot say which text they served."""
+    path = tmp_path / "history.parquet"
+    document = forecast(hourly=[hour(0.5)])
+    append_history(document, path, serving_build="b1")
+    history = load_history(path)
+    rewritten = (
+        history.drop("document_sha256")
+        if dropped
+        else history.with_columns(document_sha256=None)
+    )
+    rewritten.write_parquet(path)
+    assert history_attribution(path, document, "b1").problem == (
+        f"revision 1 of {ISSUED.isoformat()} records no document digest"
     )
 
 

@@ -10,11 +10,12 @@ passes only when a named override stood in for that release and its
 elsewhere a named override is enough. The history check wants one numbered
 revision of the issue holding exactly the document's rows, by this build,
 and the issue's archive holding the document itself, which alone keeps its
-override provenance.
+override provenance, as the very text that revision recorded.
 """
 
+import re
 from collections import Counter
-from collections.abc import Container, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,11 +38,12 @@ from grounded_weather_forecast.serve.approvals import (
 )
 from grounded_weather_forecast.serve.history import (
     ForecastArchiveError,
+    archive_fingerprint,
     forecast_to_rows,
     load_archived_forecast,
     load_history,
     recorded_before_revisions,
-    recorded_revision,
+    recorded_revisions,
 )
 from grounded_weather_forecast.serve.predict import DAILY_HORIZON_DAYS
 from grounded_weather_forecast.serve.rainfall import (
@@ -87,8 +89,12 @@ _ROW_FALLBACK_PREFIX = "degraded fallback:"
 # Minute paths that stand in for a minutely plan (``predict._skipped_plan``):
 # the hourly path was already anchored, or no observation was fresh enough.
 _MINUTELY_PATHS = frozenset({"anchored_hourly_blend", "minutely_interp"})
-# Reasons of values a config pin chose, directly or through a fallback.
-_PINNED_MARKERS = (" (pinned) gave no value", "pinned minutely plan ")
+# Reasons of values a config pin chose through a fallback, a cold start or a
+# skipped minutely plan; each names the pinned method.
+_PINNED_METHOD = re.compile(
+    r"(?:degraded fallback|degraded cold start): (?P<method>\S+) \(pinned\)"
+    r"|pinned minutely plan (?P<plan>\S+) "
+)
 _MINUTELY_FIELDS = (
     "temp_c",
     "humidity_pct",
@@ -151,6 +157,10 @@ class HistoryAttribution:
     revisions were numbered, which cannot say who served them. ``archive``
     is what is wrong with the issue's archive, which alone keeps the
     document's override provenance (``replaced_release_ids``).
+    ``recorded_digest`` is the document digest ``revision`` recorded, and
+    ``archived_digest`` the archive's: a reissue that added no rows could
+    replace the archive with another build's text, which this build's
+    revision then vouched for (2026-12-18 review).
     """
 
     issued_at: datetime
@@ -161,6 +171,8 @@ class HistoryAttribution:
     revision: int | None = None
     legacy: bool = False
     archive: str | None = None
+    recorded_digest: str | None = None
+    archived_digest: str | None = None
 
     @property
     def problem(self) -> str | None:
@@ -177,7 +189,16 @@ class HistoryAttribution:
                 f"no revision of {issue} by {self.expected_build} holds exactly"
                 f" the document's {self.document_rows} rows"
             )
-        return self.archive
+        if self.archive is not None:
+            return self.archive
+        if self.recorded_digest is None:
+            return f"revision {self.revision} of {issue} records no document digest"
+        if self.recorded_digest != self.archived_digest:
+            return (
+                f"the archive for {issue} holds a document that no revision by"
+                f" {self.expected_build} recorded"
+            )
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,9 +290,9 @@ def approved_slices(config: Config) -> ApprovedSlices:
     return ApprovedSlices(release_id, slices, tuple(issues))
 
 
-def served_pins(config: Config) -> frozenset[tuple[str, str]]:
-    """The ``(product, variable)`` pairs whose pin serving honours."""
-    return frozenset(_pins(config))
+def served_pins(config: Config) -> dict[tuple[str, str], str]:
+    """The method of each ``(product, variable)`` pin serving honours."""
+    return dict(_pins(config))
 
 
 def _event_order(event: ApprovalEvent) -> tuple[int, str]:
@@ -331,33 +352,51 @@ def _override(value: ServedValue) -> str | None:
     return None
 
 
-def _pin_chose(reason: str) -> bool:
-    return reason == _PIN_REASON or any(marker in reason for marker in _PINNED_MARKERS)
+def _pinned_method(reason: str, method: str) -> str | None:
+    """The method a pin chose, as ``reason`` names it; ``method`` is the
+    value's own, which ``pinned in config`` leaves unnamed."""
+    if reason == _PIN_REASON:
+        return method
+    if (found := _PINNED_METHOD.search(reason)) is not None:
+        return found["method"] or found["plan"]
+    return None
 
 
-def _pinned(value: ServedValue) -> bool:
-    """Whether a pin chose the value, or the selection an override replaced.
+def _pin(value: ServedValue) -> tuple[str, bool] | None:
+    """The method a pin chose for the value, and whether the value's own
+    reason says so rather than the selection an override replaced.
 
     A safeguard or reconciliation keeps the selection it overrode after
-    ``ORIGINAL_SELECTION``; reading only the outer reason failed a pinned
-    daily rain amount the observed-rain floor had raised (2026-12-18 review).
+    ``ORIGINAL_SELECTION`` as ``method: reason``; reading only the outer
+    reason failed a pinned daily rain amount the observed-rain floor had
+    raised (2026-12-18 review), and keeping only the pin's reason let a
+    pin changed since pass (2026-12-18 review).
     """
+    own = value.reason.partition(ORIGINAL_SELECTION)[0]
+    if (method := _pinned_method(own, value.method)) is not None:
+        return method, True
+    if ORIGINAL_SELECTION not in value.reason:
+        return None
     original = value.reason.rpartition(ORIGINAL_SELECTION)[2]
-    return _pin_chose(value.reason) or _pin_chose(original)
+    chosen, separator, reason = original.partition(": ")
+    if separator and (method := _pinned_method(reason, chosen)) is not None:
+        return method, False
+    return None
 
 
 type Account = tuple[Literal["attributed", "override", "unexplained"], str]
 
 
-def _account(value: ServedValue, approved: str | None, *, pinned: bool) -> Account:
+def _account(value: ServedValue, approved: str | None, *, pin: str | None) -> Account:
     """How one value relates to its slice's approval, and under what label.
 
     In an approved slice an override counts only when it is one serving
-    names and it names the release it replaced, or a pin the config sets
+    names and it names the release it replaced, or the config's pin ``pin``
     chose the value: the row fallback and the rainfall safeguard are also
     what serves a slice whose approval was lost, so a reason alone hid that
-    loss (2026-12-17 review), and a replaced release alone let any method
-    through (2026-12-18 review).
+    loss (2026-12-17 review), a replaced release alone let any method
+    through (2026-12-18 review), and a pin's presence alone let a document
+    served under another pin through (2026-12-18 review).
     """
     override = _override(value)
     label = override or value.method
@@ -369,8 +408,11 @@ def _account(value: ServedValue, approved: str | None, *, pinned: bool) -> Accou
         override not in {None, "pin"} and value.replaced_release_id == approved
     ):
         return "override", label
-    if pinned and _pinned(value):
-        return "override", "pin" if _pin_chose(value.reason) else label
+    if (chosen := _pin(value)) is not None:
+        method, own = chosen
+        if method == pin:
+            return "override", "pin" if own else label
+        return "unexplained", f"{label}: pinned {method}, config pins {pin or 'none'}"
     if value.replaced_release_id is not None:
         return "unexplained", f"{label} replacing release {value.replaced_release_id}"
     return "unexplained", f"{label}: {value.reason or 'no reason'}"
@@ -381,14 +423,14 @@ def _attribute(
     approved: str | None,
     values: list[ServedValue],
     *,
-    pinned: bool = False,
+    pin: str | None = None,
 ) -> SliceAttribution:
     """Count a slice's values by how they relate to its approval (``_account``)."""
     attributed = 0
     overrides: Counter[str] = Counter()
     unexplained: Counter[str] = Counter()
     for value in values:
-        match _account(value, approved, pinned=pinned):
+        match _account(value, approved, pin=pin):
             case ("attributed", _):
                 attributed += 1
             case ("override", label):
@@ -412,13 +454,14 @@ def attribution_report(
     history: HistoryAttribution | None = None,
     *,
     approval_issues: tuple[str, ...] = (),
-    pins: Container[tuple[str, str]] = frozenset(),
+    pins: Mapping[tuple[str, str], str] | None = None,
 ) -> AttributionReport:
     """Every approved slice, served or not, then every other served slice.
 
-    ``pins`` are the ``(product, variable)`` pairs the config pins; only
-    those may explain a value by a pin.
+    ``pins`` maps each ``(product, variable)`` the config pins to its
+    method; only a value that method's pin chose is explained by a pin.
     """
+    pins = pins or {}
     served: dict[SliceKey, list[ServedValue]] = {}
     for value in served_values(forecast):
         served.setdefault(value.key, []).append(value)
@@ -430,7 +473,7 @@ def attribution_report(
                 key,
                 approved.get(key),
                 served.get(key, []),
-                pinned=key[:2] in pins,
+                pin=pins.get(key[:2]),
             )
             for key in keys
         ),
@@ -473,19 +516,28 @@ def history_attribution(
     path: Path, forecast: Forecast, expected_build: str
 ) -> HistoryAttribution:
     """Whether ``expected_build`` recorded the document as one revision, and
-    the issue's archive holds it."""
+    the issue's archive holds it, as the text that revision recorded."""
     issued_at = datetime.fromisoformat(forecast.issued_at).astimezone(UTC)
     rows = load_history(path).filter(pl.col("issued_at") == issued_at)
     builds = tuple(sorted(set(rows["serving_build"].to_list()), key=str))
+    archived = archive_fingerprint(path, forecast.issued_at)
+    revisions = recorded_revisions(rows, forecast, expected_build)
+    # The revision that recorded the archived text, else the newest.
+    chosen = next(
+        (found for found in revisions if found.document_sha256 == archived),
+        revisions[-1] if revisions else None,
+    )
     return HistoryAttribution(
         issued_at,
         rows.height,
         builds,
         expected_build,
         forecast_to_rows(forecast).height,
-        recorded_revision(rows, forecast, expected_build),
+        None if chosen is None else chosen.revision,
         recorded_before_revisions(rows, forecast),
         _archive_problem(path, forecast, issued_at),
+        None if chosen is None else chosen.document_sha256,
+        archived,
     )
 
 
