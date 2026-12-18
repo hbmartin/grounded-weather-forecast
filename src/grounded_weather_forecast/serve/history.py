@@ -6,6 +6,7 @@ history is what turns that estimate into a measurement, and it is the only way
 to catch a live path that has quietly diverged from the backtested one.
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -980,6 +981,8 @@ def append_history(
 # include the archive and metadata errors, and undecodable or misshapen
 # data: a decoder or attribute error escaped them and stopped the hourly run
 # (2026-12-18 review).
+# What a file system that cannot flush a drive's cache answers F_FULLFSYNC.
+_NO_FULL_FLUSH = frozenset({errno.EINVAL, errno.ENOTSUP, errno.ENOTTY})
 _DEFERRABLE = (
     OSError,
     ValueError,
@@ -1007,11 +1010,15 @@ class _Attempt:
     def defer(self, reason: str) -> HistoryDeferredError:
         """Queue the document after every entry; the caller holds the lock.
 
-        The same document as its issue's newest entry, while that entry is
-        still to run, is that publication retried, so it keeps that entry; a
-        finished one that could not be removed is no longer a repair, and
-        matching it lost a document served again after an outside writer
-        (2026-12-18 review). Any other document gets its own
+        The same document as its issue's newest entry is that publication
+        retried, and keeps that entry, only while the entry is still to run
+        and the archive still holds what the entry expects to replace (what
+        it held when queued, or the document itself): a finished entry that
+        could not be removed, or one an outside writer has since overtaken
+        (whose drop a failed flush postponed), would drop or skip it, and
+        the document served again was lost (2026-12-18 reviews). An extra
+        entry for the same document costs nothing: its rows are already a
+        revision. Any other document gets its own
         entry, even one queued earlier for its issue: served again after
         another document, it is the last served (2026-12-18 review). A
         queue that cannot be listed queues nothing: placed by the clock
@@ -1031,12 +1038,8 @@ class _Attempt:
                 ),
             )
         try:
-            newest = _newest_of_issue(listed, self.issue)
-            if (
-                newest is not None
-                and newest.outcome is None
-                and newest.document == self.document
-            ):
+            archive_before = _archive_state(self.path, self.issue)
+            if self._retried(_newest_of_issue(listed, self.issue), archive_before):
                 return HistoryDeferredError(
                     reason, queued=True, detail="repair already queued"
                 )
@@ -1046,7 +1049,7 @@ class _Attempt:
                 stem=_archive_name(self.issue).removesuffix(".json"),
                 document=self.document,
                 serving_build=self.serving_build,
-                archive_before=_archive_state(self.path, self.issue),
+                archive_before=archive_before,
                 error=reason,
                 after=_last_sequence(listed),
             )
@@ -1055,6 +1058,17 @@ class _Attempt:
                 reason, queued=False, detail=f"{NOT_QUEUED}: {_cause(error)}"
             )
         return HistoryDeferredError(reason, queued=True, detail="repair queued")
+
+    def _retried(self, newest: HistoryRepair | None, archive: str | None) -> bool:
+        """Whether ``newest`` will apply this document as it is: still to
+        run, the same text, and expecting the archive as it is now."""
+        if newest is None or newest.outcome is not None:
+            return False
+        if newest.document != self.document:
+            return False
+        if newest.archive_before is None:
+            return True  # it completes whatever the archive holds
+        return archive in {newest.archive_before, document_digest(self.document)}
 
 
 def _newest_of_issue(
@@ -1309,14 +1323,18 @@ def _run_issue(
 
 def _unrecorded_leftovers(entries: Sequence[HistoryRepair]) -> str | None:
     """Why an issue waits for an operator: two or more of its entries were
-    queued by a build that records no outcome, and none recorded one.
+    queued before entries were marked ``records_outcome``, and none
+    recorded an outcome.
 
-    Such a build may have run them all and failed only to remove them, and
-    with two or more, the archive's digest cannot say how far it got: a
-    retry rewrote B over the A that followed it, and recorded a dropped
-    document after newer revisions (2026-12-18 review). One alone runs
-    again harmlessly: its rows are already a revision, and it rewrites the
-    document already archived.
+    The build that queued them may record no outcome, and may then have run
+    them all and failed only to remove them; with two or more, the
+    archive's digest cannot say how far it got: a retry rewrote B over the
+    A that followed it, and recorded a dropped document after newer
+    revisions (2026-12-18 review). An entry carries nothing that tells such
+    a build from one that recorded outcomes before the marker existed, whose
+    entries without one never ran, so both wait (2026-12-18 review). One
+    alone runs again harmlessly: its rows are already a revision, and it
+    rewrites the document already archived.
     """
     unrecorded = [
         entry
@@ -1327,11 +1345,13 @@ def _unrecorded_leftovers(entries: Sequence[HistoryRepair]) -> str | None:
         return None
     names = ", ".join(entry.path.name for entry in unrecorded)
     return (
-        f"{len(unrecorded)} entries were queued by a build that records no"
-        f" outcome ({names}), so whether they ran cannot be told. Drain them"
-        " with that build until the queue is empty, or set each one's"
-        ' "outcome" ("completed" or "dropped") if it ran, or "records_outcome":'
-        " true if it did not"
+        f"{len(unrecorded)} entries were queued by an earlier build, before"
+        f' entries were marked "records_outcome" ({names}), so whether they ran'
+        " cannot be told. If that build wrote an outcome on the entries it"
+        ' ran, these did not: set "records_outcome": true on each. Otherwise'
+        " drain them with that build until the queue is empty, or set each"
+        ' one\'s "outcome" ("completed" or "dropped") if it ran, or'
+        ' "records_outcome": true if it did not'
     )
 
 
@@ -1357,7 +1377,7 @@ def _complete_repair(
     forecast = Forecast.from_json(document)
     issue = cast(str, repair.issue)
     if _superseded(path, repair, wrote_last):
-        _sync_issue(path, issue)
+        _sync_issue(path, issue, completed=False)
         return DROPPED, (
             f"dropped the queued history of {repair.issue}: a document served "
             "outside the queue replaced its archive after it was queued"
@@ -1374,32 +1394,52 @@ def _complete_repair(
         raise ForecastArchiveError(
             f"the archive of {repair.issue} does not read back as its repaired document"
         )
-    _sync_issue(path, issue)
+    _sync_issue(path, issue, completed=True)
     return COMPLETED, (
         f"completed the queued history of {repair.issue} "
         f"(build {repair.serving_build or 'not recorded'})"
     )
 
 
-def _sync_issue(history_path: Path, issue: str) -> None:
+def _sync_issue(history_path: Path, issue: str, *, completed: bool) -> None:
     """Flush the history, the issue's archive and both directories to disk.
 
     Both are replaced by renaming staged files, which a power loss can undo
     after the entry's outcome, written durably, reached the disk: the next
     drain then skipped the repair and removed its entry (2026-12-18
-    review). Raises ``OSError``, and the entry stays to run again.
+    review). A completed repair needs every one: each is opened directly,
+    since ``Path.exists`` answers ``False`` for a file it cannot stat on
+    Python 3.14, which skipped the history's flush (2026-12-18 review). A
+    dropped one wrote nothing, and only a missing file is passed over.
+    Raises ``OSError``, and the entry stays to run again.
     """
     if os.name != "posix":
         return
     archive = history_path.parent / "served_forecasts" / _archive_name(issue)
     for target in (history_path, archive, archive.parent, history_path.parent):
-        if target.exists():
-            _fsync_path(target)
+        try:
+            _flush(target)
+        except (FileNotFoundError,):  # noqa: B013 -- named alone on purpose
+            if completed:
+                raise
 
 
-def _fsync_path(target: Path) -> None:
+def _flush(target: Path) -> None:
+    """Flush ``target`` to stable storage: ``F_FULLFSYNC`` where the system
+    offers it, since a plain ``fsync`` on macOS leaves the data in the
+    drive's cache; ``fsync`` where the file system refuses it."""
+    import fcntl  # noqa: PLC0415 -- POSIX only; Windows has no fcntl
+
     descriptor = os.open(target, os.O_RDONLY)
     try:
+        if (full := getattr(fcntl, "F_FULLFSYNC", None)) is not None:
+            try:
+                fcntl.fcntl(descriptor, full)
+            except (OSError,) as error:  # noqa: B013 -- unsupported here
+                if error.errno not in _NO_FULL_FLUSH:
+                    raise
+            else:
+                return
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
