@@ -541,8 +541,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   reported completion. A note the queue directory refuses goes to
   `history_repairs.notes.json`, keyed by entry and retired with it, which
   the dashboard reads. An entry expects every queued document of its issue,
-  so entries that completed together but could not all be removed complete
-  again, where a round-11 pair waited for good. `latest_publish_attempt.json`
+  so entries that completed together but could not all be removed are not
+  held, where a round-11 pair waited for good. Each entry records its
+  outcome (`completed` or `dropped`) durably before the next runs and never
+  runs again, so the next drain only removes entries that ran: inferring
+  progress from the archive's digest let a retry rewrite a later archive
+  and record a dropped document after newer revisions. Retiring notes is
+  best effort throughout. `latest_publish_attempt.json`
   records `history_error`, `history_repairs_pending` and
   `history_repair_notes`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last
@@ -570,9 +575,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   stops it, with the reason rather than a traceback, where the first
   version said PROCEED for the superseded dataset. The script digests its
   own file and runs exactly those bytes, so the receipt names the code
-  that ran. The receipt binds the election identity too, the config is read
-  again at the end (a scoring or election change stops the run), and a
-  receipt that cannot be written is a STOP reason. A
+  that ran. The receipt binds the election identity too, under `mcs` and
+  under the deployed rule, the config is read again at the end through the
+  path given and the file it named (a scoring, election or rule change, or
+  a retargeted symlink, stops the run), and a receipt that cannot be
+  written is a STOP reason. A
   product whose backtest returns no rows has no identity to check. It can
   re-elect saved scores (`--scores`), parsing exactly the bytes it checked:
   exit 2, `UNCHECKED`, when they carry no receipt.

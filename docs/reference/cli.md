@@ -1158,10 +1158,14 @@ dataset fingerprint, config fingerprint and code identity; a product whose
 backtest returns no rows has none to check (missing hourly slices stop the
 run below). The receipt's identities also name the election identity
 (`[promotion]`, the `[predict.methods]` pins and the selection code), which
-the config fingerprint leaves out by design. Before the verdict, it takes
-the dataset lock again and checks every live file against the manifest, as
-at the start, reads the config again (its config fingerprint and election
-identity must be unchanged), and reads the script's own bytes: a dataset
+the config fingerprint leaves out by design, both as the experiment elects
+(under `mcs`) and as deployed (`deployed_election`, under the configured
+rule, which production selection reads). Before the verdict, it takes the
+dataset lock again and checks every live file against the manifest, as at
+the start, reads the config again through both the `--config` path as given
+and the file it named at the start, so a retargeted symlink is seen (its
+config fingerprint and both election identities must be unchanged), and
+reads the script's own bytes: a dataset
 rebuilt or half-published during the fits, a manifest or config that cannot
 be read, a config whose scoring or election settings changed, or a script
 replaced or removed during them stops the run with that reason, as does a
@@ -1809,17 +1813,22 @@ The queue keeps the order documents were served in:
   of its canonical file or, without one, of the legacy-named file a repair
   would copy to the canonical name, so that copy is no change. An entry is
   dropped instead of completed when the archive has since changed to
-  something none of its issue's queued documents wrote: a writer that
-  ignores the queue (an
+  something no entry at or ahead of it wrote: a writer that ignores the
+  queue (an
   older build, during a rollback) served the issue after it, and that
   document must not be replaced. Two cases cannot be told apart: an entry
   queued while the archive was unreadable always completes, and an older
   build serving again exactly a document the entry expects there (the one
-  archived when it was queued, or any queued for its issue) looks like no
-  change. Every queued document of the issue counts, not only those ahead
-  of the entry: an issue whose entries all completed but could not all be
-  removed holds its last entry's document, and the next drain runs them
-  again harmlessly. The rollback procedure keeps older builds
+  archived when it was queued, or one queued ahead of it) looks like no
+  change. Each entry records its outcome (`outcome`: `completed` or
+  `dropped`) durably before the next runs, and an entry with an outcome
+  never runs again: when an issue's entries ran but could not all be
+  removed, the next drain only removes them, and leaves the archive and the
+  revisions alone. A digest alone cannot say how far a queue got (a valid
+  A, B, A sequence starts with A archived), and inferring it let a retry
+  rewrite a later archive or record a dropped document. An entry whose
+  outcome cannot be recorded stops its issue and runs again next time, as
+  the newest document applied. The rollback procedure keeps older builds
   off the active history files, which avoids both. Round 11 (513dfb5)
   remembered only the canonical file, so it queued an issue archived only
   under a legacy name as `absent`; while the canonical file is still absent
@@ -1848,14 +1857,18 @@ queued history of …: <error>`, or `…: unusable entry <file>: <error>`),
 every time; an entry with no issue at all prints `cannot use history repair
 entry …`. The cause is also recorded on the issue's oldest entry, as
 `last_error` and `last_tried_at`, rewriting the entry as durably as it was
-queued; so is a completed issue's entry that cannot be removed (`completed,
-but its queue entry could not be removed: …`), which runs again harmlessly.
+queued; so is a finished issue's entry that cannot be removed (`finished,
+but its queue entry could not be removed: …`), which the next drain only
+removes (`removed the finished queue entries of …`).
 When the entry cannot be rewritten (a read-only queue directory), the note
 goes beside the queue, in `history_repairs.notes.json`, under the entry's
 file name, and the dashboard shows the newer of the two; a later entry of
 the same issue starts without one, and each drain drops the notes whose
-entries are gone. When neither can be written, the run says so (`could not
-record why … waits: …`).
+entries are gone. Notes written by the first version, keyed by issue, are
+not shown and are dropped by the next drain; the next attempt writes the
+entry's own. Retiring notes is best effort and never defers an append.
+When neither can be written, the run says so (`could not record why …
+waits: …`).
 If the document cannot be queued, the
 warning ends `repair not queued: …` and the dashboard raises a red
 `serving-history` alert; pending entries raise an amber one, which names the
