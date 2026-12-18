@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -1063,7 +1064,10 @@ class _Attempt:
                 )
             unread = archive_before is None and self._pending_copy(newest)
             if unread:
-                archive_before = cast(HistoryRepair, newest).archive_before
+                pending = cast(HistoryRepair, newest)
+                archive_before, stamp = pending.archive_before, pending.archive_stamp
+            else:
+                stamp = _archive_stamp(self.path, self.issue, archive_before)
             queue_repair(
                 self.path,
                 issue=self.issue,
@@ -1074,6 +1078,7 @@ class _Attempt:
                 error=reason,
                 after=_last_sequence(listed),
                 baseline_unread=unread,
+                archive_stamp=stamp,
             )
         except (OSError,) as error:  # noqa: B013 -- report it beside the cause
             return HistoryDeferredError(
@@ -1213,6 +1218,41 @@ def _archive_state(history_path: Path, issue: str) -> str | None:
     except (OSError, ForecastArchiveUnreadableError):
         return None  # unknown, which the caller records
     return ARCHIVE_ABSENT
+
+
+def _archive_stamp(history_path: Path, issue: str, baseline: str | None) -> str | None:
+    """``baseline@time``: the archive state read, and the modification time,
+    in nanoseconds, of the issue's canonical archive; ``None`` when either
+    is unknown. A stamp counts only for the baseline it names, so setting an
+    entry's ``archive_before`` by hand leaves it no evidence rather than
+    stale evidence.
+    """
+    if baseline is None or (moment := _archive_mtime(history_path, issue)) is None:
+        return None
+    return f"{baseline}@{moment}"
+
+
+def _archive_mtime(history_path: Path, issue: str) -> str | None:
+    """The modification time, in nanoseconds, of the issue's canonical
+    archive, when it is a regular file; ``None`` otherwise, or when it
+    cannot be read.
+
+    This build writes the archive only when its text differs, and seeds the
+    canonical name only when it is missing, but the build a rollback returns
+    to (bf1547e) rewrites it at every serving, even with the same bytes. So
+    while the digest still matches, a later time shows that build serving
+    the issue again: a byte-identical republication of its document after a
+    queued one left the digest as queued, and the queue archived the queued
+    document while readers had the older build's (2026-12-18 review).
+    Copies made with their times, as the rollback snapshot makes them, keep
+    it.
+    """
+    target = history_path.parent / "served_forecasts" / _archive_name(issue)
+    try:
+        found = target.lstat()
+    except (OSError,):  # noqa: B013 -- absent or unreadable: no evidence
+        return None
+    return str(found.st_mtime_ns) if stat.S_ISREG(found.st_mode) else None
 
 
 def _regular_digest(path: Path) -> str | None:
@@ -1566,9 +1606,10 @@ def _superseded(
 
     An entry queued while its archive could not be read cannot tell, and
     completes; the rollback runbook keeps older builds off the queue's
-    history. An older build serving again exactly a document the entry
-    expects there (the one archived when it was queued, or the one the queue
-    last archived ahead of it) cannot be seen either.
+    history. An older build serving again exactly the document archived
+    when the entry was queued shows only in the archive's modification time
+    (``_rewritten``), and is seen when the entry recorded it; one serving
+    again the document the queue last archived ahead of it cannot be seen.
 
     An entry queued as absent before legacy files were tracked
     (``_legacy_absent``) cannot tell either, once the canonical name exists:
@@ -1582,27 +1623,27 @@ def _superseded(
     issue = cast(str, repair.issue)
     if (current := _archive_state(path, issue)) is None:
         raise ForecastArchiveUnreadableError(f"cannot read the archive of {issue}")
-    expected = {
-        repair.archive_before,
-        document_digest(cast(str, repair.document)),
-        wrote_last,
-    } - {None}
-    if current in expected:
+    ours = {document_digest(cast(str, repair.document)), wrote_last}
+    expected = ({repair.archive_before} | ours) - {None}
+    rewritten = _rewritten(path, repair, current, ours)
+    if current in expected and not rewritten:
         return None
     if repair.baseline_unread:
-        if (settled := _settled_by(later, current)) is not None:
-            return (
-                "it was served again while its archive could not be read, and"
-                f" {settled.path.name}, served after it, found the archive as"
-                " it is now"
-            )
+        candidate = _later_reading(later, current)
+        if candidate is not None and _unserved_since(path, candidate, current):
+            return None  # it completes, and the entry that settles it after it
         raise AmbiguousRepairError(
             f"{repair.path.name} was served again while the archive of {issue}"
             " could not be read, so whether it came before or after the"
-            f" archive's document ({current}) cannot be told. If it was served"
-            f" last, set its archive_before to {current} to complete it;"
-            " otherwise move it aside to keep the archive"
+            f" archive's document ({current}) cannot be told"
+            + (" (the archive was rewritten since)" if rewritten else "")
+            + _unsettled(path, candidate, current)
+            + f". If it was served last, set its archive_before to {current}"
+            " to complete it; otherwise set its outcome to dropped to keep"
+            " the archive"
         )
+    if rewritten:
+        return SERVED_AGAIN
     if _legacy_absent(repair):
         raise AmbiguousRepairError(
             f"{repair.path.name} was queued before legacy-named archives were"
@@ -1617,15 +1658,40 @@ def _superseded(
 OUTSIDE_WRITER = (
     "a document served outside the queue replaced its archive after it was queued"
 )
+SERVED_AGAIN = (
+    "a writer outside the queue served the issue again after it was queued:"
+    " its archive holds the same bytes, rewritten since"
+)
 
 
-def _settled_by(later: Sequence[HistoryRepair], current: str) -> HistoryRepair | None:
-    """The entry behind an unread copy that settles it: still to run, and
-    queued with the archive read as it is now, so it was served after the
-    archive's document as well as after the copy, and completes whatever the
-    copy does. The copy then drops: it stopped the issue ahead of that
-    entry, and stations scored the older build's document while the
-    published file held the newer one (2026-12-18 review)."""
+def _rewritten(
+    path: Path, repair: HistoryRepair, current: str, ours: set[str | None]
+) -> bool:
+    """Whether the archive, still holding the document archived when
+    ``repair`` was queued, was written again since: its modification time
+    moved, and neither this entry nor one ahead of it wrote it."""
+    if current != repair.archive_before or current in ours:
+        return False
+    return _stamp_moved(path, repair, current) is True
+
+
+def _stamp_moved(path: Path, entry: HistoryRepair, current: str) -> bool | None:
+    """Whether the archive was written since ``entry`` stamped it holding
+    ``current``; ``None`` without such a stamp."""
+    if entry.archive_stamp is None:
+        return None
+    stamped, _, moment = entry.archive_stamp.rpartition("@")
+    if stamped != current:
+        return None
+    return _archive_mtime(path, cast(str, entry.issue)) != moment
+
+
+def _later_reading(
+    later: Sequence[HistoryRepair], current: str
+) -> HistoryRepair | None:
+    """The first entry behind an unread copy still to run and queued with
+    the archive read as it is now: served after the archive's document and
+    after the copy, unless the archive's document was served again since."""
     return next(
         (
             entry
@@ -1635,6 +1701,35 @@ def _settled_by(later: Sequence[HistoryRepair], current: str) -> HistoryRepair |
             and entry.archive_before == current
         ),
         None,
+    )
+
+
+def _unserved_since(path: Path, entry: HistoryRepair, current: str) -> bool:
+    """Whether nothing served the issue since ``entry`` was queued: no
+    archive at all, or one whose modification time is the one it recorded.
+
+    Such an entry settles the unread copy ahead of it: it completes after
+    the copy whatever the copy does, so the copy completes too, keeping its
+    revision. Held, the copy stopped that entry, and stations scored the
+    older build's document while the published file held the newer one;
+    dropped, a different document lost its revision; settled on the digest
+    alone, an older build serving its document again byte for byte went
+    unseen (2026-12-18 reviews)."""
+    return current == ARCHIVE_ABSENT or _stamp_moved(path, entry, current) is False
+
+
+def _unsettled(path: Path, entry: HistoryRepair | None, current: str) -> str:
+    """Why ``entry``, behind an unread copy, does not settle it."""
+    if entry is None:
+        return ""
+    why = (
+        "the archive was written again since"
+        if _stamp_moved(path, entry, current)
+        else "it recorded no archive time to show nothing served it since"
+    )
+    return (
+        f"; {entry.path.name}, served after it, read the archive as it is now,"
+        f" but {why}, so an older build may have served its document again"
     )
 
 

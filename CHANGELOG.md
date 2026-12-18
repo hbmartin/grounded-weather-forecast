@@ -558,8 +558,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   the pending entry's known baseline, marked `baseline_unread`, and waits
   for an operator when the archive then holds something else, since it
   may have been served before or after an older build's document, unless
-  an entry behind it, queued with the archive read as it is now, settles
-  it. The
+  an entry behind it, queued with the archive read as it is now and with
+  its recorded archive time unchanged, settles it: the copy then
+  completes, keeping its revision, and that entry after it. Entries record
+  `archive_stamp` (the canonical archive's modification time, for its
+  baseline): bf1547e rewrites the archive at every serving, so an entry
+  whose archive holds its baseline but was rewritten since is dropped as
+  served again. The
   rollback runbook finds the jobs' history and saves and restores the
   served-history set with the new `scripts/history_snapshot.py` (`where`,
   `save`, `restore`, `recover`):
