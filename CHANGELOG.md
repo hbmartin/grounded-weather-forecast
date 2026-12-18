@@ -540,14 +540,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   only once its archive reads back, where one beside a corrupt legacy file
   reported completion. A note the queue directory refuses goes to
   `history_repairs.notes.json`, keyed by entry and retired with it, which
-  the dashboard reads. An entry expects every queued document of its issue,
-  so entries that completed together but could not all be removed are not
-  held, where a round-11 pair waited for good. Each entry records its
-  outcome (`completed` or `dropped`) durably before the next runs and never
-  runs again, so the next drain only removes entries that ran: inferring
-  progress from the archive's digest let a retry rewrite a later archive
-  and record a dropped document after newer revisions. Retiring notes is
-  best effort throughout. `latest_publish_attempt.json`
+  the dashboard reads. Each entry records its outcome (`completed` or
+  `dropped`) durably before the next runs and never runs again, so entries
+  that ran but could not all be removed are only removed by the next
+  drain: a round-11 pair waited for good when a retry counted only the
+  documents ahead, and inferring progress from every queued document let a
+  retry rewrite a later archive and record a dropped document after newer
+  revisions. Retiring notes is best effort throughout. `latest_publish_attempt.json`
   records `history_error`, `history_repairs_pending` and
   `history_repair_notes`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last
