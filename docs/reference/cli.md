@@ -1131,7 +1131,9 @@ row in `runs.parquet`.
   which another build's revision would otherwise vouch for (`the archive
   for … holds a document that no revision by … recorded`). A revision
   written before the digest was recorded proves nothing (`revision N of …
-  records no document digest`). A `--now` replay or an exact reissue
+  records no document digest`). The digest and the comparison come from
+  one read of the archive, so a publish in between cannot pair one
+  document's digest with another's text. A `--now` replay or an exact reissue
   appends no rows, and rows written before builds were recorded carry
   none, so run it on a fresh issue's `predict`.
 
@@ -1152,11 +1154,15 @@ registered method, once with the damped blend's residual α fit and once
 fitted to the served expression, writes both score sets into `DIR`, which
 it creates and which must not exist yet, and elects every slice under `mcs`
 with the configured references. Every score row must carry the current
-dataset fingerprint, config fingerprint and code identity. Only then does it
+dataset fingerprint, config fingerprint and code identity; a product whose
+backtest returns no rows has none to check (missing hourly slices stop the
+run below). Before the verdict, it reads the live manifest again under the
+dataset lock, and the script's own bytes: a dataset rebuilt during the
+fits, or a script replaced during them, stops the run. Only then does it
 write `DIR/elect_fits_identities.json`, last and atomically: those
-identities, the SHA-256 of the script itself (the served-expression fit is
-the script's own code, which the code identity leaves out), the products,
-and the SHA-256 of each score file it wrote. `--scores DIR` instead
+identities, the SHA-256 of the script taken before the fits (the
+served-expression fit is the script's own code, which the code identity
+leaves out), the products, and the SHA-256 of each score file it wrote. `--scores DIR` instead
 re-elects the files an earlier run wrote, writing nothing there: each file
 is read once and parsed from the bytes checked against the receipt. Exactly
 one of `--out` and `--scores` is required; with no product named it checks
@@ -1166,7 +1172,8 @@ fits on shared cases, the served-expression fit moves at least one of them
 to a method with a higher shared-case MAE, and the scores are bound to the
 current identities. It exits 1 (`STOP`) for an unverified live dataset; a
 slice missing from either fit, elected by neither, or without shared cases;
-no moved election; score rows of another dataset, config or code; a receipt
+no moved election; score rows of another dataset, config or code; a live
+dataset or a script that changed during the run; a receipt
 of other identities, another version of the script, or another format; a
 score file whose bytes differ from its receipt's digest; or saved scores the
 receipt or directory does not cover. It exits 2 (`UNCHECKED`) when the rule
@@ -1798,7 +1805,12 @@ The queue keeps the order documents were served in:
   build serving again exactly a document the entry expects there (the one
   archived when it was queued, or one queued ahead of it) looks like no
   change. The rollback procedure keeps older builds
-  off the active history files, which avoids both.
+  off the active history files, which avoids both. Round 11 (513dfb5)
+  remembered only the canonical file, so it queued an issue archived only
+  under a legacy name as `absent`; while the canonical file is still absent
+  nothing has served the issue since, and such an entry is first rewritten,
+  durably, to remember the legacy file before a repair copies and removes
+  it. An entry that cannot be rewritten waits.
 - An entry whose payload is not a valid forecast is held back with the error
   `malformed repair entry: …`; it blocks only its own issue, whose new
   documents queue behind it, and the dashboard names it. Move it aside to
@@ -1809,11 +1821,14 @@ the queued history of …`), and an issue that waits says why (`held back the
 queued history of …: <error>`, or `…: unusable entry <file>: <error>`),
 every time; an entry with no issue at all prints `cannot use history repair
 entry …`. The cause is also recorded on the issue's oldest entry, as
-`last_error` and `last_tried_at`. If the document cannot be queued, the
+`last_error` and `last_tried_at`, rewriting the entry as durably as it was
+queued; so is a completed issue's entry that cannot be removed (`completed,
+but its queue entry could not be removed: …`), which runs again harmlessly.
+If the document cannot be queued, the
 warning ends `repair not queued: …` and the dashboard raises a red
 `serving-history` alert; pending entries raise an amber one, which names the
-oldest entry, its queue-time error, why it was last held back, and any
-unusable entries.
+oldest entry, its queue-time error, the first issue with a recorded cause
+and why it was last held back, and any unusable entries.
 
 A malformed `predict_history.surrogate-issues.json` is left as found. Move it
 aside: the next append rebuilds the index from the archives and the history

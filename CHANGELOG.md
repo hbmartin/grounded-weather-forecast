@@ -28,7 +28,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   hold the document, the only record of its `replaced_release_ids`, as the
   very text that revision recorded: history rows gain `document_sha256`,
   the digest of the archived text, so a reissue that adds no rows cannot
-  borrow another build's revision. It
+  borrow another build's revision. The digest and the comparison come from
+  one read of the archive. It
   fails when an approval ledger entry cannot be read, when the newest
   event's release is missing or is not the one serving would use, or when
   its selections do not all parse. It reads only (no `runs.parquet` row),
@@ -520,12 +521,18 @@ adheres to [Semantic Versioning](https://semver.org/).
   forecast (`values: null`) holds back only its issue, where it raised from
   every append, and an issue that waits says why on every append, an
   unusable entry included, and records the cause on its oldest entry
-  (`last_error`, `last_tried_at`) for the alert. A queue that cannot be
+  (`last_error`, `last_tried_at`) for the alert, rewriting the entry as
+  durably as it was queued (the note's first version did not sync the only
+  copy of the document). A completed entry that cannot be removed records
+  that too, and the alert shows the first recorded cause with its issue,
+  which an unreadable oldest entry hid. A queue that cannot be
   listed queues nothing (`repair not queued`), where a document placed by
   the clock alone could land ahead of an older one after the clock stepped
   back. An issue archived only under a legacy name is fingerprinted by
   that file, so a retry that copied it to the canonical name no longer
-  dropped its own document. `latest_publish_attempt.json`
+  dropped its own document; an entry round 11 (513dfb5) queued as `absent`
+  beside such a file is rebased on it, durably, before the copy, where
+  this build dropped it as superseded. `latest_publish_attempt.json`
   records `history_error`, `history_repairs_pending` and
   `history_repair_notes`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last
@@ -546,9 +553,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   dataset lock, matched to one manifest (none stops it), requires every
   score row to carry the current identities, creates its `--out`, and
   writes its receipt last and atomically, binding the identities, its own
-  digest and each score file's digest. It can re-elect saved scores
-  (`--scores`), parsing exactly the bytes it checked: exit 2, `UNCHECKED`,
-  when they carry no receipt.
+  digest, taken before the fits, and each score file's digest. Before the
+  verdict it reads the live manifest again under the lock, and its own
+  source: a dataset rebuilt or a script replaced during the run stops it,
+  where the first version said PROCEED for the superseded dataset. A
+  product whose backtest returns no rows has no identity to check. It can
+  re-elect saved scores (`--scores`), parsing exactly the bytes it checked:
+  exit 2, `UNCHECKED`, when they carry no receipt.
   It requires every served hourly rain slice (`0-1h` to `48-96h`) under both
   fits, where the runtime-scratch script iterated only the slices the fits
   emitted and passed a run holding 48-96 h alone.
