@@ -27,6 +27,7 @@ from grounded_weather_forecast.serve.history_repairs import (
     note_attempt,
     pending_repairs,
     queue_repair,
+    rebaseline,
     remove_repair,
 )
 from grounded_weather_forecast.serve.schema import DailyPoint, Forecast, HourlyPoint
@@ -1213,15 +1214,32 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
             notify(f"held back the queued history of {issue}: {cause}")
             note_attempt(entries[0], cause)
             continue
-        try:
-            for entry in entries:
-                remove_repair(entry)
-        except (OSError,) as error:  # noqa: B013 -- complete, run again next time
+        if (kept := _remove_entries(entries)) is not None:
+            # Complete, so it runs again harmlessly next time; the entry
+            # records why it is still here, which the alert showed as the
+            # error from when it was queued (2026-12-18 review).
+            entry, error = kept
             waiting.add(issue)
             notify(f"kept the completed queue entries of {issue}: {_cause(error)}")
+            note_attempt(
+                entry,
+                f"completed, but its queue entry could not be removed: {_cause(error)}",
+            )
         for outcome in outcomes:
             notify(outcome)
     return waiting
+
+
+def _remove_entries(
+    entries: Sequence[HistoryRepair],
+) -> tuple[HistoryRepair, OSError] | None:
+    """Remove ``entries`` in order; the first one that stays, and why."""
+    for entry in entries:
+        try:
+            remove_repair(entry)
+        except (OSError,) as error:  # noqa: B013 -- the caller records it
+            return entry, error
+    return None
 
 
 def _run_issue(
@@ -1230,6 +1248,10 @@ def _run_issue(
     """Each entry's outcome, in order, and what stopped them, if anything."""
     if (unusable := next((e for e in entries if e.document is None), None)) is not None:
         return [], f"unusable entry {unusable.path.name}: {unusable.error}"
+    try:
+        entries = _legacy_baselines(path, entries)
+    except _DEFERRABLE as error:
+        return [], _cause(error)
     outcomes: list[str] = []
     for place, entry in enumerate(entries):
         try:
@@ -1266,6 +1288,38 @@ def _complete_repair(
         f"completed the queued history of {repair.issue} "
         f"(build {repair.serving_build or 'not recorded'})"
     )
+
+
+def _legacy_baselines(
+    path: Path, entries: Sequence[HistoryRepair]
+) -> list[HistoryRepair]:
+    """``entries``, those queued as ``ARCHIVE_ABSENT`` beside a legacy alias
+    durably rebased on the alias's digest before anything seeds the
+    canonical name.
+
+    Round 11 (513dfb5) fingerprinted the canonical name alone, so it queued
+    an issue archived only under an alias as absent. This build reads the
+    alias there, took the difference for an outside writer, and dropped the
+    queued document (2026-12-18 review). Every build writes the canonical
+    name, so while it is still absent nothing served the issue since, and
+    the alias is what was archived when the entry was queued. Seeding then
+    deletes the alias, so the entry must name its digest first; one that
+    cannot be rewritten waits.
+    """
+    if all(entry.archive_before != ARCHIVE_ABSENT for entry in entries):
+        return list(entries)
+    issue = cast(str, entries[0].issue)
+    target = path.parent / "served_forecasts" / _archive_name(issue)
+    if target.exists() or target.is_symlink():
+        return list(entries)  # served since: ``_superseded`` decides
+    if (state := _archive_state(path, issue)) is None:
+        raise ForecastArchiveUnreadableError(f"cannot read the archive of {issue}")
+    if state == ARCHIVE_ABSENT:
+        return list(entries)
+    return [
+        rebaseline(entry, state) if entry.archive_before == ARCHIVE_ABSENT else entry
+        for entry in entries
+    ]
 
 
 def _superseded(
