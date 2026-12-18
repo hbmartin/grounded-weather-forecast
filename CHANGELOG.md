@@ -514,7 +514,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   revision floor missed after a failed history read, behind another entry,
   and for a reissue that adds no rows. An entry that is not a valid
   forecast (`values: null`) holds back only its issue, where it raised from
-  every append. `latest_publish_attempt.json`
+  every append, and an issue that waits says why on every append. `latest_publish_attempt.json`
   records `history_error` and `history_repairs_pending`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last
   serving run warned; red when one could not even be queued. A malformed
@@ -529,11 +529,12 @@ adheres to [Semantic Versioning](https://semver.org/).
   missed it. The alert also turns red from `latest_publish_attempt.json`
   when its `history_error` says `repair not queued`.
 - The precipitation cutover check is versioned as
-  `scripts/check_precip_cutover.py`, which writes only under `--out` and can
-  re-elect saved scores (`--scores`). It requires every served hourly rain
-  slice (`0-1h` to `48-96h`) under both fits, where the runtime-scratch
-  script iterated only the slices the fits emitted and passed a run holding
-  48-96 h alone.
+  `scripts/check_precip_cutover.py`, which writes only under a new or empty
+  `--out`, records the identities and products last, and can re-elect saved
+  scores (`--scores`; exit 2, `UNCHECKED`, when they carry no such record).
+  It requires every served hourly rain slice (`0-1h` to `48-96h`) under both
+  fits, where the runtime-scratch script iterated only the slices the fits
+  emitted and passed a run holding 48-96 h alone.
 - Archive writes keep the text's own line endings, so a seeded CRLF alias
   keeps its bytes on Windows. They are written by the history module
   itself: the first fix added an option to `storage`, which is in the

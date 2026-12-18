@@ -685,8 +685,9 @@ def test_a_listing_error_queues_the_document_under_the_lock(tmp_path, monkeypatc
         return real_queue(*args, **kwargs)
 
     monkeypatch.setattr(history_module, "queue_repair", queue)
+    served = make_forecast(21.0)
     with pytest.raises(HistoryDeferredError, match="repair queued"):
-        append_history(make_forecast(21.0), path, serving_build="a")
+        append_history(served, path, serving_build="a")
     if queued_while_held == [True]:
         append_history(later, path, serving_build="b")
     _next_hour(path)
@@ -729,10 +730,12 @@ def test_the_same_document_retried_keeps_its_entry(tmp_path, monkeypatch):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    served = make_forecast()
     with pytest.raises(HistoryDeferredError, match="repair queued"):
-        append_history(make_forecast(), path, serving_build="a")
+        append_history(served, path, serving_build="a")
+    served = make_forecast()
     with pytest.raises(HistoryDeferredError, match="repair already queued"):
-        append_history(make_forecast(), path, serving_build="a")
+        append_history(served, path, serving_build="a")
     assert len(pending_repairs(path)) == 1
 
 
@@ -754,8 +757,9 @@ def test_an_older_writer_after_an_unreadable_history_keeps_its_archive(
 
     with monkeypatch.context() as patched:
         patched.setattr(history_module, "load_history", flaky)
+        served = make_forecast()
         with pytest.raises(HistoryDeferredError, match="repair queued"):
-            append_history(make_forecast(), path, serving_build="a")
+            append_history(served, path, serving_build="a")
     _older_writer(monkeypatch, make_forecast(21.0), path)
     assert _next_hour(path) == [_dropped()]
     assert _archived(path) == make_forecast(21.0)
@@ -772,8 +776,9 @@ def test_an_older_writer_after_an_entry_queued_behind_keeps_its_archive(
     _fail_archive_once(monkeypatch, path, make_forecast(21.0))
     with monkeypatch.context() as patched:
         patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+        served = make_forecast(22.0)
         with pytest.raises(HistoryDeferredError, match="repair queued"):
-            append_history(make_forecast(22.0), path, serving_build="a")
+            append_history(served, path, serving_build="a")
     _older_writer(monkeypatch, make_forecast(23.0), path)
     assert _next_hour(path) == [_dropped(), _dropped()]
     assert _archived(path) == make_forecast(23.0)
@@ -806,8 +811,9 @@ def test_an_issue_waits_whole_so_its_later_entry_finds_the_one_ahead(
     _fail_archive_once(monkeypatch, path, make_forecast(21.0))
     with monkeypatch.context() as patched:
         patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+        served = make_forecast(22.0)
         with pytest.raises(HistoryDeferredError, match="repair queued"):
-            append_history(make_forecast(22.0), path, serving_build="a")
+            append_history(served, path, serving_build="a")
     real_write = history_module._write_archive
     refused = make_forecast(22.0).to_json()
 
@@ -818,7 +824,10 @@ def test_an_issue_waits_whole_so_its_later_entry_finds_the_one_ahead(
 
     with monkeypatch.context() as patched:
         patched.setattr(history_module, "_write_archive", refuse_last)
-        assert _next_hour(path) == []
+        assert _next_hour(path) == [
+            f"held back the queued history of {ISSUED.isoformat()}: "
+            "OSError: [Errno 28] No space left on device"
+        ]
     assert _archived(path) == make_forecast(21.0)
     assert len(pending_repairs(path)) == 2
     later = replace(
@@ -862,8 +871,9 @@ def test_a_malformed_entry_holds_back_only_its_issue(tmp_path):
     assert held.error == (
         "malformed repair entry: ValueError: hourly values must be an object"
     )
+    served = make_forecast()
     with pytest.raises(HistoryDeferredError, match="awaits repair"):
-        append_history(make_forecast(), path, serving_build="a")
+        append_history(served, path, serving_build="a")
     alerts = evaluate_alerts(
         AlertInputs(
             config=write_config(tmp_path),

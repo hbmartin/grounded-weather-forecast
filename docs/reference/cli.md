@@ -1133,18 +1133,23 @@ the forecast holds a value of the wrong shape (`values: null`, say).
 ([runbook](../launchd/runtime-cutover.md)). It backtests the rain amount of
 each product with every registered method, once with the damped blend's
 residual α fit and once fitted to the served expression, writes both score
-sets and the dataset, config and code identities to `DIR`, and elects every
-slice under `mcs` with the configured references. `--scores DIR` instead
-re-elects the files an earlier run wrote, writing nothing; it stops when
-their recorded identities differ from the current ones. Exactly one of
-`--out` and `--scores` is required; with no product named it checks both.
-It exits 0 (`PROCEED`) only when every served hourly rain slice (each hourly
-bucket starting below 96 h: `0-1h` to `48-96h`) is elected by both fits on
-shared cases and the served-expression fit moves at least one of them to a
-method with a higher shared-case MAE, and 1 (`STOP`) otherwise: a slice
+sets to `DIR`, which must be new or empty, and elects every slice under
+`mcs` with the configured references. Only after every product's scores are
+written under unchanged identities does it record the dataset, config and
+code identities and the products in `DIR/elect_fits_identities.json`.
+`--scores DIR` instead re-elects the files an earlier run wrote, writing
+nothing. Exactly one of `--out` and `--scores` is required; with no product
+named it checks both. It exits 0 (`PROCEED`) only when every served hourly
+rain slice (each hourly bucket starting below 96 h: `0-1h` to `48-96h`) is
+elected by both fits on shared cases, the served-expression fit moves at
+least one of them to a method with a higher shared-case MAE, and the scores'
+identities are known to be the current ones. It exits 1 (`STOP`) for a slice
 missing from either fit, elected by neither, or without shared cases; no
-moved election; or changed identities. Daily slices are printed and never
-decide.
+moved election; identities that changed during the run or differ from the
+saved receipt; or saved scores the receipt or directory does not cover. It
+exits 2 (`UNCHECKED`) when the rule passes on saved scores without a
+receipt, whose dataset nothing records; that is not a cutover result. Daily
+slices are printed and never decide.
 
 ---
 
@@ -1773,7 +1778,8 @@ The queue keeps the order documents were served in:
   release the issue.
 
 Each outcome prints a line (`completed the queued history of …` or `dropped
-the queued history of …`). If the document cannot be queued, the warning ends
+the queued history of …`), and an issue that waits says why (`held back the
+queued history of …: <error>`), every time. If the document cannot be queued, the warning ends
 `repair not queued: …` and the dashboard raises a red `serving-history`
 alert; pending entries raise an amber one.
 

@@ -363,10 +363,12 @@ def _history_lost(
     """The warning that says a served document's history was not queued."""
     if detail is not None and _NOT_QUEUED in detail:
         return f"last serving run: {detail}"
-    receipt = None if attempt is None else attempt.get("history_error")
+    if attempt is None:
+        return None
+    receipt = attempt.get("history_error")
     if isinstance(receipt, str) and _NOT_QUEUED in receipt:
-        attempted = attempt.get("attempted_at") if attempt is not None else None
-        return f"publish at {attempted or 'an unknown time'}: {receipt}"
+        attempted = attempt.get("attempted_at") or "an unknown time"
+        return f"publish at {attempted}: {receipt}"
     return None
 
 
