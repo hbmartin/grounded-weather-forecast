@@ -725,8 +725,10 @@ Notes that matter:
       them. The record keeps the slices and their causes, not the labels:
       what serves each slice is judged when the warning prints, against the
       approvals in force then, so a skip after another backtest approved a
-      slice names that approval. A fresh fit of the same inputs would elect
-      nothing either, so this is a warning, not a refit.
+      slice names that approval. If the approvals cannot be read then, the
+      label says `what serves it could not be read` and the run goes on. A
+      fresh fit of the same inputs would elect nothing either, so this is a
+      warning, not a refit.
     - A record without the election field elects once. A miss clears the record and evaluates. Legacy records also trigger
       evaluation, as do missing or invalid receipts. An I/O error reading the
       score or receipt returns a failure and retains the skip record for retry.

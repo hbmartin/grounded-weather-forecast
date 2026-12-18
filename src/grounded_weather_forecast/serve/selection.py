@@ -1217,11 +1217,27 @@ def undecided_labels(
         by_dataset.setdefault(entry.dataset, []).append(entry)
     labels: list[str] = []
     for dataset, entries in sorted(by_dataset.items()):
-        approved = _approved_choices(config, semantics, dataset)
-        labels.extend(
-            _undecided_labels(entries, serving=_undecided_serving(approved, pins))
-        )
+        try:
+            serving = _undecided_serving(
+                _approved_choices(config, semantics, dataset), pins
+            )
+        except (OSError, ValueError, pl.exceptions.PolarsError) as error:
+            # A warning must not fail the run it warns about, and a skip
+            # reads no approvals otherwise; the slices still print.
+            serving = _unknown_serving(pins, error)
+        labels.extend(_undecided_labels(entries, serving=serving))
     return tuple(labels)
+
+
+def _unknown_serving(
+    pins: Mapping[tuple[str, str], str], error: Exception
+) -> Callable[[SliceKey], str | None]:
+    unknown = f"what serves it could not be read: {type(error).__name__}"
+
+    def serving(key: SliceKey) -> str | None:
+        return None if key[:2] in pins else unknown
+
+    return serving
 
 
 def _undecided_serving(

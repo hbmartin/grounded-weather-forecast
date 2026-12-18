@@ -1832,6 +1832,17 @@ class TestIncumbentRetention:
             "hourly.temp_c 12-24h (gate references not scored: equal_weight;"
             " previous approval serves)",
         )
+        # Approvals that cannot be read still name the slice; the warning
+        # never fails the run it warns about.
+
+        def unreadable(*_args, **_kwargs):
+            raise OSError(5, "Input/output error")
+
+        monkeypatch.setattr(selection_module, "_approved_choices", unreadable)
+        assert undecided(config, stale) == (
+            "hourly.temp_c 12-24h (gate references not scored: equal_weight;"
+            " what serves it could not be read: OSError)",
+        )
 
     def test_a_reference_with_no_predictions_leaves_its_slice_undecided(
         self, tmp_path, monkeypatch
