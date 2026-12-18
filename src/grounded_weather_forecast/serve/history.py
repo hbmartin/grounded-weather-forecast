@@ -594,20 +594,25 @@ def _archived_revision(rows: pl.DataFrame, expected: pl.DataFrame) -> pl.DataFra
     a restored document's rows to the build of the revision in between
     (2026-12-17 reviews). An issue written before revisions were recorded
     falls back to that row match, each row once. One with revisions, none
-    of them archived, yields nothing.
+    of them archived, counts its legacy rows only when they hold the whole
+    archived document, and otherwise yields nothing.
     """
     revisions = rows.drop_nulls("revision")
     for revision in sorted(revisions["revision"].unique().to_list(), reverse=True):
         candidate = revisions.filter(pl.col("revision") == revision)
         if _same_rows(candidate, expected):
             return candidate
-    if not revisions.is_empty():
+    legacy = rows.filter(pl.col("revision").is_null())
+    if not revisions.is_empty() and not _legacy_holds(legacy, expected):
         # A history read before a publish, beside an archive written after
         # it: the row match credited the older revisions' build with the
         # new document's shared rows (2026-12-17 review). The issue sits out
-        # this read; the next one finds the archived revision.
+        # this read; the next one finds the archived revision. Legacy rows
+        # holding the whole document still count: ``append_history`` takes
+        # a reissue of such a document as recorded and appends no revision
+        # (2026-12-17 review).
         return rows.clear()
-    return rows.unique(
+    return legacy.unique(
         subset=list(_DOCUMENT_COLUMNS), keep="first", maintain_order=True
     ).join(
         expected,
@@ -675,10 +680,14 @@ def _recorded(same_issue: pl.DataFrame, fresh: pl.DataFrame) -> bool:
         for _, rows in revisions.group_by("revision", maintain_order=True)
     ):
         return True
-    legacy = same_issue.filter(pl.col("revision").is_null())
+    return _legacy_holds(same_issue.filter(pl.col("revision").is_null()), fresh)
+
+
+def _legacy_holds(legacy: pl.DataFrame, document: pl.DataFrame) -> bool:
+    """Whether rows written before revisions contain every document row."""
     return (
         not legacy.is_empty()
-        and fresh.join(
+        and document.join(
             legacy.select(_DOCUMENT_COLUMNS).unique(),
             on=list(_DOCUMENT_COLUMNS),
             how="anti",

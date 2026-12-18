@@ -252,7 +252,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   restoring the earlier document charged its rows to that build. An issue
   whose revisions the archive matches none of is left out of that read: a
   history read before a publish, beside the archive written after it,
-  credited the older build with the new document's shared rows.
+  credited the older build with the new document's shared rows. Rows from
+  before revisions still count when they hold the whole archived document,
+  since a reissue of such a document appends no revision.
 - `verify-served`, the operator report and the dashboard count each
   identical history row once. Every revision is appended whole, so a row a
   revision left unchanged appeared once per revision and was scored, and

@@ -217,6 +217,25 @@ def test_a_read_from_before_a_publish_credits_no_build(tmp_path):
     assert fresh.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [21.0]
 
 
+def test_a_reissued_legacy_document_keeps_its_rows(tmp_path):
+    """Legacy rows of document A, a revision B by the new writer, then A
+    reissued: ``append_history`` takes A as recorded and appends nothing, so
+    no numbered revision matches the archive. Skipping every such issue
+    dropped it from station verification for good (2026-12-17 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    load_history(path).with_columns(
+        pl.lit(None, dtype=pl.Int64).alias("revision")
+    ).write_parquet(path)
+    append_history(make_forecast(21.0), path, serving_build="b")
+    assert append_history(make_forecast(), path, serving_build="c") == 0
+    assert archived(path) == make_forecast()
+    kept = station_history(load_history(path), path)
+    assert kept["serving_build"].to_list() == ["a", "a"]
+    assert kept["revision"].to_list() == [None, None]
+    assert kept.filter(pl.col("product") == "hourly")["y_pred"].to_list() == [20.0]
+
+
 def test_rows_written_before_revisions_count_once(tmp_path):
     """History rows without a revision fall back to matching the archive row
     by row, each row once."""
