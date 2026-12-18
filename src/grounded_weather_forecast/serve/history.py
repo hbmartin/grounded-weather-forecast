@@ -8,6 +8,7 @@ to catch a live path that has quietly diverged from the backtested one.
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -22,6 +23,8 @@ import polars as pl
 from grounded_weather_forecast.contracts import TruthSemantics
 from grounded_weather_forecast.serve.history_repairs import (
     ARCHIVE_ABSENT,
+    COMPLETED,
+    DROPPED,
     HistoryRepair,
     document_digest,
     note_attempt,
@@ -1004,8 +1007,11 @@ class _Attempt:
     def defer(self, reason: str) -> HistoryDeferredError:
         """Queue the document after every entry; the caller holds the lock.
 
-        The same document as its issue's newest entry is that publication
-        retried, so it keeps that entry. Any other document gets its own
+        The same document as its issue's newest entry, while that entry is
+        still to run, is that publication retried, so it keeps that entry; a
+        finished one that could not be removed is no longer a repair, and
+        matching it lost a document served again after an outside writer
+        (2026-12-18 review). Any other document gets its own
         entry, even one queued earlier for its issue: served again after
         another document, it is the last served (2026-12-18 review). A
         queue that cannot be listed queues nothing: placed by the clock
@@ -1026,7 +1032,11 @@ class _Attempt:
             )
         try:
             newest = _newest_of_issue(listed, self.issue)
-            if newest is not None and newest.document == self.document:
+            if (
+                newest is not None
+                and newest.outcome is None
+                and newest.document == self.document
+            ):
                 return HistoryDeferredError(
                     reason, queued=True, detail="repair already queued"
                 )
@@ -1272,24 +1282,57 @@ def _run_issue(
     harmlessly, as the newest document applied."""
     if (unusable := next((e for e in entries if e.document is None), None)) is not None:
         return [], f"unusable entry {unusable.path.name}: {unusable.error}"
+    if (leftovers := _unrecorded_leftovers(entries)) is not None:
+        return [], leftovers
     try:
         entries = _legacy_baselines(path, entries)
     except _DEFERRABLE as error:
         return [], _cause(error)
     outcomes: list[str] = []
-    for place, entry in enumerate(entries):
-        if entry.outcome is not None:
-            continue
-        try:
-            kind, message = _complete_repair(path, entry, entries[:place])
-        except _DEFERRABLE as error:
-            return outcomes, _cause(error)
-        outcomes.append(message)
-        try:
-            record_outcome(entry, kind)
-        except (OSError, ValueError) as error:
-            return outcomes, f"{kind}, but could not record that: {_cause(error)}"
+    wrote_last: str | None = None  # the queue's last write to the archive
+    for entry in entries:
+        if entry.outcome is None:
+            try:
+                kind, message = _complete_repair(path, entry, wrote_last)
+            except _DEFERRABLE as error:
+                return outcomes, _cause(error)
+            outcomes.append(message)
+            try:
+                record_outcome(entry, kind)
+            except (OSError, ValueError) as error:
+                return outcomes, f"{kind}, but could not record that: {_cause(error)}"
+            entry = entry._replace(outcome=kind)  # noqa: PLW2901 -- as recorded
+        if entry.outcome == COMPLETED:
+            wrote_last = document_digest(cast(str, entry.document))
     return outcomes, None
+
+
+def _unrecorded_leftovers(entries: Sequence[HistoryRepair]) -> str | None:
+    """Why an issue waits for an operator: two or more of its entries were
+    queued by a build that records no outcome, and none recorded one.
+
+    Such a build may have run them all and failed only to remove them, and
+    with two or more, the archive's digest cannot say how far it got: a
+    retry rewrote B over the A that followed it, and recorded a dropped
+    document after newer revisions (2026-12-18 review). One alone runs
+    again harmlessly: its rows are already a revision, and it rewrites the
+    document already archived.
+    """
+    unrecorded = [
+        entry
+        for entry in entries
+        if not entry.records_outcome and entry.outcome is None
+    ]
+    if len(unrecorded) < 2:
+        return None
+    names = ", ".join(entry.path.name for entry in unrecorded)
+    return (
+        f"{len(unrecorded)} entries were queued by a build that records no"
+        f" outcome ({names}), so whether they ran cannot be told. Drain them"
+        " with that build until the queue is empty, or set each one's"
+        ' "outcome" ("completed" or "dropped") if it ran, or "records_outcome":'
+        " true if it did not"
+    )
 
 
 def _by_issue(
@@ -1302,13 +1345,20 @@ def _by_issue(
 
 
 def _complete_repair(
-    path: Path, repair: HistoryRepair, ahead: Sequence[HistoryRepair]
+    path: Path, repair: HistoryRepair, wrote_last: str | None
 ) -> tuple[str, str]:
-    """``repair``'s outcome, ``"completed"`` or ``"dropped"``, and what to say."""
+    """``repair``'s outcome, ``"completed"`` or ``"dropped"``, and what to
+    say, once the history and the archive it rests on are on disk.
+
+    ``wrote_last`` is the digest of the document the last completed entry
+    ahead of it archived, if any.
+    """
     document = cast(str, repair.document)
     forecast = Forecast.from_json(document)
-    if _superseded(path, repair, ahead):
-        return "dropped", (
+    issue = cast(str, repair.issue)
+    if _superseded(path, repair, wrote_last):
+        _sync_issue(path, issue)
+        return DROPPED, (
             f"dropped the queued history of {repair.issue}: a document served "
             "outside the queue replaced its archive after it was queued"
         )
@@ -1324,10 +1374,35 @@ def _complete_repair(
         raise ForecastArchiveError(
             f"the archive of {repair.issue} does not read back as its repaired document"
         )
-    return "completed", (
+    _sync_issue(path, issue)
+    return COMPLETED, (
         f"completed the queued history of {repair.issue} "
         f"(build {repair.serving_build or 'not recorded'})"
     )
+
+
+def _sync_issue(history_path: Path, issue: str) -> None:
+    """Flush the history, the issue's archive and both directories to disk.
+
+    Both are replaced by renaming staged files, which a power loss can undo
+    after the entry's outcome, written durably, reached the disk: the next
+    drain then skipped the repair and removed its entry (2026-12-18
+    review). Raises ``OSError``, and the entry stays to run again.
+    """
+    if os.name != "posix":
+        return
+    archive = history_path.parent / "served_forecasts" / _archive_name(issue)
+    for target in (history_path, archive, archive.parent, history_path.parent):
+        if target.exists():
+            _fsync_path(target)
+
+
+def _fsync_path(target: Path) -> None:
+    descriptor = os.open(target, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _legacy_absent(entry: HistoryRepair) -> bool:
@@ -1376,33 +1451,33 @@ def _legacy_baselines(
     ]
 
 
-def _superseded(
-    path: Path, repair: HistoryRepair, ahead: Sequence[HistoryRepair]
-) -> bool:
+def _superseded(path: Path, repair: HistoryRepair, wrote_last: str | None) -> bool:
     """Whether a writer outside the queue served its issue after ``repair``;
-    ``ahead`` holds the entries of its issue queued before it.
+    ``wrote_last`` is the digest of the document the last completed entry
+    ahead of it archived, if any.
 
     Every append completes the queue first, queues a document behind any
     pending one of its issue, and queues under the history lock, so only a
     writer that ignores the queue (an older build) can serve a document
     after a queued one, and every build rewrites the issue's archive when it
     does, even for a document that adds no rows. So the archive must still
-    hold what it held when the entry was queued, this document, or the
-    document of an entry ahead of it, which may have completed since. None
-    behind it has run: an entry records its outcome before the next runs,
-    and one that ran never runs again, so a retry after a failed removal
-    cannot mistake a later queued document for an outside writer. Counting
-    every queued document of the issue instead let an earlier entry rewrite
-    a later archive, and record a dropped document after newer revisions
-    (2026-12-18 review). Revision numbers could not see a reissue that
+    hold what it held when the entry was queued, this document, or the one
+    the queue last archived ahead of it. None behind it has run: an entry
+    records its outcome before the next runs, and one that ran never runs
+    again, so a retry after a failed removal cannot mistake a later queued
+    document for an outside writer. Counting every queued document of the
+    issue instead let an earlier entry rewrite a later archive, and record a
+    dropped document after newer revisions; counting a dropped entry ahead,
+    which archived nothing, let an outside writer serving its document be
+    replaced (2026-12-18 reviews). Revision numbers could not see a reissue that
     added no rows, and an entry without one replaced the newer archive
     (2026-12-18 review).
 
     An entry queued while its archive could not be read cannot tell, and
     completes; the rollback runbook keeps older builds off the queue's
     history. An older build serving again exactly a document the entry
-    expects there (the one archived when it was queued, or one queued ahead
-    of it) cannot be seen either.
+    expects there (the one archived when it was queued, or the one the queue
+    last archived ahead of it) cannot be seen either.
 
     An entry queued as absent before legacy files were tracked
     (``_legacy_absent``) cannot tell either, once the canonical name exists:
@@ -1418,8 +1493,9 @@ def _superseded(
         raise ForecastArchiveUnreadableError(f"cannot read the archive of {issue}")
     expected = {
         repair.archive_before,
-        *(document_digest(cast(str, entry.document)) for entry in (*ahead, repair)),
-    }
+        document_digest(cast(str, repair.document)),
+        wrote_last,
+    } - {None}
     if current in expected:
         return False
     if _legacy_absent(repair):

@@ -780,6 +780,7 @@ def _as_round_11(entry):
     an alias was absent."""
     raw = json.loads(entry.path.read_text())
     raw.pop("archive_scope", None)
+    raw.pop("records_outcome", None)
     entry.path.write_text(json.dumps(raw | {"archive_before": "absent"}))
 
 
@@ -1013,10 +1014,7 @@ def test_a_later_entry_starts_without_an_earlier_entry_s_note(tmp_path, monkeypa
     assert not notes.exists()
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_entries_completed_together_survive_a_failed_cleanup(
-    tmp_path, monkeypatch, legacy
-):
+def test_entries_completed_together_survive_a_failed_cleanup(tmp_path, monkeypatch):
     """Two entries of an issue completed, the first could not be removed,
     and the next drain took the later document in the archive for an
     outside writer: a round-11 pair then waited for good, and a newer pair
@@ -1032,9 +1030,6 @@ def test_entries_completed_together_survive_a_failed_cleanup(
         "absent",
         "absent",
     ]
-    if legacy:
-        for entry in pending_repairs(path):
-            _as_round_11(entry)
     real_remove = history_module.remove_repair
     failures = iter([PermissionError(13, "Permission denied")])
 
@@ -1056,6 +1051,83 @@ def test_entries_completed_together_survive_a_failed_cleanup(
     assert _archived(path) == make_forecast(22.0)
     history = load_history(path).filter(pl.col("issued_at") == ISSUED)
     assert history["revision"].max() == 2
+
+
+def _without_outcomes(path):
+    """Rewrite the queue as a build that records no outcome left it."""
+    for entry in queued_repairs(path):
+        raw = json.loads(entry.path.read_text())
+        for key in ("outcome", "outcome_at", "records_outcome"):
+            raw.pop(key, None)
+        entry.path.write_text(json.dumps(raw))
+
+
+def _set_on_queue(path, **fields):
+    for entry in queued_repairs(path):
+        raw = json.loads(entry.path.read_text())
+        entry.path.write_text(json.dumps(raw | fields))
+
+
+def test_a_finished_pair_from_a_build_without_outcomes_waits(tmp_path, monkeypatch):
+    """#239 completed B and then A again over an issue archived as A, and
+    could not remove them; the next build took A for B's baseline, rewrote
+    the archive to B, and left it there when A's write failed (2026-12-18
+    review). Two or more entries without outcomes wait for an operator."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+        _fail_archive_once(monkeypatch, path, make_forecast())
+    with monkeypatch.context() as patched:
+        _first_removal_fails(patched)
+        _next_hour(path)
+    _without_outcomes(path)
+    settled = _settled(path)
+    assert _archived(path) == make_forecast()
+    written: list[str] = []
+    real_write = history_module._write_archive
+    archived_first = make_forecast().to_json()
+
+    def first_document_fails(text, target):
+        if Path(target).name.startswith("2026-03-22T17"):
+            written.append(text)
+            if text == archived_first:
+                raise OSError(5, "Input/output error")
+        real_write(text, target)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_write_archive", first_document_fails)
+        (held,) = _next_hour(path)
+    assert held.startswith(
+        f"held back the queued history of {_issue()}: 2 entries were queued by a"
+        " build that records no outcome"
+    )
+    assert written == []
+    assert _settled(path) == settled
+    # They ran: the operator records that, and the next drain removes them.
+    _set_on_queue(path, outcome="completed")
+    assert _next_hour(path) == [f"removed the finished queue entries of {_issue()}"]
+    assert _settled(path) == settled
+
+
+def test_a_round_11_pair_waits_until_marked_to_run(tmp_path, monkeypatch):
+    """Two round-11 entries may have run already, unrecorded; once the
+    operator marks them as not run, they complete."""
+    path = tmp_path / "history.parquet"
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+        _fail_archive_once(monkeypatch, path, make_forecast(22.0))
+    for entry in pending_repairs(path):
+        _as_round_11(entry)
+    (held,) = _next_hour(path)[-1:]
+    assert "queued by a build that records no outcome" in held
+    assert len(queued_repairs(path)) == 2
+    _set_on_queue(path, records_outcome=True)
+    assert _next_hour(path) == [_completed(), _completed()]
+    assert queued_repairs(path) == ()
+    assert _archived(path) == make_forecast(22.0)
 
 
 def _settled(path):
@@ -1178,6 +1250,151 @@ def test_a_notes_file_that_cannot_be_looked_up_defers_nothing(
     assert queued_repairs(path) == ()
     later = load_history(path).filter(pl.col("issued_at") > ISSUED)
     assert later.height > 0
+
+
+def _removals_fail(monkeypatch):
+    def undeletable(_repair):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(history_module, "remove_repair", undeletable)
+
+
+@pytest.mark.parametrize("finished", ["completed", "dropped"])
+def test_a_document_served_again_is_not_taken_for_a_finished_entry(
+    tmp_path, monkeypatch, finished
+):
+    """A finished entry that could not be removed still matched a new
+    publication of its document, which was then never queued: served again
+    after an outside writer, it was lost when the entry left (2026-12-18
+    review). Only an entry still to run is a retry of the same publication."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    if finished == "completed":
+        _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    else:
+        _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+        _older_writer(monkeypatch, make_forecast(19.0), path)
+    with monkeypatch.context() as patched:
+        _removals_fail(patched)
+        _next_hour(path)
+        assert [entry.outcome for entry in queued_repairs(path)] == [finished]
+        if finished == "completed":
+            _older_writer(monkeypatch, make_forecast(), path)
+        with pytest.raises(HistoryDeferredError) as raised:
+            append_history(make_forecast(21.0), path, serving_build="a")
+    assert str(raised.value).endswith("repair queued")
+    _next_hour(path)
+    assert queued_repairs(path) == ()
+    assert _archived(path) == make_forecast(21.0)
+    rows = load_history(path).filter(pl.col("issued_at") == ISSUED)
+    served = (pl.col("variable") == "temp_c") & (pl.col("y_pred") == 21.0)
+    assert rows.filter(served).height > 0
+
+
+def test_a_dropped_entry_ahead_archived_nothing(tmp_path, monkeypatch):
+    """A was dropped and B waited on a failed archive write; an outside writer
+    then served A, and B took A's document for its own queue's and replaced
+    the newer archive (2026-12-18 review). Only a completed entry ahead
+    wrote the archive."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_complete_repairs", lambda *_: {_issue()})
+        _fail_archive_once(monkeypatch, path, make_forecast(22.0))
+    real_write = history_module._write_archive
+    refused = make_forecast(22.0).to_json()
+
+    def refuse_b(text, target):
+        if text == refused:
+            raise OSError(28, "No space left on device")
+        real_write(text, target)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_write_archive", refuse_b)
+        seen = _next_hour(path)
+    assert seen[0] == _dropped()
+    assert seen[1].startswith(f"held back the queued history of {_issue()}: OSError")
+    _older_writer(monkeypatch, make_forecast(21.0), path)
+    assert _next_hour(path) == [_dropped()]
+    assert _archived(path) == make_forecast(21.0)
+    assert queued_repairs(path) == ()
+
+
+def test_a_malformed_outcome_holds_its_issue(tmp_path, monkeypatch):
+    """Any string passed as an outcome, so a mistyped one made the next drain
+    remove a pending entry without running it (2026-12-18 review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    _set_on_queue(path, outcome="completd")
+    (held,) = _next_hour(path)
+    assert held.startswith(f"held back the queued history of {_issue()}: unusable")
+    assert "outcome must be completed or dropped, not 'completd'" in held
+    assert len(queued_repairs(path)) == 1
+    assert _archived(path) == make_forecast()
+    for entry in queued_repairs(path):
+        raw = json.loads(entry.path.read_text())
+        raw.pop("outcome")
+        entry.path.write_text(json.dumps(raw))
+    assert _next_hour(path) == [_completed()]
+    assert _archived(path) == make_forecast(21.0)
+
+
+def test_the_repair_is_on_disk_before_its_outcome(tmp_path, monkeypatch):
+    """The outcome was written durably after the history and the archive were
+    swapped in without a flush, so a power loss could keep the outcome and
+    lose the repair; the next drain then removed the entry (2026-12-18
+    review)."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    synced: list[Path] = []
+    at_outcome: list[list[Path]] = []
+    real_sync = getattr(history_module, "_fsync_path", None)
+    real_outcome = history_module.record_outcome
+
+    def tracked_sync(target):
+        synced.append(Path(target))
+        if real_sync is not None:
+            real_sync(target)
+
+    def tracked_outcome(*args, **kwargs):
+        at_outcome.append(list(synced))
+        real_outcome(*args, **kwargs)
+
+    monkeypatch.setattr(history_module, "_fsync_path", tracked_sync, raising=False)
+    monkeypatch.setattr(history_module, "record_outcome", tracked_outcome)
+    assert _next_hour(path)[0] == _completed()
+    archive = path.parent / "served_forecasts" / "2026-03-22T17-00-00_00-00.json"
+    (before,) = at_outcome
+    assert {path, archive, archive.parent, path.parent} <= set(before)
+
+
+def test_a_repair_that_cannot_be_flushed_runs_again(tmp_path, monkeypatch):
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    real_sync = history_module._fsync_path
+    failures = iter([OSError(5, "Input/output error")])
+
+    def flaky(target):
+        if (error := next(failures, None)) is not None:
+            raise error
+        real_sync(target)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_fsync_path", flaky)
+        (held,) = _next_hour(path)
+    assert held == (
+        f"held back the queued history of {_issue()}: OSError: [Errno 5]"
+        " Input/output error"
+    )
+    (entry,) = queued_repairs(path)
+    assert entry.outcome is None
+    assert _next_hour(path) == [_completed()]
+    assert queued_repairs(path) == ()
 
 
 def test_a_note_kept_nowhere_is_said(tmp_path, monkeypatch):
