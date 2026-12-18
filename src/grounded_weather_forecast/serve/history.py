@@ -1060,14 +1060,22 @@ class _Attempt:
         return HistoryDeferredError(reason, queued=True, detail="repair queued")
 
     def _retried(self, newest: HistoryRepair | None, archive: str | None) -> bool:
-        """Whether ``newest`` will apply this document as it is: still to
-        run, the same text, and expecting the archive as it is now."""
+        """Whether ``newest`` stands for this document: still to run, the
+        same text, and expecting the archive as it is now, or the archive
+        cannot be read now.
+
+        Unread, the archive gives a new entry no baseline, and an entry
+        without one replaces whatever is archived when it runs: a retry
+        during a read error queued such a copy, and it replaced a document
+        an older build served afterwards (2026-12-18 review). The pending
+        entry's known baseline is kept instead.
+        """
         if newest is None or newest.outcome is not None:
             return False
         if newest.document != self.document:
             return False
-        if newest.archive_before is None:
-            return True  # it completes whatever the archive holds
+        if newest.archive_before is None or archive is None:
+            return True
         return archive in {newest.archive_before, document_digest(self.document)}
 
 
@@ -1331,8 +1339,9 @@ def _unrecorded_leftovers(entries: Sequence[HistoryRepair]) -> str | None:
     archive's digest cannot say how far it got: a retry rewrote B over the
     A that followed it, and recorded a dropped document after newer
     revisions (2026-12-18 review). An entry carries nothing that tells such
-    a build from one that recorded outcomes before the marker existed, whose
-    entries without one never ran, so both wait (2026-12-18 review). One
+    a build from one that recorded outcomes before the marker existed and
+    stopped at the first it could not record, of whose entries without one
+    at most the first ran, so both wait (2026-12-18 reviews). One
     alone runs again harmlessly: its rows are already a revision, and it
     rewrites the document already archived.
     """
@@ -1347,9 +1356,11 @@ def _unrecorded_leftovers(entries: Sequence[HistoryRepair]) -> str | None:
     return (
         f"{len(unrecorded)} entries were queued by an earlier build, before"
         f' entries were marked "records_outcome" ({names}), so whether they ran'
-        " cannot be told. If that build wrote an outcome on the entries it"
-        ' ran, these did not: set "records_outcome": true on each. Otherwise'
-        " drain them with that build until the queue is empty, or set each"
+        " cannot be told. If that build wrote an outcome on each entry it ran"
+        " and stopped at the first it could not record, at most the first of"
+        " these ran, and running it again rewrites the document it archived:"
+        ' set "records_outcome": true on each. Otherwise drain them with that'
+        " build until the queue is empty, or set each"
         ' one\'s "outcome" ("completed" or "dropped") if it ran, or'
         ' "records_outcome": true if it did not'
     )
