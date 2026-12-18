@@ -554,9 +554,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   ahead counts as a queue writer; an unknown `outcome` makes an entry
   unusable; and two or more entries of an issue queued before entries were
   marked `records_outcome` wait for an operator, with how to release them.
-  The rollback runbook's save and restore are `sh` scripts that stop at
-  the first failure, check the snapshot against `SHA256SUMS`, move every
-  live member before restoring any, and restore recorded absences. `latest_publish_attempt.json`
+  A failed archive read during a retry keeps the pending entry's known
+  baseline instead of queueing a copy without one. The rollback runbook
+  saves and restores the served-history set with the new
+  `scripts/history_snapshot.py`: an exact inventory (types, sizes, SHA-256,
+  absences) and a `COMPLETE` marker written last; a restore refuses an
+  incomplete or altered snapshot before touching live files, verifies a
+  staged copy, swaps by rename with undo, and resolves relative paths
+  first. `latest_publish_attempt.json`
   records `history_error`, `history_repairs_pending` and
   `history_repair_notes`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last

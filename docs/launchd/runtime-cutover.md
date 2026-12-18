@@ -311,11 +311,11 @@ job log and system diagnostics at the time of the failure.
    files, release approvals, active pointer, and the served history as one
    set with the plists: `predict_history.parquet`,
    `predict_history.surrogate-issues.json`, `served_forecasts/`,
-   `history_repairs/` and `history_repairs.notes.json`, each that exists,
-   recording those that do not (the bf1547e runtime has neither the queue
-   nor the notes file), copied and restored together as in
-   [Keep history across a rollback](#keep-history-across-a-rollback), which
-   restores an absence too. Rehearse installing and restoring
+   `history_repairs/` and `history_repairs.notes.json` (the bf1547e
+   runtime has neither the queue nor the notes file), saved and restored
+   together with `scripts/history_snapshot.py` as in
+   [Keep history across a rollback](#keep-history-across-a-rollback),
+   which records and restores an absence too. Rehearse installing and restoring
    that set before the switch. Keep the station
    collector running throughout a replacement on the existing runtime.
 4. Verify that the next scheduled forecast advances the public issue time and
@@ -353,37 +353,22 @@ writer on its own copy, as below, avoids both.
 
 1. Before an older writer runs, stop every job that writes the history (the
    hourly predict and publish wrapper, maintenance, and any manual `predict`
-   or `publish`) and wait until none is running. With `HISTORY` set to the
-   configured `[predict] history_path` and `SNAP` to a new timestamped
-   directory under the runtime root, save the set. The script runs in `sh`,
-   whichever shell it is pasted into, and stops at the first copy or check
-   that fails. It copies each member that exists, lists each that does not
-   in `absent.txt` (the queue directory is created on first use, and the
-   notes file only when a note has nowhere else to go), and checks the copy
-   against `SHA256SUMS`, taken from the live files:
+   or `publish`) and wait until none is running. From this build's
+   checkout, with `HISTORY` set to the configured `[predict] history_path`
+   and `SNAP` to a new timestamped directory under the runtime root, save
+   the set:
 
    ```sh
-   sh -eu -s -- "$HISTORY" "$SNAP" <<'SH'
-   dir=$(dirname "$1"); base=$(basename "$1" .parquet); snap=$2
-   set -- "$base.parquet" "$base.surrogate-issues.json" served_forecasts \
-     history_repairs history_repairs.notes.json
-   listing=$(ls -A "$dir")
-   mkdir -m 700 "$snap"
-   : > "$snap/absent.txt"; : > "$snap/SHA256SUMS"
-   for name do
-     if [ -e "$dir/$name" ]; then
-       cp -Rp "$dir/$name" "$snap/$name"
-       (cd "$dir" && find "./$name" -type f -exec shasum -a 256 {} +) >> "$snap/SHA256SUMS"
-     elif printf '%s\n' "$listing" | grep -qxF "$name"; then
-       echo "cannot read $dir/$name" >&2; exit 1
-     else
-       printf '%s\n' "$name" >> "$snap/absent.txt"
-     fi
-   done
-   (cd "$snap" && shasum -a 256 -c --quiet SHA256SUMS)
-   echo "saved $snap"
-   SH
+   uv run python scripts/history_snapshot.py save --history "$HISTORY" --snapshot "$SNAP"
    ```
+
+   It records the set's exact inventory (every path's type, and every
+   file's size and SHA-256; a member that does not exist as absent: the
+   queue directory is created on first use, and the notes file only when a
+   note has nowhere else to go), copies the members that exist, checks the
+   copy against the inventory, and writes `COMPLETE` last. It exits 1 at
+   the first failure, without `COMPLETE`, and refuses while a job holds the
+   history lock.
 
    Record each issue's station rows by revision and build, from the
    project directory:
@@ -401,54 +386,31 @@ writer on its own copy, as below, avoids both.
    ```
 
 2. Run the older writer.
-3. To roll forward, stop the same jobs again. With `HISTORY` and `SNAP` as
-   in step 1 and `AWAY` a new timestamped directory, restore the set. The
-   script checks that the snapshot accounts for every member (saved, or
-   listed absent) and still matches `SHA256SUMS`, then moves every member
-   the rollback period left into `AWAY`, all of them before restoring any,
-   then copies back each saved member, directories whole, and checks the
-   result. It stops at the first failure, before a later step can mix
-   saved files into live ones. Keep `AWAY`: the issues the older writer
-   served stay in it and out of verification. A member listed absent stays
-   absent, so a queue or notes file the rollback period created does not
-   carry into the restored runtime:
+3. To roll forward, stop the same jobs again. From this build's checkout,
+   with `HISTORY` and `SNAP` as in step 1 and `AWAY` a new timestamped
+   directory on the same volume, restore the set:
 
    ```sh
-   sh -eu -s -- "$HISTORY" "$SNAP" "$AWAY" <<'SH'
-   dir=$(dirname "$1"); base=$(basename "$1" .parquet); snap=$2; away=$3
-   set -- "$base.parquet" "$base.surrogate-issues.json" served_forecasts \
-     history_repairs history_repairs.notes.json
-   for name do
-     saved=no; [ ! -e "$snap/$name" ] || saved=yes
-     absent=no; ! grep -qxF "$name" "$snap/absent.txt" || absent=yes
-     if [ "$saved" = "$absent" ]; then
-       echo "the snapshot does not account for $name" >&2; exit 1
-     fi
-   done
-   (cd "$snap" && shasum -a 256 -c --quiet SHA256SUMS)
-   mkdir -m 700 "$away"
-   for name do
-     if [ -e "$dir/$name" ] || [ -L "$dir/$name" ]; then
-       mv "$dir/$name" "$away/$name"
-     fi
-   done
-   listing=$(ls -A "$dir")
-   for name do
-     if printf '%s\n' "$listing" | grep -qxF "$name"; then
-       echo "still live: $dir/$name" >&2; exit 1
-     fi
-   done
-   for name do
-     if [ -e "$snap/$name" ]; then cp -Rp "$snap/$name" "$dir/$name"; fi
-   done
-   (cd "$dir" && shasum -a 256 -c --quiet "$snap/SHA256SUMS")
-   echo "restored $snap; the rollback period's files are in $away"
-   SH
+   uv run python scripts/history_snapshot.py restore --history "$HISTORY" \
+     --snapshot "$SNAP" --away "$AWAY"
    ```
 
-   Never copy saved archives over the live directory: an archive the older writer left under another spelling
-   of its issue stays beside the restored one, the two disagree, and every
-   station row of that issue is lost to the archive conflict.
+   It refuses a snapshot without `COMPLETE`, or whose content differs from
+   its inventory in any way (a missing, extra, changed or retyped path),
+   before touching a live file. It stages the copy beside the live files
+   and checks it against the inventory again, renames every member the
+   rollback period left into `AWAY`, then the staged members into place,
+   and checks the restored set. A member recorded absent stays absent, so
+   a queue or notes file the rollback period created does not carry into
+   the restored runtime. Keep `AWAY`: the issues the older writer served
+   stay in it and out of verification. If a rename fails, it undoes the
+   ones before it, so the live set is as it was, and you can fix the cause
+   and run it again with the jobs still stopped; if the undo fails too, it
+   prints an `mv` for each member out of place: run them, then run the
+   restore again. Never copy saved files over the live directory by hand:
+   an archive the older writer left under another spelling of its issue
+   stays beside the restored one, the two disagree, and every station row
+   of that issue is lost to the archive conflict.
 4. Before restarting the jobs, confirm that `revision`, `serving_build` and
    `document_sha256` are back, and run the station-rows command of step 1 again into
    `station-rows-after.csv`:

@@ -26,6 +26,7 @@ from grounded_weather_forecast.serve.history_repairs import (
     ARCHIVE_ABSENT,
     COMPLETED,
     DROPPED,
+    HELD_BACK_NOTES,
     HistoryRepair,
     document_digest,
     note_attempt,
@@ -34,6 +35,7 @@ from grounded_weather_forecast.serve.history_repairs import (
     rebaseline,
     record_outcome,
     remove_repair,
+    repair_directory,
     retire_held_back_notes,
 )
 from grounded_weather_forecast.serve.schema import DailyPoint, Forecast, HourlyPoint
@@ -493,6 +495,21 @@ def _equivalent_aliases(
 
 def _surrogate_index(path: Path) -> Path:
     return path.with_suffix(".surrogate-issues.json")
+
+
+def served_history_set(history_path: Path) -> tuple[Path, ...]:
+    """The served history as one set, all beside the history file: the
+    history, its surrogate-issue index, the archived documents, the repair
+    queue and the notes beside it. Copied apart, the history can predate
+    its archives; restored apart, a queue replays into another history
+    (``scripts/history_snapshot.py``, the rollback runbook)."""
+    return (
+        history_path,
+        _surrogate_index(history_path),
+        history_path.parent / "served_forecasts",
+        repair_directory(history_path),
+        history_path.parent / HELD_BACK_NOTES,
+    )
 
 
 def _issue_key(issued_at: str) -> str:
