@@ -41,7 +41,9 @@ class HistoryRepair(NamedTuple):
     file not named as an entry), so an unreadable entry keeps its place and
     its issue. ``archive_before`` is the digest of the issue's archive when
     the entry was queued (``ARCHIVE_ABSENT`` without one, ``None`` when it
-    could not be read).
+    could not be read). ``error`` is why it was queued; ``last_error`` why
+    its issue was held back at the last attempt, and ``last_tried_at`` when
+    (``note_attempt``).
     """
 
     path: Path
@@ -53,6 +55,8 @@ class HistoryRepair(NamedTuple):
     archive_before: str | None
     error: str
     document: str | None
+    last_error: str | None = None
+    last_tried_at: str | None = None
 
 
 def repair_directory(history_path: Path) -> Path:
@@ -78,8 +82,9 @@ def queue_repair(
     """Queue ``document`` after every listed entry; durable once returned.
 
     ``after`` is the newest listed entry's sequence, ``None`` when the
-    queue could not be listed; the caller holds the history lock, so the
-    sequence is the publication order.
+    queue is empty; the caller holds the history lock and listed the queue,
+    so the sequence is the publication order even after the clock steps
+    back.
     """
     sequence = max(time.time_ns(), 0 if after is None else after + 1)
     digest = document_digest(document)[:16]
@@ -95,6 +100,29 @@ def queue_repair(
     }
     atomic_write_text(json.dumps(entry, sort_keys=True), target, durable=True)
     return target
+
+
+def note_attempt(
+    repair: HistoryRepair, cause: str, *, now: datetime | None = None
+) -> None:
+    """Record on the entry why its issue was held back, and when; best effort.
+
+    The alert showed the error from when the entry was queued, long after
+    another cause held it back (2026-12-18 review). Nothing else in the
+    entry changes, and a failure leaves it as it was: the next attempt
+    says why again.
+    """
+    try:
+        raw = json.loads(repair.path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        raw["last_error"] = cause
+        raw["last_tried_at"] = (now or datetime.now(UTC)).isoformat(
+            timespec="microseconds"
+        )
+        atomic_write_text(json.dumps(raw, sort_keys=True), repair.path)
+    except (OSError, ValueError):
+        return
 
 
 def pending_repairs(history_path: Path) -> tuple[HistoryRepair, ...]:
@@ -144,6 +172,8 @@ def _read_repair(path: Path) -> HistoryRepair:
             _optional_text(raw.get("archive_before")),
             str(raw.get("error") or ""),
             _text(raw["document"]),
+            _note(raw.get("last_error")),
+            _note(raw.get("last_tried_at")),
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         return HistoryRepair(
@@ -167,3 +197,8 @@ def _text(value: object) -> str:
 
 def _optional_text(value: object) -> str | None:
     return None if value is None else _text(value)
+
+
+def _note(value: object) -> str | None:
+    """A note never makes its entry unusable."""
+    return value if isinstance(value, str) else None

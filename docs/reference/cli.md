@@ -1091,11 +1091,17 @@ row in `runs.parquet`.
   The same override without that release is also what serves a slice whose
   approval was lost, or whose minutely plan never loaded, so it is a
   problem. A value a `[predict.methods]` pin chose (`pinned in config`, or a
-  row fallback or skipped plan of a pinned method) is accounted for without
-  one, but only when the config pins that product and variable and serving
-  honours the pin. A pinned value a rainfall safeguard or reconciliation
-  then replaced keeps the pin in its reason after `; original selection:`;
-  it is counted under the override's name. Slices outside the approval are
+  row fallback, cold start or skipped plan of a pinned method, whose reason
+  names it as `<method> (pinned)` or `pinned minutely plan <method>`) is
+  accounted for without one, but only when the config pins that product and
+  variable to that same method and serving honours the pin; a value another
+  pin chose fails as `pinned <method>, config pins <method>`. A value a
+  rainfall safeguard or reconciliation then replaced keeps the selection it
+  overrode in its reason after `; original selection: <method>: <reason>`;
+  a pin found there is checked the same way and counted under the
+  override's name. A reconciliation recorded before the method was kept
+  (`; original selection: pinned in config`) cannot say which pin chose it,
+  and fails. Slices outside the approval are
   listed with the methods that served them, and fail only when they carry a
   release ID.
 - **Problems.** An approval ledger entry that cannot be read or is invalid;
@@ -1118,9 +1124,16 @@ row in `runs.parquet`.
   archive in `served_forecasts/` must also hold this document (`no archive
   for …`, `the archive for … holds a different document`): history rows do
   not keep `replaced_release_ids`, so only the archive shows the override
-  provenance was stored. A `--now` replay or an exact reissue appends no
-  rows, and rows written before builds were recorded carry none, so run it
-  on a fresh issue's `predict`.
+  provenance was stored. And it must hold the very text that revision
+  recorded: each new revision records the SHA-256 of its archived document
+  as `document_sha256`. A reissue with the same rows appends no revision
+  but may replace the archive with different text, a replaced release say,
+  which another build's revision would otherwise vouch for (`the archive
+  for … holds a document that no revision by … recorded`). A revision
+  written before the digest was recorded proves nothing (`revision N of …
+  records no document digest`). A `--now` replay or an exact reissue
+  appends no rows, and rows written before builds were recorded carry
+  none, so run it on a fresh issue's `predict`.
 
 It prints one line per slice (approved or not, served and attributed counts,
 then overrides and unexplained values), the history line, and the problems on
@@ -1130,26 +1143,36 @@ the forecast holds a value of the wrong shape (`values: null`, say).
 
 `uv run python scripts/check_precip_cutover.py --config config.toml --out DIR
 [hourly] [daily]` is the cutover's precipitation fit check
-([runbook](../launchd/runtime-cutover.md)). It backtests the rain amount of
-each product with every registered method, once with the damped blend's
-residual α fit and once fitted to the served expression, writes both score
-sets to `DIR`, which must be new or empty, and elects every slice under
-`mcs` with the configured references. Only after every product's scores are
-written under unchanged identities does it record the dataset, config and
-code identities and the products in `DIR/elect_fits_identities.json`.
-`--scores DIR` instead re-elects the files an earlier run wrote, writing
-nothing. Exactly one of `--out` and `--scores` is required; with no product
-named it checks both. It exits 0 (`PROCEED`) only when every served hourly
-rain slice (each hourly bucket starting below 96 h: `0-1h` to `48-96h`) is
-elected by both fits on shared cases, the served-expression fit moves at
-least one of them to a method with a higher shared-case MAE, and the scores'
-identities are known to be the current ones. It exits 1 (`STOP`) for a slice
-missing from either fit, elected by neither, or without shared cases; no
-moved election; identities that changed during the run or differ from the
-saved receipt; or saved scores the receipt or directory does not cover. It
-exits 2 (`UNCHECKED`) when the rule passes on saved scores without a
-receipt, whose dataset nothing records; that is not a cutover result. Daily
-slices are printed and never decide.
+([runbook](../launchd/runtime-cutover.md)). It reads the live hourly and
+daily matrices once, under the dataset lock, and only when every live
+dataset file matches the one `manifest.json` whose fingerprint names the
+dataset; a mismatch, or a dataset without a manifest, stops it before any
+scoring. It then backtests the rain amount of each product with every
+registered method, once with the damped blend's residual α fit and once
+fitted to the served expression, writes both score sets into `DIR`, which
+it creates and which must not exist yet, and elects every slice under `mcs`
+with the configured references. Every score row must carry the current
+dataset fingerprint, config fingerprint and code identity. Only then does it
+write `DIR/elect_fits_identities.json`, last and atomically: those
+identities, the SHA-256 of the script itself (the served-expression fit is
+the script's own code, which the code identity leaves out), the products,
+and the SHA-256 of each score file it wrote. `--scores DIR` instead
+re-elects the files an earlier run wrote, writing nothing there: each file
+is read once and parsed from the bytes checked against the receipt. Exactly
+one of `--out` and `--scores` is required; with no product named it checks
+both. It exits 0 (`PROCEED`) only when every served hourly rain slice (each
+hourly bucket starting below 96 h: `0-1h` to `48-96h`) is elected by both
+fits on shared cases, the served-expression fit moves at least one of them
+to a method with a higher shared-case MAE, and the scores are bound to the
+current identities. It exits 1 (`STOP`) for an unverified live dataset; a
+slice missing from either fit, elected by neither, or without shared cases;
+no moved election; score rows of another dataset, config or code; a receipt
+of other identities, another version of the script, or another format; a
+score file whose bytes differ from its receipt's digest; or saved scores the
+receipt or directory does not cover. It exits 2 (`UNCHECKED`) when the rule
+passes on saved scores without a receipt, which nothing binds to this
+script's fit; that is not a cutover result. Daily slices are printed and
+never decide.
 
 ---
 
@@ -1750,9 +1773,11 @@ The queue keeps the order documents were served in:
 
 - A document is queued only while the history lock is held, at the tail,
   after every entry already listed, so no other writer records the issue
-  between the failure and the queueing. When the lock itself cannot be
-  taken, nothing is queued: the warning ends `repair not queued: the history
-  lock could not be taken`.
+  between the failure and the queueing; its place follows the newest entry
+  even when the clock has stepped back. When the lock cannot be taken, or
+  the queue cannot be listed, nothing is queued, since its place would be a
+  guess: the warning ends `repair not queued: the history lock could not be
+  taken` or `repair not queued: the repair queue could not be listed: …`.
 - A document identical to its issue's newest queued entry is a retry and
   keeps that entry (`repair already queued`); any other document, including
   one served again after a newer one of its issue, gets a new entry, so the
@@ -1762,7 +1787,9 @@ The queue keeps the order documents were served in:
   own build and archives its exact text. An issue's entries leave together,
   once every one of them has run; if any fails, the whole issue waits for
   the next append, and a new document for that issue queues behind it.
-- Each entry remembers the issue's archive when it was queued. An entry is
+- Each entry remembers the issue's archive when it was queued: the digest
+  of its canonical file or, without one, of the legacy-named file a repair
+  would copy to the canonical name, so that copy is no change. An entry is
   dropped instead of completed when the archive has since changed to
   something no queued document wrote: a writer that ignores the queue (an
   older build, during a rollback) served the issue after it, and that
@@ -1779,9 +1806,14 @@ The queue keeps the order documents were served in:
 
 Each outcome prints a line (`completed the queued history of …` or `dropped
 the queued history of …`), and an issue that waits says why (`held back the
-queued history of …: <error>`), every time. If the document cannot be queued, the warning ends
-`repair not queued: …` and the dashboard raises a red `serving-history`
-alert; pending entries raise an amber one.
+queued history of …: <error>`, or `…: unusable entry <file>: <error>`),
+every time; an entry with no issue at all prints `cannot use history repair
+entry …`. The cause is also recorded on the issue's oldest entry, as
+`last_error` and `last_tried_at`. If the document cannot be queued, the
+warning ends `repair not queued: …` and the dashboard raises a red
+`serving-history` alert; pending entries raise an amber one, which names the
+oldest entry, its queue-time error, why it was last held back, and any
+unusable entries.
 
 A malformed `predict_history.surrogate-issues.json` is left as found. Move it
 aside: the next append rebuilds the index from the archives and the history
@@ -2122,14 +2154,18 @@ archived so downstream consumers still receive a valid forecast document.
 
 Every attempt writes `artifacts/latest_publish_attempt.json`, including the
 candidate status, reason, hold decision, and served document, plus
-`history_error` (the history failure, or null) and `history_repairs_pending`
+`history_error` (the history failure, or null), `history_repairs_pending`
 (documents still waiting in the history repair queue, null when it cannot be
-listed). `publish` completes queued history repairs before appending its own
-document, as `predict` does. When the document is out and only its history
-failed, `publish` prints `warning: history deferred: …` and exits 0, recording
-the warning as the run's `error_detail`, as `predict` does; a `repair not
-queued` history error in the receipt keeps the dashboard's red
-`serving-history` alert until a later `publish` replaces the receipt. A
+listed) and `history_repair_notes` (what completing the queue said).
+`publish` completes queued history repairs before appending its own
+document, as `predict` does, and prints the queue's lines on stderr. When
+the document is out and only its history failed, `publish` prints
+`warning: history deferred: …` and exits 0, recording the warning as the
+run's `error_detail`, as `predict` does. A history failure other than a
+deferral, one before anything could be queued, reads `<error>; repair not
+queued`; a `repair not queued` history error in the receipt keeps the
+dashboard's red `serving-history` alert until a later `publish` replaces
+the receipt. A
 failure to record the attempt or schedule recovery still exits 1. This makes a
 degraded candidate visible to alerts even while the last ready output is held.
 Every degraded candidate derives a recovery signature from its reason and the
@@ -2138,10 +2174,11 @@ recovery-profile identities, so fixing a pin during the cooldown retries. `publi
 `recover` unless that unchanged signature was attempted during the previous six
 hours. A changed signature is immediately eligible. Recovery state and logs are
 written to `artifacts/auto-restore.json` and
-`artifacts/auto-restore.log`. Publication and hold-last-good return `0`; forecast
-generation, output, history, or recovery-process launch failures return nonzero.
-If history append fails after output replacement, the output stays visible and
-recovery scheduling is still attempted.
+`artifacts/auto-restore.log`. Publication and hold-last-good return `0`, also
+when only the published document's history failed (the warning above); forecast
+generation, output, publication-metadata, or recovery-process launch failures
+return nonzero. If history append fails after output replacement, the output
+stays visible and recovery scheduling is still attempted.
 
 ---
 

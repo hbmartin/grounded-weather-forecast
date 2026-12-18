@@ -17,8 +17,8 @@ from grounded_weather_forecast.evaluation import (
     serving_identity,
 )
 from grounded_weather_forecast.serve.history import (
-    HistoryDeferredError,
     append_history,
+    history_failure,
     queued_repairs,
 )
 from grounded_weather_forecast.serve.schema import Forecast
@@ -44,6 +44,9 @@ class PublishOutcome:
     history_rows: int
     served_document: Forecast
     history_error: str | None = None
+    # What completing the repair queue said: completions, drops, and why an
+    # issue is still held back.
+    history_notes: tuple[str, ...] = ()
 
 
 def _ready_document(path: Path, candidate: Forecast, now: datetime) -> Forecast | None:
@@ -87,28 +90,33 @@ def publish_document(
                 action="held_last_good", history_rows=0, served_document=held
             )
         atomic_write_text(document.to_json(), target)
+        notes: list[str] = []
+        action = (
+            "published_ready" if document.status == "ready" else "published_degraded"
+        )
         try:
             added = append_history(
-                document, history_path, serving_build=serving_identity()
+                document,
+                history_path,
+                serving_build=serving_identity(),
+                notify=notes.append,
             )
         except Exception as exc:  # the output is already visible
-            action = (
-                "published_ready"
-                if document.status == "ready"
-                else "published_degraded"
-            )
+            # Anything but a deferral queued nothing, so it says so and the
+            # alert raises red (2026-12-18 review).
             return PublishOutcome(
                 action=action,
                 history_rows=0,
                 served_document=document,
-                history_error=(
-                    str(exc)
-                    if isinstance(exc, HistoryDeferredError)
-                    else f"{type(exc).__name__}: {exc}"
-                ),
+                history_error=history_failure(exc),
+                history_notes=tuple(notes),
             )
-    action = "published_ready" if document.status == "ready" else "published_degraded"
-    return PublishOutcome(action=action, history_rows=added, served_document=document)
+    return PublishOutcome(
+        action=action,
+        history_rows=added,
+        served_document=document,
+        history_notes=tuple(notes),
+    )
 
 
 def _recovery_signature(
@@ -221,7 +229,9 @@ def record_publish_attempt(
 
     A history failure is recorded beside publication success, with the
     number of documents still waiting in the repair queue: printing it
-    alone left nothing for the alerts to read (2026-12-17 review).
+    alone left nothing for the alerts to read (2026-12-17 review). So are
+    the repair queue's notes, which say why an issue is still held back
+    (2026-12-18 review).
     """
     config.artifacts_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(
@@ -236,6 +246,7 @@ def record_publish_attempt(
                 "output_path": str(output_target(destination).absolute()),
                 "history_error": outcome.history_error,
                 "history_repairs_pending": _pending_count(config.predict.history_path),
+                "history_repair_notes": list(outcome.history_notes),
             },
             indent=2,
         ),

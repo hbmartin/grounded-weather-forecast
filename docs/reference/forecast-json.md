@@ -219,7 +219,10 @@ at the median.
 Human-readable strings explaining the choice. `"no backtest evidence for this
 slice"` is the cold-start case; others name the gate that promoted or blocked a
 method. Paired with `release_ids`, a scored row can be attributed to the exact
-promotion that served it.
+promotion that served it. A value a rainfall safeguard or reconciliation
+replaced keeps the selection it overrode after `; original selection:`, as
+`<method>: <reason>`, so a pinned method stays readable through the
+override.
 
 ---
 

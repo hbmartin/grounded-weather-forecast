@@ -40,6 +40,16 @@ OBSERVED_OCCURRENCE = "observed_daily_occurrence"
 ORIGINAL_SELECTION = "; original selection: "
 
 
+def original_selection(method: str | None, reason: str) -> str:
+    """``ORIGINAL_SELECTION``, then the overridden method and its reason.
+
+    The method comes first: a pinned value a reconciliation replaced kept
+    only its reason, so a pin changed since was taken for the one that chose
+    it (2026-12-18 review).
+    """
+    return f"{ORIGINAL_SELECTION}{method or 'unknown'}: {reason}"
+
+
 @dataclass(frozen=True, slots=True)
 class RainfallTimeline:
     """Parsed times and point indices, safe across minute replacements."""
@@ -161,7 +171,7 @@ def rainfall_selections(
     return [
         Selection(
             fallback,
-            reason=f"rainfall fallback: {len(counts[bucket])} wet local days in {bucket}; need {MIN_WET_DAYS}; {description}{ORIGINAL_SELECTION}{selection.reason}",
+            reason=f"rainfall fallback: {len(counts[bucket])} wet local days in {bucket}; need {MIN_WET_DAYS}; {description}{original_selection(selection.method_id, selection.reason)}",
             degraded=True,
             truth_semantics=selection.truth_semantics,
         )
@@ -242,10 +252,11 @@ def _set_rain(
     if old is not None and math.isclose(old, value, rel_tol=0.0, abs_tol=1e-12):
         return
     previous = point.selection_reasons.get(variable)
+    chosen = point.methods.get(variable)
     point.values[variable] = value
     point.methods[variable] = method
     point.selection_reasons[variable] = (
-        f"{reason}{ORIGINAL_SELECTION}{previous}" if previous else reason
+        f"{reason}{original_selection(chosen, previous)}" if previous else reason
     )
     # The original distribution/release did not produce this reconciled value.
     point.quantiles.pop(variable, None)
