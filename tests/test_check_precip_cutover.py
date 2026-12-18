@@ -212,6 +212,7 @@ def run(
     start="d",
     live="d",
     real_identities=False,
+    config="config.toml",
 ):
     """``start`` is the dataset the run verifies first, ``live`` the one it
     verifies at the end (``None``: the real one under ``tmp_path/data``)."""
@@ -229,7 +230,7 @@ def run(
         )
     monkeypatch.setattr(checker, "elect", only_method)
     monkeypatch.chdir(tmp_path)
-    return checker.main(["--config", str(tmp_path / "config.toml"), *args])
+    return checker.main(["--config", str(tmp_path / config), *args])
 
 
 def backtest_from(identity=CURRENT, failing=()):
@@ -537,6 +538,11 @@ def test_a_checker_removed_before_the_end_is_a_reason(
     [
         ("min_hour_coverage = 0.8", "min_hour_coverage = 0.7", "config"),
         ("[dataset]", "[promotion]\nalpha = 0.2\n\n[dataset]", "election"),
+        (
+            "[dataset]",
+            '[promotion]\nrule = "seq_mcs"\n\n[dataset]',
+            "deployed_election",
+        ),
     ],
 )
 def test_a_config_changed_during_the_run_stops(
@@ -544,12 +550,13 @@ def test_a_config_changed_during_the_run_stops(
 ):
     """A config replaced during the fits left a PROCEED and a receipt for
     settings no longer deployed; the score identity leaves ``[promotion]``
-    out, so an election-only edit needs the election identity (2026-12-18
-    review)."""
+    out, so an election-only edit needs the election identity, and the
+    experiment's fixed ``mcs`` hid a change of the deployed rule, which
+    needs the deployed one (2026-12-18 review)."""
     write_config(tmp_path)
     config = tmp_path / "config.toml"
     monkeypatch.chdir(tmp_path)
-    current = checker.identities(checker.cutover_config(config), "d")
+    current = checker.run_identities(checker.load_config(config), "d")
 
     def edited_meanwhile(_config, _product, _matrix):
         text = config.read_text()
@@ -566,17 +573,57 @@ def test_a_config_changed_during_the_run_stops(
     assert not (fresh / "elect_fits_identities.json").exists()
 
 
+def test_a_retargeted_config_symlink_stops(tmp_path, monkeypatch, capsys, checker):
+    """The checker resolved ``--config`` at the start and read that target
+    again at the end, so retargeting the symlink to another config during
+    the fits passed (2026-12-18 review). The path given is read too."""
+    write_config(tmp_path)
+    original = (tmp_path / "config.toml").read_text()
+    (tmp_path / "a.toml").write_text(original)
+    (tmp_path / "b.toml").write_text(
+        original.replace("[dataset]", "[promotion]\nalpha = 0.2\n\n[dataset]")
+    )
+    link = tmp_path / "link.toml"
+    link.symlink_to(tmp_path / "a.toml")
+    monkeypatch.chdir(tmp_path)
+    current = checker.run_identities(checker.load_config(link), "d")
+
+    def retargeted_meanwhile(_config, _product, _matrix):
+        staged = tmp_path / "link.staged"
+        staged.symlink_to(tmp_path / "b.toml")
+        staged.replace(link)
+        return fits(identity=current)
+
+    monkeypatch.setattr(checker, "backtest_scores", retargeted_meanwhile)
+    fresh = tmp_path / "fresh"
+    args = ("--out", str(fresh), "hourly")
+    code = run(
+        checker, monkeypatch, tmp_path, *args, real_identities=True, config="link.toml"
+    )
+    assert code == 1
+    out = capsys.readouterr().out
+    assert f"config   {link} -> {tmp_path / 'a.toml'}" in out
+    assert f"problem: the election identity changed during the run at {link}:" in out
+    assert not (fresh / "elect_fits_identities.json").exists()
+
+
 def test_the_receipt_names_the_election_settings(tmp_path, monkeypatch, checker):
     write_config(tmp_path)
     monkeypatch.chdir(tmp_path)
-    current = checker.identities(checker.cutover_config(tmp_path / "config.toml"), "d")
+    current = checker.run_identities(checker.load_config(tmp_path / "config.toml"), "d")
     monkeypatch.setattr(checker, "backtest_scores", backtest_from(current))
     fresh = tmp_path / "fresh"
     args = ("--out", str(fresh), "hourly")
     assert run(checker, monkeypatch, tmp_path, *args, real_identities=True) == 0
     receipt = json.loads((fresh / "elect_fits_identities.json").read_text())
     assert receipt["identities"] == current
-    assert set(current) == {"dataset", "config", "election", "code"}
+    assert set(current) == {
+        "dataset",
+        "config",
+        "election",
+        "code",
+        "deployed_election",
+    }
 
 
 def test_a_receipt_that_cannot_be_written_is_a_reason(
@@ -702,8 +749,9 @@ def test_the_receipt_is_written_last_and_atomically(tmp_path, monkeypatch, check
     complete = written(checker, monkeypatch, tmp_path, "complete")
     names = ["elect_fits_hourly_residual.parquet", "elect_fits_hourly_served.parquet"]
     assert writes == [names]
+    deployed = checker.election_identity(checker.load_config(tmp_path / "config.toml"))
     assert json.loads((complete / "elect_fits_identities.json").read_text()) == {
-        "identities": CURRENT,
+        "identities": {**CURRENT, "deployed_election": deployed},
         "checker": checker.checker_digest(),
         "products": ["hourly"],
         "files": {name: digest(complete / name) for name in names},

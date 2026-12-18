@@ -144,8 +144,10 @@ could not execute the launcher or its system-disk interpreter.
      the dataset was rebuilt, half-published or cannot be verified, or if
      the config's scoring or election settings or the script changed during
      the run: do not rebuild the dataset or edit the config while it runs.
-     The receipt names the election identity too. The receipt names the script bytes that ran, so run it from the
-     pinned workspace checkout. The 2026-12-17 scores in
+     The receipt names the election identities too, under `mcs` and under
+     the deployed rule, and the config is read again through the path
+     given and the file it named. The receipt names the script bytes that
+     ran, so run it from the pinned workspace checkout. The 2026-12-17 scores in
      `runtime/scratch/r7-rain/` were scored on dataset `441d550d10bcbc32`,
      so re-electing them stops (exit 1) and cannot stand for this step.
      - **Proceed** (exit 0) only if every served hourly rain slice (`0-1h`
@@ -305,8 +307,12 @@ job log and system diagnostics at the time of the failure.
    restore the previous plist set as a unit and rebootstrap those agents.
    For a forecast release change, reserve at least 30 minutes before the
    next issue. Save the current checkout, dataset manifest and referenced
-   files, release approvals, active pointer, `predict_history.parquet` and
-   `served_forecasts/` with the plists. Rehearse installing and restoring
+   files, release approvals, active pointer, and the served history as one
+   set with the plists: `predict_history.parquet`,
+   `predict_history.surrogate-issues.json`, `served_forecasts/`,
+   `history_repairs/` and, if present, `history_repairs.notes.json`, copied
+   and restored together as in
+   [Keep history across a rollback](#keep-history-across-a-rollback). Rehearse installing and restoring
    that set before the switch. Keep the station
    collector running throughout a replacement on the existing runtime.
 4. Verify that the next scheduled forecast advances the public issue time and
@@ -333,7 +339,8 @@ entry remembers the issue's archive, so the queue drops an entry instead of
 replacing a document the older writer served after it; it cannot tell when
 the entry was queued with an unreadable archive, or when the older writer
 served again exactly a document the entry expects there (the one archived
-at queueing, or one queued ahead of it). Keeping the older
+at queueing, or one queued ahead of it). An entry that ran records its
+outcome and never runs again, so a later drain only removes it. Keeping the older
 writer on its own copy, as below, avoids both.
 
 1. Before an older writer runs, stop every job that writes the history (the
