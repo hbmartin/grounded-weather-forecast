@@ -1265,7 +1265,9 @@ class ArchiveObservation(NamedTuple):
 
 def _observe_archive(history_path: Path, issue: str) -> ArchiveObservation | None:
     """The issue's archive state and its canonical file's time; ``None``
-    when either cannot be read.
+    when the state cannot be read, or the file changed while it was read.
+    ``mtime`` is ``None`` without a regular canonical file, or when its time
+    cannot be read.
 
     This build writes the archive only when its text differs, and seeds the
     canonical name only when it is missing, but the build a rollback returns
@@ -1300,7 +1302,8 @@ def _observe_archive(history_path: Path, issue: str) -> ArchiveObservation | Non
 
 def _timed_digest(target: Path) -> tuple[os.stat_result, str]:
     """The status and digest of ``target``, read through one descriptor."""
-    descriptor = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(target, flags)
     try:
         opened = _file_time(descriptor)
         hasher = hashlib.sha256()
@@ -1527,20 +1530,20 @@ def _complete_repair(
     document = cast(str, repair.document)
     forecast = Forecast.from_json(document)
     issue = cast(str, repair.issue)
-    decision = _superseded(path, repair, wrote_last, later)
-    if decision is not None and decision[0] == DROPPED:
+    kind, reason = _superseded(path, repair, wrote_last, later) or (COMPLETED, "")
+    if kind == DROPPED:
         _sync_issue(path, issue, completed=False)
-        return DROPPED, f"dropped the queued history of {repair.issue}: {decision[1]}"
+        return DROPPED, f"dropped the queued history of {repair.issue}: {reason}"
     fresh = forecast_to_rows(forecast, serving_build=repair.serving_build)
     existing = load_history(path)
     same_issue = _issue_rows(existing, fresh)
-    archive = decision is None
+    archive = kind == COMPLETED
     _record(path, existing, same_issue, forecast, fresh, document, archive=archive)
-    if decision is not None:
+    if not archive:
         _sync_issue(path, issue, completed=False)
         return RECORDED, (
             f"recorded the queued history of {repair.issue} without archiving"
-            f" it: {decision[1]}"
+            f" it: {reason}"
         )
     # Complete only once the archive reads back as the document: beside a
     # corrupt legacy file, a repair said it completed and removed its entry
