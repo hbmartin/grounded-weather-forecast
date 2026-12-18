@@ -1828,7 +1828,10 @@ The queue keeps the order documents were served in:
   A, B, A sequence starts with A archived), and inferring it let a retry
   rewrite a later archive or record a dropped document. An entry whose
   outcome cannot be recorded stops its issue and runs again next time, as
-  the newest document applied. The rollback procedure keeps older builds
+  the newest document applied. Entries a build that records no outcome ran
+  but could not remove are run again by the same rule: an earlier one whose
+  archive now holds a later entry's document is reported dropped, harmlessly,
+  and a round-11 one waits for an operator, as below. The rollback procedure keeps older builds
   off the active history files, which avoids both. Round 11 (513dfb5)
   remembered only the canonical file, so it queued an issue archived only
   under a legacy name as `absent`; while the canonical file is still absent
@@ -1864,9 +1867,10 @@ When the entry cannot be rewritten (a read-only queue directory), the note
 goes beside the queue, in `history_repairs.notes.json`, under the entry's
 file name, and the dashboard shows the newer of the two; a later entry of
 the same issue starts without one, and each drain drops the notes whose
-entries are gone. Notes written by the first version, keyed by issue, are
-not shown and are dropped by the next drain; the next attempt writes the
-entry's own. Retiring notes is best effort and never defers an append.
+entries are gone. A note keyed by issue, as the file was first written, no
+longer shows: until the next attempt that fails to rewrite the entry notes
+it again, the dashboard shows the entry's own `last_error`, or the error
+from when it was queued. The next drain drops it. Retiring notes is best effort and never defers an append.
 When neither can be written, the run says so (`could not record why …
 waits: …`).
 If the document cannot be queued, the
