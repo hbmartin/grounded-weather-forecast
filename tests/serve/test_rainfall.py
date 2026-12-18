@@ -339,6 +339,26 @@ def test_a_repeated_start_keeps_the_rain_observed_today():
     assert parent.values["pop"] == 1.0
 
 
+def test_a_repeated_start_keeps_the_native_minute_prefix():
+    """The repeated-start floor kept only the observed rain, dropping the
+    native minute rain before the first hourly start: 8 mm observed and 3 mm
+    of minute rain gave 8 mm (2026-12-17 review)."""
+    today = NOW.astimezone(ZoneInfo("America/Los_Angeles")).date()
+    issue = NOW + timedelta(minutes=30)
+    later = NOW + timedelta(hours=1)
+    parent = daily(today, amount=2.0)
+    reconcile(
+        [parent],
+        [hour(later, 0.0), hour(later, 0.0)],
+        minutes(issue, count=30, rate=6.0),
+        issue=issue,
+        observed=8.0,
+    )
+    assert parent.values["precip_sum_mm"] == pytest.approx(11.0)
+    assert parent.methods["precip_sum_mm"] == ACCUMULATION_FLOOR
+    assert "native minute rain" in parent.selection_reasons["precip_sum_mm"]
+
+
 def test_missing_hours_do_not_become_a_complete_zero_day():
     tomorrow = (NOW + timedelta(days=1)).date()
     parent = daily(tomorrow, amount=5.0)

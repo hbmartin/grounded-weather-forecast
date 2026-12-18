@@ -119,6 +119,25 @@ could not execute the launcher or its system-disk interpreter.
      approval records.
    - If they differ, backtest all live products in the workspace and predict
      again.
+   - Re-run the precipitation fit election on the workspace's rebuilt dataset.
+     The damped precipitation blend keeps its residual α fit on a replay
+     scored with the pre-cutover providers
+     ([combination](../methods/combination.md)), so the decision is checked
+     on the cutover dataset. The script is kept with its earlier inputs and
+     receipts in `runtime/scratch/r7-rain/`:
+     `elect_fits.py --config <workspace>/config.toml`. It backtests
+     `precip_mm` and `precip_sum_mm` with every registered method, once as
+     built and once with the damped blend fitted to the served expression,
+     and elects every slice under `mcs` with the configured references. It
+     prints the dataset, config and code identities, and per slice each fit's
+     elected method and gate reason (fallbacks included) and their MAE on the
+     cases both fits scored.
+     - **Proceed** only if the served-expression fit moves at least one
+       election to a method with a higher shared-case MAE. That is the
+       agreed veto, so the residual fit stays.
+     - **Stop and report** if no slice does, if either fit elects nothing or
+       shares no cases for a slice, or if the identities change between the
+       fits. The script exits 1 and names the reason.
    - The top-level `release_ids` is the union over every emitted point, so a
      single surviving hourly approval makes it non-empty while whole products
      serve unattributed. Check attribution per slice instead, on a `predict`

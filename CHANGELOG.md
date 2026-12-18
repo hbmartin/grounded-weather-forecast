@@ -299,10 +299,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   can tile, so a fractional-offset day is a lower bound under it (intervals
   aligned to the offset would tile it), and a Lord Howe change day under any
   one-hour intervals. A day whose hourly starts repeat now gets no hourly
-  sum or floor, though today still floors at its observed rain: the
-  completeness check compared sets of starts, so a repeat passed and both
-  rows were summed. Its probability stays the maximum over every contained
-  forecast, so conflicting probabilities at one start raise it.
+  sum or floor, though today still floors at its observed rain plus the
+  native minute rain before the first hourly start: the completeness check
+  compared sets of starts, so a repeat passed and both rows were summed. Its
+  probability is floored at the largest contained native minute or hourly
+  probability, so conflicting probabilities at one start floor it at the
+  larger; the floor never lowers the daily value, and measurable rain
+  already observed today sets it to 100%.
 - Evidence identity covers only the code that writes scores. `code_identity()`
   digests the static import closure of the backtest engines, blenders and
   dataset build, instead of every package file, so serving, report, dashboard
@@ -592,9 +595,15 @@ adheres to [Semantic Versioning](https://semver.org/).
   0.2154 mm), so amounts keep the residual fit. The margin is narrow: the
   damped fallback had the lower MAE on wet forecast rows (92 distinct hours
   on 10 dates), and dropping 2026-12-04 alone reverses the ranking. The
-  replay used the pre-cutover providers; without WeatherAPI and Weatherbit a
-  fixed-method refit keeps the order (0.2012 against 0.2129 mm), and the
-  election is re-run on the cutover dataset before the switch. Under `seq_mcs`, which the host still runs, with fresh
+  replay used the pre-cutover providers. Without WeatherAPI and Weatherbit, a
+  fixed-method refit of all four methods at issue keeps the order:
+  `equal_weight` 0.2012, the served-expression damped blend 0.2129, the
+  residual damped blend 0.2559 and the `grounded_equal_weight` reference
+  0.2565 mm. (The first refit left that reference out.) The served-expression
+  fit's 48–96 h damped choice was an `mcs_not_separated` fallback to the best
+  reference, not an elected winner. The cutover rehearsal re-runs the
+  election under both fits on the rebuilt dataset, with an explicit proceed
+  and stop rule. Under `seq_mcs`, which the host still runs, with fresh
   wealth, 48–96 h moved the other way (the residual fit elected the damped
   fallback at 0.2594 mm, the served-expression fit `equal_weight` at 0.2052
   mm). (A retrospective replay that reconciled D2 with each fit's elected

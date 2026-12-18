@@ -424,10 +424,12 @@ def reconcile_daily_rain(
     intervals are unique and do not overlap
     (``RainfallTimeline.hours_between``). A day whose hourly starts repeat
     gets neither from the hourly path, since summing both rows could count
-    one hour's rain twice; today keeps the rain already observed as its
-    floor. The daily probability is the maximum over every contained
-    forecast, so conflicting probabilities at one start raise it to the
-    larger.
+    one hour's rain twice; today keeps the rain already observed, plus the
+    native minute rain before the first hourly start, as its floor. The
+    daily probability is floored at the largest contained native minute or
+    hourly probability (at a repeated start, the larger of the two) and is
+    never lowered by it; measurable rain already observed today sets it to
+    100%.
     """
     zone = ZoneInfo(timezone)
     today = issue_time.astimezone(zone).date()
@@ -445,18 +447,21 @@ def reconcile_daily_rain(
         amounts = [_finite(h.values.get("precip_mm")) for h in hours]
         repeated = len(set(starts)) < len(starts)
         complete = not repeated and _complete_day(hours, starts, start, end)
-        total = sum(v for v in amounts if v is not None)
-        observed = (observed_today_mm or 0.0) if day == today else 0.0
-        if day == today:
-            total += observed + _today_prefix(
+        known = (
+            (observed_today_mm or 0.0)
+            + _today_prefix(
                 minutely, min(starts, default=end), issue_time, end, timeline
             )
+            if day == today
+            else 0.0
+        )
+        total = known + sum(v for v in amounts if v is not None)
         if (
             amount := _reconciled_amount(
                 repeated=repeated,
                 complete=complete,
                 total=total,
-                observed=observed,
+                known=known,
                 old=_finite(point.values.get("precip_sum_mm")),
             )
         ) is not None:
@@ -480,18 +485,25 @@ def reconcile_daily_rain(
 
 
 def _reconciled_amount(
-    *, repeated: bool, complete: bool, total: float, observed: float, old: float | None
+    *, repeated: bool, complete: bool, total: float, known: float, old: float | None
 ) -> tuple[float, str, str] | None:
-    """The daily amount, method and reason to set, or ``None`` to keep it."""
+    """The daily amount, method and reason to set, or ``None`` to keep it.
+
+    ``known`` is today's rain before the hourly path: observed, plus the
+    native minute rain between the issue and the first hourly start.
+    """
     if repeated:
-        # Hourly rows at a repeated start are ambiguous; observed rain is not.
-        # Refusing every floor dropped today's observed rain (2026-12-17 review).
-        if observed > (old or 0.0) + 1e-12:
+        # Hourly rows at a repeated start are ambiguous; the rain before them
+        # is not. Refusing every floor dropped today's observed rain, and the
+        # observed-only floor then dropped the minute prefix (2026-12-17
+        # reviews).
+        if known > (old or 0.0) + 1e-12:
             return (
-                observed,
+                known,
                 ACCUMULATION_FLOOR,
-                "at least observed rain today; the hourly path repeats a start,"
-                " so it adds nothing",
+                "at least observed rain today plus native minute rain before the"
+                " first hourly start; the hourly path repeats a start, so it adds"
+                " nothing",
             )
         return None
     if complete:
