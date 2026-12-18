@@ -725,8 +725,13 @@ Notes that matter:
       them. The record keeps the slices and their causes, not the labels:
       what serves each slice is judged when the warning prints, against the
       approvals in force then, so a skip after another backtest approved a
-      slice names that approval. If the approvals cannot be read then, the
-      label says `what serves it could not be read` and the run goes on. A
+      slice names that approval. That judgment is the one `predict` makes:
+      one read of the approval ledger, against the current dataset, so an
+      approval serving now rejects (a legacy one after the dataset moved on)
+      is not named as serving. Each slice keeps the dataset it was elected
+      on as provenance. If the approvals cannot be read then, or the ledger
+      read reports an unreadable release or listing, the label says `what
+      serves it could not be read` and the run goes on. A
       fresh fit of the same inputs would elect nothing either, so this is a
       warning, not a refit.
     - A record without the election field elects once. A miss clears the record and evaluates. Legacy records also trigger
@@ -1050,10 +1055,12 @@ uv run grounded-weather-forecast --config config.toml verify-attribution \
 Checks, slice by slice, that a served forecast carries the approvals it
 should. A document's top-level `release_ids` is the union over its points, so
 one attributed point makes it non-empty while whole products serve without
-their approval. This command reads only; it writes nothing.
+their approval. This command reads only; it writes nothing, not even its own
+row in `runs.parquet`.
 
 - **Expected slices.** The newest approved release under
-  `[artifacts].dir/releases`, each of its slices that serving can emit: hourly
+  `[artifacts].dir/releases`: the release the approval event with the highest
+  sequence names. Each of its slices that serving can emit counts: hourly
   buckets starting below 96 h, daily buckets starting below lead day 10, and
   minutely slices whose approved method is a `minutely_*` construction (any
   other minutely approval leaves the anchored hourly path in place).
@@ -1064,34 +1071,48 @@ their approval. This command reads only; it writes nothing.
   `lead_days` (`D1` covers lead days 0 and 1), minutely by `minutes_ahead`
   (five buckets, `0-5m` to `45-60m`).
 - **Per slice.** Values that carry exactly the approval's release ID are
-  attributed. A value without one is accounted for when it is one of these
-  named overrides:
+  attributed. In an expected slice, a value without one is accounted for
+  only when its point's `replaced_release_ids` names that release (see
+  [Forecast JSON](forecast-json.md)). Serving records it when one of these
+  overrides stands in for an approved value:
   - a rainfall reconciliation (`hourly_rainfall_sum`,
     `rainfall_accumulation_floor`, `hourly_rainfall_probability_floor`,
     `observed_daily_occurrence`, `minutely_rainfall_floor`,
     `hourly_rainfall_fallback`), which drops the release it replaced;
   - the rainfall safeguard (`rainfall fallback: …`);
   - a row fallback (`degraded fallback: … gave no value for this row`);
-  - a `[predict.methods]` pin (`pinned in config`);
   - in a minutely slice, `anchored_hourly_blend` or `minutely_interp`, where
-    the approved construction did not apply (the hourly path was already
-    anchored, or no observation was fresh enough).
-- **Problems.** No approved release; an expected slice with no served value
-  (a null value does not count); a value carrying any other release ID; or an
-  unattributed value in an expected slice that is none of the overrides above,
-  such as the whole-slice fallback `no backtest evidence for this slice`.
-  Slices outside the approval are listed with the methods that served them,
-  and fail only when they carry a release ID.
-- **History.** `[predict] history_path` must hold rows for the document's
-  issue, and every one must carry this checkout's
-  `evaluation.serving_identity()` as `serving_build`. A `--now` replay or an
-  exact reissue appends no rows, and rows written before builds were recorded
-  carry none, so run it on a fresh issue's `predict`.
+    serving left the approved construction unapplied: the hourly path was
+    already anchored, or no observation was fresh enough. The reason says
+    which (`approved minutely plan … not applied: …`).
+
+  The same override without that release is also what serves a slice whose
+  approval was lost, or whose minutely plan never loaded, so it is a
+  problem. A `[predict.methods]` pin (`pinned in config`, or a row fallback
+  or skipped plan of a pinned method) is accounted for without one. Slices
+  outside the approval are listed with the methods that served them, and
+  fail only when they carry a release ID.
+- **Problems.** An approval ledger entry that cannot be read or is invalid;
+  a newest approval event whose release is missing, unreadable, or not the
+  release serving would use; a newest release with selections that do not
+  parse, or none that do. Each would leave the check comparing against an
+  older or partial approval. Also: no approved release; an expected slice
+  with no served value (a null value does not count); a value carrying any
+  other release ID; or an unattributed value in an expected slice that the
+  rule above does not account for, such as the whole-slice fallback `no
+  backtest evidence for this slice`.
+- **History.** `[predict] history_path` must hold every row of the document
+  (as `predict` would append it) for the document's issue, each recorded
+  with this checkout's `evaluation.serving_identity()` as `serving_build`.
+  Other revisions of the issue, by any build, may sit beside them. A `--now`
+  replay or an exact reissue appends no rows, and rows written before builds
+  were recorded carry none, so run it on a fresh issue's `predict`.
 
 It prints one line per slice (approved or not, served and attributed counts,
 then overrides and unexplained values), the history line, and the problems on
 stderr. It exits 0 when there are none and 1 otherwise, including when the
-forecast, the approvals or the history cannot be read.
+forecast, the approvals or the history cannot be read, and when a point of
+the forecast holds a value of the wrong shape (`values: null`, say).
 
 ---
 
@@ -1676,12 +1697,27 @@ gap meaningless.
 
 The history is appended after the document is written and, with `--out PATH`,
 recorded as the active release. If that append or its archive write fails
-(`ForecastArchiveError`, an I/O or Polars error), `predict` prints
-`warning: history deferred: …` on stderr, records it as the run's
-`error_detail` in `runs.parquet`, and still exits 0. The hourly wrapper
-publishes only after a zero exit, so the public forecast stays current, and
-`publish` appends the same issue again, which retries the archive write. A
-second failure there is recorded as the publish attempt's `history_error`.
+(`ForecastArchiveError`, an I/O or Polars error, or a malformed
+`predict_history.surrogate-issues.json`), `predict` queues the exact document
+text, with the serving build that produced it, in `history_repairs/` beside the
+history, prints `warning: history deferred: …; repair queued` on stderr,
+records it as the run's `error_detail` in `runs.parquet`, and still exits 0.
+The hourly wrapper publishes only after a zero exit, so the public forecast
+stays current. It ships the document through Open Sun's publisher, which
+appends no history, so the queue is what completes it: every append (the next
+hourly `predict`, or a `publish`) first completes queued documents, oldest
+first, recording each under its own build and archiving its exact text. An
+entry goes only when its rows and archive are both complete, or when a newer
+document for its issue was recorded after it, which it must not replace; a
+document whose issue still has a queued entry queues behind it. Each outcome
+prints a line (`completed the queued history of …` or `dropped the queued
+history of …`). If the document cannot be queued either, the warning ends
+`repair not queued: …` and the dashboard raises a red `serving-history`
+alert; pending entries raise an amber one.
+
+A malformed `predict_history.surrogate-issues.json` is left as found. Move it
+aside: the next append rebuilds the index from the archives and the history
+rows, and completes the queued documents.
 Failures before the document is written still exit 1.
 
 Degraded status and handled prediction errors, including unavailable forecast
@@ -2017,7 +2053,11 @@ On a cold start with no ready document, the degraded candidate is published and
 archived so downstream consumers still receive a valid forecast document.
 
 Every attempt writes `artifacts/latest_publish_attempt.json`, including the
-candidate status, reason, hold decision, and served document. This makes a
+candidate status, reason, hold decision, and served document, plus
+`history_error` (the history failure, or null) and `history_repairs_pending`
+(documents still waiting in the history repair queue, null when it cannot be
+listed). `publish` completes queued history repairs before appending its own
+document, as `predict` does. This makes a
 degraded candidate visible to alerts even while the last ready output is held.
 Every degraded candidate derives a recovery signature from its reason and the
 configuration, election (`[promotion]` and `[predict.methods]` pins), code, and

@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1843,6 +1844,58 @@ class TestIncumbentRetention:
             "hourly.temp_c 12-24h (gate references not scored: equal_weight;"
             " what serves it could not be read: OSError)",
         )
+
+    @pytest.mark.skipif(
+        not hasattr(os, "geteuid") or os.geteuid() == 0,
+        reason="needs POSIX permissions enforced for this user",
+    )
+    def test_undecided_labels_say_what_current_serving_resolves(
+        self, tmp_path, monkeypatch
+    ):
+        """An unreadable release read as no approval, so the label said the
+        degraded fallback serves where what serves could not be read; and a
+        legacy approval matched against the dataset its slice was elected on
+        kept "previous approval serves" after the dataset advanced and
+        serving rejected it (2026-12-17 review). One ledger read, against
+        the current dataset, decides the label."""
+        self._pin_fingerprints(monkeypatch)
+        config = write_config(tmp_path)
+        recorded = self.recorded_scores(tmp_path)
+        frame = pl.read_parquet(recorded)
+        shorter = frame.with_columns(pl.lit("12-24h").alias("lead_bucket"))
+        write_scores(
+            pl.concat([frame, shorter.filter(pl.col("method_id") != "equal_weight")]),
+            recorded,
+        )
+        stale = selection_module.promote_methods(config, tmp_path / "scores")
+        write_scores(pl.concat([frame, shorter]), recorded)
+        selection_module.promote_methods(config, tmp_path / "scores")
+        label = "hourly.temp_c 12-24h (gate references not scored: equal_weight; {})"
+        assert undecided(config, stale) == (label.format("previous approval serves"),)
+
+        releases = sorted((config.artifacts_dir / "releases").glob("*.json"))
+        for release in releases:
+            release.chmod(0)
+        try:
+            assert undecided(config, stale) == (
+                label.format("what serves it could not be read: unreadable"),
+            )
+        finally:
+            for release in releases:
+                release.chmod(0o644)
+
+        for release in releases:
+            raw = json.loads(release.read_text())
+            for selection in raw["selections"].values():
+                selection["legacy_context_missing"] = True
+            release.write_text(json.dumps(raw))
+        key = ("hourly", "temp_c", "12-24h")
+        assert key in selection_module.load_approved_selections(config)
+        monkeypatch.setattr(
+            selection_module, "dataset_fingerprint", lambda _config: "ds2"
+        )
+        assert key not in selection_module.load_approved_selections(config)
+        assert undecided(config, stale) == (label.format("degraded fallback serves"),)
 
     def test_a_reference_with_no_predictions_leaves_its_slice_undecided(
         self, tmp_path, monkeypatch

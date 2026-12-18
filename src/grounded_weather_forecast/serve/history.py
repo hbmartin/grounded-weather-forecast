@@ -8,8 +8,8 @@ to catch a live path that has quietly diverged from the backtested one.
 
 import json
 import re
-from collections.abc import Mapping
-from dataclasses import replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast
@@ -18,13 +18,23 @@ from zoneinfo import ZoneInfo
 import polars as pl
 
 from grounded_weather_forecast.contracts import TruthSemantics
+from grounded_weather_forecast.serve.history_repairs import (
+    HistoryRepair,
+    pending_repairs,
+    queue_repair,
+    remove_repair,
+)
 from grounded_weather_forecast.serve.schema import DailyPoint, Forecast, HourlyPoint
 from grounded_weather_forecast.storage import (
+    FileSignature,
     atomic_write_parquet,
     atomic_write_text,
+    file_signature,
     locked_path,
+    publish_parquet,
     read_regular_bytes,
     regular_signature,
+    temporary_sibling,
 )
 from grounded_weather_forecast.timeutil import local_day_start_utc
 
@@ -66,6 +76,17 @@ _DOCUMENT_COLUMNS: tuple[str, ...] = tuple(
 )
 
 _HOURS_PER_DAY = 24.0
+# Columns that place a row: only rows equal in all of them can repeat.
+_REPEAT_KEY: tuple[str, ...] = (
+    "issued_at",
+    "product",
+    "variable",
+    "valid_time",
+    "valid_date",
+)
+_ROW = "__history_row"
+# Reads of a history that keeps changing before station evidence gives up.
+_STATION_READS = 3
 _ARCHIVE_STEM = re.compile(
     r"(?P<date>\d{4}-\d{2}-\d{2})[Tt ]"
     r"(?P<time>\d{2}(?:-\d{2}){0,2}(?:[.,]\d+)?)"
@@ -83,6 +104,31 @@ class ForecastArchiveConflictError(ForecastArchiveError):
 
 class ForecastArchiveUnreadableError(ForecastArchiveError):
     """An archive could not be read, so what it holds is unknown."""
+
+
+class HistoryMetadataError(ValueError):
+    """Metadata kept beside the history rows, or a queued repair, is malformed.
+
+    It is left as found, for an operator to repair: a decoder error escaped
+    every handler and stopped the hourly run after its forecast was already
+    written and activated (2026-12-17 review).
+    """
+
+
+class HistoryChangedError(ValueError):
+    """The history file was replaced during every read of its archives."""
+
+
+class HistoryDeferredError(Exception):
+    """A served document's history could not be completed now.
+
+    ``queued`` says whether the document waits in the repair queue, which
+    the next append completes with the document's own serving build.
+    """
+
+    def __init__(self, reason: str, *, queued: bool, detail: str) -> None:
+        super().__init__(f"{reason}; {detail}")
+        self.queued = queued
 
 
 class ArchivedDocument(NamedTuple):
@@ -215,6 +261,18 @@ def forecast_to_rows(
     )
 
 
+def unrecorded_rows(
+    history: pl.DataFrame, forecast: Forecast, serving_build: str
+) -> pl.DataFrame:
+    """The document's rows that no history row by ``serving_build`` reproduces."""
+    return forecast_to_rows(forecast, serving_build=serving_build).join(
+        history,
+        on=[*_DOCUMENT_COLUMNS, "serving_build"],
+        how="anti",
+        nulls_equal=True,
+    )
+
+
 def _quantiles_json(quantiles: dict[str, float] | None) -> str | None:
     if not quantiles:
         return None
@@ -226,7 +284,9 @@ def _archive_name(issue: str) -> str:
     return f"{safe_issue}.json"
 
 
-def _archive_document(forecast: Forecast, history_path: Path) -> None:
+def _archive_document(
+    forecast: Forecast, history_path: Path, document: str | None = None
+) -> None:
     """Make the canonical archive for this issue hold exactly ``forecast``.
 
     Written only when it is missing or differs, so a reissue of the
@@ -234,11 +294,12 @@ def _archive_document(forecast: Forecast, history_path: Path) -> None:
     outside the history rows (its status reason, say), or that follows a
     different document for the same instant, replaces it: ``station_history``
     keeps the rows that match the archive, so it must be the latest served.
+    ``document`` is the served text, when the caller has it.
     """
     directory = history_path.parent / "served_forecasts"
     issue = _issue_key(forecast.issued_at)
     target = directory / _archive_name(issue)
-    document = forecast.to_json()
+    document = forecast.to_json() if document is None else document
     # One read of the canonical file, before anything changes, decides both
     # the seed and the write: a read after an alias was removed could fail
     # and turn a deferred write into a replacement (2026-12-17 review).
@@ -249,9 +310,23 @@ def _archive_document(forecast: Forecast, history_path: Path) -> None:
 
 
 def _write_archive(text: str, target: Path) -> None:
-    """The text exactly as given: a translated line ending would change an
-    alias's seeded bytes and make every later comparison differ."""
-    atomic_write_text(text, target, newline="")
+    """The text's own bytes, staged beside the target and then swapped in.
+
+    A text-mode write translates line endings, which changed an alias's
+    seeded bytes on Windows and every later comparison with them. Written
+    here rather than through a ``storage`` option, because ``storage`` is
+    in the evidence identity's import closure: an option added there for
+    archives rotated that identity and voided approvals (2026-12-17 review).
+    """
+    staged = temporary_sibling(target)
+    try:
+        staged.write_bytes(text.encode("utf-8"))
+        # Swaps in a closed staged file with the destination's permissions;
+        # nothing in it is specific to Parquet.
+        publish_parquet(staged, target)
+    except (Exception, KeyboardInterrupt):
+        staged.unlink(missing_ok=True)
+        raise
 
 
 def _retire_equivalent_aliases(
@@ -267,7 +342,9 @@ def _retire_equivalent_aliases(
     a conflict no later append would resolve (2026-12-17 review). Returns
     the canonical text afterwards, given ``current`` before.
     """
-    if (equivalent := _equivalent_aliases(history_path, issue, target)) is None:
+    if (
+        equivalent := _equivalent_aliases(history_path, issue, target, current)
+    ) is None:
         return current
     aliases, held = equivalent
     if current is None:
@@ -306,7 +383,7 @@ def _canonical_text(path: Path) -> str | None:
 
 
 def _equivalent_aliases(
-    history_path: Path, issue: str, target: Path
+    history_path: Path, issue: str, target: Path, current: str | None
 ) -> tuple[list[Path], ArchivedDocument] | None:
     """Legacy spellings of this issue's archive, and the one document all hold.
 
@@ -314,6 +391,10 @@ def _equivalent_aliases(
     and the reader rejects an issue whose archives disagree. Archives that
     already disagree, or hold an invalid document, are a genuine conflict:
     they are left for the reader to reject, never resolved here.
+
+    The canonical file is compared as ``current``, the text the caller
+    already read: reading it again could fail and defer a write the first
+    read had made safe (2026-12-17 review).
 
     Raises ``ForecastArchiveUnreadableError`` when the archive cannot be
     listed or read, so nothing is written: taken for "no alias", a transient
@@ -324,7 +405,7 @@ def _equivalent_aliases(
     if not (aliases := [path for path in paths.get(issue, ()) if path != target]):
         return None
     try:
-        archived = _archived_forecast(paths, issue)
+        archived = _archived_forecast(paths, issue, known={target: current})
     except (ForecastArchiveUnreadableError,):  # noqa: B013 -- unknown, so defer
         raise
     except (ForecastArchiveError,):  # noqa: B013 -- invalid or conflicting archives
@@ -373,7 +454,7 @@ def _archive_paths(history_path: Path) -> dict[str, list[Path]]:
     return paths
 
 
-def _read_archived_forecast(path: Path, issue: str) -> tuple[Forecast, str]:
+def _read_archived_forecast(path: Path, issue: str) -> ArchivedDocument:
     """The archived forecast and the text it was parsed from, in one read."""
     try:
         signature = regular_signature(path)
@@ -382,10 +463,17 @@ def _read_archived_forecast(path: Path, issue: str) -> tuple[Forecast, str]:
         raise ForecastArchiveUnreadableError(
             f"could not read archived forecast at {path}: {exc}"
         ) from exc
+    return _parse_archived(path, payload, issue)
+
+
+def _parse_archived(
+    path: Path, payload: bytes | str | None, issue: str
+) -> ArchivedDocument:
+    """``payload`` as the archive at ``path``; ``None`` is not a regular text file."""
     try:
         if payload is None:
             raise ValueError("expected a regular archived forecast")
-        text = payload.decode("utf-8")
+        text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
         forecast = Forecast.from_json(text)
         if _issue_key(forecast.issued_at) != issue:
             raise ValueError(f"archived forecast issue does not match {issue}")
@@ -393,20 +481,31 @@ def _read_archived_forecast(path: Path, issue: str) -> tuple[Forecast, str]:
         raise ForecastArchiveError(
             f"invalid archived forecast at {path}: {exc}"
         ) from exc
-    return forecast, text
+    return ArchivedDocument(path, forecast, text)
 
 
 def _archived_forecast(
-    paths: Mapping[str, list[Path]], issue: str
+    paths: Mapping[str, list[Path]],
+    issue: str,
+    *,
+    known: Mapping[Path, str | None] | None = None,
 ) -> ArchivedDocument | None:
+    """The one document an issue's archives hold; ``known`` supplies texts
+    already read, so those files are not read again."""
     name = _archive_name(issue)
+    known = known or {}
     chosen: ArchivedDocument | None = None
     for path in sorted(
         paths.get(issue, ()), key=lambda item: (item.name != name, item.name)
     ):
-        forecast, text = _read_archived_forecast(path, issue)
+        candidate = (
+            _parse_archived(path, known[path], issue)
+            if path in known
+            else _read_archived_forecast(path, issue)
+        )
+        forecast, text = candidate.forecast, candidate.text
         if chosen is None:
-            chosen = ArchivedDocument(path, forecast, text)
+            chosen = candidate
         elif text != chosen.text and replace(
             chosen.forecast, issued_at=issue
         ) != replace(forecast, issued_at=issue):
@@ -436,7 +535,13 @@ def _validate_point_values(values: object, name: str) -> None:
 def _validate_point_metadata(
     point: "MinutelyPoint | HourlyPoint | DailyPoint",
 ) -> None:
-    fields = ("methods", "release_ids", "selection_reasons", "truth_semantics")
+    fields = (
+        "methods",
+        "release_ids",
+        "selection_reasons",
+        "truth_semantics",
+        "replaced_release_ids",
+    )
     if isinstance(point, (HourlyPoint, DailyPoint)):
         fields = (*fields, "quantiles_source")
     for name in fields:
@@ -451,7 +556,19 @@ def _validate_point_metadata(
         _validate_point_values(quantiles, "quantile grid")
 
 
-def _validate_archived_replay(forecast: Forecast) -> None:
+def validate_forecast_values(forecast: Forecast) -> None:
+    """Raise when a parsed document holds a value of the wrong type or shape.
+
+    ``Forecast.from_json`` checks only the top level, so a point with
+    ``values: null`` parses and fails later, wherever it is first read.
+    Raises ``ValueError``, ``TypeError``, ``KeyError``, ``AttributeError``,
+    ``OverflowError`` or a Polars error.
+    """
+    _replayable_rows(forecast)
+
+
+def _replayable_rows(forecast: Forecast) -> pl.DataFrame:
+    """The document's history rows, once ``validate_forecast_values`` holds."""
     ZoneInfo(forecast.timezone)
     for point in forecast.minutely:
         _issue_key(point.valid_time)
@@ -476,8 +593,9 @@ def _validate_archived_replay(forecast: Forecast) -> None:
         _validate_number(daily.lead_days, "lead_days")
         _validate_point_values(daily.values, "daily values")
         _validate_point_metadata(daily)
-    forecast_to_rows(forecast)
+    rows = forecast_to_rows(forecast)
     forecast.to_json()
+    return rows
 
 
 def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | None:
@@ -487,7 +605,7 @@ def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | Non
         return None
     path, forecast, _ = archived
     try:
-        _validate_archived_replay(forecast)
+        validate_forecast_values(forecast)
     except (
         ValueError,
         TypeError,
@@ -503,16 +621,24 @@ def load_archived_forecast(history_path: Path, issued_at: str) -> Forecast | Non
 
 
 def _surrogate_issues(path: Path) -> set[str] | None:
+    """The issues served from a stand-in observation; ``None`` before the
+    index exists. Raises ``HistoryMetadataError`` for one that is malformed."""
+    index = _surrogate_index(path)
     try:
-        raw = _surrogate_index(path).read_text(encoding="utf-8")
+        raw = index.read_text(encoding="utf-8")
     except (FileNotFoundError,):  # noqa: B013 -- the index has not been initialized
         return None
-    values = json.loads(raw)
-    if not isinstance(values, list) or any(
-        not isinstance(item, str) for item in values
-    ):
-        raise ValueError("invalid surrogate issue index")
-    return {_issue_key(item) for item in values}
+    try:
+        values = json.loads(raw)
+        if not isinstance(values, list) or any(
+            not isinstance(item, str) for item in values
+        ):
+            raise ValueError("expected a list of issue times")
+        return {_issue_key(item) for item in values}
+    except (ValueError, OverflowError) as error:
+        raise HistoryMetadataError(
+            f"invalid surrogate issue index {index}: {error}"
+        ) from error
 
 
 def _archived_surrogate_issues(path: Path) -> set[str]:
@@ -579,18 +705,54 @@ def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
             archive = matched.forecast
             if archive.observation_source is not None:
                 continue
-            expected = forecast_to_rows(archive)
+            # Only a document the reader can replay is evidence: an
+            # identical-text alias pair admitted a legacy "NaN" document
+            # that ``load_archived_forecast`` rejects (2026-12-17 review).
+            expected = _replayable_rows(archive)
         except (
             OSError,
             TypeError,
             ValueError,
             KeyError,
             AttributeError,
+            OverflowError,
             pl.exceptions.PolarsError,
         ):
             continue
         confirmed.append(_archived_revision(rows, expected))
     return pl.concat(confirmed) if confirmed else history.clear()
+
+
+def read_station_history(
+    path: Path,
+    scope: Callable[[pl.DataFrame], pl.DataFrame] | None = None,
+) -> pl.DataFrame:
+    """``station_history`` over one version of the history file.
+
+    ``append_history`` replaces the history before the archive, so a history
+    read before a publish beside an archive read after it credited the
+    older document's build with the newer one's shared rows, which no
+    snapshot check can see on an issue's first numbered revision
+    (2026-12-17 review). The file is examined again after the archives are
+    read, and the read repeats when it changed. ``scope`` narrows each
+    loaded history before its archives are read.
+    """
+    for _ in range(_STATION_READS):
+        before = _history_version(path)
+        history = load_history(path)
+        kept = station_history(history if scope is None else scope(history), path)
+        if _history_version(path) == before:
+            return kept
+    raise HistoryChangedError(
+        f"{path} changed during each of {_STATION_READS} reads; try again"
+    )
+
+
+def _history_version(path: Path) -> FileSignature | None:
+    try:
+        return file_signature(path.stat())
+    except (FileNotFoundError,):  # noqa: B013 -- nothing served yet
+        return None
 
 
 def collapse_repeated_rows(history: pl.DataFrame) -> pl.DataFrame:
@@ -601,10 +763,27 @@ def collapse_repeated_rows(history: pl.DataFrame) -> pl.DataFrame:
     rows by how often their issue was revised (2026-12-17 review). Rows
     that differ (another prediction, band or attribution) still count
     separately. The newest copy, and so its build, is kept.
+
+    Unrecorded truth semantics take the scoring default first, so a row
+    written before the column existed is the same row as its revision's
+    copy (2026-12-17 review). Only rows sharing an issue, slot and time can
+    repeat, so only those are compared in full: comparing every column of
+    every row took about three times the memory (2026-12-17 review).
     """
-    return history.unique(
+    if history["truth_semantics"].null_count():
+        history = history.with_columns(
+            pl.col("truth_semantics").fill_null(TruthSemantics.INSTANTANEOUS.value)
+        )
+    possible = history.select(_REPEAT_KEY).is_duplicated()
+    if not possible.any():
+        return history
+    indexed = history.with_row_index(_ROW)
+    candidates = indexed.filter(possible)
+    kept = candidates.unique(
         subset=list(_DOCUMENT_COLUMNS), keep="last", maintain_order=True
-    )
+    )[_ROW]
+    dropped = candidates.filter(~pl.col(_ROW).is_in(kept.implode()))[_ROW]
+    return indexed.filter(~pl.col(_ROW).is_in(dropped.implode())).drop(_ROW)
 
 
 def _same_rows(left: pl.DataFrame, right: pl.DataFrame) -> bool:
@@ -655,7 +834,11 @@ def _archived_revision(rows: pl.DataFrame, expected: pl.DataFrame) -> pl.DataFra
 
 
 def append_history(
-    forecast: Forecast, path: Path, *, serving_build: str | None = None
+    forecast: Forecast,
+    path: Path,
+    *,
+    serving_build: str | None = None,
+    notify: Callable[[str], None] | None = None,
 ) -> int:
     """Append an emitted forecast; returns the number of rows added.
 
@@ -666,34 +849,191 @@ def append_history(
     and adds nothing, so it cannot add cases or restamp their build. Any
     other document, including a different one for the same instant, is
     recorded whole as the issue's next revision; ``station_history`` counts
-    only the archived revision's rows. Either way the issue's archive ends up holding this document
-    (``_archive_document``), so a reissue after another document repairs it,
-    as does a retry after a failed archive write. An archive that cannot be
-    listed or read raises ``ForecastArchiveUnreadableError`` after the rows
-    are recorded and before any archive changes. Only rows of the same
-    issue are compared, so the check does not grow with the history.
+    only the archived revision's rows. Either way the issue's archive ends
+    up holding this document (``_archive_document``). An archive that cannot
+    be listed or read fails after the rows are recorded and before any
+    archive changes. Only rows of the same issue are compared, so the check
+    does not grow with the history.
+
+    Documents queued by earlier failures are completed first, oldest first
+    (``_complete_repairs``); ``notify`` hears each outcome. When this
+    document's rows or archive cannot be written, or an earlier document for
+    its issue is still queued, it is queued too and ``HistoryDeferredError``
+    is raised, saying whether queueing worked.
     """
     fresh = forecast_to_rows(forecast, serving_build=serving_build)
     if fresh.is_empty():
         return 0
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with locked_path(path):
-        existing = load_history(path)
-        same_issue = existing.join(
-            fresh.select("issued_at").unique(), on="issued_at", how="semi"
-        )
-        added = 0
-        if not _recorded(same_issue, fresh):
-            _record_surrogate_issue(path, existing, forecast)
-            latest = same_issue.select(pl.col("revision").max().fill_null(0)).item()
-            revision = cast(int, latest) + 1
-            stamped = fresh.with_columns(
-                pl.lit(revision, dtype=pl.Int64()).alias("revision")
+    attempt = _Attempt(path, forecast.to_json(), forecast.issued_at, serving_build)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with locked_path(path):
+            return _append_locked(forecast, fresh, attempt, notify or _quiet)
+    except _DEFERRABLE as error:
+        raise attempt.defer(f"{type(error).__name__}: {error}") from error
+
+
+_DEFERRABLE = (
+    OSError,
+    ForecastArchiveError,
+    HistoryMetadataError,
+    pl.exceptions.PolarsError,
+)
+
+
+@dataclass(slots=True)
+class _Attempt:
+    """One document's append, and what a repair of it needs to know."""
+
+    path: Path
+    document: str
+    issued_at: str
+    serving_build: str | None
+    revision_floor: int | None = None
+
+    def defer(self, reason: str) -> HistoryDeferredError:
+        """Queue the document for a later append to complete."""
+        issue = _issue_key(self.issued_at)
+        try:
+            queue_repair(
+                self.path,
+                issue=issue,
+                stem=_archive_name(issue).removesuffix(".json"),
+                document=self.document,
+                serving_build=self.serving_build,
+                revision_floor=self.revision_floor,
+                error=reason,
             )
-            atomic_write_parquet(pl.concat([existing, stamped]), path)
-            added = fresh.height
-        _archive_document(forecast, path)
+        except (OSError,) as error:  # noqa: B013 -- report it beside the cause
+            return HistoryDeferredError(
+                reason,
+                queued=False,
+                detail=f"repair not queued: {type(error).__name__}: {error}",
+            )
+        return HistoryDeferredError(reason, queued=True, detail="repair queued")
+
+
+def _quiet(_: str) -> None:
+    return None
+
+
+def _append_locked(
+    forecast: Forecast,
+    fresh: pl.DataFrame,
+    attempt: _Attempt,
+    notify: Callable[[str], None],
+) -> int:
+    path = attempt.path
+    if _issue_key(forecast.issued_at) in _complete_repairs(path, notify):
+        # Appending it now would let the queued, older document land after
+        # it and replace the newer archive (2026-12-17 review).
+        raise attempt.defer("an earlier document for this issue awaits repair")
+    try:
+        existing = load_history(path)
+        same_issue = _issue_rows(existing, fresh)
+        attempt.revision_floor = _newest_revision(same_issue)
+        return _record(path, existing, same_issue, forecast, fresh, attempt.document)
+    except _DEFERRABLE as error:
+        raise attempt.defer(f"{type(error).__name__}: {error}") from error
+
+
+def _issue_rows(existing: pl.DataFrame, fresh: pl.DataFrame) -> pl.DataFrame:
+    return existing.join(fresh.select("issued_at").unique(), on="issued_at", how="semi")
+
+
+def _newest_revision(same_issue: pl.DataFrame) -> int:
+    return cast(int, same_issue.select(pl.col("revision").max().fill_null(0)).item())
+
+
+def _record(
+    path: Path,
+    existing: pl.DataFrame,
+    same_issue: pl.DataFrame,
+    forecast: Forecast,
+    fresh: pl.DataFrame,
+    document: str,
+) -> int:
+    """Record ``fresh`` unless its issue already holds it, then archive it."""
+    added = 0
+    if not _recorded(same_issue, fresh):
+        _record_surrogate_issue(path, existing, forecast)
+        revision = _newest_revision(same_issue) + 1
+        stamped = fresh.with_columns(
+            pl.lit(revision, dtype=pl.Int64()).alias("revision")
+        )
+        atomic_write_parquet(pl.concat([existing, stamped]), path)
+        added = fresh.height
+    _archive_document(forecast, path, document)
     return added
+
+
+def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
+    """Complete queued documents, oldest first; returns the issues still queued.
+
+    An entry goes only once its rows and its archive are both complete, or
+    once a newer document for its issue has been recorded. Later entries
+    for an issue whose earlier entry stays queued wait behind it.
+    """
+    waiting: set[str] = set()
+    for repair in pending_repairs(path):
+        issue = repair.issue or _queued_issue(repair.path)
+        if repair.document is None or repair.issue is None or issue in waiting:
+            if issue is not None:
+                waiting.add(issue)
+            continue
+        try:
+            outcome = _complete_repair(path, repair)
+            remove_repair(repair)
+        except _DEFERRABLE:
+            waiting.add(repair.issue)
+            continue
+        notify(outcome)
+    return waiting
+
+
+def _queued_issue(entry: Path) -> str | None:
+    stem, _, _ = entry.name.partition("--")
+    return _archived_issue(Path(f"{stem}.json"))
+
+
+def _complete_repair(path: Path, repair: HistoryRepair) -> str:
+    try:
+        forecast = Forecast.from_json(cast(str, repair.document))
+        fresh = forecast_to_rows(forecast, serving_build=repair.serving_build)
+    except (ValueError, TypeError, KeyError, OverflowError) as error:
+        raise HistoryMetadataError(
+            f"queued repair {repair.path} holds no readable forecast: {error}"
+        ) from error
+    existing = load_history(path)
+    same_issue = _issue_rows(existing, fresh)
+    if _superseded(same_issue, fresh, repair.revision_floor):
+        return (
+            f"dropped the queued history of {repair.issue}: a newer document "
+            "for that issue was recorded after it"
+        )
+    _record(path, existing, same_issue, forecast, fresh, cast(str, repair.document))
+    return (
+        f"completed the queued history of {repair.issue} "
+        f"(build {repair.serving_build or 'not recorded'})"
+    )
+
+
+def _superseded(
+    same_issue: pl.DataFrame, fresh: pl.DataFrame, floor: int | None
+) -> bool:
+    """Whether a newer document for the issue was recorded after ``fresh``.
+
+    A document recorded under an older revision than the newest, or one
+    never recorded while the issue gained revisions past the newest it had
+    when it was tried, would otherwise replace the newer archive.
+    """
+    revisions = same_issue.drop_nulls("revision")
+    if revisions.is_empty():
+        return False
+    newest = _newest_revision(revisions)
+    if _same_rows(revisions.filter(pl.col("revision") == newest), fresh):
+        return False
+    return _recorded(same_issue, fresh) or (floor is not None and newest > floor)
 
 
 def _recorded(same_issue: pl.DataFrame, fresh: pl.DataFrame) -> bool:

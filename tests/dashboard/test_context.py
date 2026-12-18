@@ -15,11 +15,12 @@ from conftest import (
 
 from grounded_weather_forecast.dashboard import context
 from grounded_weather_forecast.dashboard.context import collect_context
-from grounded_weather_forecast.dashboard.derive import Derived
+from grounded_weather_forecast.dashboard.derive import Derived, derive
 from grounded_weather_forecast.dashboard.writer import write_dashboard
 from grounded_weather_forecast.dashboard.zones import serving
 from grounded_weather_forecast.dashboard.zones.liveness import _observation_lag
 from grounded_weather_forecast.dataset.matrix import matrix_path
+from grounded_weather_forecast.reports import verification as verification_module
 from grounded_weather_forecast.reports.approval_report import approval_report
 from grounded_weather_forecast.serve.approvals import read_approval_snapshot
 from grounded_weather_forecast.serve.history import append_history, load_history
@@ -365,6 +366,28 @@ def test_revisions_do_not_repeat_unchanged_rows_in_the_degraded_share(tmp_path):
     shares = {stat.label: stat.value for stat in panel.stats}
     assert shares["degraded share (last 1d)"] == "33%"
     assert panel.status == "amber"
+
+
+def test_verification_scores_the_history_the_context_read(tmp_path, monkeypatch):
+    """Verification reread and collapsed the history the context already
+    held, doubling the work, and could score a different snapshot from the
+    other panels (2026-12-17 review)."""
+    config = write_config(tmp_path)
+    append_history(_served(20.0), config.predict.history_path)
+    ctx = collect_context(config, now=NOW)
+    ctx = replace(
+        ctx,
+        truth_hourly=pl.DataFrame(
+            {"valid_hour": [NOW], "t__temp_c": [20.5]},
+            schema={"valid_hour": pl.Datetime("us", "UTC"), "t__temp_c": pl.Float64},
+        ),
+    )
+    reads = []
+    monkeypatch.setattr(
+        verification_module, "load_history", lambda path: reads.append(path)
+    )
+    derive(ctx)
+    assert reads == []
 
 
 @pytest.mark.skipif(

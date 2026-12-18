@@ -119,6 +119,28 @@ could not execute the launcher or its system-disk interpreter.
      approval records.
    - If they differ, backtest all live products in the workspace and predict
      again.
+   - Re-run the precipitation fit election on the workspace's rebuilt dataset.
+     The damped precipitation blend keeps its residual α fit on a replay
+     scored with the pre-cutover providers
+     ([combination](../methods/combination.md)), so the decision is checked
+     on the cutover dataset. The script is kept with its earlier inputs and
+     receipts in `runtime/scratch/r7-rain/`:
+     `elect_fits.py --config <workspace>/config.toml`. It backtests
+     `precip_mm` and `precip_sum_mm` with every registered method, once as
+     built and once with the damped blend fitted to the served expression,
+     and elects every slice under `mcs` with the configured references. It
+     prints the dataset, config and code identities, and per slice each fit's
+     elected method and gate reason (fallbacks included) and their MAE on the
+     cases both fits scored.
+     - **Proceed** only if the served-expression fit moves at least one
+       hourly election to a method with a higher shared-case MAE. That is
+       the agreed veto, so the residual fit stays. Daily slices are printed
+       but do not veto: they score raw daily amounts, while readers receive
+       amounts reconciled with the hourly path, so the decision rests on the
+       hourly elections.
+     - **Stop and report** if no hourly slice does, if either fit elects
+       nothing or shares no cases for a slice, or if the identities change
+       between the fits. The script exits 1 and names the reason.
    - The top-level `release_ids` is the union over every emitted point, so a
      single surviving hourly approval makes it non-empty while whole products
      serve unattributed. Check attribution per slice instead, on a `predict`
@@ -139,18 +161,23 @@ could not execute the launcher or its system-disk interpreter.
      set.
    - Check that the ready forecast has hourly temperature and humidity
      intervals. Exercise an hourly write error, including a history archive
-     that cannot be read: `predict` must warn `history deferred` and exit 0,
-     the wrapper must still publish, and the following `publish` must finish
-     the archive. Exercise the missing-mount and required-log refusals before
-     installing the agents.
+     that cannot be read, through the hourly wrapper itself: `predict` must
+     warn `history deferred: …; repair queued` and exit 0, the wrapper must
+     still publish, `history_repairs/` must hold the shipped document, and
+     the next scheduled `predict` must print `completed the queued history
+     of …`, leaving the queue empty and the issue's archive equal to the
+     shipped file. Exercise the missing-mount and required-log refusals
+     before installing the agents.
 4. Rehearse the rollback `ProgramArguments` and `GWF_JOB_LOG_VIA_UV` pairs with
    the migrated runtime settings. For an original `/bin/sh` command, use shell
    redirection if the launcher can write its runtime log. If only uv can write
    there, rehearse an equivalent direct-uv command with `GWF_JOB_LOG_VIA_UV=1`.
    Rehearse the history restore too, on a copy of a history that has
-   `revision` values: run the older `predict` against it, restore the saved
-   copy as in [Keep history across a rollback](#keep-history-across-a-rollback),
-   and confirm that `revision` and `serving_build` come back.
+   `revision` values and a revised issue: save it with the jobs stopped, run
+   the older `predict` against it, then restore it as in
+   [Keep history across a rollback](#keep-history-across-a-rollback), and
+   confirm that `revision` and `serving_build` come back and that the
+   revised issue's station rows return under the build that served it.
 
 ## Switch and verify
 
@@ -274,12 +301,48 @@ job log and system diagnostics at the time of the failure.
 A writer older than the history `revision` column rewrites the whole
 `predict_history.parquet` with its own columns on its first append. That
 drops `revision`, which selects the archived document of a revised issue,
-and, before `serving_build` existed, every row's serving build. Before an
-older writer runs, copy the history file and `served_forecasts/` aside under
-a timestamped name with private permissions. On rolling forward, put the
-saved history back and copy the saved archives over `served_forecasts/`.
-Keep the older writer's history file beside it: the issues it served stay
-in that copy and out of verification.
+and, before `serving_build` existed, every row's serving build. The history,
+its surrogate-issue index, its archives and its repair queue are one set:
+copied while a publish runs, the history can predate the archives, and an
+issue whose archive no longer matches its rows drops out of station
+verification.
+
+1. Before an older writer runs, stop every job that writes the history (the
+   hourly predict and publish wrapper, maintenance, and any manual `predict`
+   or `publish`) and wait until none is running. Copy
+   `predict_history.parquet`, `predict_history.surrogate-issues.json`,
+   `served_forecasts/` and `history_repairs/` together into one timestamped
+   directory with private permissions. Record each issue's station rows by
+   revision and build, from the project directory, with `HISTORY` set to the
+   configured `[predict] history_path`:
+
+   ```sh
+   uv run python - "$HISTORY" > station-rows-before.csv <<'PY'
+   import sys
+   from pathlib import Path
+   from grounded_weather_forecast.serve.history import load_history, station_history
+   path = Path(sys.argv[1])
+   kept = station_history(load_history(path), path)
+   rows = kept.group_by("issued_at", "revision", "serving_build").len()
+   print(rows.sort("issued_at", "revision").write_csv(), end="")
+   PY
+   ```
+
+2. Run the older writer.
+3. To roll forward, stop the same jobs again. Move the rollback period's
+   history, index, `served_forecasts/` and `history_repairs/` together into
+   their own timestamped directory, and keep it: the issues the older writer
+   served stay in that copy and out of verification. Then put the saved
+   history and index back, and the saved `served_forecasts/` and
+   `history_repairs/` back as whole directories. Never copy saved archives
+   over the live directory: an archive the older writer left under another
+   spelling of its issue stays beside the restored one, the two disagree,
+   and every station row of that issue is lost to the archive conflict.
+4. Before restarting the jobs, confirm that `revision` and `serving_build`
+   are back, and run the step 1 command again into `station-rows-after.csv`:
+   `diff station-rows-before.csv station-rows-after.csv` must print nothing,
+   so every issue, revised ones included, replays under the build that
+   served it.
 
 ## Recover an interrupted prediction
 

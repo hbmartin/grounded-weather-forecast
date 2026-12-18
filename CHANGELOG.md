@@ -9,13 +9,23 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `verify-attribution --forecast PATH` checks a served forecast slice by
-  slice against the newest approval. It expects each slice serving can emit
-  (hourly below 96 h, daily below lead day 10, minutely `minutely_*`
-  constructions), joins values to it through the canonical lead buckets, and
-  accepts an unattributed value only as a named override: rainfall
-  reconciliation or safeguard, row fallback, pin, or a minutely construction
-  that did not apply. It also requires the issue's history rows to carry
-  this build's `serving_identity()`, and exits 1 on any problem.
+  slice against the newest approval, the release of the highest approval
+  event. It expects each slice serving can emit (hourly below 96 h, daily
+  below lead day 10, minutely `minutely_*` constructions) and joins values
+  to it through the canonical lead buckets. In an approved slice it accepts
+  an unattributed value only when the override that served it (rainfall
+  reconciliation or safeguard, row fallback, a minutely construction left
+  unapplied) names the slice's release in the point's new optional
+  `replaced_release_ids`, or a pin chose it: the same overrides also serve
+  a slice whose approval was lost, or whose minutely plan never loaded.
+  Serving records that field, omitted when empty, and a skipped minutely
+  plan says why in `selection_reasons`. The check requires every row of the
+  document in history as served by this build's `serving_identity()`, and
+  fails when an approval ledger entry cannot be read, when the newest
+  event's release is missing or is not the one serving would use, or when
+  its selections do not all parse. It reads only (no `runs.parquet` row),
+  exits 1 with `cannot check` on a malformed point, and exits 1 on any
+  problem.
 - `launch-grounded` accepts a `neighbors` mode for a runtime-root
   `ingest-neighbors` agent, logging to `logs/neighbors.log`.
 - Research note: [assessment of the comprehensive review](docs/research/review-assessment-2026-12-16.md).
@@ -299,10 +309,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   can tile, so a fractional-offset day is a lower bound under it (intervals
   aligned to the offset would tile it), and a Lord Howe change day under any
   one-hour intervals. A day whose hourly starts repeat now gets no hourly
-  sum or floor, though today still floors at its observed rain: the
-  completeness check compared sets of starts, so a repeat passed and both
-  rows were summed. Its probability stays the maximum over every contained
-  forecast, so conflicting probabilities at one start raise it.
+  sum or floor, though today still floors at its observed rain plus the
+  native minute rain before the first hourly start: the completeness check
+  compared sets of starts, so a repeat passed and both rows were summed. Its
+  probability is floored at the largest contained native minute or hourly
+  probability, so conflicting probabilities at one start floor it at the
+  larger; the floor never lowers the daily value, and measurable rain
+  already observed today sets it to 100%.
 - Evidence identity covers only the code that writes scores. `code_identity()`
   digests the static import closure of the backtest engines, blenders and
   dataset build, instead of every package file, so serving, report, dashboard
@@ -480,11 +493,52 @@ adheres to [Semantic Versioning](https://semver.org/).
   fails after the document was written and activated. The hourly wrapper
   publishes only after a zero exit, so the previous public forecast kept
   serving. It now warns `history deferred: …`, records that in the run
-  ledger, and exits 0; `publish`, appending the same issue again, retries
-  the archive. Archive writes keep the text's own line endings, so a seeded
-  CRLF alias keeps its bytes on Windows. The canonical archive is read once,
-  before any alias is removed, and that read decides both the seed and the
-  write.
+  ledger, and exits 0. The wrapper ships the document through Open Sun's
+  publisher, which appends no history, so the document waits in a new
+  repair queue, `history_repairs/`, with its exact text and the serving
+  build that produced it. Every append (the next hourly `predict`, or a
+  `publish`) completes queued documents first, oldest first, under their
+  own builds; one is dropped only when a newer document for its issue was
+  recorded after it, which it must not replace, and a document whose issue
+  still has a queued entry queues behind it. `latest_publish_attempt.json`
+  records `history_error` and `history_repairs_pending`, and the dashboard
+  raises a `serving-history` alert: amber while documents wait, or the last
+  serving run warned; red when one could not even be queued. A malformed
+  `predict_history.surrogate-issues.json` now defers history the same way
+  (`HistoryMetadataError`) and is left as found for repair, where its
+  decoder error escaped and stopped the wrapper.
+- Archive writes keep the text's own line endings, so a seeded CRLF alias
+  keeps its bytes on Windows. They are written by the history module
+  itself: the first fix added an option to `storage`, which is in the
+  evidence identity's import closure, so it rotated `code_identity()`
+  (`0.4.0+cac8bcfe79b3` to `0.4.0+1e94398a4a49`) and voided approvals for
+  an archive-only change. It is back to `0.4.0+cac8bcfe79b3`. The canonical
+  archive is read once, before any alias is removed, and that one read
+  decides the seed, the alias comparison and the write.
+- Station evidence admits only an archive the reader can replay. A legacy
+  alias seeded into the canonical name, with its removal failed, held a
+  document `load_archived_forecast` rejects, yet its rows counted until the
+  retry.
+- A station read that straddles a publish is read again. A history loaded
+  before a publish, beside the archive it wrote, credited the older
+  document's build with the newer one's unchanged rows on the issue's first
+  numbered revision. The history file is examined again after the archives
+  are read, and the read repeats, up to three times.
+- Verification gives unrecorded truth semantics the scoring default before
+  collapsing repeated rows, so a row from a history without that column and
+  its copy in a later revision count once. Collapsing compares full rows
+  only among rows sharing an issue, product, variable and time, and the
+  dashboard's verification scores the history its context already read
+  rather than reading and collapsing it again.
+- Undecided-slice warnings judge what serves each slice as `predict` does:
+  one ledger read against the current dataset. An unreadable release now
+  reads `what serves it could not be read`, not `degraded fallback serves`,
+  and a legacy approval that serving rejected after the dataset moved on is
+  no longer named as serving.
+- The rollback runbook copies and restores the history, its index,
+  `served_forecasts/` and `history_repairs/` as one set with the writers
+  stopped, replaces the archive directory whole rather than copying over
+  it, and checks that every issue's station rows return under their builds.
 
 - A station-drift verdict no longer demotes wind, gust or rain alarms. The
   neighbour cross-check judges station temperature, so it now puts truth in
@@ -592,9 +646,15 @@ adheres to [Semantic Versioning](https://semver.org/).
   0.2154 mm), so amounts keep the residual fit. The margin is narrow: the
   damped fallback had the lower MAE on wet forecast rows (92 distinct hours
   on 10 dates), and dropping 2026-12-04 alone reverses the ranking. The
-  replay used the pre-cutover providers; without WeatherAPI and Weatherbit a
-  fixed-method refit keeps the order (0.2012 against 0.2129 mm), and the
-  election is re-run on the cutover dataset before the switch. Under `seq_mcs`, which the host still runs, with fresh
+  replay used the pre-cutover providers. Without WeatherAPI and Weatherbit, a
+  fixed-method refit of all four methods at issue keeps the order:
+  `equal_weight` 0.2012, the served-expression damped blend 0.2129, the
+  residual damped blend 0.2559 and the `grounded_equal_weight` reference
+  0.2565 mm. (The first refit left that reference out.) The served-expression
+  fit's 48–96 h damped choice was an `mcs_not_separated` fallback to the best
+  reference, not an elected winner. The cutover rehearsal re-runs the
+  election under both fits on the rebuilt dataset, with an explicit proceed
+  and stop rule. Under `seq_mcs`, which the host still runs, with fresh
   wealth, 48–96 h moved the other way (the residual fit elected the damped
   fallback at 0.2594 mm, the served-expression fit `equal_weight` at 0.2052
   mm). (A retrospective replay that reconciled D2 with each fit's elected

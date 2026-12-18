@@ -180,6 +180,15 @@ moved four:
 | hourly 48–96 h | `equal_weight` (0.2052) | damped fallback (0.2154) |
 | daily D2, raw | damped fallback (4.1601) | `grounded_equal_weight` (4.1679) |
 
+Every choice in the table except the residual fit's hourly 48–96 h one is
+an `mcs_not_separated` fallback: the model confidence set did not separate
+the best candidate from the references, so the slice fell back to the best
+reference by selection loss
+([model selection](model-selection.md)). At hourly 48–96 h the residual
+fit's `equal_weight` was elected outright. Under the served-expression fit,
+`equal_weight` was no longer separated from the references, and the damped
+blend served as the best of them, not as an elected winner.
+
 The agreed rule was to keep the residual fit if the change moved any election
 to a method with higher MAE on this replay, and hourly 48–96 h did: 0.2052 mm
 became 0.2154 mm on the same board. The residual fit was kept on that rule.
@@ -193,12 +202,20 @@ zero rule existed.
 These boards were scored with the pre-cutover providers. The planned cutover
 drops WeatherAPI and Weatherbit, and WeatherAPI rain was finite in 10,502 of
 the 42,802 scored 48–96 h rows (987 of the 3,636 wet ones). A read-only refit
-of the three methods on one common set of 43,738 rows at 48–96 h keeps their
-order without the two providers. `equal_weight` scored 0.2012 mm and the
-served-expression damped fallback 0.2129 mm, against 0.2008 and 0.2108 mm
-with them. That is a fixed-method comparison, not an election. The `mcs`
-election is re-run on the cutover dataset before the switch, and a reversal
-at 48–96 h stops it.
+of the four methods at issue, including the configured `grounded_equal_weight`
+reference, on one common set of 43,738 rows at 48–96 h keeps their order
+without the two providers (MAE, mm; 2026-12-17, live matrix and config):
+
+| 48–96 h refit | `equal_weight` | damped, served-expression fit | damped, residual fit | `grounded_equal_weight` |
+|---|---|---|---|---|
+| with WeatherAPI and Weatherbit | 0.2008 | 0.2108 | 0.2539 | 0.2544 |
+| without them | 0.2012 | 0.2129 | 0.2559 | 0.2565 |
+
+That is a fixed-method comparison, not an election. Before the switch, the
+`mcs` election is re-run under both fits on the rebuilt cutover dataset
+with every candidate and reference, and the
+[cutover rehearsal](../launchd/runtime-cutover.md#rehearse) says when that
+result proceeds and when it stops the switch.
 
 That argument is specific to `mcs`. Under `seq_mcs`, the rule the host still
 runs, the same boards elect the other way at 48–96 h when each arm bets fresh

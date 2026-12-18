@@ -16,7 +16,11 @@ from grounded_weather_forecast.evaluation import (
     election_identity,
     serving_identity,
 )
-from grounded_weather_forecast.serve.history import append_history
+from grounded_weather_forecast.serve.history import (
+    HistoryDeferredError,
+    append_history,
+)
+from grounded_weather_forecast.serve.history_repairs import pending_repairs
 from grounded_weather_forecast.serve.schema import Forecast
 from grounded_weather_forecast.storage import (
     atomic_write_text,
@@ -97,7 +101,11 @@ def publish_document(
                 action=action,
                 history_rows=0,
                 served_document=document,
-                history_error=f"{type(exc).__name__}: {exc}",
+                history_error=(
+                    str(exc)
+                    if isinstance(exc, HistoryDeferredError)
+                    else f"{type(exc).__name__}: {exc}"
+                ),
             )
     action = "published_ready" if document.status == "ready" else "published_degraded"
     return PublishOutcome(action=action, history_rows=added, served_document=document)
@@ -209,7 +217,12 @@ def record_publish_attempt(
     *,
     now: datetime | None = None,
 ) -> None:
-    """Keep the latest candidate visible even when the last good output is held."""
+    """Keep the latest candidate visible even when the last good output is held.
+
+    A history failure is recorded beside publication success, with the
+    number of documents still waiting in the repair queue: printing it
+    alone left nothing for the alerts to read (2026-12-17 review).
+    """
     config.artifacts_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(
         json.dumps(
@@ -221,8 +234,18 @@ def record_publish_attempt(
                 "served_issued_at": outcome.served_document.issued_at,
                 "served_status": outcome.served_document.status,
                 "output_path": str(output_target(destination).absolute()),
+                "history_error": outcome.history_error,
+                "history_repairs_pending": _pending_count(config.predict.history_path),
             },
             indent=2,
         ),
         config.artifacts_dir / _PUBLISH_ATTEMPT,
     )
+
+
+def _pending_count(history_path: Path) -> int | None:
+    """Documents waiting in the history repair queue; ``None`` when unlistable."""
+    try:
+        return len(pending_repairs(history_path))
+    except (OSError,):  # noqa: B013 -- unknown, which the alert reports
+        return None

@@ -45,6 +45,11 @@ from grounded_weather_forecast.serve.history import (
     collapse_repeated_rows,
     load_history,
 )
+from grounded_weather_forecast.serve.history_repairs import (
+    REPAIR_DIRECTORY,
+    HistoryRepair,
+    pending_repairs,
+)
 from grounded_weather_forecast.serve.observability import (
     OBSERVABILITY_HISTORY_SCHEMA,
     ObservabilitySnapshot,
@@ -79,6 +84,9 @@ class DashboardContext:
     latest_forecast: Forecast | None = None
     station_collection: Mapping[str, object] | None = None
     latest_publish_attempt: Mapping[str, object] | None = None
+    # Served documents waiting for their history; ``None`` when the queue
+    # could not be listed.
+    history_repairs: tuple[HistoryRepair, ...] | None = ()
     releases: tuple[Mapping[str, object], ...] = ()
     alignment: Mapping[str, object] | None = None
     drift: Mapping[str, object] | None = None
@@ -334,6 +342,16 @@ def _history(config: Config, failures: list[str]) -> pl.DataFrame | None:
     return None if frame.is_empty() else collapse_repeated_rows(frame)
 
 
+def _history_repairs(
+    config: Config, failures: list[str]
+) -> tuple[HistoryRepair, ...] | None:
+    try:
+        return pending_repairs(config.predict.history_path)
+    except (OSError,):  # noqa: B013 -- named, and the alert says it is unknown
+        failures.append(f"predict/{REPAIR_DIRECTORY}")
+        return None
+
+
 def _observability_states(
     config: Config, failures: list[str]
 ) -> tuple[ObservabilitySnapshot, ...]:
@@ -506,6 +524,7 @@ def collect_context(
             unreadable,
             label="artifacts/latest_publish_attempt.json",
         ),
+        history_repairs=_history_repairs(config, unreadable),
         releases=_releases(
             config,
             unreadable,

@@ -6,6 +6,7 @@ import pytest
 from conftest import write_config
 
 from grounded_weather_forecast.reports.alerts import AlertInputs, evaluate_alerts
+from grounded_weather_forecast.serve.history_repairs import HistoryRepair
 
 NOW = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
 MANIFEST = {
@@ -663,6 +664,70 @@ def test_serving_status_alerts(tmp_path):
     (refused,) = by_panel(alerts, "serving-refused")
     assert refused.severity == "red"
     assert "NoForecastDataError" in refused.message
+
+
+def _serving_run(exit_code, error_detail):
+    return pl.DataFrame(
+        {
+            "command": ["predict"],
+            "started_at": [NOW],
+            "exit_code": [exit_code],
+            "error": [None],
+            "error_detail": [error_detail],
+        },
+        schema={
+            "command": pl.String,
+            "started_at": pl.Datetime("us", "UTC"),
+            "exit_code": pl.Int64,
+            "error": pl.String,
+            "error_detail": pl.String,
+        },
+    )
+
+
+def test_a_served_document_owing_its_history_alerts(tmp_path):
+    """A run that served its document but deferred its history exits 0, so
+    the serving alert never saw it (2026-12-17 review)."""
+    repair = HistoryRepair(
+        tmp_path / "history_repairs" / "x.json",
+        "2026-07-18T11:00:00+00:00",
+        "2026-07-18T11:00:05+00:00",
+        "build-a",
+        3,
+        "OSError: [Errno 5] Input/output error",
+        "{}",
+    )
+    deferred = "history deferred: OSError: [Errno 5] Input/output error; repair queued"
+    alerts = evaluate_alerts(
+        make_inputs(tmp_path, runs=_serving_run(0, deferred), history_repairs=(repair,))
+    )
+    (owed,) = by_panel(alerts, "serving-history")
+    assert owed.severity == "amber"
+    assert "1 served document(s); oldest 2026-07-18T11:00:00+00:00" in owed.message
+    assert not by_panel(alerts, "serving-refused")
+
+
+def test_a_history_that_nothing_will_complete_is_red(tmp_path):
+    lost = "history deferred: OSError: disk; repair not queued: OSError: disk"
+    alerts = evaluate_alerts(
+        make_inputs(tmp_path, runs=_serving_run(0, lost), history_repairs=())
+    )
+    (owed,) = by_panel(alerts, "serving-history")
+    assert owed.severity == "red"
+    assert "no repair queued" in owed.message
+
+
+def test_a_serving_warning_without_a_queue_entry_is_amber(tmp_path):
+    warned = "history deferred: ForecastArchiveError: invalid archived forecast"
+    alerts = evaluate_alerts(
+        make_inputs(tmp_path, runs=_serving_run(0, warned), history_repairs=())
+    )
+    (owed,) = by_panel(alerts, "serving-history")
+    assert owed.severity == "amber"
+    assert owed.message == f"last serving run warned: {warned}"
+    unlisted = evaluate_alerts(make_inputs(tmp_path, history_repairs=None))
+    (unknown,) = by_panel(unlisted, "serving-history")
+    assert unknown.severity == "info"
 
 
 def test_artifacts_stale_on_fingerprint_drift(tmp_path):

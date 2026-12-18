@@ -4,8 +4,10 @@
 document is the union over its points, so one attributed point made it
 non-empty while whole products served unattributed. This joins each served
 value to the newest approval through the lead buckets serving uses
-(``leads``), and accounts for every value that does not carry its slice's
-release by a named override.
+(``leads``). In an approved slice, a value without the slice's release
+passes only when its ``replaced_release_ids`` names that release (an
+override that stood in for it) or a config pin chose it; elsewhere a named
+override is enough.
 """
 
 from collections import Counter
@@ -13,6 +15,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 import polars as pl
 
@@ -25,8 +28,15 @@ from grounded_weather_forecast.leads import (
     hourly_bucket,
     minutely_bucket,
 )
-from grounded_weather_forecast.serve.approvals import read_approval_snapshot
-from grounded_weather_forecast.serve.history import load_history
+from grounded_weather_forecast.serve.approvals import (
+    ApprovalEvent,
+    read_approval_snapshot,
+)
+from grounded_weather_forecast.serve.history import (
+    forecast_to_rows,
+    load_history,
+    unrecorded_rows,
+)
 from grounded_weather_forecast.serve.predict import DAILY_HORIZON_DAYS
 from grounded_weather_forecast.serve.rainfall import (
     ACCUMULATION_FLOOR,
@@ -40,6 +50,15 @@ from grounded_weather_forecast.serve.schema import Forecast
 from grounded_weather_forecast.serve.selection import _selections_from_release
 
 type SliceKey = tuple[str, str, str]
+
+
+class ApprovedSlices(NamedTuple):
+    """The newest approval, its servable slices, and what is wrong with it."""
+
+    release_id: str | None
+    slices: dict[SliceKey, str]
+    issues: tuple[str, ...] = ()
+
 
 # Values reconciliation sets after selection; each drops the release it
 # replaced (``rainfall._set_rain``), so their points carry none.
@@ -58,9 +77,11 @@ _SAFEGUARD_PREFIX = "rainfall fallback:"
 # ``predict._fallback_selection``: the approved method gave no value for one
 # row. A slice that lost its approval says "no backtest evidence" instead.
 _ROW_FALLBACK_PREFIX = "degraded fallback:"
-# A minutely plan that did not apply (``predict._minutely_construction``): the
-# hourly path was already anchored, or no observation was fresh enough.
+# Minute paths that stand in for a minutely plan (``predict._skipped_plan``):
+# the hourly path was already anchored, or no observation was fresh enough.
 _MINUTELY_PATHS = frozenset({"anchored_hourly_blend", "minutely_interp"})
+# Reasons of values a config pin chose, directly or through a fallback.
+_PINNED_MARKERS = (" (pinned) gave no value", "pinned minutely plan ")
 _MINUTELY_FIELDS = (
     "temp_c",
     "humidity_pct",
@@ -81,6 +102,7 @@ class ServedValue:
     method: str
     release_id: str | None
     reason: str
+    replaced_release_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,20 +132,30 @@ class SliceAttribution:
 
 @dataclass(frozen=True, slots=True)
 class HistoryAttribution:
-    """The history rows the document's issue appended, and their builds."""
+    """Whether this build recorded every row of the document for its issue.
+
+    Counting the issue's rows and their builds passed a history holding a
+    few of the document's rows, or another document's (2026-12-17 review).
+    ``missing`` counts the document's rows no row by ``expected_build``
+    reproduces; other revisions of the issue may sit beside them.
+    """
 
     issued_at: datetime
     rows: int
     builds: tuple[str | None, ...]
     expected_build: str
+    document_rows: int = 0
+    missing: int = 0
 
     @property
     def problem(self) -> str | None:
         if self.rows == 0:
             return f"no history rows for {self.issued_at.isoformat()}"
-        if self.builds != (self.expected_build,):
-            shown = ", ".join(str(build) for build in self.builds)
-            return f"history rows served by {shown}, not {self.expected_build}"
+        if self.missing:
+            return (
+                f"history lacks {self.missing} of the document's"
+                f" {self.document_rows} rows as served by {self.expected_build}"
+            )
         return None
 
 
@@ -132,10 +164,13 @@ class AttributionReport:
     release_id: str | None
     slices: tuple[SliceAttribution, ...]
     history: HistoryAttribution | None = None
+    approval_issues: tuple[str, ...] = ()
 
     @property
     def problems(self) -> tuple[str, ...]:
-        found = [] if self.release_id is not None else ["no approved release"]
+        found = [f"approval ledger: {issue}" for issue in self.approval_issues]
+        if self.release_id is None:
+            found.append("no approved release")
         found += [
             f"{'.'.join(item.key)}: {problem}"
             for item in self.slices
@@ -169,23 +204,52 @@ def servable(key: SliceKey, method_id: str) -> bool:
             return False
 
 
-def approved_slices(config: Config) -> tuple[str | None, dict[SliceKey, str]]:
+def approved_slices(config: Config) -> ApprovedSlices:
     """The newest approval's release ID, and its servable slices' release IDs.
 
     Compatibility is not filtered here: an approval the candidate cannot
-    honour shows up as its slices serving something else.
+    honour shows up as its slices serving something else. What the ledger
+    cannot vouch for is returned as issues: entries it could not read; a
+    newest approval event whose release is missing, unreadable or not the
+    record serving would use; selections that do not parse. Each left the
+    check comparing against an older or partial approval, and passing
+    (2026-12-17 reviews).
     """
-    records = read_approval_snapshot(config.artifacts_dir / "releases").records()
+    snapshot = read_approval_snapshot(config.artifacts_dir / "releases")
+    issues = [issue.diagnostic() for issue in snapshot.diagnostics]
+    records = snapshot.records()
+    newest = max(snapshot.events, key=_event_order, default=None)
+    if newest is not None and (
+        not records or records[0].approval_id != newest.approval_id
+    ):
+        issues.append(
+            f"newest approval {newest.approval_id} (#{newest.sequence}) names"
+            f" release {newest.release_id}, which the ledger cannot supply"
+        )
     if not records:
-        return None, {}
+        return ApprovedSlices(None, {}, tuple(issues))
     release = records[0].release
     release_id = str(release["release_id"])
     selections = _selections_from_release(release) or {}
-    return release_id, {
+    raw = release.get("selections")
+    count = len(raw) if isinstance(raw, dict) else 0
+    if not selections:
+        issues.append(f"release {release_id} has no readable selections")
+    elif len(selections) < count:
+        issues.append(
+            f"release {release_id}: {count - len(selections)} of {count}"
+            " selections cannot be read"
+        )
+    slices = {
         key: choice.release_id or release_id
         for key, choice in selections.items()
         if servable(key, choice.method_id)
     }
+    return ApprovedSlices(release_id, slices, tuple(issues))
+
+
+def _event_order(event: ApprovalEvent) -> tuple[int, str]:
+    return event.sequence, event.approval_id
 
 
 def served_values(forecast: Forecast) -> Iterator[ServedValue]:
@@ -214,6 +278,7 @@ def _point_values(
     methods: Mapping[str, str] = getattr(point, "methods", {})
     releases: Mapping[str, str] = getattr(point, "release_ids", {})
     reasons: Mapping[str, str] = getattr(point, "selection_reasons", {})
+    replaced: Mapping[str, str] = getattr(point, "replaced_release_ids", {})
     for variable, value in values.items():
         if value is not None:
             yield ServedValue(
@@ -221,6 +286,7 @@ def _point_values(
                 methods.get(variable, "unknown"),
                 releases.get(variable),
                 reasons.get(variable, ""),
+                replaced.get(variable),
             )
 
 
@@ -239,23 +305,39 @@ def _override(value: ServedValue) -> str | None:
     return None
 
 
+def _pinned(value: ServedValue) -> bool:
+    return value.reason == _PIN_REASON or any(
+        marker in value.reason for marker in _PINNED_MARKERS
+    )
+
+
 def _attribute(
     key: SliceKey, approved: str | None, values: list[ServedValue]
 ) -> SliceAttribution:
+    """Count a slice's values by how they relate to its approval.
+
+    In an approved slice an override counts only when it names the release
+    it replaced, or a pin chose it: the row fallback and the rainfall
+    safeguard are also what serves a slice whose approval was lost, so a
+    reason alone hid that loss (2026-12-17 review).
+    """
     attributed = 0
     overrides: Counter[str] = Counter()
     unexplained: Counter[str] = Counter()
     for value in values:
+        label = _override(value) or value.method
         if approved is not None and value.release_id == approved:
             attributed += 1
         elif value.release_id is not None:
             unexplained[f"release {value.release_id}"] += 1
-        elif (override := _override(value)) is not None:
-            overrides[override] += 1
-        elif approved is None:
-            overrides[value.method] += 1
+        elif approved is None or value.replaced_release_id == approved:
+            overrides[label] += 1
+        elif _pinned(value):
+            overrides["pin"] += 1
+        elif value.replaced_release_id is not None:
+            unexplained[f"{label} replacing release {value.replaced_release_id}"] += 1
         else:
-            unexplained[f"{value.method}: {value.reason or 'no reason'}"] += 1
+            unexplained[f"{label}: {value.reason or 'no reason'}"] += 1
     return SliceAttribution(
         key,
         approved,
@@ -271,6 +353,8 @@ def attribution_report(
     release_id: str | None,
     approved: Mapping[SliceKey, str],
     history: HistoryAttribution | None = None,
+    *,
+    approval_issues: tuple[str, ...] = (),
 ) -> AttributionReport:
     """Every approved slice, served or not, then every other served slice."""
     served: dict[SliceKey, list[ServedValue]] = {}
@@ -281,6 +365,7 @@ def attribution_report(
         release_id,
         tuple(_attribute(key, approved.get(key), served.get(key, [])) for key in keys),
         history,
+        approval_issues,
     )
 
 
@@ -303,7 +388,9 @@ def report_lines(report: AttributionReport) -> list[str]:
         builds = ", ".join(str(build) for build in history.builds) or "none"
         lines.append(
             f"history {history.issued_at.isoformat()}: {history.rows} rows,"
-            f" served by {builds} (expected {history.expected_build})"
+            f" served by {builds}; {history.document_rows - history.missing}"
+            f" of the document's {history.document_rows} rows as served by"
+            f" {history.expected_build}"
         )
     return lines
 
@@ -311,8 +398,15 @@ def report_lines(report: AttributionReport) -> list[str]:
 def history_attribution(
     path: Path, forecast: Forecast, expected_build: str
 ) -> HistoryAttribution:
-    """The rows recorded for the document's issue, and the builds that served them."""
+    """Whether every row of the document was recorded by ``expected_build``."""
     issued_at = datetime.fromisoformat(forecast.issued_at).astimezone(UTC)
     rows = load_history(path).filter(pl.col("issued_at") == issued_at)
     builds = tuple(sorted(set(rows["serving_build"].to_list()), key=str))
-    return HistoryAttribution(issued_at, rows.height, builds, expected_build)
+    return HistoryAttribution(
+        issued_at,
+        rows.height,
+        builds,
+        expected_build,
+        forecast_to_rows(forecast).height,
+        unrecorded_rows(rows, forecast, expected_build).height,
+    )

@@ -6,6 +6,7 @@ import pytest
 from conftest import utc, write_config
 
 import grounded_weather_forecast.cli as cli_module
+import grounded_weather_forecast.serve.history as history_module
 import grounded_weather_forecast.serve.publish as publish_module
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.serve.history import load_history
@@ -373,6 +374,38 @@ def test_publish_history_failure_still_records_attempt_and_schedules_recovery(
     assert scheduled
     assert "document published but history failed" in capsys.readouterr().err
     assert (config.artifacts_dir / "latest_publish_attempt.json").exists()
+
+
+def test_publish_records_its_history_error_and_the_repair_queue(tmp_path, monkeypatch):
+    """Publish printed its history error and kept it out of
+    latest_publish_attempt.json, so nothing downstream could tell a
+    published document whose history is still owed (2026-12-17 review)."""
+    config = write_config(tmp_path)
+    monkeypatch.setattr(
+        cli_module, "_forecast_document", lambda *_args, **_kwargs: forecast()
+    )
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(history_module, "_write_archive", full_disk)
+    destination = tmp_path / "forecast.json"
+    code = main(
+        [
+            "--config",
+            str(tmp_path / "config.toml"),
+            "publish",
+            "--out",
+            str(destination),
+        ]
+    )
+    assert code == 1
+    attempt = json.loads(
+        (config.artifacts_dir / "latest_publish_attempt.json").read_text()
+    )
+    assert attempt["action"] == "published_ready"
+    assert "No space left on device; repair queued" in attempt["history_error"]
+    assert attempt["history_repairs_pending"] == 1
 
 
 def test_publish_corrupt_dataset_schedules_repair(tmp_path, monkeypatch):

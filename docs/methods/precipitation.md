@@ -380,10 +380,12 @@ steps. Minute intervals use `(start, end]`; hourly day membership uses
     row's Unix timestamp as given, and the matrix can combine starts from
     different providers. A repeated start is refused: that day gets no
     hourly sum or hourly floor, since summing both rows could count one
-    hour's rain twice. Today still keeps the rain already observed as its
-    floor. The daily probability is the maximum over every contained hourly
-    forecast, so conflicting probabilities at one start raise it to the
-    higher one.
+    hour's rain twice. Today still keeps the rain already observed, plus the
+    native minute rain between the issue and the first hourly start, as its
+    floor. The daily probability is floored at the largest contained native
+    minute or hourly probability, so conflicting probabilities at one start
+    floor it at the higher one. The floor never lowers the daily value, and
+    measurable rain already observed today sets it to 100%.
   - Alignment is a separate property. The archive's hourly intervals start
     on whole UTC hours: every valid time in the live matrix on 2026-12-17
     (927,499 rows) and every hourly point in the 2,473 retained served

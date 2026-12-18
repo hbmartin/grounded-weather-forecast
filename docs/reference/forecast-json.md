@@ -148,6 +148,7 @@ JSON on stdout. See the [FAQ](../faq.md#why-does-my-forecast-say-degraded).
 | `selection_reasons` | `{variable: str}` | why that method was chosen |
 | `release_ids` | `{variable: release_id}` | which promotion justified it |
 | `truth_semantics` | `{variable: "inst"\|"mean"}` | what the number is *measuring* |
+| `replaced_release_ids` | `{variable: release_id}`, optional | the approved release a serving override stood in for: a row fallback, the rainfall safeguard, a rainfall reconciliation. Omitted when empty, so a document without overrides is unchanged. `verify-attribution` accepts such an override in an approved slice only when it names that slice's release |
 
 A real point:
 
@@ -230,7 +231,7 @@ Same shape as `hourly[]`, keyed by local day:
 |---|---|---|
 | `date_local` | `YYYY-MM-DD` | the **local** calendar day, per `timezone` |
 | `lead_days` | int | days ahead |
-| `values`, `methods`, `quantiles`, `quantiles_source`, `selection_reasons`, `release_ids`, `truth_semantics` | as above | |
+| `values`, `methods`, `quantiles`, `quantiles_source`, `selection_reasons`, `release_ids`, `truth_semantics`, `replaced_release_ids` | as above | |
 
 Typical variables: `temp_max_c`, `temp_min_c`, `pop`, `precip_sum_mm`.
 
@@ -289,6 +290,7 @@ A flatter shape, because the minutely product serves a fixed variable set.
 | `release_ids` | `{variable: release_id}` | the release selecting the method actually used |
 | `selection_reasons` | `{variable: str}` | the selected method's reason, including blocked live replacements |
 | `truth_semantics` | `{variable: "inst"}` | truth target for the attributed selection |
+| `replaced_release_ids` | `{variable: release_id}`, optional | the release of an approved minutely construction serving left unapplied (the hourly path was already anchored, or no observation was fresh enough); `selection_reasons` then says which. Omitted when empty |
 
 `precip_intensity_mmh` is an **intensity** (mm/hour), not an accumulation — the
 only place the units differ from the hourly block. Divide by 60 for the one-minute

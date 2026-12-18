@@ -1209,30 +1209,36 @@ def undecided_labels(
     Rendered when printed, against the approvals current then: a skip
     printed the labels its election rendered, so after another backtest
     approved those slices it still named the degraded fallback
-    (2026-12-17 review).
+    (2026-12-17 review). Serving is resolved as ``predict`` resolves it,
+    from one ledger read against the current dataset: matching each slice
+    against the dataset it was elected on kept a legacy approval that
+    serving had rejected, and an unreadable release read as no approval,
+    so the label said the degraded fallback serves (2026-12-17 review).
+    Each slice's dataset stays its election provenance.
     """
+    entries = list(undecided)
+    if not entries:
+        return ()
     pins = _pins(config)
-    by_dataset: dict[str, list[UndecidedSlice]] = {}
-    for entry in undecided:
-        by_dataset.setdefault(entry.dataset, []).append(entry)
-    labels: list[str] = []
-    for dataset, entries in sorted(by_dataset.items()):
-        try:
+    try:
+        snapshot = read_approval_snapshot(config.artifacts_dir / "releases")
+        if snapshot.diagnostics:
+            serving = _unknown_serving(pins, snapshot.diagnostics[0].category)
+        else:
             serving = _undecided_serving(
-                _approved_choices(config, semantics, dataset), pins
+                _approved_choices(config, semantics, snapshot=snapshot), pins
             )
-        except (OSError, ValueError, pl.exceptions.PolarsError) as error:
-            # A warning must not fail the run it warns about, and a skip
-            # reads no approvals otherwise; the slices still print.
-            serving = _unknown_serving(pins, error)
-        labels.extend(_undecided_labels(entries, serving=serving))
-    return tuple(labels)
+    except (OSError, ValueError, pl.exceptions.PolarsError) as error:
+        # A warning must not fail the run it warns about, and a skip
+        # reads no approvals otherwise; the slices still print.
+        serving = _unknown_serving(pins, type(error).__name__)
+    return _undecided_labels(entries, serving=serving)
 
 
 def _unknown_serving(
-    pins: Mapping[tuple[str, str], str], error: Exception
+    pins: Mapping[tuple[str, str], str], cause: str
 ) -> Callable[[SliceKey], str | None]:
-    unknown = f"what serves it could not be read: {type(error).__name__}"
+    unknown = f"what serves it could not be read: {cause}"
 
     def serving(key: SliceKey) -> str | None:
         return None if key[:2] in pins else unknown

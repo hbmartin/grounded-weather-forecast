@@ -186,12 +186,16 @@ def test_only_finite_guarded_rows_record_attribution_loss(daily, removed):
         release_ids=[None] * 3,
         quantiles=[{}] * 3,
         guarded_release_ids=removed,
+        replaced_release_ids=tuple(release or None for release in removed),
     )
     name = "precip_sum_mm" if daily else "precip_mm"
     spec = daily_variable(name) if daily else hourly_variable(name)
     unrelated = "temp_max_c" if daily else "temp_c"
     unrelated_spec = daily_variable(unrelated) if daily else hourly_variable(unrelated)
-    blended = {name: blend, unrelated: replace(blend, guarded_release_ids=())}
+    blended = {
+        name: blend,
+        unrelated: replace(blend, guarded_release_ids=(), replaced_release_ids=()),
+    }
     variables = {name: spec, unrelated: unrelated_spec}
     points = [
         DailyPoint(str(NOW.date()), 0, **_point_fields(blended, variables, i))
@@ -205,6 +209,12 @@ def test_only_finite_guarded_rows_record_attribution_loss(daily, removed):
     assert not effects.guarded_release_removed
     _record_rainfall_guards(blended, points, effects)
     assert effects.guarded_release_removed == bool(removed and removed[2] is not None)
+    # Finite rows name the release the safeguard replaced; null rows do not.
+    assert [point.replaced_release_ids for point in points] == [
+        {},
+        {},
+        {name: "removed"} if removed and removed[2] == "removed" else {},
+    ]
 
 
 @pytest.mark.parametrize("daily", [False, True])
@@ -2455,7 +2465,13 @@ class TestMinutelyPromotedPlan:
         assert points[0].temp_c == pytest.approx(19.0 + 1.0 / 60.0, abs=0.001)
         assert points[0].methods["temp_c"] == "anchored_hourly_blend"
         assert not points[0].release_ids
-        assert not points[0].selection_reasons
+        # ...but it says which plan it skipped and why, so a verifier can
+        # tell the skip from a plan that never loaded (2026-12-17 review).
+        assert points[0].replaced_release_ids == {"temp_c": "minute-release"}
+        assert points[0].selection_reasons == {
+            "temp_c": "approved minutely plan minutely_anchor_full not applied:"
+            " the hourly path is already anchored, so the minutes only interpolate it"
+        }
 
     def test_persistence_plan_overrides_an_anchored_path(self, la_config):
         """Persistence ignores the hourly path, so it cannot double-anchor:
@@ -2508,6 +2524,8 @@ class TestMinutelyPromotedPlan:
         assert points[0].temp_c == pytest.approx(19.0 + 1.0 / 60.0, abs=0.001)
         assert points[0].methods["temp_c"] == "minutely_interp"
         assert not points[0].release_ids
+        assert points[0].replaced_release_ids == {"temp_c": "minute-release"}
+        assert "no observation is fresh enough" in points[0].selection_reasons["temp_c"]
 
     def test_bucket_scoped_plan_leaves_other_buckets_on_the_fallback(self, la_config):
         from grounded_weather_forecast.serve.predict import minutely_product
@@ -3175,3 +3193,11 @@ class TestAbstentionFallback:
         assert resolved[0].method_id == "equal_weight"
         assert resolved[0].release_id is None
         assert resolved[1] is chosen[1]
+        # The row fallback keeps the release it stood in for (2026-12-17
+        # review); the safeguard's removed release wins when both apply.
+        assert module._replaced_releases(chosen, resolved, ()) == ("r", None)
+        guarded = [Selection("equal_weight", "rainfall fallback: thin")] * 2
+        assert module._replaced_releases(guarded, guarded, ("s", None)) == (
+            "s",
+            None,
+        )
