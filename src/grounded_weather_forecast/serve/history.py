@@ -1210,9 +1210,7 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
     (2026-12-18 review).
     """
     waiting: set[str] = set()
-    if not (listed := queued_repairs(path)):
-        return waiting
-    for issue, entries in _by_issue(listed).items():
+    for issue, entries in _by_issue(queued_repairs(path)).items():
         if issue is None:
             # Nothing to hold back; the alert lists it.
             for entry in entries:

@@ -1004,6 +1004,13 @@ def test_a_later_entry_starts_without_an_earlier_entry_s_note(tmp_path, monkeypa
     )
     assert _next_hour(path) == [_completed()]
     assert not notes.exists()
+    # So is one beside an empty queue, as an issue-keyed note of the first
+    # version may be.
+    notes.write_text(
+        json.dumps({_issue(): {"last_error": "old", "last_tried_at": "t"}})
+    )
+    assert _next_hour(path) == []
+    assert not notes.exists()
 
 
 @pytest.mark.parametrize("legacy", [False, True])
