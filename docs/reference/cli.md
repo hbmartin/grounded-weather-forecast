@@ -1807,8 +1807,15 @@ The queue keeps the order documents were served in:
   taken` or `repair not queued: the repair queue could not be listed: …`.
 - A document identical to its issue's newest queued entry is a retry and
   keeps that entry (`repair already queued`) only while that entry is still
-  to run and the archive still holds what it expects to replace (what it
-  held when queued, or the document itself). When the archive cannot be
+  to run and the archive still holds what it expects to replace: the
+  document itself, or what it held when queued, judged as the drain judges
+  it (below). An archive rewritten since the entry's `archive_stamp`, or an
+  entry without a stamp beside an archive whose time can be read, queues
+  the document again with a fresh stamp: matched on the digest alone, a
+  retry after an older build served its document again byte for byte kept
+  the entry, the drain dropped it as served again, and readers had the
+  document the archive lacked; and an entry queued before stamps never
+  gained one, so the copy it held stayed held. When the archive cannot be
   read, the same document is queued again with that entry's
   `archive_before`, marked `baseline_unread: true` (another one while the
   archive is still unread adds nothing): it is a retry made before
@@ -1818,20 +1825,30 @@ The queue keeps the order documents were served in:
   completes it as usual; any other archive holds its issue back (`… was
   served again while the archive of … could not be read, so whether it
   came before or after the archive's document (…) cannot be told …`):
-  set its `archive_before` to the digest the message gives if it was served
-  last, or its `outcome` to `dropped` to keep the archive. An entry of the
-  issue behind it, still to run and queued with the archive read as it is
-  now, settles it when nothing served the issue since that entry was
-  queued (no archive at all, or the archive's modification time is the one
-  it recorded): that entry was served after both, and completes after the
-  copy whatever the copy does, so the copy completes too, keeping its
-  revision, and then that entry. Otherwise the hold names that entry and
-  why it does not settle the copy (`… read the archive as it is now, but
-  the archive was written again since …`, or it recorded no time). Held
-  regardless, the copy stopped that entry, and stations went on scoring the
-  older build's document; dropped, a different later document lost the
-  copy's revision; settled on the digest alone, the older build serving its
-  document again byte for byte went unseen. Queued with no
+  the message gives two JSON objects to merge into the entry's file: the
+  first, `{"archive_before": "<digest>", "archive_stamp": null}`, if it was
+  served last, and the second, `{"outcome": "dropped"}`, to keep the
+  archive. The stamp goes too: after a byte-identical rewrite the digest
+  can already be the entry's own `archive_before`, and its stamp, still
+  showing the rewrite, held the issue again. Any entry of the issue behind
+  it, every one considered, still to run and queued with the archive read
+  as it is now, settles it when nothing served the issue since that entry
+  was queued (no archive at all, or the archive's modification time is the
+  one it recorded): that entry was served after both and archives the
+  issue, so the copy records its rows without writing the archive
+  (`outcome: recorded`, `recorded the queued history of … without
+  archiving it: <entry>, served after it with nothing served since,
+  archives the issue`), keeping its revision. Otherwise the hold names the
+  newest such entry and why it does not settle the copy (`… read the
+  archive as it is now, but the archive was written again since …`, or it
+  recorded no time). Held regardless, the copy stopped that entry, and
+  stations went on scoring the older build's document; dropped, a
+  different later document lost the copy's revision; settled on the
+  digest alone, the older build serving its document again byte for byte
+  went unseen; settled on the first such entry alone, a stale one hid a
+  later one's evidence; completed, the copy's archive stayed in place, for
+  stations to score, when writing the settling entry's archive then
+  failed. Queued with no
   baseline it replaced a document an older build served after it, and
   taken for a retry it was lost when served after one. Any other document, including
   one served again after a newer one of its issue, after its own entry
@@ -1859,19 +1876,25 @@ The queue keeps the order documents were served in:
   again after it was queued: its archive holds the same bytes, rewritten
   since`). A stamp counts only for the baseline it names, so setting
   `archive_before` by hand leaves no evidence rather than stale evidence;
-  archives copied with their times, as the rollback snapshot copies them,
-  keep it. Cases that still cannot be told apart: an entry queued while
+  archives keep their times through the rollback snapshot, whose restore
+  gives each the time it recorded. The time comes from the same open file
+  as bytes that must match the digest; when it cannot be read, an entry
+  stamped for that baseline waits (`… cannot read the time of the archive
+  of …`) instead of being dropped, since a failed lookup is no rewrite, and
+  a document queued then keeps the baseline without a stamp. Cases that
+  still cannot be told apart: an entry queued while
   the archive was unreadable always completes; a writer that leaves an
   unchanged archive untouched (no build that ignores the queue does)
   serving the baseline again looks like no change, as does an older build
   serving again exactly the document the last completed entry ahead of it
   archived, or the baseline of an entry queued without a stamp. Each entry records its outcome
-  (`outcome`: `completed` or `dropped`) durably before the next runs, after
+  (`outcome`: `completed`, `dropped`, or `recorded` for a settled copy)
+  durably before the next runs, after
   flushing the history, the issue's archive and both directories (with
   `F_FULLFSYNC` on macOS, whose `fsync` leaves data in the drive's cache;
   `fsync` elsewhere, or where the file system refuses it). A completed
-  repair needs every one of them, opened directly; a dropped one passes
-  over only missing files. So, on storage that honours those flushes, a
+  repair needs every one of them, opened directly; a dropped or recorded
+  one passes over only missing files. So, on storage that honours those flushes, a
   power loss cannot keep the outcome and lose the repair. A flush that
   fails keeps the entry to run again. Any other `outcome` value makes the
   entry unusable, holding its issue. An entry with an outcome never runs
@@ -1909,9 +1932,10 @@ The queue keeps the order documents were served in:
   whose issue has a canonical file it did not expect cannot tell a round-11
   retry's copy of the legacy file from another build's document, so it is
   neither completed nor dropped: it waits with `AmbiguousRepairError: …`,
-  which names the archive's current digest. Set the entry's
-  `archive_before` to that digest to complete it, or move the entry aside
-  to keep the archive.
+  which names the archive's current digest. Merge the first JSON object it
+  gives (`{"archive_before": "<digest>", "archive_stamp": null}`) into the
+  entry's file to complete it, or the second (`{"outcome": "dropped"}`) to
+  keep the archive.
 - A repair counts as complete only once the issue's archive reads back as
   its document: beside a corrupt legacy-named file it waits, with the
   reader's error, until the file is fixed or moved aside.
@@ -2339,10 +2363,12 @@ absent, and none may be a link.
   snapshot's files too), and a `SNAP` that exists, which it leaves as it
   is (it may be a completed save). It records the set's
   exact inventory in `INVENTORY.json`: every path's type, every file's size
-  and SHA-256, and each missing member as absent; only a missing member
+  and SHA-256, each archive's modification time in nanoseconds (the repair
+  queue reads a later time as another build serving the issue), and each
+  missing member as absent; only a missing member
   counts as absent, and any other error reading one stops the save. It
-  copies the members that exist, checks the copy against the inventory,
-  flushes every file and directory the inventory records, deepest first,
+  copies the members that exist, checks the copy against the inventory
+  (times aside: restore gives them back), flushes every file and directory the inventory records, deepest first,
   then `SNAP` and its parent (`F_FULLFSYNC` on macOS; any failure stops the
   save), and writes `COMPLETE`, holding the inventory's SHA-256, last,
   flushed with its directory. A save that fails after creating `SNAP`
@@ -2352,13 +2378,18 @@ absent, and none may be a link.
 - `restore` refuses a snapshot without a `COMPLETE` that names its
   inventory, or whose content differs from it in any way (a missing,
   extra, changed or retyped path, at its top level too, where only
-  `INVENTORY.json`, `COMPLETE` and the saved members belong), and an `AWAY`
+  `INVENTORY.json`, `COMPLETE` and the saved members belong; an archive's
+  time aside), and an `AWAY`
   that exists or is on another volume than the history, before touching a
   live file. It then takes the history lock, stages the saved members in
-  a `.restore-*` directory beside the live ones and checks them against
-  the inventory, renames every live member into `AWAY`, then each staged
-  member into place, never onto an existing path, and checks the restored
-  set. A member recorded absent stays absent. `SIGINT`, `SIGTERM` and
+  a `.restore-*` directory beside the live ones, gives each staged archive
+  the time the inventory records, and checks them against the inventory,
+  times included, so a snapshot copied without its times (to another
+  volume, or by another tool) restores with them; a restore that kept a
+  changed time had reported success, and the next drain dropped the
+  pending forecast as served again. It renames every live member into
+  `AWAY`, then each staged member into place, never onto an existing path,
+  and checks the restored set, times included. A member recorded absent stays absent. `SIGINT`, `SIGTERM` and
   `SIGHUP` wait until the swap and its check end. Any failure or exception
   in them, the check's included, undoes every rename, newest first. When
   an undo fails, it stops there and writes the moves that remain, with

@@ -559,16 +559,23 @@ adheres to [Semantic Versioning](https://semver.org/).
   for an operator when the archive then holds something else, since it
   may have been served before or after an older build's document, unless
   an entry behind it, queued with the archive read as it is now and with
-  its recorded archive time unchanged, settles it: the copy then
-  completes, keeping its revision, and that entry after it. Entries record
-  `archive_stamp` (the canonical archive's modification time, for its
-  baseline): bf1547e rewrites the archive at every serving, so an entry
+  its recorded archive time unchanged, settles it (every such entry is
+  considered): the copy then records its rows without archiving
+  (`outcome: recorded`), keeping its revision, and that entry archives the
+  issue, so a failure writing that entry's archive leaves the archive as
+  it was. Entries record `archive_stamp` (the canonical archive's
+  modification time, for its baseline, read from the same open file as
+  its bytes): bf1547e rewrites the archive at every serving, so an entry
   whose archive holds its baseline but was rewritten since is dropped as
-  served again. The
+  served again, and a retry of its document is queued again with a fresh
+  stamp, as is a retry of an entry queued without one; an archive whose
+  time cannot be read makes a stamped entry wait. Hold messages give the
+  JSON to merge into the entry, clearing its stamp with its baseline. The
   rollback runbook finds the jobs' history and saves and restores the
   served-history set with the new `scripts/history_snapshot.py` (`where`,
   `save`, `restore`, `recover`):
-  - an exact inventory (types, sizes, SHA-256, absences) and a `COMPLETE`
+  - an exact inventory (types, sizes, SHA-256, archive modification times,
+    which restore gives back, absences) and a `COMPLETE`
     marker written last, after every file and directory the inventory
     records is flushed, and removed when its own publication fails; an
     existing snapshot is refused and left as it is;

@@ -1681,7 +1681,7 @@ def _superseded(
     completes; the rollback runbook keeps older builds off the queue's
     history. An older build serving again exactly the document archived
     when the entry was queued shows only in the archive's modification time
-    (``_rewritten``), and is seen when the entry recorded it; one serving
+    (``_stamp_moved``), and is seen when the entry recorded it; one serving
     again the document the queue last archived ahead of it cannot be seen.
 
     An entry queued as absent before legacy files were tracked

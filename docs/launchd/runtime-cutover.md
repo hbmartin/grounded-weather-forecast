@@ -372,8 +372,10 @@ writer on its own copy, as below, avoids both.
    the live history before going on. Keep `HISTORY` for every step below;
    `--history` must be absolute, since a relative path resolved from
    another checkout names another runtime. `save` records the set's exact
-   inventory (every path's type, and every file's size and SHA-256; a
-   member that does not exist as absent: the queue directory is created on
+   inventory (every path's type, every file's size and SHA-256, and each
+   archive's modification time, which `restore` gives back, since the
+   repair queue reads a later one as another build serving; a member that
+   does not exist as absent: the queue directory is created on
    first use, and the notes file only when a note has nowhere else to go),
    copies the members that exist, checks and flushes the copy, and writes
    `COMPLETE` last. It refuses while a job holds the history lock, a
