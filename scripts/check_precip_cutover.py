@@ -283,7 +283,7 @@ def checker_digest() -> str:
 
 def committed(
     config: Config,
-    config_paths: Sequence[Path],
+    config_paths: tuple[Path, Path],
     current: Mapping[str, str],
     checker: str,
     commit: Callable[[], None],
@@ -320,27 +320,39 @@ def committed(
 
 
 def config_changes(
-    config_paths: Sequence[Path], current: Mapping[str, str]
+    config_paths: tuple[Path, Path], current: Mapping[str, str]
 ) -> list[str]:
-    """How the config on disk now scores or elects otherwise than the run
-    did: replaced during the fits, it left a PROCEED and a receipt for
-    settings no longer deployed (2026-12-18 review). Both the path given and
-    the file it named at the start are read: a symlink retargeted during the
-    fits passed when only the first target was read again (2026-12-18
-    review)."""
+    """How the config now differs from the one the run checked:
+    ``config_paths`` is the ``--config`` path as given and the file it named
+    at the start, whose checkout's dataset was verified.
+
+    Replaced during the fits, the config left a PROCEED and a receipt for
+    settings no longer deployed (2026-12-18 review). A symlink retargeted
+    during them names another checkout, whose dataset the run never
+    verified, even when its config reads the same: comparing identities
+    alone approved the first checkout's dataset after the link named the
+    second (2026-12-18 review), so a changed target is itself a reason.
+    """
+    given, resolved = config_paths
     problems: list[str] = []
-    for path in dict.fromkeys(config_paths):
-        try:
-            reread = run_identities(load_config(path), current["dataset"])
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            problems.append(f"the config at {path} could not be read again: {error}")
-            continue
-        problems.extend(
-            f"the {name} identity changed during the run at {path}:"
-            f" {current.get(name)} is no longer the config's ({reread.get(name)} is)"
-            for name in ("config", "election", "deployed_election")
-            if reread.get(name) != current.get(name)
-        )
+    try:
+        if (named := given.resolve(strict=True)) != resolved:
+            problems.append(
+                f"the config path {given} now names {named}, not {resolved},"
+                " whose checkout's dataset the run verified"
+            )
+    except (OSError, RuntimeError) as error:
+        problems.append(f"the config path {given} could not be resolved again: {error}")
+    try:
+        reread = run_identities(load_config(resolved), current["dataset"])
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return [*problems, f"the config at {resolved} could not be read again: {error}"]
+    problems.extend(
+        f"the {name} identity changed during the run: {current.get(name)}"
+        f" is no longer the config's ({reread.get(name)} is)"
+        for name in ("config", "election", "deployed_election")
+        if reread.get(name) != current.get(name)
+    )
     return problems
 
 
@@ -658,7 +670,7 @@ def checked_scores(
     source: Path,
     snapshot: LiveDatasetSnapshot | None,
     checker: str,
-    config_paths: Sequence[Path],
+    config_paths: tuple[Path, Path],
 ) -> tuple[dict[str, dict[SliceKey, SliceResult]], list[str], str | None]:
     """Elect every product's slices from new scores (with ``snapshot``) or
     saved ones (without). ``checker`` is this script's digest, taken before

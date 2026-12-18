@@ -546,7 +546,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   drain: a round-11 pair waited for good when a retry counted only the
   documents ahead, and inferring progress from every queued document let a
   retry rewrite a later archive and record a dropped document after newer
-  revisions. Retiring notes is best effort throughout. `latest_publish_attempt.json`
+  revisions. Retiring notes is best effort throughout. The history, the
+  archive and their directories are flushed to disk before an outcome is
+  recorded; only an entry still to run absorbs a retry of its document;
+  only the last completed entry ahead counts as a queue writer; an
+  unknown `outcome` makes an entry unusable; and two or more entries
+  queued by a build that records no outcome (no `records_outcome`) wait
+  for an operator. The rollback runbook records absent members of the
+  served-history set and restores their absence. `latest_publish_attempt.json`
   records `history_error`, `history_repairs_pending` and
   `history_repair_notes`, and the dashboard
   raises a `serving-history` alert: amber while documents wait, or the last
@@ -577,8 +584,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   that ran. The receipt binds the election identity too, under `mcs` and
   under the deployed rule, the config is read again at the end through the
   path given and the file it named (a scoring, election or rule change, or
-  a retargeted symlink, stops the run), and a receipt that cannot be
-  written is a STOP reason. A
+  a config path that names another file at the end, stops the run), and a
+  receipt that cannot be written is a STOP reason. A
   product whose backtest returns no rows has no identity to check. It can
   re-elect saved scores (`--scores`), parsing exactly the bytes it checked:
   exit 2, `UNCHECKED`, when they carry no receipt.

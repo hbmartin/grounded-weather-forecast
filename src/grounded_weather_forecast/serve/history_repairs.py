@@ -39,6 +39,9 @@ ARCHIVE_SCOPE = "issue"
 # the error from when the entry was queued (2026-12-18 review). Keyed by the
 # entry's file name, so a later entry of the issue starts without one.
 HELD_BACK_NOTES = "history_repairs.notes.json"
+COMPLETED = "completed"
+DROPPED = "dropped"
+OUTCOMES = (COMPLETED, DROPPED)
 _ENTRY_NAME = re.compile(
     r"(?P<sequence>\d{20})--(?P<stem>.+)--(?P<digest>[0-9a-f]{16})\.json"
 )
@@ -57,7 +60,10 @@ class HistoryRepair(NamedTuple):
     ``archive_before`` covers the issue's legacy-named files; ``None`` for
     an entry written before that was recorded. ``outcome`` is
     ``"completed"`` or ``"dropped"`` once the entry ran (``record_outcome``),
-    so an entry that could not be removed is never run again.
+    so an entry that could not be removed is never run again; any other
+    value makes the entry unusable, never finished. ``records_outcome`` is
+    true for an entry queued by a build that records outcomes: one without
+    it may have run already, unrecorded.
     """
 
     path: Path
@@ -73,6 +79,7 @@ class HistoryRepair(NamedTuple):
     last_tried_at: str | None = None
     archive_scope: str | None = None
     outcome: str | None = None
+    records_outcome: bool = False
 
 
 def repair_directory(history_path: Path) -> Path:
@@ -112,6 +119,7 @@ def queue_repair(
         "serving_build": serving_build,
         "archive_before": archive_before,
         "archive_scope": ARCHIVE_SCOPE,
+        "records_outcome": True,
         "error": error,
         "document": document,
     }
@@ -317,7 +325,8 @@ def _read_repair(path: Path) -> HistoryRepair:
             _note(raw.get("last_error")),
             _note(raw.get("last_tried_at")),
             _note(raw.get("archive_scope")),
-            _note(raw.get("outcome")),
+            _outcome(raw.get("outcome")),
+            raw.get("records_outcome") is True,
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         return HistoryRepair(
@@ -331,6 +340,18 @@ def _read_repair(path: Path) -> HistoryRepair:
             f"unreadable repair entry: {type(error).__name__}: {error}",
             None,
         )
+
+
+def _outcome(value: object) -> str | None:
+    """An entry's recorded outcome. Any other value is malformed, not
+    finished: accepted as it was, a mistyped outcome made the next drain
+    remove a pending entry without running it (2026-12-18 review)."""
+    match value:
+        case None:
+            return None
+        case str() if value in OUTCOMES:
+            return value
+    raise ValueError(f"outcome must be {' or '.join(OUTCOMES)}, not {value!r}")
 
 
 def _text(value: object) -> str:

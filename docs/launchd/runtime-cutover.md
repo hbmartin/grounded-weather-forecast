@@ -145,8 +145,8 @@ could not execute the launcher or its system-disk interpreter.
      the config's scoring or election settings or the script changed during
      the run: do not rebuild the dataset or edit the config while it runs.
      The receipt names the election identities too, under `mcs` and under
-     the deployed rule, and the config is read again through the path
-     given and the file it named. The receipt names the script bytes that
+     the deployed rule; a `--config` path that names another file by the
+     end stops the run, and the config is read again. The receipt names the script bytes that
      ran, so run it from the pinned workspace checkout. The 2026-12-17 scores in
      `runtime/scratch/r7-rain/` were scored on dataset `441d550d10bcbc32`,
      so re-electing them stops (exit 1) and cannot stand for this step.
@@ -310,9 +310,11 @@ job log and system diagnostics at the time of the failure.
    files, release approvals, active pointer, and the served history as one
    set with the plists: `predict_history.parquet`,
    `predict_history.surrogate-issues.json`, `served_forecasts/`,
-   `history_repairs/` and, if present, `history_repairs.notes.json`, copied
-   and restored together as in
-   [Keep history across a rollback](#keep-history-across-a-rollback). Rehearse installing and restoring
+   `history_repairs/` and `history_repairs.notes.json`, each that exists,
+   recording those that do not (the bf1547e runtime has neither the queue
+   nor the notes file), copied and restored together as in
+   [Keep history across a rollback](#keep-history-across-a-rollback), which
+   restores an absence too. Rehearse installing and restoring
    that set before the switch. Keep the station
    collector running throughout a replacement on the existing runtime.
 4. Verify that the next scheduled forecast advances the public issue time and
@@ -339,19 +341,33 @@ entry remembers the issue's archive, so the queue drops an entry instead of
 replacing a document the older writer served after it; it cannot tell when
 the entry was queued with an unreadable archive, or when the older writer
 served again exactly a document the entry expects there (the one archived
-at queueing, or one queued ahead of it). An entry that ran records its
-outcome and never runs again, so a later drain only removes it. Keeping the older
+at queueing, or the one the last completed entry ahead of it archived).
+An entry that ran records its outcome and never runs again, so a later
+drain only removes it. Two or more entries queued by a build that records
+no outcome wait for an operator, so drain the queue empty under such a
+build before upgrading from it. Keeping the older
 writer on its own copy, as below, avoids both.
 
 1. Before an older writer runs, stop every job that writes the history (the
    hourly predict and publish wrapper, maintenance, and any manual `predict`
-   or `publish`) and wait until none is running. Copy
-   `predict_history.parquet`, `predict_history.surrogate-issues.json`,
-   `served_forecasts/`, `history_repairs/` and, if present,
-   `history_repairs.notes.json` together into one timestamped
-   directory with private permissions. Record each issue's station rows by
-   revision and build, from the project directory, with `HISTORY` set to the
-   configured `[predict] history_path`:
+   or `publish`) and wait until none is running. With `HISTORY` set to the
+   configured `[predict] history_path` and `SNAP` to a new timestamped
+   directory under the runtime root, copy the set together, recording each
+   member that does not exist (the queue directory is created on first use,
+   and the notes file only when a note has nowhere else to go):
+
+   ```sh
+   DIR=$(dirname "$HISTORY"); BASE=$(basename "$HISTORY" .parquet)
+   SET="$BASE.parquet $BASE.surrogate-issues.json served_forecasts history_repairs history_repairs.notes.json"
+   mkdir -m 700 "$SNAP" && : > "$SNAP/absent.txt"
+   for name in $SET; do
+     if [ -e "$DIR/$name" ]; then cp -Rp "$DIR/$name" "$SNAP/"
+     else printf '%s\n' "$name" >> "$SNAP/absent.txt"; fi
+   done
+   ```
+
+   Record each issue's station rows by revision and build, from the
+   project directory:
 
    ```sh
    uv run python - "$HISTORY" > station-rows-before.csv <<'PY'
@@ -366,17 +382,30 @@ writer on its own copy, as below, avoids both.
    ```
 
 2. Run the older writer.
-3. To roll forward, stop the same jobs again. Move the rollback period's
-   history, index, `served_forecasts/`, `history_repairs/` and
-   `history_repairs.notes.json` together into their own timestamped
-   directory, and keep it: the issues the older writer served stay in that
-   copy and out of verification. Then put the saved history, index and
-   notes file back (removing any notes file the rollback period left when
-   none was saved), and the saved `served_forecasts/` and
-   `history_repairs/` back as whole directories. Never copy saved archives
-   over the live directory: an archive the older writer left under another
-   spelling of its issue stays beside the restored one, the two disagree,
-   and every station row of that issue is lost to the archive conflict.
+3. To roll forward, stop the same jobs again. With `HISTORY`, `SNAP`,
+   `DIR`, `BASE` and `SET` set as in step 1, move every member of the set
+   the rollback period left into its own timestamped directory (`AWAY`),
+   and keep it: the issues the older writer served stay in that copy and
+   out of verification. Then copy back each saved member, directories
+   whole. A member recorded in `absent.txt` stays absent, so nothing the
+   rollback period created, such as a queue or notes file, carries into
+   the restored runtime:
+
+   ```sh
+   mkdir -m 700 "$AWAY"
+   for name in $SET; do
+     if [ -e "$DIR/$name" ]; then mv "$DIR/$name" "$AWAY/"; fi
+     if [ -e "$SNAP/$name" ]; then cp -Rp "$SNAP/$name" "$DIR/"; fi
+   done
+   while read -r name; do
+     if [ -e "$DIR/$name" ]; then echo "not absent: $name"; fi
+   done < "$SNAP/absent.txt"
+   ```
+
+   The last loop must print nothing. Never copy saved archives over the
+   live directory: an archive the older writer left under another spelling
+   of its issue stays beside the restored one, the two disagree, and every
+   station row of that issue is lost to the archive conflict.
 4. Before restarting the jobs, confirm that `revision`, `serving_build` and
    `document_sha256` are back, and run the step 1 command again into `station-rows-after.csv`:
    `diff station-rows-before.csv station-rows-after.csv` must print nothing,
