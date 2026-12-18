@@ -55,7 +55,9 @@ class HistoryRepair(NamedTuple):
     its issue was held back at the last attempt, and ``last_tried_at`` when
     (``note_attempt``). ``archive_scope`` is ``ARCHIVE_SCOPE`` when
     ``archive_before`` covers the issue's legacy-named files; ``None`` for
-    an entry written before that was recorded.
+    an entry written before that was recorded. ``outcome`` is
+    ``"completed"`` or ``"dropped"`` once the entry ran (``record_outcome``),
+    so an entry that could not be removed is never run again.
     """
 
     path: Path
@@ -70,6 +72,7 @@ class HistoryRepair(NamedTuple):
     last_error: str | None = None
     last_tried_at: str | None = None
     archive_scope: str | None = None
+    outcome: str | None = None
 
 
 def repair_directory(history_path: Path) -> Path:
@@ -164,7 +167,16 @@ def _entry_names(directory: Path) -> set[str]:
 
 def retire_held_back_notes(history_path: Path) -> None:
     """Drop the notes beside the queue whose entries are gone, and the file
-    once none is left; best effort."""
+    once none is left; best effort, every file operation included: a failed
+    lookup of the notes file deferred a healthy history append (2026-12-18
+    review)."""
+    try:
+        _retire_notes(history_path)
+    except (OSError, ValueError):  # a note, never a failure
+        return
+
+
+def _retire_notes(history_path: Path) -> None:
     notes_path = history_path.parent / HELD_BACK_NOTES
     if not notes_path.exists():
         return
@@ -172,17 +184,12 @@ def retire_held_back_notes(history_path: Path) -> None:
         queued = _entry_names(repair_directory(history_path))
     except (FileNotFoundError,):  # noqa: B013 -- the queue is empty
         queued = set()
-    except (OSError,):  # noqa: B013 -- a note, never a failure
-        return
     notes = _held_back_notes(notes_path)
     kept = {name: note for name, note in notes.items() if name in queued}
-    try:
-        if not kept:
-            notes_path.unlink(missing_ok=True)
-        elif kept != notes:
-            atomic_write_text(json.dumps(kept, sort_keys=True), notes_path)
-    except (OSError,):  # noqa: B013 -- a note, never a failure
-        return
+    if not kept:
+        notes_path.unlink(missing_ok=True)
+    elif kept != notes:
+        atomic_write_text(json.dumps(kept, sort_keys=True), notes_path)
 
 
 def _held_back_notes(path: Path) -> dict[str, dict[str, str]]:
@@ -222,6 +229,22 @@ def _newer_note(
     return repair._replace(
         last_error=note["last_error"], last_tried_at=note["last_tried_at"]
     )
+
+
+def record_outcome(
+    repair: HistoryRepair, outcome: str, *, now: datetime | None = None
+) -> None:
+    """Durably record that ``repair`` ran, and how; raises ``OSError`` or
+    ``ValueError`` when it cannot be.
+
+    A retry of entries that ran but could not be removed inferred their
+    progress from the archive's digest, which cannot tell where a valid
+    A, B, A sequence stands: it rewrote a later archive with an earlier
+    document, and recorded a dropped document after newer revisions
+    (2026-12-18 review). An entry with an outcome never runs again.
+    """
+    moment = (now or datetime.now(UTC)).isoformat(timespec="microseconds")
+    _rewrite(repair, {"outcome": outcome, "outcome_at": moment})
 
 
 def rebaseline(repair: HistoryRepair, archive_before: str) -> HistoryRepair:
@@ -294,6 +317,7 @@ def _read_repair(path: Path) -> HistoryRepair:
             _note(raw.get("last_error")),
             _note(raw.get("last_tried_at")),
             _note(raw.get("archive_scope")),
+            _note(raw.get("outcome")),
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         return HistoryRepair(

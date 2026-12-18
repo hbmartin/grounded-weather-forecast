@@ -28,6 +28,7 @@ from grounded_weather_forecast.serve.history_repairs import (
     pending_repairs,
     queue_repair,
     rebaseline,
+    record_outcome,
     remove_repair,
     retire_held_back_notes,
 )
@@ -1195,12 +1196,13 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
     """Complete queued documents, in order; returns the issues still queued.
 
     An issue's entries run in order, each completing or, when a writer
-    outside the queue served a document after it, dropped (``_superseded``).
-    They are removed only once every one of them ran, so an entry that
-    waits still finds the issue's other entries, whose documents its archive
-    may now hold. One that cannot run, is unreadable or malformed holds back
-    its issue alone; running a completed entry again changes nothing: its
-    rows are already a revision, and the issue's last entry archives last.
+    outside the queue served a document after it, dropped (``_superseded``),
+    and each records that outcome durably before the next runs. They are
+    removed only once every one of them ran, so an entry that waits still
+    finds the entries ahead of it, whose documents its archive may now
+    hold; one that ran never runs again, so a retry after a failed removal
+    leaves the archive and the revisions alone. One that cannot run, is
+    unreadable or malformed holds back its issue alone.
 
     Each attempt says why an issue waits, and records it on the issue's
     oldest entry for the alert: it showed only the error from when the
@@ -1208,7 +1210,9 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
     (2026-12-18 review).
     """
     waiting: set[str] = set()
-    for issue, entries in _by_issue(queued_repairs(path)).items():
+    if not (listed := queued_repairs(path)):
+        return waiting
+    for issue, entries in _by_issue(listed).items():
         if issue is None:
             # Nothing to hold back; the alert lists it.
             for entry in entries:
@@ -1217,25 +1221,28 @@ def _complete_repairs(path: Path, notify: Callable[[str], None]) -> set[str]:
                 )
             continue
         outcomes, cause = _run_issue(path, entries)
+        for outcome in outcomes:  # recorded, whatever happens next
+            notify(outcome)
         if cause is not None:
             waiting.add(issue)
             notify(f"held back the queued history of {issue}: {cause}")
             _note(entries[0], cause, notify)
             continue
         if (kept := _remove_entries(entries)) is not None:
-            # Complete, so it runs again harmlessly next time; the entry
-            # records why it is still here, which the alert showed as the
-            # error from when it was queued (2026-12-18 review).
+            # Every entry recorded its outcome, so the next attempt only
+            # removes them; the entry records why it is still here, which
+            # the alert showed as the error from when it was queued
+            # (2026-12-18 review).
             entry, error = kept
             waiting.add(issue)
-            notify(f"kept the completed queue entries of {issue}: {_cause(error)}")
+            notify(f"kept the finished queue entries of {issue}: {_cause(error)}")
             _note(
                 entry,
-                f"completed, but its queue entry could not be removed: {_cause(error)}",
+                f"finished, but its queue entry could not be removed: {_cause(error)}",
                 notify,
             )
-        for outcome in outcomes:
-            notify(outcome)
+        elif not outcomes:
+            notify(f"removed the finished queue entries of {issue}")
     retire_held_back_notes(path)
     return waiting
 
@@ -1261,7 +1268,10 @@ def _remove_entries(
 def _run_issue(
     path: Path, entries: Sequence[HistoryRepair]
 ) -> tuple[list[str], str | None]:
-    """Each entry's outcome, in order, and what stopped them, if anything."""
+    """The outcome of each entry that ran now, in order, and what stopped
+    them, if anything. An entry that already ran is skipped; one whose
+    outcome cannot be recorded stops its issue, and runs again next time,
+    harmlessly, as the newest document applied."""
     if (unusable := next((e for e in entries if e.document is None), None)) is not None:
         return [], f"unusable entry {unusable.path.name}: {unusable.error}"
     try:
@@ -1269,11 +1279,18 @@ def _run_issue(
     except _DEFERRABLE as error:
         return [], _cause(error)
     outcomes: list[str] = []
-    for entry in entries:
+    for place, entry in enumerate(entries):
+        if entry.outcome is not None:
+            continue
         try:
-            outcomes.append(_complete_repair(path, entry, entries))
+            kind, message = _complete_repair(path, entry, entries[:place])
         except _DEFERRABLE as error:
             return outcomes, _cause(error)
+        outcomes.append(message)
+        try:
+            record_outcome(entry, kind)
+        except (OSError, ValueError) as error:
+            return outcomes, f"{kind}, but could not record that: {_cause(error)}"
     return outcomes, None
 
 
@@ -1287,12 +1304,13 @@ def _by_issue(
 
 
 def _complete_repair(
-    path: Path, repair: HistoryRepair, queued: Sequence[HistoryRepair]
-) -> str:
+    path: Path, repair: HistoryRepair, ahead: Sequence[HistoryRepair]
+) -> tuple[str, str]:
+    """``repair``'s outcome, ``"completed"`` or ``"dropped"``, and what to say."""
     document = cast(str, repair.document)
     forecast = Forecast.from_json(document)
-    if _superseded(path, repair, queued):
-        return (
+    if _superseded(path, repair, ahead):
+        return "dropped", (
             f"dropped the queued history of {repair.issue}: a document served "
             "outside the queue replaced its archive after it was queued"
         )
@@ -1308,7 +1326,7 @@ def _complete_repair(
         raise ForecastArchiveError(
             f"the archive of {repair.issue} does not read back as its repaired document"
         )
-    return (
+    return "completed", (
         f"completed the queued history of {repair.issue} "
         f"(build {repair.serving_build or 'not recorded'})"
     )
@@ -1316,8 +1334,13 @@ def _complete_repair(
 
 def _legacy_absent(entry: HistoryRepair) -> bool:
     """Queued as absent before legacy-named files were tracked, so a legacy
-    file may have held the issue's archive then (``ARCHIVE_SCOPE``)."""
-    return entry.archive_before == ARCHIVE_ABSENT and entry.archive_scope is None
+    file may have held the issue's archive then (``ARCHIVE_SCOPE``), and not
+    yet run."""
+    return (
+        entry.archive_before == ARCHIVE_ABSENT
+        and entry.archive_scope is None
+        and entry.outcome is None
+    )
 
 
 def _legacy_baselines(
@@ -1356,31 +1379,32 @@ def _legacy_baselines(
 
 
 def _superseded(
-    path: Path, repair: HistoryRepair, queued: Sequence[HistoryRepair]
+    path: Path, repair: HistoryRepair, ahead: Sequence[HistoryRepair]
 ) -> bool:
     """Whether a writer outside the queue served its issue after ``repair``;
-    ``queued`` holds every entry of its issue.
+    ``ahead`` holds the entries of its issue queued before it.
 
     Every append completes the queue first, queues a document behind any
     pending one of its issue, and queues under the history lock, so only a
     writer that ignores the queue (an older build) can serve a document
     after a queued one, and every build rewrites the issue's archive when it
     does, even for a document that adds no rows. So the archive must still
-    hold what it held when the entry was queued, or the document of one of
-    its issue's entries: one ahead of it, or this one, may have completed
-    since, and so may one behind it, when an earlier attempt completed them
-    all but could not remove them. Counting only those ahead took the later
-    document for an outside writer, and a round-11 entry then waited for
-    good (2026-12-18 review). Revision numbers could not see a reissue that
+    hold what it held when the entry was queued, this document, or the
+    document of an entry ahead of it, which may have completed since. None
+    behind it has run: an entry records its outcome before the next runs,
+    and one that ran never runs again, so a retry after a failed removal
+    cannot mistake a later queued document for an outside writer. Counting
+    every queued document of the issue instead let an earlier entry rewrite
+    a later archive, and record a dropped document after newer revisions
+    (2026-12-18 review). Revision numbers could not see a reissue that
     added no rows, and an entry without one replaced the newer archive
     (2026-12-18 review).
 
     An entry queued while its archive could not be read cannot tell, and
     completes; the rollback runbook keeps older builds off the queue's
     history. An older build serving again exactly a document the entry
-    expects there (the one archived when it was queued, or one of its
-    issue's queued documents) cannot be seen either; the issue's last entry
-    archives last, so it then ends as the last one queued.
+    expects there (the one archived when it was queued, or one queued ahead
+    of it) cannot be seen either.
 
     An entry queued as absent before legacy files were tracked
     (``_legacy_absent``) cannot tell either, once the canonical name exists:
@@ -1396,7 +1420,7 @@ def _superseded(
         raise ForecastArchiveUnreadableError(f"cannot read the archive of {issue}")
     expected = {
         repair.archive_before,
-        *(document_digest(cast(str, entry.document)) for entry in queued),
+        *(document_digest(cast(str, entry.document)) for entry in (*ahead, repair)),
     }
     if current in expected:
         return False
