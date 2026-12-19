@@ -1082,6 +1082,7 @@ def _elect_slices(
     carried: Mapping[SliceKey, Selection],
     *,
     scoped: bool = False,
+    checkpoints: Mapping[str, EProcessStore] | None = None,
 ) -> tuple[
     dict[SliceKey, Selection], dict[SliceKey, tuple[Selection, ...]], list[SliceKey]
 ]:
@@ -1098,6 +1099,8 @@ def _elect_slices(
     candidates: dict[SliceKey, tuple[Selection, ...]] = {}
     boards = _promotion_boards(slices, union_references(config.promotion))
     stores: dict[str, EProcessStore] = {}
+    if checkpoints is not None and not scoped and config.promotion.rule == "seq_mcs":
+        stores = {product: checkpoints[product].detached() for product, _, _ in slices}
     for key, frame in slices.items():
         board = boards[key]
         # A carried choice must still have scored replacements available when
