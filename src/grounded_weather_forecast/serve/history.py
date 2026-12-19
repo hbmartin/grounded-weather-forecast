@@ -30,6 +30,7 @@ from grounded_weather_forecast.serve.history_repairs import (
     DROPPED,
     HELD_BACK_NOTES,
     RECORDED,
+    WRITE_EVIDENCE,
     HistoryRepair,
     document_digest,
     note_archive_write,
@@ -1494,8 +1495,7 @@ def _run_issue(
                 record_outcome(entry, kind, archive_written=written)
             except (OSError, ValueError) as error:
                 return outcomes, f"{kind}, but could not record that: {_cause(error)}"
-            # As recorded:
-            entry = entry._replace(outcome=kind, archive_written=written)  # noqa: PLW2901
+            entry = _as_recorded(entry, kind, written)  # noqa: PLW2901
         if entry.outcome == COMPLETED:
             ahead = _after(entry, ahead)
     return outcomes, None
@@ -1546,6 +1546,15 @@ def _by_issue(
     for repair in repairs:
         grouped.setdefault(_entry_issue(repair), []).append(repair)
     return grouped
+
+
+def _as_recorded(entry: HistoryRepair, kind: str, written: str | None) -> HistoryRepair:
+    """``entry`` as ``record_outcome`` recorded it."""
+    if written is None:
+        return entry._replace(outcome=kind)
+    return entry._replace(
+        outcome=kind, archive_written=written, write_evidence=WRITE_EVIDENCE
+    )
 
 
 def _complete_repair(
@@ -1631,9 +1640,24 @@ def _noted_install(repair: HistoryRepair, digest: str) -> str:
     a note let the next entry replace a document an older build served
     after it (2026-12-18 review); a digest alone, as an earlier build
     noted, cannot tell, so the next entry waits or is settled."""
-    noted = repair.archive_written or ""
-    stamped, _, moment = noted.partition("@")
-    return noted if stamped == digest and moment else ARCHIVE_UNCHANGED
+    if (moment := _written_time(repair.archive_written, digest)) is None:
+        return ARCHIVE_UNCHANGED
+    return f"{digest}@{moment}"
+
+
+_NANOSECONDS = re.compile(r"0|[1-9][0-9]*")
+
+
+def _written_time(written: str | None, digest: str) -> str | None:
+    """The time in ``written`` when it is exactly ``<digest>@<ns>``, the
+    nanoseconds a canonical integer; ``None`` otherwise. Any suffix was
+    once taken for a time, so a note reading ``<digest>@unreadable``
+    vouched for the archive and dropped the next entry (2026-12-18
+    review); it counts as no note."""
+    stamped, at, moment = (written or "").partition("@")
+    if stamped == digest and at and _NANOSECONDS.fullmatch(moment):
+        return moment
+    return None
 
 
 def _sync_issue(history_path: Path, issue: str, *, completed: bool) -> None:
@@ -1777,22 +1801,19 @@ def _superseded(
     current = observed.state
     if current == document_digest(cast(str, repair.document)):
         return None
-    if _left_by_queue(ahead.write, observed, issue):
+    left = _left_by_queue(ahead.write, observed, issue)
+    if left and not ahead.legacy:
         return None
     rewritten = (
         current == repair.archive_before and _stamp_moved(repair, observed) is True
     )
     if current == repair.archive_before and not rewritten:
         return None
-    if _unvouched(ahead, current, repair):
+    if left or _unvouched(ahead, current, repair):
         if (settling := _settling(later, observed)) is not None:
             return RECORDED, _settled_by(settling)
         raise AmbiguousRepairError(
-            f"{repair.path.name} finds the archive of {issue} holding the"
-            f" document of a completed entry ahead of it ({current}), which"
-            " recorded no write it made: a repair interrupted before it could"
-            " record its write, by a build that did not note writes with"
-            " their time, looks like another build serving that document"
+            _unproven_message(repair, issue, current, legacy=left)
             + _unsettled(later, observed)
             + ". If the queue wrote it, merge "
             + _override(archive_before=current, archive_stamp=None)
@@ -1851,8 +1872,9 @@ def _left_by_queue(
     already held its document wrote nothing, and counting it let the next
     entry skip its own stamp and replace a document an older build had
     served again (2026-12-18 review). The time also shows an older build
-    serving that document again byte for byte. A write recorded before
-    times were (``archive_written`` absent) counts on its digest alone."""
+    serving that document again byte for byte, when it changed. A write
+    recorded without a time, by an earlier build, matches on its digest
+    alone; an earlier build's record proves no write (``QueueAhead``)."""
     if wrote_last is None or observed.state != wrote_last.state:
         return False
     if wrote_last.mtime is None:
@@ -1866,14 +1888,32 @@ def _left_by_queue(
 
 def _unvouched(ahead: "QueueAhead", current: str, repair: HistoryRepair) -> bool:
     """Whether the archive holds, where ``repair`` expected another, the
-    document of an entry ahead of it that recorded no write it made, and of
-    no write the queue recorded: that write's time decides instead, and
-    the hold had stopped an entry that an older build's byte-for-byte
-    republication should drop (2026-12-18 review)."""
-    return (
-        current in ahead.unwritten
-        and current != repair.archive_before
-        and (ahead.write is None or ahead.write.state != current)
+    document of the last entry ahead of it, which recorded no write it
+    made. A write the queue recorded of that document decides instead, by
+    its time (``QueueAhead``)."""
+    return current == ahead.unwritten and current != repair.archive_before
+
+
+def _unproven_message(
+    repair: HistoryRepair, issue: str, current: str, *, legacy: bool
+) -> str:
+    """Why ``repair`` waits for an operator, finding the document of the
+    last entry ahead of it archived where it expected another."""
+    held = (
+        f"{repair.path.name} finds the archive of {issue} holding the document"
+        f" of the last completed entry ahead of it ({current}), "
+    )
+    if legacy:
+        return held + (
+            "whose write an earlier build recorded: that build could record"
+            " another build's file as its own, after an install that failed"
+            " or was interrupted, so the record cannot tell the queue's write"
+            " from another build serving that document"
+        )
+    return held + (
+        "which recorded no write it made: a repair interrupted before it could"
+        " record its write, by a build that did not note writes with their"
+        " time, looks like another build serving that document"
     )
 
 
@@ -1885,25 +1925,37 @@ def _settled_by(settling: HistoryRepair) -> str:
 
 
 class QueueAhead(NamedTuple):
-    """What the completed entries ahead of one, in its issue, did to the
-    archive: ``write``, the last write recorded, and ``unwritten``, the
-    digests of documents completed without one."""
+    """What the completed entries ahead of one, in its issue, left in the
+    archive: ``write``, the queue's write that the last of them found or
+    left there, with ``legacy`` when an earlier build recorded it (proving
+    no write: ``WRITE_EVIDENCE``), or ``unwritten``, the digest of the last
+    of them when it completed without a write and no write of its document
+    precedes it. Each holds only while no entry completed a different
+    document since: every completed entry found or left its document in
+    the archive, so the archive holding an earlier one again shows another
+    build serving it. Carried past a write of another document, a no-op
+    held an entry that an older build serving the no-op's document again
+    should drop (2026-12-18 review)."""
 
     write: ArchiveObservation | None = None
-    unwritten: frozenset[str] = frozenset()
+    legacy: bool = False
+    unwritten: str | None = None
 
 
 def _after(entry: HistoryRepair, ahead: QueueAhead) -> QueueAhead:
     """``ahead`` once completed ``entry`` ran."""
     digest = document_digest(cast(str, entry.document))
-    match entry.archive_written:
-        case None:  # completed before writes were recorded: its document
-            return ahead._replace(write=ArchiveObservation(digest, None))
-        case str() as written if written == ARCHIVE_UNCHANGED:
-            return ahead._replace(unwritten=ahead.unwritten | {digest})
-        case str() as written:
-            state, _, moment = written.partition("@")
-            return ahead._replace(write=ArchiveObservation(state, moment or None))
+    written = entry.archive_written
+    if (moment := _written_time(written, digest)) is not None:
+        return QueueAhead(
+            ArchiveObservation(digest, moment),
+            legacy=entry.write_evidence != WRITE_EVIDENCE,
+        )
+    if written is None or written == digest:  # an earlier build's, untimed
+        return QueueAhead(ArchiveObservation(digest, None), legacy=True)
+    if ahead.write is not None and ahead.write.state == digest:
+        return ahead  # it found the queue's write of its document
+    return QueueAhead(unwritten=digest)  # unchanged, or a malformed record
 
 
 def _override(**fields: object) -> str:

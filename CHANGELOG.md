@@ -578,10 +578,16 @@ adheres to [Semantic Versioning](https://semver.org/).
   a later one, and only while its time is unchanged. A repair notes that
   stamp, its time read from the staged file, before installing it, so one
   interrupted after its install still records it, and one whose install
-  failed claims no file another build wrote; without a timed note, the
-  next entry waits for an operator, unless an entry behind it shows
-  nothing was served since, and a write the queue recorded ahead of it
-  still shows a republication by its time. A retry read without its time
+  failed claims no file another build wrote; without a timed note (or
+  with one that is not `<digest>@<integer ns>`), the next entry waits for
+  an operator, unless an entry behind it shows nothing was served since,
+  and a write the queue recorded ahead of it still shows a republication
+  by its time. Only the last completed entry ahead counts, so a write of
+  another document retires a no-op's evidence. Writes this build records
+  carry `write_evidence: 2`; an earlier build's record proves no write,
+  and holds the next entry where it is the only reason to replace the
+  archive. Telling a byte-for-byte republication apart takes a changed
+  modification time. A retry read without its time
   (`time_unread`) gives way to a different document served after it, and
   a serving after it with the archive unreadable is queued apart. Hold
   messages give
@@ -592,8 +598,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   - an exact inventory (types, sizes, SHA-256, archive modification times,
     which restore gives back and compares where recorded, so snapshots and
     recovery plans from 9a2f6f3 still work, absences; such a snapshot whose
-    staged archives lost the times its queued repairs recorded stops the
-    restore before the swap, unless given `--accept-archive-times`, which
+    archives lost the times its queued repairs recorded, in the snapshot
+    or as staged, stops the restore before the swap, unless given `--accept-archive-times`, which
     leaves the usual repair decisions in effect) and a `COMPLETE`
     marker written last, after every file and directory the inventory
     records is flushed, and removed when its own publication fails; an

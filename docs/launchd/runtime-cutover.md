@@ -345,10 +345,15 @@ bf1547e rewrites the archive at every serving and the entry records its
 modification time. The queue's own writes are recorded the same way, by
 the time of the file it installs, noted before the install, so the older
 writer serving again exactly the document the queue last wrote shows too,
-also after an install that failed or was interrupted. It cannot tell when
-the entry was queued with an unreadable archive, or when the queue's last
-write was recorded by its digest alone (by an earlier build) and the older
-writer served that document again.
+also after an install that failed or was interrupted. That takes a
+changed modification time: on a filesystem with coarse times, or with a
+writer that keeps the previous time, the older writer's file can look like
+the queue's, and the queue replaces it. It cannot tell when the entry was
+queued with an unreadable archive. A write an earlier build of the queue
+recorded proves nothing (#249 could record the older writer's file as its
+own), so an entry for which that record is the only reason to replace the
+archive waits for an operator, also after the queue was drained under
+that build.
 An entry that ran records its outcome and never runs again, so a later
 drain only removes it. Two or more entries of an issue queued before
 entries were marked `records_outcome` wait for an operator, so drain the
@@ -424,7 +429,8 @@ writer on its own copy, as below, avoids both.
    9a2f6f3 records no archive times; if a queued repair in it recorded
    another time for the bytes its staged archive holds (the snapshot was
    copied without nanosecond times, or the staging copy changed them), it
-   stops before the swap, exit 1, and says how to resolve it: restore the
+   stops before the swap (both the snapshot and the staged copy are
+   checked), exit 1, and says how to resolve it: restore the
    original or a copy made with nanosecond times (`cp -pR` or `ditto`, not
    `rsync`, which rounds them on macOS), or, knowing whether the older
    writer served those issues after the repairs were queued, give the

@@ -25,8 +25,9 @@ archives their recorded times and checks it, times included, then renames
 every live member into AWAY and the staged members into place, and checks
 the result, times included. Times are compared where the inventory records
 them. Where it records none (a save by 9a2f6f3), a queued repair whose
-stamp names a staged archive's bytes at another time stops the restore
-before the swap, unless ``--accept-archive-times`` is given. A failure or an exception at
+stamp names an archive's bytes at another time, in the snapshot or as
+staged, stops the restore before the swap, unless
+``--accept-archive-times`` is given. A failure or an exception at
 any point of the swap, its check included, undoes every rename, newest
 first; SIGINT, SIGTERM and SIGHUP wait until the swap ends. When an undo
 fails, it stops there and writes the moves that remain to AWAY/RECOVERY.json,
@@ -467,7 +468,10 @@ def restore(
             _retime(staging, recorded)
             _check(recorded, staging, names, "the staged copy")
             if not accept_archive_times and (
-                retimed := _retimed(staging, history, recorded)
+                retimed := [
+                    *_retimed(snapshot, history, recorded, "in the snapshot"),
+                    *_retimed(staging, history, recorded, "as staged"),
+                ]
             ):
                 raise SnapshotError(_retimed_message(snapshot, retimed))
             swap = Swap(history, staging, away, inventory(root, names))
@@ -491,33 +495,37 @@ def restore(
         return Outcome(recorded, held)
 
 
-def _retimed(staged: Path, history: Path, recorded: dict[str, str]) -> list[str]:
-    """Pending repairs in the staged copy whose stamp names the bytes their
-    archive holds at another time than it has, where the inventory records
-    no time to give back.
+def _retimed(
+    root: Path, history: Path, recorded: dict[str, str], where: str
+) -> list[str]:
+    """Pending repairs in the set under ``root`` (the snapshot, or the
+    staged copy) whose stamp names the bytes their archive holds at another
+    time than it has, where the inventory records no time to give back.
 
     A save by 9a2f6f3 recorded no times while its entries recorded stamps:
     copied without its times (``cp -R``), it restored as a success, and the
     next drain took the new times for another build serving the issue and
     dropped the pending forecast (2026-12-18 review). Giving the archive
     the stamp's time would hide a republication that did happen, so the
-    restore stops for an operator. The staged copy is checked, as it is
-    what is installed: checked in the snapshot, a time changed while
-    staging was installed (2026-12-18 review)."""
-    saved = staged / history.name
+    restore stops for an operator. Both are checked once staged, just
+    before the swap: the staged copy alone was rounded by a coarse copy
+    back to the stamp of a snapshot that held a later serving, and the
+    snapshot alone missed a time the staging copy changed, or a source
+    retimed after its check (2026-12-18 reviews)."""
+    saved = root / history.name
     found: list[str] = []
     for entry in queued_repairs(saved):
         if entry.outcome is not None or entry.archive_stamp is None or not entry.issue:
             continue
         archive = canonical_archive(saved, entry.issue)
-        relative = archive.relative_to(staged).as_posix()
+        relative = archive.relative_to(root).as_posix()
         kind = recorded.get(relative, "")
         stamped, _, moment = entry.archive_stamp.rpartition("@")
         if TIMED in kind or kind.split()[2:3] != [stamped]:
             continue  # its time is given back, or the stamp names other bytes
         if (now := str(archive.lstat().st_mtime_ns)) != moment:
             found.append(
-                f"{relative} (time {now}): {entry.path.name} recorded {moment}"
+                f"{relative} {where} (time {now}): {entry.path.name} recorded {moment}"
             )
     return found
 
@@ -526,8 +534,8 @@ def _retimed_message(snapshot: Path, retimed: list[str]) -> str:
     listed = "\n  ".join(retimed)
     return (
         f"{snapshot} records no archive times, and queued repairs recorded"
-        " another time for the bytes these archives hold, as staged:"
-        f"\n  {listed}\n"
+        " another time for the bytes these archives hold, in the snapshot or"
+        f" as staged:\n  {listed}\n"
         "A copy that does not keep times to the nanosecond changes them"
         " (cp -R; rsync, which rounds them to the second on macOS); restored"
         " so, the next drain would take each for another build serving the"
