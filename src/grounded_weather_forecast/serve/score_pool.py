@@ -99,6 +99,27 @@ def _file_stat(path: Path) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+def _frozen_pool(context: PoolContext, key: PoolKey) -> pl.DataFrame | None:
+    if context.frozen is None:
+        return None
+    method_ids, pool_columns = key[3:]
+    frozen = context.frozen.get(key)
+    if (
+        frozen is None
+        or frozen.dataset != context.dataset
+        or frozen.available_at > context.issuance
+    ):
+        return None
+    if (
+        frozen.fingerprint() != frozen.checksum
+        or (frozen.signature is not None and frozen.signature != context.signature)
+        or not set(frozen.frame["method_id"]) <= method_ids
+        or tuple(frozen.frame.columns) != pool_columns
+    ):
+        raise ValueError("changed or incompatible frozen calibration")
+    return frozen.frame.select(pool_columns)
+
+
 def collect_live_pool(
     scores_dir: Path,
     product: str,
@@ -114,23 +135,9 @@ def collect_live_pool(
 ) -> pl.DataFrame | None:
     """Collect the newest usable evaluation for each method, across all buckets."""
     if context is not None and context.frozen is not None:
-        frozen = context.frozen.get(
-            (product, variable.name, semantics.value, method_ids, pool_columns)
+        return _frozen_pool(
+            context, (product, variable.name, semantics.value, method_ids, pool_columns)
         )
-        if (
-            frozen is None
-            or frozen.dataset != context.dataset
-            or frozen.available_at > context.issuance
-        ):
-            return None
-        if (
-            frozen.fingerprint() != frozen.checksum
-            or (frozen.signature is not None and frozen.signature != context.signature)
-            or not set(frozen.frame["method_id"]) <= method_ids
-            or tuple(frozen.frame.columns) != pool_columns
-        ):
-            raise ValueError("changed or incompatible frozen calibration")
-        return frozen.frame.select(pool_columns)
     dataset = context.dataset if context is not None else dataset_fingerprint(config)
     predicates = (
         (pl.col("source_kind") == "live")
