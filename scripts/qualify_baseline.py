@@ -145,6 +145,32 @@ def check_complete(facts: dict[str, Any]) -> None:
         raise ValueError("fixture did not serve approved values")
     if any(row["source_kind"] != "live" for row in facts["scores"]):
         raise ValueError("fixture used the wrong source kind")
+    if set(facts.get("modes", {})) != {"archived", "no-history", "forced"} or any(
+        facts["modes"][mode] != facts["local_sha256"]
+        for mode in ("archived", "no-history")
+    ):
+        raise ValueError("incomplete prediction mode replay")
+    if [step["rows"] for step in facts["corrections"]] != [1, 2, 2, 3]:
+        raise ValueError("unexpected revision sequence")
+    if len(facts["actions"]) != 3 or facts["actions"][-1] != ["held_last_good", 0]:
+        raise ValueError("incomplete delivery sequence")
+    keys = (
+        "product",
+        "method_id",
+        "variable",
+        "issue_time",
+        "valid_time",
+        "fold_origin",
+    )
+    if len({tuple(row[k] for k in keys) for row in facts["scores"]}) != len(
+        facts["scores"]
+    ):
+        raise ValueError("duplicate scored case")
+    if len(facts["score_receipts"]) != 1 or (
+        {row["evaluation_id"] for row in facts["scores"]}
+        != {facts["score_receipts"][0]["evaluation_id"]}
+    ):
+        raise ValueError("wrong score receipt")
 
 
 def validate_fixture(folder: Path) -> None:

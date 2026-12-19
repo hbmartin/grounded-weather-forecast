@@ -7,14 +7,22 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import polars as pl
 
 from grounded_weather_forecast.config import PublicationArchiveConfig
 from grounded_weather_forecast.evaluation import serving_identity
-from grounded_weather_forecast.journal import Fact, Journal, JournalError, digest, utc
+from grounded_weather_forecast.journal import (
+    Event,
+    Fact,
+    Journal,
+    JournalError,
+    digest,
+    utc,
+)
+from grounded_weather_forecast.reports.verification import scored_history
 from grounded_weather_forecast.serve.history import (
     HISTORY_SCHEMA,
     collapse_repeated_rows,
@@ -28,22 +36,7 @@ _LOG = logging.getLogger(__name__)
 
 
 def binding(path: Path, purpose: str) -> Journal:
-    settings = json.loads(path.read_bytes())
-    database = Path(settings["path"])
-    if (
-        not database.is_absolute()
-        or settings["purpose"] != purpose
-        or database.resolve() != database
-        or not settings["station"]
-    ):
-        raise JournalError("invalid runtime binding")
-    return Journal(
-        database,
-        "runtime",
-        settings["station"],
-        settings["database_id"],
-        settings["generation"],
-    )
+    return Journal.bound(path, "runtime", purpose)
 
 
 def delivery(token: str, raw: bytes, build: str, *, shadow: bool = False) -> Fact:
@@ -118,6 +111,15 @@ def confirm_public(
 
 
 @dataclass(frozen=True)
+class Revision:
+    number: int
+    build: str
+    sha256: str
+    document: bytes
+    first_event: int
+
+
+@dataclass(frozen=True)
 class Views:
     through: int
     documents: dict[str, bytes]
@@ -126,8 +128,42 @@ class Views:
     public: dict[str, bytes]
     protected: frozenset[str]
 
-    def replay(self, issue: datetime) -> bytes:
-        return self.documents[utc(issue)]
+    revisions: dict[str, tuple[Revision, ...]]
+    pending: tuple[Event, ...]
+    shadow: bool
+
+    def replay(self, issue: datetime, *, revision: int | None = None) -> bytes:
+        key = utc(issue)
+        if revision is None:
+            return self.documents[key]
+        if not 1 <= revision <= len(self.revisions[key]):
+            raise JournalError("unknown revision")
+        return self.revisions[key][revision - 1].document
+
+    def attribution(self, issue: datetime) -> Revision:
+        key = utc(issue)
+        return next(r for r in self.revisions[key] if r.document == self.documents[key])
+
+    def verify(
+        self,
+        view: Literal["local", "station"],
+        truth_hourly: pl.DataFrame,
+        truth_minute: pl.DataFrame | None = None,
+        truth_daily: pl.DataFrame | None = None,
+        *,
+        timezone: str | None = None,
+    ) -> pl.DataFrame:
+        if self.shadow or view not in ("local", "station"):
+            raise JournalError("expected an authoritative local or station view")
+        history = self.station if view == "station" else self.local
+        return scored_history(
+            Path("detached"),
+            truth_hourly,
+            truth_minute,
+            truth_daily,
+            timezone=timezone,
+            history=history,
+        )
 
     def differences(
         self, local: pl.DataFrame, station: pl.DataFrame, public: dict[str, bytes]
@@ -154,7 +190,14 @@ def _join(frames: list[pl.DataFrame]) -> pl.DataFrame:
     return pl.concat(frames) if frames else pl.DataFrame(schema=HISTORY_SCHEMA)
 
 
-def views(store: Journal, *, through: int | None = None, shadow: bool = False) -> Views:
+def views(
+    store: Journal,
+    *,
+    through: int | None = None,
+    shadow: bool = False,
+    destination: tuple[str, str] | None = None,
+    as_of: datetime | None = None,
+) -> Views:
     store.require("runtime")
     last = store.position()
     end = last if through is None else through
@@ -163,7 +206,7 @@ def views(store: Journal, *, through: int | None = None, shadow: bool = False) -
     documents: dict[str, bytes] = {}
     history: dict[str, pl.DataFrame] = {}
     active: dict[str, pl.DataFrame] = {}
-    ordinals: dict[str, int] = {}
+    revisions: dict[str, list[Revision]] = {}
     excluded: set[str] = set()
     protected: set[str] = set()
     for event in store.scan(through=end, stream="shadow" if shadow else "local"):
@@ -180,14 +223,27 @@ def views(store: Journal, *, through: int | None = None, shadow: bool = False) -
         if doc.observation_source is not None:
             excluded.add(issue)
         if sha not in history:
-            ordinals[issue] = ordinals.get(issue, 0) + 1
-            history[sha] = _rows(doc, record["build"], ordinals[issue], sha)
+            versions = revisions.setdefault(issue, [])
+            version = Revision(len(versions) + 1, record["build"], sha, raw, event.seq)
+            versions.append(version)
+            history[sha] = _rows(doc, version.build, version.number, sha)
         active[issue] = history[sha]
         documents[issue] = raw
     public: dict[str, bytes] = {}
     order: dict[str, tuple[str, str]] = {}
+    destinations = set()
     for event in store.scan(through=end, stream="public"):
         receipt = event.data()
+        scope = receipt["remote"], receipt["branch"]
+        if destination is not None and scope != destination:
+            continue
+        if as_of is not None and utc(
+            datetime.fromisoformat(receipt["published_at"])
+        ) > utc(as_of):
+            continue
+        destinations.add(scope)
+        if len(destinations) > 1:
+            raise JournalError("select one public destination")
         issue = utc(datetime.fromisoformat(receipt["issued_at"]))
         key = (utc(datetime.fromisoformat(receipt["published_at"])), receipt["commit"])
         raw = base64.b64decode(receipt["forecast_base64"], validate=True)
@@ -202,4 +258,31 @@ def views(store: Journal, *, through: int | None = None, shadow: bool = False) -
         _join([frame for issue, frame in active.items() if issue not in excluded]),
         public,
         frozenset(protected),
+        {key: tuple(values) for key, values in revisions.items()},
+        unresolved(store, end, shadow=shadow),
+        shadow,
     )
+
+
+def unresolved(
+    store: Journal, through: int, *, shadow: bool = False
+) -> tuple[Event, ...]:
+    """Operator alerts from an explicit position, keeping unknown effects visible."""
+    pending: dict[str, Event] = {}
+    for event in store.scan(through=through):
+        stream = event.fact.stream
+        if shadow:
+            if stream == "shadow" and event.fact.kind == "unconfirmed":
+                pending[event.fact.token] = event
+        elif stream.startswith("delivery/"):
+            if event.fact.kind in {"prepared", "started", "dispatch", "uncertain"}:
+                pending[stream] = event
+            elif event.fact.kind in {
+                "confirmed",
+                "held",
+                "acknowledged",
+                "superseded",
+                "abandoned",
+            }:
+                pending.pop(stream, None)
+    return tuple(pending.values())

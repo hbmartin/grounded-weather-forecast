@@ -163,6 +163,38 @@ class Journal:
     database_id: str
     generation: int
 
+    def binding(self, purpose: str) -> dict[str, str | int]:
+        """Export an explicitly opened identity, never auto-discover a replacement."""
+        return {
+            "path": str(self.path),
+            "station": self.station,
+            "database_id": self.database_id,
+            "generation": self.generation,
+            "purpose": purpose,
+        }
+
+    @classmethod
+    def bound(cls, path: Path, owner: Owner, purpose: str) -> Self:
+        fields = json.loads(path.read_bytes())
+        database = Path(fields["path"])
+        if (
+            not database.is_absolute()
+            or database.resolve() != database
+            or fields["purpose"] != purpose
+            or type(fields["generation"]) is not int
+            or not fields["station"]
+        ):
+            raise JournalError("invalid database binding")
+        store = cls(
+            database,
+            owner,
+            fields["station"],
+            fields["database_id"],
+            fields["generation"],
+        )
+        store.position()
+        return store
+
     @classmethod
     def create(cls, path: Path, owner: Owner, station: str) -> Self:
         """Explicit bootstrap only. An interrupted initialization stays unavailable."""
@@ -186,7 +218,7 @@ class Journal:
 
     @contextmanager
     def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        if self.path.is_symlink() or not self.path.is_file():
+        if self.path.resolve() != self.path or not self.path.is_file():
             raise JournalError("missing or redirected store")
         uri = self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db, db:
@@ -196,6 +228,11 @@ class Journal:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA:
                 raise JournalError("unsupported journal schema")
+            if [
+                row[0]
+                for row in db.execute("SELECT version FROM migrations ORDER BY version")
+            ] != list(range(1, SCHEMA + 1)):
+                raise JournalError("incomplete schema migration")
             row = db.execute(
                 "SELECT owner,station,database_id,generation FROM identity WHERE singleton=1"
             ).fetchone()
@@ -270,6 +307,22 @@ class Journal:
             )
             return tuple(_event(row) for row in rows)
 
+    def at(self, seq: int) -> Event:
+        rows = self.events(after=seq - 1, through=seq)
+        if not rows:
+            raise JournalError("unknown journal position")
+        return rows[0]
+
+    def heads(self, streams: Sequence[str]) -> dict[str, int]:
+        """Read all optimistic concurrency guards at a single snapshot."""
+        with self.connection() as db:
+            return {
+                stream: db.execute(
+                    "SELECT coalesce(max(seq),0) FROM heads WHERE stream=?", (stream,)
+                ).fetchone()[0]
+                for stream in streams
+            }
+
     def position(self) -> int:
         with self.connection() as db:
             return int(
@@ -310,6 +363,8 @@ class Journal:
 
     def backup(self, destination: Path) -> Self:
         destination = destination.absolute()
+        if destination.resolve() != destination:
+            raise JournalError("redirected backup destination")
         destination.touch(mode=0o600, exist_ok=False)
         with self.connection() as db, closing(sqlite3.connect(destination)) as target:
             position = db.execute("SELECT coalesce(max(seq),0) FROM facts").fetchone()[
