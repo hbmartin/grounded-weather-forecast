@@ -218,6 +218,28 @@ still reports `release` as `hold`.
    Retain the comparison separately for its original configuration, raw
    provider and station fixtures and expected results.
 
+### Fold reuse measurements
+
+Three [single-threaded fixture trials](reference/cli.md#measure-fold-reuse)
+used 15 daily issues with 36 hourly leads per issue and five temperature
+methods. All ordered score values matched independent full fits. The
+uncached control performed 15 fits in each case. The interruption occurred
+after the first durable fold and its fit count includes both attempts.
+
+| Workload | Fits | Reused folds | Median elapsed seconds | Median uncached seconds | Bytes hashed for artifacts per trial |
+|---|---:|---:|---:|---:|---:|
+| First 14 days | 15 | 0 | 0.217 | 0.082 | 161,405 |
+| Identical inputs | 0 | 3 | 0.077 | 0.090 | 96,843 |
+| Append final day | 5 | 2 | 0.125 | 0.133 | 118,083 |
+| Correct early truth | 15 | 0 | 0.502 | 0.180 | 164,930 |
+| Interrupt and resume | 15 | 1 | 0.303 | 0.076 | 183,035 |
+
+The process reached 186,318,848 bytes of peak RSS. Timings varied
+substantially under concurrent load. On these inputs the median append
+runtime saved about 6%, below the proposed twofold speedup. Measure
+production-sized windows and daily and minute workloads before enabling
+reuse by default. The verified savings here are the fit counts.
+
 ### Evidence and outstanding decisions
 
 The generated hourly case reproduced 1,380 scores, reused three complete

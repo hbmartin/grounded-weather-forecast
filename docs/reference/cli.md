@@ -192,11 +192,34 @@ The release decision remains `hold` on success. No live tasks, external
 publisher, service switch, pruning or release operation is invoked.
 See the [operator checklist](../qualification.md#release-review).
 
+## Measure fold reuse
+
+```text
+uv run --frozen python scripts/qualify_reuse.py --pair .qualification/self --output .qualification/measure
+```
+
+Use a trusted B1 self-comparison for this build and a fresh output directory
+outside the pair. Both flags are required. The script works on the generated
+hourly temperature matrix in an empty workspace. It fits three independent
+trials for cold, unchanged, appended day, early truth correction and
+interrupted workloads. Each case also runs an uncached reference. It compares
+ordered scores except for the newly allocated evaluation ID and creation time.
+It checks real fit counts, including fits before the simulated interruption.
+
+On success the script writes `reuse.json` and returns 0. Inspect elapsed
+seconds, trial and reference fits by method, verified folds, bytes hashed by
+artifact checks, estimated matrix size, process peak RSS and Polars thread
+count. Peak memory is cumulative for the process. Bytes hashed exclude
+filesystem caching and other reads. These are fixture measurements. Use
+fixed thread settings and record machine load for any performance claim.
+Usage errors return 2 and incomplete trials return 1.
+
 ## Operate isolated Option B stores
 
 The offline operator uses an explicit private root. Use a disposable
 installation, a trusted B0 copy and a separate, private backup parent.
-No command starts scheduled work, installs a public document or pushes data.
+No command starts scheduled work or pushes data. Only `resume-local` can
+recreate a local forecast document, inside a restored private installation.
 
 ```text
 uv run --frozen python scripts/option_b.py --root .qualification/trial init --station example
@@ -209,6 +232,20 @@ uv run --frozen python scripts/option_b.py --root .qualification/saved restore -
   directory and the Lab and managed Runtime bindings `lab.json` and
   `runtime.json`. Use these with the isolated backtest and prediction flags.
   Keep shadow capture in a different installation.
+* `shadow-init --station NAME` creates a new independent Runtime store
+  and `shadow.json` for `--shadow-journal`. Use a separate root for this
+  command. No managed binding is issued.
+* `shadow-receipt --receipt FILE --remote REMOTE --branch BRANCH` validates
+  a previously captured push receipt for that destination. It imports
+  only the evidence into the shadow store. No push runs.
+* `shadow-compare --history FILE --public DIR --remote REMOTE --branch BRANCH`
+  compares the local and station views with a frozen history and its
+  adjacent issue archive. Supply one independently obtained exact public
+  payload per issue as JSON files in DIR. Use an empty directory when no
+  pushes are expected. The histories and payloads must cover the same
+  observation period. Optional `--through SEQ` bounds the journal position.
+  A missing observation, unconfirmed event or differing view fails the
+  comparison. Success reports the position and counts for each view.
 * `inventory --source DIR` records the member inventory of a frozen B0
   directory. Check the returned counts and findings before using the data.
   The seal records the source digest. Keep the legacy directory separately.
@@ -228,6 +265,18 @@ uv run --frozen python scripts/option_b.py --root .qualification/saved restore -
   reconstructs projections and issues fresh bindings. This does not stop
   the original installation. Keep it isolated. Old pending intents remain
   evidence and cannot authorize dispatch in the new generation.
+* `pending` lists unresolved events, their stream, position and writer
+  generation. Inspect local attempts separately from remote dispatches.
+  After isolating a restored root and stopping all previous writers,
+  `retire-local --position SEQ --reason TEXT` can record the reason for
+  retiring an unresolved local attempt from the old generation. Its outcome
+  stays unknown. This action cannot confirm a delivery or resolve a push.
+* To rehearse restarting managed writes use `resume-local` on a restored
+  root with a confirmed local head. This reinstalls the exact bytes as
+  `forecast.json` and rebuilds projections. It will not overwrite a
+  conflicting file, skip unresolved local attempts or rewind a newer head.
+  Repeating it issues no new forecast or public receipt. The ordinary
+  restore leaves the document absent for inspection.
 * `dataset --fingerprint ID --output NEW` materializes a registered
   generation in a fresh directory with its manifest written last.
   Use the dataset ID recorded in the decision. Output directories must
@@ -1906,7 +1955,8 @@ The script is evaluation-only. Exit `2` when overlap cannot support a fill.
 ## Runtime shadow observations
 
 `predict` and `publish` accept an optional `--shadow-journal BINDING`.
-Use only a separate test store. Create an empty Runtime journal explicitly
+Use only a separate test store. Run [the offline operator](#operate-isolated-option-b-stores)
+with `shadow-init --station NAME` or create an empty Runtime journal explicitly
 with `Journal.create(path, "runtime", station)` from
 `grounded_weather_forecast.journal`. Write a private JSON object containing
 `purpose` set to `shadow`, the absolute database `path`, `station`,

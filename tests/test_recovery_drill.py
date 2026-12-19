@@ -40,3 +40,26 @@ def test_reject_incomplete_comparison(tmp_path):
     (tmp_path / "comparison.json").write_text('{"result":"incomplete"}')
     with pytest.raises(JournalError, match="self-comparison"):
         rehearse(tmp_path, tmp_path.parent / "unused")
+
+
+def test_reuse_experiment_validates_real_fit_counts(replay, tmp_path):
+    script = Path(__file__).resolve().parents[1] / "scripts/qualify_reuse.py"
+    output = tmp_path / "bench"
+    subprocess.run(
+        [sys.executable, str(script), "--pair", str(replay), "--output", str(output)],
+        timeout=240,
+        check=True,
+        capture_output=True,
+    )
+    results = json.loads((output / "reuse.json").read_bytes())
+    assert len(results["trials"]) == 3
+    for trial in results["trials"]:
+        cold, warm, append, corrected, resumed = trial
+        assert cold["fits"] == cold["reference_fits"] and cold["hashed_bytes"] > 0
+        assert warm["fits"] == {} and warm["reused_folds"] == 3
+        assert append["reused_folds"] == 2 and sum(append["fits"].values()) == 5
+        assert corrected["fits"] == corrected["reference_fits"]
+        assert (
+            resumed["fits"] == resumed["reference_fits"]
+            and resumed["reused_folds"] == 1
+        )

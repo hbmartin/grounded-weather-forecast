@@ -1,9 +1,14 @@
+import base64
 import json
+import runpy
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from test_journal import document
+from grounded_weather_forecast import delivery
+from grounded_weather_forecast.delivery import deliver, check_projection
 
 from grounded_weather_forecast.journal import Fact, JournalError, digest
 from grounded_weather_forecast.journal_recovery import Stores, export_dataset
@@ -93,6 +98,31 @@ def test_snapshot_requires_matching_lineage_and_station(tmp_path):
         Stores(stores.lab, other.runtime).audit()
 
 
+def test_restore_local_floor_and_resume_new_delivery(tmp_path):
+    stores = Stores.create(tmp_path / "original", "fixture")
+    deliver(stores.runtime, "before", document())
+    snapshot = tmp_path / "snapshot"
+    stores.backup(snapshot)
+    root = tmp_path / "recovered"
+    recovered = Stores.restore(snapshot, root)
+    runtime = recovered.runtime
+    prior = runtime.position()
+    assert not (root / "forecast.json").exists()
+    assert recovered.resume_local() == recovered.resume_local()
+    assert (root / "forecast.json").read_bytes() == document().to_json().encode()
+    assert runtime.position() == prior and check_projection(runtime) == prior
+    assert deliver(runtime, "after", document(12.0)) == "confirmed"
+    with pytest.raises(JournalError, match="unadvanced"):
+        recovered.resume_local()
+    assert (root / "forecast.json").read_bytes() == document(12.0).to_json().encode()
+    other = Stores.restore(snapshot, tmp_path / "collision")
+    target = other.runtime.path.parent / "forecast.json"
+    target.write_bytes(b"foreign")
+    with pytest.raises(JournalError, match="conflicts"):
+        other.resume_local()
+    assert target.read_bytes() == b"foreign"
+
+
 def test_operator_command(tmp_path):
     script = Path(__file__).resolve().parents[1] / "scripts/option_b.py"
     root = tmp_path / "operator"
@@ -110,3 +140,90 @@ def test_operator_command(tmp_path):
     assert run("init", "--station", "other").returncode == 1
     assert run("audit").stdout == created.stdout
     assert run("replay", "--issue", "2020-01-01T00:00:00Z").returncode == 1
+
+
+def test_retire_fenced_attempt_requires_reason_and_never_confirms_it(
+    tmp_path, monkeypatch
+):
+    stores = Stores.create(tmp_path / "original", "fixture")
+    deliver(stores.runtime, "before", document())
+    with monkeypatch.context() as scoped:
+
+        def fail(*args, **kwargs):
+            raise OSError("interrupted")
+
+        scoped.setattr(delivery, "atomic_write_text", fail)
+        with pytest.raises(OSError):
+            deliver(stores.runtime, "lost", document(12.0))
+    stores.backup(tmp_path / "backup")
+    recovered = Stores.restore(tmp_path / "backup", tmp_path / "copy")
+    with pytest.raises(JournalError, match="unresolved"):
+        recovered.resume_local()
+    position = recovered.runtime.position()
+    with pytest.raises(JournalError):
+        recovered.retire_local(position, "")
+    retired = recovered.retire_local(position, "previous writer stopped")
+    assert retired == recovered.retire_local(position, "previous writer stopped")
+    with pytest.raises(JournalError, match="conflicting"):
+        recovered.retire_local(position, "different")
+    assert recovered.runtime.at(retired).data()["outcome"] == "unknown"
+    assert recovered.resume_local() < position
+    assert (
+        tmp_path / "copy/forecast.json"
+    ).read_bytes() == document().to_json().encode()
+    assert len(list(recovered.runtime.scan(stream="local"))) == 1
+
+
+def test_operator_compares_all_three_shadow_views(tmp_path):
+    from reports.test_publications import REMOTE, payload, receipt
+    from grounded_weather_forecast.delivery_views import observe
+    from grounded_weather_forecast.serve.history import append_history
+    from grounded_weather_forecast.evaluation import serving_identity
+
+    script = Path(__file__).resolve().parents[1] / "scripts/option_b.py"
+    operator = runpy.run_path(str(script))
+    root = tmp_path / "shadow"
+
+    def run(*args):
+        parsed = operator["parser"]().parse_args(["--root", str(root), *args])
+        return operator["execute"](parsed)
+
+    run("shadow-init", "--station", "fixture")
+    target = tmp_path / "output"
+    target.write_text(document().to_json())
+    observe(root / "shadow.json", document(), target, "predict")
+    history = tmp_path / "history.parquet"
+    append_history(document(), history, serving_build=serving_identity())
+    public = tmp_path / "public"
+    public.mkdir()
+    expected = receipt(payload())
+    evidence = tmp_path / "receipt.json"
+    evidence.write_text(json.dumps(expected))
+    (public / "expected.json").write_bytes(
+        base64.b64decode(expected["forecast_base64"])
+    )
+    destination = ("--remote", REMOTE, "--branch", "data")
+    compare = (
+        "shadow-compare",
+        "--history",
+        str(history),
+        "--public",
+        str(public),
+        *destination,
+    )
+    with pytest.raises(JournalError, match="public"):
+        run(*compare)
+    assert run("shadow-receipt", "--receipt", str(evidence), *destination) == {
+        "receipt": 2
+    }
+    assert run(*compare) == {
+        "through": 2,
+        "issues": 1,
+        "local": 1,
+        "station": 1,
+        "public": 1,
+    }
+    observe(root / "shadow.json", document(11.0), target, "predict")
+    with pytest.raises(JournalError, match="unconfirmed 1"):
+        run(*compare)
+    assert run(*compare, "--through", "2")["station"] == 1

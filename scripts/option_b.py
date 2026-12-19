@@ -9,11 +9,16 @@ from pathlib import Path
 
 from grounded_weather_forecast.config import load_config
 from grounded_weather_forecast.delivery import check_projection, rebuild, reconcile
-from grounded_weather_forecast.delivery_views import views
-from grounded_weather_forecast.journal import JournalError
+from grounded_weather_forecast.delivery_views import confirm_public, unresolved, views
+from grounded_weather_forecast.journal import Journal, JournalError, utc
 from grounded_weather_forecast.journal_recovery import Stores, export_dataset
 from grounded_weather_forecast.lab_decisions import replay_decision
 from grounded_weather_forecast.legacy_inventory import inventory, read_legacy
+from grounded_weather_forecast.serve.history import (
+    collapse_repeated_rows,
+    load_history,
+    read_station_history,
+)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -21,7 +26,22 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--root", required=True, type=Path)
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("init").add_argument("--station", required=True)
+    commands.add_parser("shadow-init").add_argument("--station", required=True)
+    observe = commands.add_parser("shadow-receipt")
+    observe.add_argument("--receipt", required=True, type=Path)
+    compare = commands.add_parser("shadow-compare")
+    compare.add_argument("--history", type=Path, required=True)
+    compare.add_argument("--public", type=Path, required=True)
+    compare.add_argument("--through", type=int)
+    for action in (observe, compare):
+        action.add_argument("--remote", required=True)
+        action.add_argument("--branch", required=True)
     commands.add_parser("audit")
+    commands.add_parser("pending")
+    commands.add_parser("resume-local")
+    retire = commands.add_parser("retire-local")
+    retire.add_argument("--position", required=True, type=int)
+    retire.add_argument("--reason", required=True)
     verify = commands.add_parser("decision")
     verify.add_argument("--position", type=int, required=True)
     verify.add_argument("--config", type=Path, required=True)
@@ -42,7 +62,61 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
+def _shadow(args: argparse.Namespace) -> object:
+    root = args.root.resolve()
+    binding = root / "shadow.json"
+    if args.command == "shadow-init":
+        if not args.station.strip() or args.root.is_symlink():
+            raise JournalError("invalid station or shadow root")
+        root.mkdir(mode=0o700)
+        shadow = Journal.create(root / "shadow.sqlite", "runtime", args.station)
+        with binding.open("x") as output:
+            json.dump(shadow.binding("shadow"), output)
+        return {"binding": str(binding)}
+    shadow = Journal.bound(binding, "runtime", "shadow")
+    if (
+        binding.is_symlink()
+        or shadow.path != root / "shadow.sqlite"
+        or shadow.head("local")
+    ):
+        raise JournalError("expected a separate shadow installation")
+    if args.command == "shadow-receipt":
+        receipt = json.loads(args.receipt.read_bytes())
+        return {"receipt": confirm_public(shadow, args.remote, args.branch, receipt)}
+    if not args.history.is_file() or not args.public.is_dir():
+        raise JournalError("supply frozen history and public payloads")
+    snapshot = views(
+        shadow,
+        shadow=True,
+        through=args.through,
+        destination=(args.remote, args.branch),
+    )
+    public = {}
+    for path in args.public.glob("*.json"):
+        raw = path.read_bytes()
+        issue = utc(datetime.fromisoformat(json.loads(raw)["issued_at"]))
+        if issue in public:
+            raise JournalError("ambiguous expected public issue")
+        public[issue] = raw
+    local = collapse_repeated_rows(load_history(args.history))
+    station = read_station_history(args.history)
+    differences = snapshot.differences(local, station, public)
+    if differences or snapshot.pending or not snapshot.documents:
+        raise JournalError(
+            f"shadow differences {differences}, unconfirmed {len(snapshot.pending)}, issues {len(snapshot.documents)}"
+        )
+    return {
+        "through": snapshot.through,
+        "local": local.height,
+        "station": station.height,
+        "public": len(public),
+        "issues": len(snapshot.documents),
+    }
+
+
 def execute(args: argparse.Namespace) -> object:
+    if args.command.startswith("shadow-"):
+        return _shadow(args)
     if args.command == "init":
         return Stores.create(args.root, args.station).audit()
     if args.command == "restore":
@@ -50,6 +124,30 @@ def execute(args: argparse.Namespace) -> object:
     stores = Stores.open(args.root)
     runtime = stores.runtime
     match args.command:
+        case "pending":
+            through = runtime.position()
+            events = unresolved(runtime, through)
+            return {
+                "station": runtime.station,
+                "through": through,
+                "pending": [
+                    {
+                        "seq": event.seq,
+                        "generation": event.generation,
+                        "kind": event.fact.kind,
+                        "stream": event.fact.stream,
+                        "at": event.observed.isoformat(),
+                        "request": event.data().get("request"),
+                        "remote": event.data().get("remote"),
+                        "branch": event.data().get("branch"),
+                    }
+                    for event in events
+                ],
+            }
+        case "retire-local":
+            return {"retired": stores.retire_local(args.position, args.reason)}
+        case "resume-local":
+            return {"restored_local": stores.resume_local()}
         case "audit":
             result = stores.audit()
             if runtime.head("local"):

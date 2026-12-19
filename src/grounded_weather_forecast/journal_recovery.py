@@ -5,6 +5,7 @@ import os
 import shutil
 from dataclasses import dataclass, fields
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Self
 
 from grounded_weather_forecast.dataset.matrix import (
@@ -12,8 +13,15 @@ from grounded_weather_forecast.dataset.matrix import (
     DatasetPaths,
     FileInfo,
 )
-from grounded_weather_forecast.delivery import check_projection, rebuild
-from grounded_weather_forecast.journal import Journal, JournalError, encode
+from grounded_weather_forecast.delivery import check_projection, project, rebuild
+from grounded_weather_forecast.delivery_views import unresolved
+from grounded_weather_forecast.journal import (
+    Fact,
+    Journal,
+    JournalError,
+    digest,
+    encode,
+)
 from grounded_weather_forecast.lab_catalog import (
     Artifact,
     backup_lab,
@@ -143,6 +151,85 @@ class Stores:
                 raise JournalError("divergent evidence cursor")
         return status
 
+    def _restore_point(self) -> int:
+        runtime = self.runtime
+        restored = json.loads((runtime.path.parent / "restored.json").read_bytes())
+        through = restored["through"]
+        if (
+            runtime.verify() < through
+            or restored["generation"] != runtime.generation
+            or restored["database_id"] != runtime.database_id
+            or not through
+            or runtime.at(through).lineage != restored["lineage"]
+        ):
+            raise JournalError("invalid restore point")
+        return int(through)
+
+    def retire_local(self, position: int, reason: str) -> int:
+        """Preserve the unknown outcome while fencing an old attempt after restore."""
+        runtime = self.runtime
+        with runtime.lock():
+            cutoff = self._restore_point()
+            pending = runtime.at(position)
+            stream = pending.fact.stream
+            if (
+                pending.generation >= runtime.generation
+                or position > cutoff
+                or not reason.strip()
+                or pending.fact.kind not in {"prepared", "started", "uncertain"}
+                or not stream.startswith("delivery/")
+                or "/push/" in stream
+            ):
+                raise JournalError(
+                    "expected an unresolved local action from the old installation"
+                )
+            fact = Fact.json(
+                stream + "/result",
+                stream,
+                "abandoned",
+                {"position": position, "reason": reason, "outcome": "unknown"},
+            )
+            if result := runtime.get(fact.token):
+                if result.fact != fact:
+                    raise JournalError("conflicting resolution")
+                return result.seq
+            return runtime.commit([fact], expected={stream: position})[0].seq
+
+    def resume_local(self) -> int:
+        """Reconstruct the proven local floor once, without issuing another delivery."""
+        runtime = self.runtime
+        root = runtime.path.parent
+        target = root / "forecast.json"
+        with runtime.lock():
+            through = self._restore_point()
+            head = runtime.head("local")
+            if not head or head.seq > through or head.generation >= runtime.generation:
+                raise JournalError("expected the unadvanced restored head")
+            if any(
+                event.fact.kind != "dispatch"
+                for event in unresolved(runtime, runtime.position())
+            ):
+                raise JournalError("inspect unresolved local deliveries first")
+            data = head.data()
+            raw = data["document"].encode()
+            if digest(raw) != data["sha256"] or target.is_symlink():
+                raise JournalError("invalid local head or destination")
+            if not target.exists():
+                with NamedTemporaryFile(dir=root) as stage:
+                    stage.write(raw)
+                    stage.flush()
+                    os.fsync(stage.fileno())
+                    os.link(stage.name, target)
+                    directory = os.open(root, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+            if Artifact.read(target).sha256 != data["sha256"]:
+                raise JournalError("installed document conflicts with restored head")
+            project(runtime)
+            return head.seq
+
     def _copy(self, root: Path, *, restoring: bool = False) -> Self:
         if restoring:
             # Offline snapshots may be on read-only media. Avoid creating even
@@ -202,7 +289,8 @@ class Stores:
         if stores.runtime.head("local"):
             rebuild(stores.runtime)
             check_projection(stores.runtime)
-        stores.audit()
+        status = stores.audit()
+        _write(target / "restored.json", status["runtime"])
         stores._bind()
         return stores
 
