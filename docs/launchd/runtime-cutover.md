@@ -427,15 +427,17 @@ writer on its own copy, as below, avoids both.
    its inventory in any way (a missing, extra, changed or retyped path, at
    its top level too), before touching a live file. A snapshot saved by
    9a2f6f3 records no archive times; if a queued repair in it recorded
-   another time for the bytes its staged archive holds (the snapshot was
-   copied without nanosecond times, or the staging copy changed them), it
-   stops before the swap (both the snapshot and the staged copy are
-   checked), exit 1, and says how to resolve it: restore the
-   original or a copy made with nanosecond times (`cp -pR` or `ditto`, not
-   `rsync`, which rounds them on macOS), or, knowing whether the older
-   writer served those issues after the repairs were queued, give the
-   archive its recorded time or pass `--accept-archive-times`, which
-   leaves the usual repair decisions to the next drain.
+   another time for the bytes its archive holds, in the snapshot or as
+   staged (the snapshot was copied without nanosecond times, or the staging
+   copy changed them), it stops before the swap, exit 1, and says how to
+   resolve it: restore the original or a copy made with nanosecond times
+   (`cp -pR` or `ditto`, not `rsync`, which rounds them on macOS) onto a
+   volume that keeps them, or, knowing whether the older writer served
+   those issues after the repairs were queued, give the archive in the
+   snapshot its recorded time or pass `--accept-archive-times`, which
+   leaves the usual repair decisions to the next drain (and still refuses
+   an archive whose snapshot time differed from the stamp while staging
+   rounded it back to the stamp).
    It stages the copy
    beside the live files and checks it against the inventory again,
    renames every member the rollback period left into `AWAY`, then the
