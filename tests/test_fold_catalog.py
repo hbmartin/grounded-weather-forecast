@@ -1,4 +1,6 @@
 from pathlib import Path
+from dataclasses import replace
+from grounded_weather_forecast import lab_catalog as catalog
 
 import polars as pl
 import pytest
@@ -115,3 +117,52 @@ def test_minute_clock_and_truth_invalidation(lab, tmp_path):
         ).reused
         == 0
     )
+
+
+def test_complete_product_reopens_after_original_is_absent(lab, tmp_path):
+    config = write_config(
+        tmp_path, extra_toml="[backtest]\ninitial_train_days=4\nstep_days=3\n"
+    )
+    matrix = synthetic_hourly_matrix(days=13)
+    request = BacktestRequest((hourly_variable("temp_c"),), ("equal_weight",))
+    catalog.dataset(lab, {"fingerprint": "unknown", "files": {"matrix": "fixture"}})
+    truth = matrix.select(
+        pl.col("valid_time").alias("valid_hour"), "t__temp_c__inst"
+    ).unique("valid_hour")
+    result = fold_catalog.evaluate_product(lab, matrix, request, config, truth=truth)
+    run = result.evaluation.evaluation_id
+    assert lab.head("evaluations").data()["run"] == run
+    with pytest.raises(JournalError, match="complete live"):
+        fold_catalog.publish_product(
+            lab,
+            replace(result, scores=result.scores.head(1)),
+            matrix,
+            request,
+            truth=truth,
+        )
+    folder = tmp_path / "restored"
+    folder.mkdir()
+    restored = catalog.backup_lab(lab, folder / "lab.sqlite")
+    for obj in catalog.retained(lab).values():
+        Path(obj.path).unlink()
+    catalog.verify_backup(restored)
+    assert_frame_equal(catalog.evaluation_scores(restored, run), result.scores)
+    resumed = evaluate(restored, matrix, request, config)
+    assert resumed.reused == len(fold_catalog.retained_partitions(restored))
+
+
+def test_dropped_score_batch_blocks_manifest(lab, tmp_path, monkeypatch):
+    config = write_config(
+        tmp_path, extra_toml="[backtest]\ninitial_train_days=4\nstep_days=3\n"
+    )
+    original = fold_catalog.iter_backtest_scores
+
+    def incomplete(*args, **kwargs):
+        for frame in original(*args, **kwargs):
+            yield frame.slice(1)
+
+    monkeypatch.setattr(fold_catalog, "iter_backtest_scores", incomplete)
+    request = BacktestRequest((hourly_variable("temp_c"),), ("equal_weight",))
+    with pytest.raises(JournalError, match="coverage"):
+        evaluate(lab, synthetic_hourly_matrix(days=12), request, config)
+    assert lab.head("plans") and not lab.head("manifests")

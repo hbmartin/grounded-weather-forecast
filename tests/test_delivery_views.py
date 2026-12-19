@@ -2,6 +2,7 @@ import json
 from dataclasses import replace
 from datetime import datetime
 
+import polars as pl
 import pytest
 from test_journal import document
 from reports.test_publications import REMOTE, payload, receipt
@@ -28,6 +29,15 @@ def test_reissue_and_cutoff(tmp_path):
         == document().to_json().encode()
     )
     current = views(store)
+    issued = datetime.fromisoformat(document().issued_at)
+    assert current.replay(issued, revision=2) == document(11.0).to_json().encode()
+    assert (
+        old.attribution(issued).build == "1"
+        and current.attribution(issued).build == "4"
+    )
+    with pytest.raises(JournalError):
+        current.replay(issued, revision=0)
+    assert current.verify("station", pl.DataFrame()).is_empty()
     assert current.local.height == 3 and current.station["serving_build"].to_list() == [
         "4"
     ]
@@ -62,6 +72,9 @@ def test_shadow_failure_isolated_and_holds_excluded(tmp_path, caplog):
     ):
         observe(path, document(value), target, action)
     assert [e.fact.kind for e in db.scan()] == ["emitted", "held", "unconfirmed"]
+    assert len(views(db, shadow=True).pending) == 1
+    with pytest.raises(JournalError):
+        views(db, shadow=True).verify("local", pl.DataFrame())
     assert views(db).local.is_empty() and views(db, shadow=True).local.height == 1
 
 
@@ -78,4 +91,8 @@ def test_public_requires_valid_receipt(tmp_path):
     )
     evidence = views(db)
     assert evidence.local.is_empty() and len(evidence.public) == 1
+    assert not views(db, destination=(REMOTE, "different")).public
+    assert not views(
+        db, as_of=datetime.fromisoformat("2000-01-01T00:00:00+00:00")
+    ).public
     assert json.loads(next(iter(evidence.public.values()))) == payload()

@@ -17,6 +17,7 @@ from grounded_weather_forecast.journal import (
     utc,
 )
 from grounded_weather_forecast.serve.history import (
+    _archived_issue,
     collapse_repeated_rows,
     load_history,
     station_history,
@@ -74,7 +75,11 @@ def _classify(file: Path, name: str, archives: dict[str, set[str]]) -> str:
         return "pending-repair"
     if name.startswith("data/served_forecasts/"):
         raw = file.read_bytes()
-        archives.setdefault(_archive(raw), set()).add(digest(raw))
+        issue = _archive(raw)
+        spelling = _archived_issue(file)
+        if not spelling or utc(datetime.fromisoformat(spelling)) != issue:
+            raise JournalError("archive issue does not match its name")
+        archives.setdefault(issue, set()).add(digest(raw))
         return "archive"
     if name == "data/predict_history.parquet":
         return "history"
@@ -101,6 +106,9 @@ def _summarize(
         identities = archives.get(issue, set())
         if len(identities) > 1:
             findings[issue] = "conflicting-archives"
+            station = station.filter(
+                pl.col("issued_at") != datetime.fromisoformat(issue)
+            )
         elif not identities:
             findings[issue] = "row-only"
         elif issue not in by_issue:
@@ -121,6 +129,8 @@ def inventory(root: Path, store: Journal | None = None) -> Inventory:
     manifest = json.loads(raw)
     if manifest["schema"] != 1 or not manifest["files"]:
         raise JournalError("unsupported or empty inventory")
+    if manifest.get("members", len(manifest["files"])) != len(manifest["files"]):
+        raise JournalError("incomplete source set")
     if store:
         store.require("runtime")
     source = digest(raw)
@@ -164,6 +174,8 @@ def inventory(root: Path, store: Journal | None = None) -> Inventory:
             pending.clear()
     if history.is_empty():
         findings["data/predict_history.parquet"] = "missing-or-empty-history"
+    elif history["issued_at"].null_count():
+        findings["data/predict_history.parquet"] = "missing-issue-time"
     if "data/predict_history.surrogate-issues.json" not in manifest["files"]:
         findings["surrogate-index"] = "unknown"
     # Never allow an unlisted archive to supply eligibility.
@@ -179,7 +191,14 @@ def inventory(root: Path, store: Journal | None = None) -> Inventory:
     if actual != expected:
         findings["archives"] = "membership-mismatch"
     issues, distinct, station = (
-        ({}, 0, 0)
+        (
+            {
+                issue: digest(encode(sorted(values)))
+                for issue, values in archives.items()
+            },
+            0,
+            0,
+        )
         if history.is_empty()
         else _summarize(history, history_path, archives, findings, trusted=not findings)
     )
@@ -191,6 +210,9 @@ def inventory(root: Path, store: Journal | None = None) -> Inventory:
                 "inventory",
                 {
                     "issues": issues,
+                    "members": len(manifest["files"]),
+                    "missing": manifest.get("missing", []),
+                    "revision": manifest.get("revision"),
                     "findings": findings,
                     "rows": history.height,
                     "distinct": distinct,
@@ -208,3 +230,64 @@ def inventory(root: Path, store: Journal | None = None) -> Inventory:
         issues,
         findings,
     )
+
+
+@dataclass(frozen=True)
+class LegacyViews:
+    """Legacy evidence stays distinct from deliveries with a known event order."""
+
+    source: str
+    local: pl.DataFrame
+    station: pl.DataFrame
+    documents: dict[str, bytes]
+    findings: dict[str, str]
+
+    def replay(self, issue: datetime) -> bytes:
+        return self.documents[utc(issue)]
+
+
+def read_legacy(root: Path, store: Journal) -> LegacyViews:
+    """Reopen only members proven by the seal, without using mutable live paths."""
+    store.require("runtime")
+    root = root.resolve(strict=True)
+    source = digest((root / "inventory.json").read_bytes())
+    stream = "legacy/" + source
+    seal = store.get(stream + "/seal")
+    if not seal:
+        raise JournalError("legacy import is not sealed")
+    summary = seal.data()
+    path = root / "data/predict_history.parquet"
+    documents: dict[str, bytes] = {}
+    members = 0
+    listed = set()
+    history = None
+    for event in store.scan(stream=stream, through=seal.seq - 1):
+        members += 1
+        item = event.data()
+        name = item["name"]
+        if event.fact.kind not in {"archive", "history", "surrogate-index"}:
+            continue
+        info = item["member"]
+        file = _check(root, name, info["sha256"], info["bytes"])
+        if event.fact.kind == "history":
+            history = load_history(file)
+        elif event.fact.kind == "archive":
+            listed.add(file)
+            raw = file.read_bytes()
+            issue = _archive(raw)
+            if summary["findings"].get(issue) != "conflicting-archives":
+                documents[issue] = raw
+    if history is None or members != summary.get("members", members):
+        raise JournalError("incomplete legacy history")
+    local = collapse_repeated_rows(history)
+    if summary["findings"]:
+        station = history.clear()
+    else:
+        if listed != set((path.parent / "served_forecasts").glob("*.json")):
+            raise JournalError("changed archive membership")
+        station = station_history(history, path)
+        if station.height != summary["station"]:
+            raise JournalError("station evidence changed")
+    if local.height != summary["distinct"] or history.height != summary["rows"]:
+        raise JournalError("inconsistent legacy counts")
+    return LegacyViews(source, local, station, documents, summary["findings"])

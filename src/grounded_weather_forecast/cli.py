@@ -182,6 +182,16 @@ def build_parser() -> argparse.ArgumentParser:
         "backtest", help="rolling-origin backtest over the supervised matrices"
     )
     _add_backtest_arguments(backtest, include_source=True)
+    backtest.add_argument(
+        "--lab-journal",
+        type=Path,
+        help="evaluate a frozen generation in an isolated Lab",
+    )
+    backtest.add_argument(
+        "--runtime-journal",
+        type=Path,
+        help="consume and activate local Runtime evidence",
+    )
     maintain = subparsers.add_parser(
         "maintain",
         help="run build, live backtest, truth QC, and report under one lock",
@@ -199,6 +209,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report = subparsers.add_parser(
         "report", help="render leaderboards and correlation reports from scores"
+    )
+    report.add_argument(
+        "--lab-journal",
+        type=Path,
+        help="print the last committed Lab decision without updating scientific state",
     )
     report.add_argument(
         "--semantics",
@@ -3307,13 +3322,6 @@ def _dispatch(
 def _run_command(
     config: Config, args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> int | CommandOutcome:
-    if args.command in {"predict", "publish"} and (
-        getattr(args, "managed_journal", None)
-        or getattr(args, "request_id", None) is not None
-    ):
-        from grounded_weather_forecast.delivery import managed  # noqa: PLC0415
-
-        return managed(config, args)
     match args.command:
         case "qc":
             return _cmd_qc(config)
@@ -3516,10 +3524,88 @@ def _record_start(
         _warn_ledger(None, f"{type(error).__name__}: {error}")
 
 
+def _journal_backtest(config: Config, args: argparse.Namespace) -> int:
+    from filelock import Timeout  # noqa: PLC0415
+
+    from grounded_weather_forecast.backtest.engine import (  # noqa: PLC0415
+        BacktestRequest,
+    )
+    from grounded_weather_forecast.backtest.minutely import (  # noqa: PLC0415
+        MinutelyRequest,
+    )
+    from grounded_weather_forecast.fold_catalog import Request  # noqa: PLC0415
+    from grounded_weather_forecast.journal import Journal  # noqa: PLC0415
+    from grounded_weather_forecast.journal_pipeline import cycle  # noqa: PLC0415
+
+    if (
+        not args.lab_journal
+        or not args.runtime_journal
+        or args.source != "live"
+        or args.skip_if_truth_unchanged
+    ):
+        print(
+            "Journal backtests require both bindings, live source and no skip hint",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        lab = Journal.bound(args.lab_journal, "lab", "lab")
+        runtime = Journal.bound(args.runtime_journal, "runtime", "managed")
+        if (
+            config.dataset.dir.resolve() != runtime.path.parent / "data"
+            or config.artifacts_dir.resolve() != runtime.path.parent / "artifacts"
+        ):
+            raise ValueError("use an isolated generation under the Runtime root")
+        methods, products = _backtest_targets(config, args)
+        semantics = _semantics_by_variable(config, args.semantics, HOURLY_VARIABLES)
+        requests: dict[str, Request] = {}
+        for product in products:
+            if product == "minutely":
+                requests[product] = MinutelyRequest(window=args.window)
+            else:
+                requests[product] = BacktestRequest(
+                    _applicable_variables(args, product, methods),
+                    methods,
+                    window=args.window,
+                    daily=product == "daily",
+                    semantics=semantics,
+                )
+        result = cycle(lab, runtime, config, requests, semantics)
+    except (Timeout,):  # noqa: B013
+        return EXIT_CONTENTION
+    except (Exception,) as exc:  # noqa: B013 -- never fall through to the legacy writer
+        print("Journal evaluation incomplete", exc, file=sys.stderr)
+        return 1
+    print(
+        json.dumps(
+            {
+                "products": result.outcomes,
+                "evaluations": result.evaluations,
+                "decision": result.decision,
+                "activation": result.activation,
+            }
+        )
+    )
+    if "failed" in result.outcomes.values():
+        return 1
+    return 0 if result.evaluations else EXIT_NO_FOLDS
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     started_at = datetime.now(tz=UTC)
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "report" and getattr(args, "lab_journal", None):
+        from grounded_weather_forecast.lab_decisions import (  # noqa: PLC0415
+            report as lab_report,
+        )
+
+        try:
+            print(lab_report(args.lab_journal))
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            print("Cannot read committed decision", exc, file=sys.stderr)
+            return 1
+        return 0
     if args.command == "read-daily-report":
         # This boundary must precede the invocation recorder's try/finally.
         return _read_daily(args)
@@ -3529,12 +3615,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"config error: {exc}")
         return 2
+    if args.command == "backtest" and (args.lab_journal or args.runtime_journal):
+        return _journal_backtest(config, args)
     if args.command == "import-public-forecasts":
         return _cmd_import_public_forecasts(config, args)
     if args.command == "verify-attribution":
         # Read-only: checking a candidate wrote its run ledger (2026-12-17
         # review), so it bypasses the recorder like the importer above.
         return _cmd_verify_attribution(config, args.forecast)
+    # Managed commands own their run boundary. Never write a legacy ledger
+    # (including when a binding is rejected).
+    if args.command in {"predict", "publish"} and (
+        getattr(args, "managed_journal", None)
+        or getattr(args, "request_id", None) is not None
+    ):
+        from grounded_weather_forecast.delivery import managed  # noqa: PLC0415
+
+        return managed(config, args)
     _record_start(config, args, started_at=started_at)
     with diagnostic_progress() as progress:
         outcome: CommandOutcome | None = None
