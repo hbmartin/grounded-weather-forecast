@@ -1806,6 +1806,24 @@ The script is evaluation-only. Exit `2` when overlap cannot support a fill.
 
 ---
 
+## Runtime shadow observations
+
+`predict` and `publish` accept an optional `--shadow-journal BINDING`.
+Use only a separate test store. Create an empty Runtime journal explicitly
+with `Journal.create(path, "runtime", station)` from
+`grounded_weather_forecast.journal`. Write a private JSON object containing
+`purpose` set to `shadow`, the absolute database `path`, `station`,
+`database_id` and integer writer `generation` from the returned object.
+Never reuse this store for a production writer.
+
+After a normal automatic prediction to a file, or after publication, the
+observer reads the installed bytes. Holds and mismatches remain distinct.
+Stdout, forced forecasts, as-of prediction and `--no-history` skip capture.
+Observation errors log a warning and leave the underlying outcome unchanged.
+The flag makes no external calls and confers no production evidence credit.
+Use `delivery_views.views(store, shadow=True)` to compare the local and
+station histories and independently imported public receipts.
+
 ## `predict`
 
 > emit the current blended forecast as JSON

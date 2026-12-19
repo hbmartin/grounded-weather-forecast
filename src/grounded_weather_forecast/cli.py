@@ -367,6 +367,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="hourly truth semantics used when fitting (see backtest)",
     )
+    for command in (predict, publish):
+        command.add_argument(
+            "--shadow-journal",
+            type=Path,
+            help="observe file outcomes in an isolated Runtime journal",
+        )
     publish.add_argument(
         "--recovery-methods",
         default="all",
@@ -997,6 +1003,17 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int | CommandOutco
         out = Path(args.out)
         target = output_target(out)
         atomic_write_text(payload, target)
+        if (
+            not args.no_history
+            and args.now is None
+            and args.method == "auto"
+            and getattr(args, "shadow_journal", None)
+        ):
+            from grounded_weather_forecast.delivery_views import (  # noqa: PLC0415
+                observe,
+            )
+
+            observe(args.shadow_journal, document, target, "predict")
         activate_served_document(config.artifacts_dir, document.release_ids, target)
         print(f"wrote {out}")
     if not args.no_history:
@@ -1117,6 +1134,10 @@ def _cmd_publish(config: Config, args: argparse.Namespace) -> int | CommandOutco
         print(f"cannot publish: {exc}", file=sys.stderr)
         return 1
 
+    if getattr(args, "shadow_journal", None):
+        from grounded_weather_forecast.delivery_views import observe  # noqa: PLC0415
+
+        observe(args.shadow_journal, document, destination, outcome.action)
     problems: list[str] = []
     for operation in (
         lambda: activate_served_document(
