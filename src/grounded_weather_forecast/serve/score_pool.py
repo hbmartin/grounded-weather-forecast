@@ -1,6 +1,7 @@
 """Select one provenance-compatible live evaluation per calibration method."""
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -36,6 +37,18 @@ _IDENTITY_COLUMNS = (
 _SIGNATURE_COLUMNS = ("source_set_json", "feature_set_json")
 
 
+type PoolKey = tuple[str, str, str, frozenset[str], tuple[str, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenPool:
+    """A previously qualified query result with its actual receipt time."""
+
+    dataset: str
+    available_at: datetime
+    frame: pl.DataFrame
+
+
 @dataclass(frozen=True, slots=True)
 class PoolContext:
     dataset: str
@@ -43,6 +56,7 @@ class PoolContext:
     truth: pl.DataFrame
     issuance: datetime
     historical: bool
+    frozen: Mapping[PoolKey, FrozenPool] | None = None
     _prefixes: dict[tuple[str, str, bool], TruthPrefix | None] = field(
         default_factory=dict, init=False, compare=False, repr=False
     )
@@ -86,6 +100,17 @@ def collect_live_pool(
     context: PoolContext | None = None,
 ) -> pl.DataFrame | None:
     """Collect the newest usable evaluation for each method, across all buckets."""
+    if context is not None and context.frozen is not None:
+        frozen = context.frozen.get(
+            (product, variable.name, semantics.value, method_ids, pool_columns)
+        )
+        if (
+            frozen is None
+            or frozen.dataset != context.dataset
+            or frozen.available_at > context.issuance
+        ):
+            return None
+        return frozen.frame.select(pool_columns)
     dataset = context.dataset if context is not None else dataset_fingerprint(config)
     predicates = (
         (pl.col("source_kind") == "live")
