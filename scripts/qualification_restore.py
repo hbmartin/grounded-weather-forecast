@@ -150,6 +150,16 @@ def rehearse(snapshot: Path, settings: bytes) -> dict[str, Any]:
         or hashlib.sha256(settings).hexdigest() != manifest["config_sha256"]
     ):
         raise ValueError("configuration has changed since capture")
+    files = manifest["files"]
+    size = sum(info["bytes"] for info in files.values())
+    if (
+        not files
+        or manifest.get("members", len(files)) != len(files)
+        or manifest.get("total_bytes", size) != size
+    ):
+        raise ValueError("incomplete snapshot inventory")
+    if shutil.disk_usage(snapshot.parent).free < size:
+        raise ValueError("insufficient room for isolated restore")
     with tempfile.TemporaryDirectory(
         dir=snapshot.parent, prefix="rehearse-"
     ) as directory:

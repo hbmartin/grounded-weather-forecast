@@ -1,4 +1,7 @@
 import json
+from pathlib import Path
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import datetime
 from unittest.mock import Mock
@@ -42,6 +45,7 @@ def test_managed_cli_retry_and_rejected_modes(tmp_path, journal, monkeypatch):
         "one",
     ]
     assert main([*args, "--no-history"]) == 1
+    assert not (tmp_path / "data/runs.parquet").exists()
     assert main(args) == 0
     assert main(args) == 0
     candidate.assert_called_once()
@@ -131,3 +135,54 @@ def test_preparation_failure_preserves_prior_output(journal, tmp_path, monkeypat
     with pytest.raises(OSError):
         delivery.deliver(journal, "b", document(12.0))
     assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize("boundary", ["prepared", "installed"])
+def test_process_death_replays_exact_intent(journal, tmp_path, boundary):
+    source = Path(__file__).parent
+    code = """
+import os,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from test_journal import document
+from grounded_weather_forecast import delivery
+from grounded_weather_forecast.journal import Journal
+def die(*args,**kwargs):
+    os._exit(17)
+store=Journal.bound(Path(sys.argv[2]),"runtime","managed")
+setattr(delivery,sys.argv[3],die)
+delivery.deliver(store,"crash",document())
+"""
+    binding = tmp_path / "binding.json"
+    binding.write_text(json.dumps(journal.binding("managed")))
+    target = "_install" if boundary == "prepared" else "_confirm"
+    child = subprocess.run(
+        [sys.executable, "-c", code, str(source), str(binding), target],
+        timeout=120,
+        check=False,
+    )
+    assert child.returncode == 17
+    assert len(views(journal).pending) == 1
+    assert delivery.deliver(journal, "crash", None) == "confirmed"
+    assert not views(journal).pending
+    assert journal.verify() == delivery.check_projection(journal)
+    assert journal.heads(["local"])["local"] > 0
+
+
+def test_stale_projection_and_blocked_destination(journal, tmp_path):
+    delivery.deliver(journal, "first", document())
+    delivery.check_projection(journal)
+    push = Mock(side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        delivery.dispatch(journal, "first", "remote", "data", push)
+    delivery.deliver(journal, "second", document(11.0), project_now=False)
+    with pytest.raises(ConflictError):
+        delivery.dispatch(journal, "second", "remote", "data", push)
+    push.assert_called_once()
+    with pytest.raises(ConflictError):
+        delivery.check_projection(journal)
+    delivery.rebuild(journal)
+    delivery.check_projection(journal)
+    (tmp_path / "data/predict_history.surrogate-issues.json").write_text("broken")
+    with pytest.raises(ConflictError):
+        delivery.check_projection(journal)
