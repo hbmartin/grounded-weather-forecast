@@ -569,13 +569,20 @@ adheres to [Semantic Versioning](https://semver.org/).
   whose archive holds its baseline but was rewritten since is dropped as
   served again, and a retry of its document is queued again with a fresh
   stamp, as is a retry of an entry queued without one; an archive whose
-  time cannot be read makes a stamped entry wait. Hold messages give the
-  JSON to merge into the entry, clearing its stamp with its baseline. The
+  time cannot be read makes a stamped entry wait, and a retry then is
+  queued as an unread copy keeping the entry's baseline and stamp. A
+  retry also adds a missing stamp when the archive already holds its
+  document. Completed entries record `archive_written`, the archive's
+  digest and time after their write, or `unchanged`: only a write lets
+  the next entry take the archive as the queue left it, in the same drain
+  or a later one, and only while its time is unchanged. Hold messages give
+  the JSON to merge into the entry, clearing its stamp with its baseline. The
   rollback runbook finds the jobs' history and saves and restores the
   served-history set with the new `scripts/history_snapshot.py` (`where`,
   `save`, `restore`, `recover`):
   - an exact inventory (types, sizes, SHA-256, archive modification times,
-    which restore gives back, absences) and a `COMPLETE`
+    which restore gives back and compares where recorded, so snapshots and
+    recovery plans from 9a2f6f3 still work, absences) and a `COMPLETE`
     marker written last, after every file and directory the inventory
     records is flushed, and removed when its own publication fails; an
     existing snapshot is refused and left as it is;
