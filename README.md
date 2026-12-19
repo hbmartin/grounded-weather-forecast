@@ -76,7 +76,7 @@ That works on day one. Everything else needs an archive with some history — se
 | Command | What it does | Flags |
 |---|---|---|
 | `predict`, `publish` | observe file outcomes after writer bookkeeping in an isolated shadow store without changing run identity | `--shadow-journal` |
-| `predict`, `publish` | rehearse exclusive local delivery in a dedicated installation | `--managed-journal` `--request-id` |
+| `predict`, `publish` | rehearse managed delivery with a shared ready-forecast hold and recover a frozen request | `--managed-journal` `--request-id` |
 | `qc` | summarize station truth quality control | — |
 | `read-daily-report` | read schema-1 daily JSON with write-free SQLite snapshots, fail-closed WAL fallback, deterministic attributed quality using scored-issue recency (unresolved ties stay unknown), and independent component retries; missing realized recency is explicitly null; see [caller contract](https://hbmartin.github.io/grounded-weather-forecast/reference/cli/#read-daily-report) | `--start` `--as-of` `--hours` `--forecast` `--published-station` |
 | `build-dataset` | materialize truth tables and supervised matrices as parquet, after reclaiming abandoned score stages | — |

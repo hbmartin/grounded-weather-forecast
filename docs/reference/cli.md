@@ -1854,20 +1854,44 @@ format above with purpose `managed` and a new, separate Runtime database.
 Configure `data/`, `artifacts/`, `data/predict_history.parquet` and
 `--out forecast.json` under its parent. Keep the first output absent.
 An existing file without a confirmed journal head blocks the first write.
+Start with no history, surrogate index, served archives or active release
+pointer. You can copy the dataset matrices, manifests and truth files into
+the isolated root. Copying a complete legacy data directory can bring in
+unowned projections and block delivery. A private projection cursor records
+the owning database before the first derived file is written. Rebuilding
+uses the local stream regardless of the number of public destinations.
 Exclude all other writers from this root. The flags cannot fence old
 binaries that ignore the journal. No operational switch is authorized.
 
 Use one unique ID per intended emission. Reuse it only to recover that
 request. Retries use its frozen candidate, so never recycle an ID for new
 inputs. Only automatic current file output is supported. Forced, historical,
-stdout, shadow and no-history modes are excluded. Publication can hold a
-ready forecast. The rehearsal path schedules no recovery and invokes no
+stdout, shadow and no-history modes are excluded. Both commands own the
+same target and apply the same hold. A degraded candidate leaves a compatible,
+fresh ready forecast in place, including when predict precedes publish. The rehearsal path schedules no recovery and invokes no
 external publisher. It exits 0 for confirmed or held output, 75 for a
 file-lock timeout and 1 for errors including uncertain delivery.
 Projection failures log a warning after confirmation. Retry with
 `delivery.rebuild(store)` under the same generation. Never resend a push
 after a timeout. Supply confirmed evidence to `delivery.reconcile`.
-Fencing via `Journal.advance()` invalidates previous bindings.
+Use `delivery.refuse_dispatch(store, position, evidence)` only with an
+independent record that the exact attempt never sent a push. The record
+must identify the database, dispatch position, request, remote, branch
+and source digest and name the authority and its evidence. A refusal closes
+the request for that destination. A later push requires a new request.
+
+After a staging failure, retry the original ID. A retry can reinstall the
+exact frozen bytes while the generation, prior output and journal head
+still agree. If distinct candidate bytes already arrived, it records the
+confirmation without installing again. Identical prior and candidate bytes
+leave an uncertain result. Fencing via `Journal.advance()` invalidates previous
+bindings. After stopping the old writer, use the current binding in the
+original root and inspect the pending position. Calling
+`delivery.resolve_local(store, position, reason)` adopts a started install
+only if distinct candidate bytes and the expected head agree. Where the
+confirmed head is still visible it retires the attempt with outcome unknown.
+Unexpected bytes keep the attempt unresolved. Rebuild after resolution.
+This operation cannot dispatch an emission from a fenced request.
 
 ## `predict`
 

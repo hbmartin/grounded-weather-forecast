@@ -186,3 +186,179 @@ def test_stale_projection_and_blocked_destination(journal, tmp_path):
     (tmp_path / "data/predict_history.surrogate-issues.json").write_text("broken")
     with pytest.raises(ConflictError):
         delivery.check_projection(journal)
+
+
+def test_managed_commands_share_the_same_ready_hold(journal, tmp_path):
+    ready = document()
+    now = datetime.fromisoformat(ready.issued_at)
+    assert (
+        delivery.deliver(journal, "ready", ready, mode="publish", now=now)
+        == "confirmed"
+    )
+    degraded = replace(document(13.0), status="degraded")
+    for mode in ("predict", "publish"):
+        assert delivery.deliver(journal, mode, degraded, mode=mode, now=now) == "held"
+    assert (tmp_path / "forecast.json").read_text() == ready.to_json()
+    assert views(journal).local.height == 1
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "data/predict_history.parquet",
+        "data/predict_history.surrogate-issues.json",
+        "data/served_forecasts/unmanaged.json",
+        "artifacts/active_release.json",
+    ],
+)
+def test_unclaimed_projections_require_an_empty_root(journal, tmp_path, name):
+    existing = tmp_path / name
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"prior history")
+    with pytest.raises(ConflictError, match="managed owner"):
+        delivery.deliver(journal, "first", document())
+    with pytest.raises(ConflictError, match="managed owner"):
+        delivery.rebuild(journal)
+    assert journal.position() == 0
+    assert existing.read_bytes() == b"prior history"
+    assert not (tmp_path / "forecast.json").exists()
+
+
+def test_partial_first_projection_can_resume_with_only_its_owner(
+    journal, tmp_path, monkeypatch
+):
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            delivery, "atomic_write_parquet", Mock(side_effect=OSError("full"))
+        )
+        assert delivery.deliver(journal, "first", document()) == "confirmed"
+    with pytest.raises(ConflictError):
+        delivery.check_projection(journal)
+    delivery.rebuild(journal)
+    assert delivery.check_projection(journal) == journal.position()
+    other = delivery.Journal.create(tmp_path / "other.sqlite", "runtime", "test")
+    with pytest.raises(ConflictError, match="another installation"):
+        delivery.deliver(other, "other", document())
+
+
+@pytest.mark.parametrize("prior", [False, True])
+def test_retry_prior_bytes_after_local_stage_failed(
+    journal, tmp_path, monkeypatch, prior
+):
+    if prior:
+        delivery.deliver(journal, "prior", document())
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "atomic_write_text", Mock(side_effect=OSError("full")))
+        with pytest.raises(OSError):
+            delivery.deliver(journal, "interrupted", document(12.0))
+    assert views(journal).pending[0].fact.kind == "started"
+    assert delivery.deliver(journal, "interrupted", None) == "confirmed"
+    assert (tmp_path / "forecast.json").read_text() == document(12.0).to_json()
+    assert not views(journal).pending
+
+
+@pytest.mark.parametrize("failure", ["_install", "atomic_write_text", "_confirm"])
+def test_fenced_install_needs_explicit_local_resolution(
+    journal, tmp_path, monkeypatch, failure
+):
+    delivery.deliver(journal, "before", document())
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, failure, Mock(side_effect=OSError("crash")))
+        with pytest.raises(OSError):
+            delivery.deliver(journal, "interrupted", document(12.0))
+    current = journal.advance()
+    with pytest.raises(ConflictError, match="fenced"):
+        delivery.deliver(current, "interrupted", None)
+    (attempt,) = views(current).pending
+    target = tmp_path / "forecast.json"
+    actual = target.read_bytes()
+    target.write_bytes(b"unknown")
+    with pytest.raises(ConflictError, match="unexpected"):
+        delivery.resolve_local(current, attempt.seq, "inspection")
+    target.write_bytes(actual)
+    resolved = delivery.resolve_local(current, attempt.seq, "inspection")
+    assert resolved == delivery.resolve_local(current, attempt.seq, "inspection")
+    assert target.read_bytes() == actual
+    assert not views(current).pending
+    if failure == "_confirm":
+        assert current.at(resolved).fact.kind == "confirmed"
+        assert views(current).local.height == 2
+        with pytest.raises(ConflictError, match="current confirmed"):
+            delivery.dispatch(current, "interrupted", "remote", "main", Mock())
+    else:
+        assert current.at(resolved).data()["outcome"] == "unknown"
+        assert views(current).local.height == 1
+    assert delivery.deliver(current, "after", document(14.0)) == "confirmed"
+
+
+def _receipt(doc, branch):
+    from reports.test_publications import payload, receipt
+
+    return receipt(payload(issued=datetime.fromisoformat(doc.issued_at))) | {
+        "branch": branch,
+        "source_sha256": delivery.digest(doc.to_json().encode()),
+    }
+
+
+def test_multiple_destinations_never_block_local_rebuild(journal, tmp_path):
+    from reports.test_publications import REMOTE
+
+    doc = document()
+    delivery.deliver(journal, "first", doc)
+    for branch in ("data", "next"):
+        delivery.dispatch(
+            journal, "first", REMOTE, branch, Mock(return_value=_receipt(doc, branch))
+        )
+    delivery.deliver(journal, "new", document(12.0))
+    assert delivery.check_projection(journal) == journal.position()
+    (tmp_path / "data/predict_history.parquet").unlink()
+    delivery.rebuild(journal)
+    assert delivery.check_projection(journal) == journal.position()
+    assert views(journal, local_only=True).local.height == 2
+
+
+def test_proven_refusal_releases_destination_without_repeating_attempt(journal):
+    from reports.test_publications import REMOTE
+    from grounded_weather_forecast.journal import JournalError
+
+    doc = document()
+    delivery.deliver(journal, "first", doc)
+    push = Mock(side_effect=ConnectionRefusedError)
+    args = (journal, "first", REMOTE, "data")
+    with pytest.raises(ConnectionRefusedError):
+        delivery.dispatch(*args, push)
+    (attempt,) = views(journal).pending
+    evidence = {
+        "outcome": "not_sent",
+        "request": "first",
+        "remote": REMOTE,
+        "branch": "data",
+        "authority": "offline test publisher",
+        "evidence": "publisher log #3, refused before sending",
+        "database_id": journal.database_id,
+        "dispatch": attempt.seq,
+        "source_sha256": delivery.digest(doc.to_json().encode()),
+    }
+    for bad in (
+        {"outcome": "unknown"},
+        {"authority": " "},
+        {"dispatch": 2},
+        {"branch": "other"},
+    ):
+        with pytest.raises(JournalError, match="non-delivery"):
+            delivery.refuse_dispatch(journal, attempt.seq, evidence | bad)
+    assert views(journal).pending == (attempt,)
+    resolved = delivery.refuse_dispatch(journal, attempt.seq, evidence)
+    assert resolved == delivery.refuse_dispatch(journal, attempt.seq, evidence)
+    assert journal.at(resolved).data() == evidence
+    assert not views(journal).pending
+    with pytest.raises(ConflictError, match="closed"):
+        delivery.dispatch(*args, push)
+    with pytest.raises(ConflictError, match="conflicting"):
+        delivery.reconcile(*args, _receipt(doc, "data"))
+    push.assert_called_once()
+    delivery.deliver(journal, "second", doc)
+    delivery.dispatch(
+        journal, "second", REMOTE, "data", Mock(return_value=_receipt(doc, "data"))
+    )
+    assert len(views(journal).public) == 1
