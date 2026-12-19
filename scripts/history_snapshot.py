@@ -23,7 +23,10 @@ refuses a snapshot without ``COMPLETE``, or whose content differs from its
 inventory in any way, stages a copy beside the live files, gives its
 archives their recorded times and checks it, times included, then renames
 every live member into AWAY and the staged members into place, and checks
-the result, times included. A failure or an exception at
+the result, times included. Times are compared where the inventory records
+them. Where it records none (a save by 9a2f6f3), a queued repair whose
+stamp names an archive's bytes at another time stops the restore, unless
+``--accept-archive-times`` is given. A failure or an exception at
 any point of the swap, its check included, undoes every rename, newest
 first; SIGINT, SIGTERM and SIGHUP wait until the swap ends. When an undo
 fails, it stops there and writes the moves that remain to AWAY/RECOVERY.json,
@@ -58,7 +61,9 @@ from filelock import Timeout
 
 from grounded_weather_forecast.config import load_config
 from grounded_weather_forecast.serve.history import (
+    canonical_archive,
     flush_to_storage,
+    queued_repairs,
     served_history_set,
 )
 from grounded_weather_forecast.storage import atomic_write_text, locked_path
@@ -432,7 +437,9 @@ def recorded_inventory(snapshot: Path) -> dict[str, str]:
     return json.loads(recorded)
 
 
-def restore(history: Path, snapshot: Path, away: Path) -> Outcome:
+def restore(
+    history: Path, snapshot: Path, away: Path, *, accept_archive_times: bool = False
+) -> Outcome:
     """Put the saved set back, moving the live one into ``away``."""
     history, snapshot, away = _history(history), snapshot.absolute(), away.absolute()
     names = members(history)
@@ -445,6 +452,8 @@ def restore(history: Path, snapshot: Path, away: Path) -> Outcome:
         raise SnapshotError(f"{snapshot} saved another set: {sorted(recorded)}")
     _no_links(recorded, str(snapshot))
     _check_snapshot(recorded, snapshot, names)
+    if not accept_archive_times and (retimed := _retimed(snapshot, history, recorded)):
+        raise SnapshotError(_retimed_message(snapshot, retimed))
     if _present(away):
         raise SnapshotError(f"{away} already exists; give a new directory")
     if away.parent.stat().st_dev != root.stat().st_dev:
@@ -478,6 +487,53 @@ def restore(history: Path, snapshot: Path, away: Path) -> Outcome:
             for number in received
         )
         return Outcome(recorded, held)
+
+
+def _retimed(snapshot: Path, history: Path, recorded: dict[str, str]) -> list[str]:
+    """Pending repairs in ``snapshot`` whose stamp names the bytes their
+    archive holds at another time than it has, where the inventory records
+    no time to give back.
+
+    A save by 9a2f6f3 recorded no times while its entries recorded stamps:
+    copied without its times (``cp -R``), it restored as a success, and the
+    next drain took the new times for another build serving the issue and
+    dropped the pending forecast (2026-12-18 review). Giving the archive
+    the stamp's time would hide a republication that did happen, so the
+    restore stops for an operator."""
+    saved = snapshot / history.name
+    found: list[str] = []
+    for entry in queued_repairs(saved):
+        if entry.outcome is not None or entry.archive_stamp is None or not entry.issue:
+            continue
+        archive = canonical_archive(saved, entry.issue)
+        relative = archive.relative_to(snapshot).as_posix()
+        kind = recorded.get(relative, "")
+        stamped, _, moment = entry.archive_stamp.rpartition("@")
+        if TIMED in kind or kind.split()[2:3] != [stamped]:
+            continue  # its time is given back, or the stamp names other bytes
+        if (now := str(archive.lstat().st_mtime_ns)) != moment:
+            found.append(
+                f"{relative} (time {now}): {entry.path.name} recorded {moment}"
+            )
+    return found
+
+
+def _retimed_message(snapshot: Path, retimed: list[str]) -> str:
+    listed = "\n  ".join(retimed)
+    return (
+        f"{snapshot} records no archive times, and queued repairs recorded"
+        f" another time for the bytes these archives hold:\n  {listed}\n"
+        "A copy that did not keep times (cp -R, say) changes them; restored"
+        " so, the next drain would take them for another build serving each"
+        " issue and drop those repairs. Restore the original snapshot, or a"
+        " copy made with its times (cp -p, ditto, rsync -t). If no other"
+        " build served these issues after the repairs were queued, give each"
+        " archive in the snapshot the recorded time"
+        " (uv run python -c 'import os, sys; os.utime(sys.argv[1],"
+        " ns=(int(sys.argv[2]),) * 2)' ARCHIVE TIME) and restore again; if"
+        " one did, restore with --accept-archive-times, and the next drain"
+        " drops those repairs"
+    )
 
 
 @contextmanager
@@ -658,6 +714,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         command.add_argument("--history", type=Path, required=True)
         command.add_argument("--snapshot", type=Path, required=True)
     restoring.add_argument("--away", type=Path, required=True)
+    restoring.add_argument(
+        "--accept-archive-times",
+        action="store_true",
+        help=(
+            "restore archives at the times a snapshot without recorded times"
+            " holds, even where a queued repair recorded another"
+        ),
+    )
     recovering = commands.add_parser(
         "recover", help="put back a set a stranded restore split"
     )
@@ -676,7 +740,12 @@ def _run(args: argparse.Namespace) -> str:
             outcome = recover(args.plan)
             verb = "recovered the set as it was before the restore; run it again"
         case _:
-            outcome = restore(args.history, args.snapshot, args.away)
+            outcome = restore(
+                args.history,
+                args.snapshot,
+                args.away,
+                accept_archive_times=args.accept_archive_times,
+            )
             verb = (
                 f"restored {args.snapshot.absolute()};"
                 f" the replaced set is in {args.away.absolute()}"

@@ -625,3 +625,74 @@ def test_a_recovery_plan_without_times_recovers(
     plan.write_text(json.dumps(raw, indent=1))
     assert snapshot.main(["recover", "--plan", str(plan)]) == 0
     _recovered(snapshot, history, during, tmp_path)
+
+
+ARCHIVE_NAME = "2026-03-22T17-00-00_00-00.json"
+
+
+def _legacy_save_with_a_stamped_repair(snapshot, tmp_path):
+    """A save as 9a2f6f3 made it, with no archive times, of a runtime whose
+    queue holds a repair stamped with the archive's time."""
+    history = _runtime(tmp_path)
+    archive = history.parent / "served_forecasts" / ARCHIVE_NAME
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    stamped = archive.stat().st_mtime_ns
+    queue = history.parent / "history_repairs"
+    queue.mkdir()
+    entry = {
+        "issued_at": "2026-03-22T17:00:00+00:00",
+        "queued_at": "2026-03-22T17:05:00+00:00",
+        "archive_before": digest,
+        "archive_stamp": f"{digest}@{stamped}",
+        "records_outcome": True,
+        "error": "OSError: No space left on device",
+        "document": "{}",
+    }
+    name = f"{1:020d}--2026-03-22T17-00-00_00-00--{'0' * 16}.json"
+    (queue / name).write_text(json.dumps(entry))
+    saved = snapshot.save(history, tmp_path / "snap").inventory
+    recorded = json.dumps(_untimed(saved), indent=1, sort_keys=True)
+    (tmp_path / "snap" / "INVENTORY.json").write_text(recorded)
+    (tmp_path / "snap" / "COMPLETE").write_text(
+        hashlib.sha256(recorded.encode()).hexdigest() + "\n"
+    )
+    return history, stamped
+
+
+@pytest.mark.parametrize("resolution", ["stopped", "accepted", "given its time"])
+def test_a_retimed_snapshot_without_times_stops_before_the_swap(
+    tmp_path, snapshot, resolution
+):
+    """A 9a2f6f3 save copied without its times restored as a success, and
+    the next drain took the archive's new time for another build serving
+    the issue and dropped the pending forecast (2026-12-18 review). The
+    restore stops before the swap, for an operator to decide."""
+    history, stamped = _legacy_save_with_a_stamped_repair(snapshot, tmp_path)
+    copied = tmp_path / "snap" / "served_forecasts" / ARCHIVE_NAME
+    os.utime(copied, ns=(stamped, stamped + 1_000_000_000))  # as cp -R leaves it
+    history.write_text("history during")
+    during = _members(snapshot, history)
+    arguments = [
+        "restore",
+        "--history",
+        str(history),
+        "--snapshot",
+        str(tmp_path / "snap"),
+        "--away",
+        str(tmp_path / "away"),
+    ]
+    match resolution:
+        case "stopped":
+            with pytest.raises(
+                snapshot.SnapshotError, match="records no archive times"
+            ):
+                snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
+            _left_as_it_was(snapshot, history, during, tmp_path / "away")
+        case "accepted":
+            assert snapshot.main([*arguments, "--accept-archive-times"]) == 0
+            assert history.read_text() == "history before"
+        case "given its time":
+            os.utime(copied, ns=(stamped, stamped))
+            assert snapshot.main(arguments) == 0
+            archive = history.parent / "served_forecasts" / ARCHIVE_NAME
+            assert archive.stat().st_mtime_ns == stamped

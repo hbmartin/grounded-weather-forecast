@@ -32,6 +32,7 @@ from grounded_weather_forecast.serve.history_repairs import (
     RECORDED,
     HistoryRepair,
     document_digest,
+    note_archive_write,
     note_attempt,
     pending_repairs,
     queue_repair,
@@ -367,11 +368,19 @@ def _archive_name(issue: str) -> str:
     return f"{safe_issue}.json"
 
 
+def canonical_archive(history_path: Path, issue: str) -> Path:
+    """Where the issue's archive is written: the file archive stamps time."""
+    return history_path.parent / "served_forecasts" / _archive_name(issue)
+
+
 def _archive_document(
-    forecast: Forecast, history_path: Path, document: str | None = None
+    forecast: Forecast,
+    history_path: Path,
+    document: str | None = None,
+    before_write: Callable[[], None] | None = None,
 ) -> bool:
     """Make the canonical archive for this issue hold exactly ``forecast``;
-    whether it wrote it.
+    whether it wrote it. ``before_write`` runs just before a write.
 
     Written only when it is missing or differs, so a reissue of the
     document already archived writes nothing, while one that differs only
@@ -391,6 +400,8 @@ def _archive_document(
     current = _retire_equivalent_aliases(history_path, issue, target, current)
     if current == document:
         return False
+    if before_write is not None:
+        before_write()
     _write_archive(document, target)
     return True
 
@@ -1084,6 +1095,7 @@ class _Attempt:
                 after=_last_sequence(listed),
                 baseline_unread=unread,
                 archive_stamp=stamp,
+                time_unread=unread and observed is not None,
             )
         except (OSError,) as error:  # noqa: B013 -- report it beside the cause
             return HistoryDeferredError(
@@ -1243,7 +1255,7 @@ def _archive_state(history_path: Path, issue: str) -> str | None:
     name alone took that seed for an outside writer, and a repair dropped
     its own document (2026-12-18 review).
     """
-    target = history_path.parent / "served_forecasts" / _archive_name(issue)
+    target = canonical_archive(history_path, issue)
     try:
         if (canonical := _regular_digest(target)) is not None:
             return canonical
@@ -1298,7 +1310,7 @@ def _observe_archive(history_path: Path, issue: str) -> ArchiveObservation | Non
     """
     if (state := _archive_state(history_path, issue)) is None:
         return None
-    target = history_path.parent / "served_forecasts" / _archive_name(issue)
+    target = canonical_archive(history_path, issue)
     try:
         found = target.lstat()
         if not stat.S_ISREG(found.st_mode):
@@ -1459,12 +1471,12 @@ def _run_issue(
     except _DEFERRABLE as error:
         return [], _cause(error)
     outcomes: list[str] = []
-    wrote_last: ArchiveObservation | None = None  # the queue's last write
+    ahead = QueueAhead()
     for index, entry in enumerate(entries):
         if entry.outcome is None:
             try:
                 kind, message, written = _complete_repair(
-                    path, entry, wrote_last, entries[index + 1 :]
+                    path, entry, ahead, entries[index + 1 :]
                 )
             except _DEFERRABLE as error:
                 return outcomes, _cause(error)
@@ -1476,7 +1488,7 @@ def _run_issue(
             # As recorded:
             entry = entry._replace(outcome=kind, archive_written=written)  # noqa: PLW2901
         if entry.outcome == COMPLETED:
-            wrote_last = _queue_write(entry, wrote_last)
+            ahead = _after(entry, ahead)
     return outcomes, None
 
 
@@ -1530,7 +1542,7 @@ def _by_issue(
 def _complete_repair(
     path: Path,
     repair: HistoryRepair,
-    wrote_last: "ArchiveObservation | None",
+    ahead: "QueueAhead",
     later: Sequence[HistoryRepair] = (),
 ) -> tuple[str, str, str | None]:
     """``repair``'s outcome, ``"completed"``, ``"dropped"`` or
@@ -1539,13 +1551,14 @@ def _complete_repair(
     (``archive_written``), once the history and the archive it rests on are
     on disk.
 
-    ``wrote_last`` is the digest of the document the last completed entry
-    ahead of it archived, if any; ``later``, its issue's entries behind it.
+    ``ahead`` is what the completed entries ahead of it did to the archive;
+    ``later``, its issue's entries behind it. A write is noted on the entry
+    before it is made, so a repair interrupted after it still records it.
     """
     document = cast(str, repair.document)
     forecast = Forecast.from_json(document)
     issue = cast(str, repair.issue)
-    kind, reason = _superseded(path, repair, wrote_last, later) or (COMPLETED, "")
+    kind, reason = _superseded(path, repair, ahead, later) or (COMPLETED, "")
     if kind == DROPPED:
         _sync_issue(path, issue, completed=False)
         return (
@@ -1565,7 +1578,11 @@ def _complete_repair(
             f" it: {reason}",
             None,
         )
-    wrote = _archive_document(forecast, path, document)
+    digest = document_digest(document)
+    wrote = _archive_document(
+        forecast, path, document, lambda: note_archive_write(repair, digest)
+    )
+    wrote = wrote or repair.archive_written == digest  # before an interruption
     # Complete only once the archive reads back as the document: beside a
     # corrupt legacy file, a repair said it completed and removed its entry
     # while the issue's archive stayed unusable (2026-12-18 review).
@@ -1607,7 +1624,7 @@ def _sync_issue(history_path: Path, issue: str, *, completed: bool) -> None:
     """
     if os.name != "posix":
         return
-    archive = history_path.parent / "served_forecasts" / _archive_name(issue)
+    archive = canonical_archive(history_path, issue)
     for target in (history_path, archive, archive.parent, history_path.parent):
         try:
             flush_to_storage(target)
@@ -1686,15 +1703,14 @@ def _legacy_baselines(
 def _superseded(
     path: Path,
     repair: HistoryRepair,
-    wrote_last: "ArchiveObservation | None",
+    ahead: "QueueAhead",
     later: Sequence[HistoryRepair] = (),
 ) -> tuple[str, str] | None:
     """``None`` when ``repair`` completes; otherwise its outcome and why:
     dropped when a writer outside the queue served its issue after it, or
     recorded without archiving when an entry behind it settles it.
-    ``wrote_last`` is the digest of the document the last completed entry
-    ahead of it archived, if any, and ``later`` its issue's entries behind
-    it.
+    ``ahead`` is what the completed entries ahead of it did to the archive,
+    and ``later`` its issue's entries behind it.
 
     Every append completes the queue first, queues a document behind any
     pending one of its issue, and queues under the history lock, so only a
@@ -1735,14 +1751,29 @@ def _superseded(
     current = observed.state
     if current == document_digest(cast(str, repair.document)):
         return None
-    if _left_by_queue(wrote_last, observed, issue):
+    if _left_by_queue(ahead.write, observed, issue):
         return None
     rewritten = (
         current == repair.archive_before and _stamp_moved(repair, observed) is True
     )
     if current == repair.archive_before and not rewritten:
         return None
-    if repair.baseline_unread:
+    if current in ahead.unwritten and current != repair.archive_before:
+        raise AmbiguousRepairError(
+            f"{repair.path.name} finds the archive of {issue} holding the"
+            f" document of a completed entry ahead of it ({current}), which"
+            " recorded no write: a repair interrupted before it could record"
+            " its write, by a build that did not note writes first, looks like"
+            " another build serving that document. If the queue wrote it,"
+            " merge "
+            + _override(archive_before=current, archive_stamp=None)
+            + " into it to complete it; otherwise merge "
+            + _override(outcome=DROPPED)
+            + " into it to keep the archive"
+        )
+    # A copy whose bytes were read when queued, but not their time, came
+    # before any different document found now (2026-12-18 review).
+    if repair.baseline_unread and (rewritten or not repair.time_unread):
         if (settling := _settling(later, observed)) is not None:
             return RECORDED, (
                 f"{settling.path.name}, served after it with nothing served"
@@ -1807,18 +1838,26 @@ def _left_by_queue(
     return observed.mtime == wrote_last.mtime
 
 
-def _queue_write(
-    entry: HistoryRepair, previous: "ArchiveObservation | None"
-) -> "ArchiveObservation | None":
-    """The queue's last write to the archive once completed ``entry`` ran."""
+class QueueAhead(NamedTuple):
+    """What the completed entries ahead of one, in its issue, did to the
+    archive: ``write``, the last write recorded, and ``unwritten``, the
+    digests of documents completed without one."""
+
+    write: ArchiveObservation | None = None
+    unwritten: frozenset[str] = frozenset()
+
+
+def _after(entry: HistoryRepair, ahead: QueueAhead) -> QueueAhead:
+    """``ahead`` once completed ``entry`` ran."""
+    digest = document_digest(cast(str, entry.document))
     match entry.archive_written:
         case None:  # completed before writes were recorded: its document
-            return ArchiveObservation(document_digest(cast(str, entry.document)), None)
+            return ahead._replace(write=ArchiveObservation(digest, None))
         case str() as written if written == ARCHIVE_UNCHANGED:
-            return previous
+            return ahead._replace(unwritten=ahead.unwritten | {digest})
         case str() as written:
             state, _, moment = written.partition("@")
-            return ArchiveObservation(state, moment or None)
+            return ahead._replace(write=ArchiveObservation(state, moment or None))
 
 
 def _override(**fields: object) -> str:

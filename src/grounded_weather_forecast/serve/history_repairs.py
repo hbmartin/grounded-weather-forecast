@@ -67,7 +67,11 @@ class HistoryRepair(NamedTuple):
     completed entry also records ``archive_written``: ``digest@time`` of the
     archive it wrote, the digest alone when that time could not be read,
     or ``"unchanged"`` when it wrote none; ``None`` for one completed before
-    that was recorded. ``records_outcome`` is
+    that was recorded. A pending entry's ``archive_written``, a digest, says
+    a write of that document began (``note_archive_write``).
+    ``time_unread`` marks a ``baseline_unread`` entry queued when the
+    archive's bytes were read but not its time: the archive held its
+    baseline then, so a different document found later came after it. ``records_outcome`` is
     true for an entry queued by a build that records outcomes: one without
     it may have run already, unrecorded. ``baseline_unread`` marks an entry
     queued while the archive could not be read, for the same document as a
@@ -97,6 +101,7 @@ class HistoryRepair(NamedTuple):
     baseline_unread: bool = False
     archive_stamp: str | None = None
     archive_written: str | None = None
+    time_unread: bool = False
 
 
 def repair_directory(history_path: Path) -> Path:
@@ -120,6 +125,7 @@ def queue_repair(
     after: int | None,
     baseline_unread: bool = False,
     archive_stamp: str | None = None,
+    time_unread: bool = False,
 ) -> Path:
     """Queue ``document`` after every listed entry; durable once returned.
 
@@ -146,6 +152,8 @@ def queue_repair(
         entry["baseline_unread"] = True
     if archive_stamp is not None:
         entry["archive_stamp"] = archive_stamp
+    if time_unread:
+        entry["time_unread"] = True
     atomic_write_text(json.dumps(entry, sort_keys=True), target, durable=True)
     return target
 
@@ -285,6 +293,18 @@ def record_outcome(
     _rewrite(repair, changes)
 
 
+def note_archive_write(repair: HistoryRepair, digest: str) -> None:
+    """Durably record, before a repair writes the archive, that it is
+    about to write ``digest`` (``archive_written`` while it is pending);
+    raises ``OSError`` or ``ValueError`` when it cannot be.
+
+    A repair interrupted after its write, flushing or recording its
+    outcome, found its document archived when it ran again and recorded no
+    write, so the next entry took the queue's own write for another
+    build's, and was dropped (2026-12-18 review)."""
+    _rewrite(repair, {"archive_written": digest})
+
+
 def rebaseline(repair: HistoryRepair, archive_before: str) -> HistoryRepair:
     """The entry, durably rewritten to expect ``archive_before`` over the
     whole issue (``ARCHIVE_SCOPE``); raises ``OSError`` or ``ValueError``
@@ -360,6 +380,7 @@ def _read_repair(path: Path) -> HistoryRepair:
             raw.get("baseline_unread") is True,
             _note(raw.get("archive_stamp")),
             _note(raw.get("archive_written")),
+            raw.get("time_unread") is True,
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         return HistoryRepair(
