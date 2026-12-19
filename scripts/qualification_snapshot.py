@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import platform
 import shutil
 import sqlite3
@@ -111,6 +112,23 @@ def backup(source: Path, destination: Path) -> None:
 
 
 def checkout_revision(project: Path) -> str:
+    if (project / ".git").exists() and subprocess.check_output(  # noqa: S603
+        [  # noqa: S607
+            "git",
+            "-C",
+            str(project),
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--",
+            "src",
+            "scripts",
+            "uv.lock",
+            "pyproject.toml",
+        ],
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+    ).strip():
+        raise ValueError("capture requires a clean implementation and dependency lock")
     return subprocess.check_output(  # noqa: S603
         ["git", "-C", str(project), "rev-parse", "--verify", "HEAD"],  # noqa: S607
         text=True,
@@ -209,6 +227,10 @@ def capture(project: Path, runtime: Path, output: Path) -> dict[str, Any]:
             "mtime_ns": info[3],
         }
     metadata["finished"] = datetime.now(UTC).isoformat()
+    metadata["members"] = len(metadata["files"])
+    metadata["total_bytes"] = sum(
+        entry["bytes"] for entry in metadata["files"].values()
+    )
     staged = output / "inventory.partial"
     staged.write_text(
         json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
