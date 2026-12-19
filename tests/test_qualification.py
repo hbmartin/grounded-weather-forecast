@@ -5,6 +5,8 @@ import importlib.util
 import json
 import shutil
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
@@ -245,6 +247,46 @@ def test_no_links_or_overlapping_capture(installation):
     with pytest.raises(ValueError, match="linked snapshot"):
         snapshot.capture(*installation)
     assert not dest.exists()
+
+
+def test_restore_reads_only_matching_configuration_from_stdin(tmp_path):
+    source = b"[station]\n"
+    manifest = {"schema": 1, "config_sha256": hashlib.sha256(source).hexdigest()}
+    snapshot_dir = tmp_path / "snapshot"
+    snapshot_dir.mkdir()
+    (snapshot_dir / "inventory.json").write_text(json.dumps(manifest))
+    report = tmp_path / "report.json"
+    command = [
+        sys.executable,
+        "-I",
+        "-B",
+        restore.__file__,
+        "--snapshot",
+        str(snapshot_dir),
+        "--report",
+        str(report),
+    ]
+
+    def invoke(config: bytes, *args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(  # noqa: S603 -- isolated fixture interpreter
+            [*command, *args],
+            input=config,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+
+    refused = invoke(source, "--config", str(report))
+    assert refused.returncode == 2
+    for invalid in (b"", b"wrong"):
+        result = invoke(invalid, "--config-stdin")
+        assert result.returncode == 3
+        assert b"configuration has changed" in result.stderr
+    # The matching bytes must reach member verification.
+    valid = invoke(source, "--config-stdin")
+    assert valid.returncode == 3
+    assert b"'files'" in valid.stderr
+    assert not report.exists()
 
 
 def test_restore_rejects_modified_and_uncontained_files(installation, tmp_path):

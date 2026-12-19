@@ -135,7 +135,7 @@ def exercise(restored: Path) -> dict[str, Any]:
     }
 
 
-def rehearse(snapshot: Path, config: Path) -> dict[str, Any]:
+def rehearse(snapshot: Path, settings: bytes) -> dict[str, Any]:
     """Run once in an isolated interpreter. The import path and audit hook are permanent."""
     sys.path.insert(0, str(ROOT / "scripts"))
     from qualification_replay import offline, verify_origins  # noqa: PLC0415
@@ -145,8 +145,10 @@ def rehearse(snapshot: Path, config: Path) -> dict[str, Any]:
     manifest = json.loads(inventory)
     if manifest["schema"] != 1:
         raise ValueError("unsupported inventory version")
-    settings = config.read_bytes()
-    if hashlib.sha256(settings).hexdigest() != manifest["config_sha256"]:
+    if (
+        not settings
+        or hashlib.sha256(settings).hexdigest() != manifest["config_sha256"]
+    ):
         raise ValueError("configuration has changed since capture")
     with tempfile.TemporaryDirectory(
         dir=snapshot.parent, prefix="rehearse-"
@@ -174,9 +176,14 @@ def rehearse(snapshot: Path, config: Path) -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--snapshot", type=Path, required=True)
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument(
+        "--config-stdin",
+        action="store_true",
+        required=True,
+        help="read the original private configuration bytes from standard input",
+    )
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     if not sys.flags.isolated or not sys.dont_write_bytecode:
@@ -199,7 +206,9 @@ def main() -> int:
             or report.is_symlink()
         ):
             raise ValueError("choose a new report outside the snapshot")
-        result = rehearse(snapshot, args.config)
+        if sys.stdin.isatty():
+            raise ValueError("redirect the original configuration into standard input")
+        result = rehearse(snapshot, sys.stdin.buffer.read())
         with report.open("x", encoding="utf-8") as stream:
             stream.write(json.dumps(result, sort_keys=True, indent=2) + "\n")
     except (

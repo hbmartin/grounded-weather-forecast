@@ -103,12 +103,15 @@ Retry in a new directory.
 ### Verify a disposable restore
 
 ```sh
-uv run --frozen python -I -B scripts/qualification_restore.py --snapshot "$PRIVATE_DIR/snapshot" --config "$PRIVATE_CONFIG" --report "$PRIVATE_DIR/rehearsal.json"
+uv run --frozen python -I -B scripts/qualification_restore.py --snapshot "$PRIVATE_DIR/snapshot" --config-stdin --report "$PRIVATE_DIR/rehearsal.json" < "$PRIVATE_CONFIG"
 ```
 
 All flags are required. Run an isolated interpreter with bytecode writes
-disabled. `--snapshot` must contain a trusted completed inventory and
-`--config` must match its original digest. `--report` must be a new file
+disabled. `--snapshot` must contain a trusted completed inventory.
+With `--config-stdin`, redirect the original private configuration into
+standard input. Its exact bytes must match the captured digest. An empty
+stream or interactive terminal fails before any members are copied.
+`--report` must be a new file
 outside the snapshot with an existing private parent. The recorded commit
 must be available locally with the same dependency lock as the checkout
 running this tool.
