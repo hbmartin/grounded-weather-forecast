@@ -3369,3 +3369,167 @@ def test_a_time_that_cannot_be_read_keeps_the_entry(tmp_path, monkeypatch):
     assert unstamped.archive_stamp is None
     assert _next_hour(path) == [_completed(), _completed()]
     assert _archived(path) == make_forecast(22.0)
+
+
+def _served_again(path):
+    return f"dropped the queued history of {_issue()}: {history_module.SERVED_AGAIN}"
+
+
+@pytest.mark.parametrize("republished", [False, True])
+def test_a_retry_whose_archive_time_cannot_be_read_keeps_the_stamp(
+    tmp_path, monkeypatch, republished
+):
+    """19 archived, 21 queued with its time; 21 served again while only the
+    time could not be read was queued without a stamp, so once bf1547e
+    served 19 again byte for byte, the stamped 21 was dropped and the
+    unstamped one archived 21 after readers had 19 (2026-12-18 review). The
+    retry keeps the entry's baseline and stamp, unread, and so waits."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "_file_time", _no_time)
+        assert _served_while_waiting(monkeypatch, path, make_forecast(21.0)).queued
+    first, copy = queued_repairs(path)
+    assert (copy.baseline_unread, copy.archive_before, copy.archive_stamp) == (
+        True,
+        first.archive_before,
+        first.archive_stamp,
+    )
+    if republished:
+        _republished_as_bf1547e(monkeypatch, make_forecast(19.0), path)
+        dropped, held = _next_hour(path)
+        assert dropped == _served_again(path)
+        assert ", or its time, could not be read" in held
+        assert _archived(path) == make_forecast(19.0)
+    else:
+        assert _next_hour(path) == [_completed(), _completed()]
+        assert _archived(path) == make_forecast(21.0)
+
+
+def _refusing(monkeypatch, forecast):
+    """Fill the disk only when writing ``forecast``'s archive."""
+    real_write = history_module._write_archive
+    refused = forecast.to_json()
+
+    def full(text, archive):
+        if text == refused:
+            raise OSError(28, "No space left on device")
+        real_write(text, archive)
+
+    monkeypatch.setattr(history_module, "_write_archive", full)
+
+
+def test_a_completion_that_wrote_nothing_vouches_for_nothing(tmp_path, monkeypatch):
+    """Unread 21, then 19, 22 and, after bf1547e served 19 again, 23. 19
+    completed without writing, as the archive held it; counted as the
+    queue's write, it let 22 skip its stamp and replace 19, and when 23's
+    write failed, stations scored 22 while readers had 23 (2026-12-18
+    review). Only a write counts: 22 is dropped, and 19 stays."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    _served_again_unread(monkeypatch, path, make_forecast(21.0))
+    for value in (19.0, 22.0):
+        _served_while_waiting(monkeypatch, path, make_forecast(value))
+    _republished_as_bf1547e(monkeypatch, make_forecast(19.0), path)
+    _served_while_waiting(monkeypatch, path, make_forecast(23.0))
+    *_, last = queued_repairs(path)
+    with monkeypatch.context() as patched:
+        _refusing(patched, make_forecast(23.0))
+        *notes, held = _next_hour(path)
+    assert notes == [
+        _dropped(),
+        _recorded_only(last),
+        _completed(),
+        _served_again(path),
+    ]
+    assert "No space left on device" in held
+    assert _archived(path) == make_forecast(19.0)
+    assert _next_hour(path) == [_completed()]
+    assert _archived(path) == make_forecast(23.0)
+    assert _predictions(path) == [19.0, 20.0, 21.0, 23.0]
+
+
+@pytest.mark.parametrize("republished", [False, True])
+def test_the_queues_last_write_is_known_across_drains(
+    tmp_path, monkeypatch, republished
+):
+    """21 archived by the queue, then 22's write failed. The next drain knew
+    the queue's write by its digest alone, so 22 replaced an archive bf1547e
+    had served again byte for byte. The write's time is recorded with its
+    outcome, and the next drain compares it."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    _served_while_waiting(monkeypatch, path, make_forecast(22.0))
+    with monkeypatch.context() as patched:
+        _refusing(patched, make_forecast(22.0))
+        completed, held = _next_hour(path)
+    assert completed == _completed()
+    assert "No space left on device" in held
+    first, _ = queued_repairs(path)
+    canonical = (
+        path.parent / "served_forecasts" / history_module._archive_name(_issue())
+    )
+    assert first.archive_written == (
+        f"{_digest(make_forecast(21.0))}@{canonical.stat().st_mtime_ns}"
+    )
+    if republished:
+        _republished_as_bf1547e(monkeypatch, make_forecast(21.0), path)
+        assert _next_hour(path) == [_dropped()]
+        assert _archived(path) == make_forecast(21.0)
+    else:
+        assert _next_hour(path) == [_completed()]
+        assert _archived(path) == make_forecast(22.0)
+
+
+def test_a_write_recorded_without_its_time_counts_on_its_digest(tmp_path, monkeypatch):
+    """An entry completed before writes were recorded counts as the queue's
+    write of its document, as before."""
+    path = tmp_path / "history.parquet"
+    append_history(make_forecast(), path, serving_build="a")
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    _fail_archive_once(monkeypatch, path, make_forecast(21.0))
+    _served_while_waiting(monkeypatch, path, make_forecast(22.0))
+    with monkeypatch.context() as patched:
+        _refusing(patched, make_forecast(22.0))
+        _next_hour(path)
+    first, _ = queued_repairs(path)
+    raw = json.loads(first.path.read_text())
+    del raw["archive_written"]
+    first.path.write_text(json.dumps(raw))
+    assert _next_hour(path) == [_completed()]
+    assert _archived(path) == make_forecast(22.0)
+
+
+def test_a_retry_of_the_archived_document_adds_a_missing_stamp(tmp_path, monkeypatch):
+    """Unread 21 ahead of 19, queued before stamps, with 19 archived: 19
+    served again was taken for a retry, as its archive held it, so nothing
+    settled 21, and its revision stayed missing (2026-12-18 review). The
+    retry adds the stamp the entry lacks."""
+    path = tmp_path / "history.parquet"
+    target = tmp_path / "forecast.json"
+    build = evaluation_module.serving_identity()
+    append_history(make_forecast(), path, serving_build="a")
+    _queue_without_rows(monkeypatch, path, make_forecast(21.0))
+    _older_writer(monkeypatch, make_forecast(19.0), path)
+    _served_again_unread(monkeypatch, path, make_forecast(21.0))
+    _served_while_waiting(monkeypatch, path, make_forecast(19.0))
+    _without_stamps(path)
+    dropped, held = _next_hour(path)
+    assert dropped == _dropped()
+    assert "it recorded no archive time" in held
+    publish_document(make_forecast(19.0), target, path, now=ISSUED)
+    *_, last = queued_repairs(path)
+    assert last.archive_stamp is not None
+    assert _next_hour(path) == [
+        _recorded_only(last),
+        _completed(),
+        _completed(build),
+    ]
+    assert _archived(path) == make_forecast(19.0)
+    assert _predictions(path) == [19.0, 20.0, 21.0]

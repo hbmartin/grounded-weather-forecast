@@ -1810,21 +1810,27 @@ The queue keeps the order documents were served in:
   to run and the archive still holds what it expects to replace: the
   document itself, or what it held when queued, judged as the drain judges
   it (below). An archive rewritten since the entry's `archive_stamp`, or an
-  entry without a stamp beside an archive whose time can be read, queues
-  the document again with a fresh stamp: matched on the digest alone, a
-  retry after an older build served its document again byte for byte kept
-  the entry, the drain dropped it as served again, and readers had the
-  document the archive lacked; and an entry queued before stamps never
-  gained one, so the copy it held stayed held. When the archive cannot be
-  read, the same document is queued again with that entry's
-  `archive_before`, marked `baseline_unread: true` (another one while the
-  archive is still unread adds nothing): it is a retry made before
-  anything else was served, or a newer serving after an older build served
-  the issue, and nothing tells which. When it runs, an archive that holds
-  that baseline or the document, or what the entry ahead of it wrote,
-  completes it as usual; any other archive holds its issue back (`… was
-  served again while the archive of … could not be read, so whether it
-  came before or after the archive's document (…) cannot be told …`):
+  entry without a stamp for the archive as it is now beside an archive
+  whose time can be read (also when the archive already holds the
+  document), queues the document again with a fresh stamp: matched on the
+  digest alone, a retry after an older build served its document again
+  byte for byte kept the entry, the drain dropped it as served again, and
+  readers had the document the archive lacked; and an entry queued before
+  stamps never gained one, so the copy it held stayed held. When the
+  archive cannot be read, or the entry has a stamp for it but its time
+  cannot be read, the same document is queued again with that entry's
+  `archive_before` and `archive_stamp`, marked `baseline_unread: true`
+  (another one while it is still unread adds nothing): it is a retry made
+  before anything else was served, or a newer serving after an older build
+  served the issue, and nothing tells which. Queued with no stamp instead,
+  it completed after an older build served the baseline again, which had
+  dropped the stamped entry, and archived it after readers had the older
+  build's document. When it runs, an archive that holds
+  that baseline or the document, or what the queue's last write ahead of
+  it left, completes it as usual; any other archive holds its issue back
+  (`… was served again while the archive of …, or its time, could not be
+  read, so whether it came before or after the archive's document (…)
+  cannot be told …`):
   the message gives two JSON objects to merge into the entry's file: the
   first, `{"archive_before": "<digest>", "archive_stamp": null}`, if it was
   served last, and the second, `{"outcome": "dropped"}`, to keep the
@@ -1864,10 +1870,20 @@ The queue keeps the order documents were served in:
   of its canonical file or, without one, of the legacy-named file a repair
   would copy to the canonical name, so that copy is no change. An entry is
   dropped instead of completed when the archive has since changed to
-  something neither it nor the last completed entry ahead of it wrote (a
-  dropped one wrote nothing): a writer that ignores the queue (an
-  older build, during a rollback) served the issue after it, and that
-  document must not be replaced. Each entry also records `archive_stamp`,
+  something neither it nor the queue's last write ahead of it left there:
+  a writer that ignores the queue (an older build, during a rollback)
+  served the issue after it, and that document must not be replaced. Only
+  a write counts: a completed entry records `archive_written`, the
+  `<digest>@<modification time in ns>` of the archive it wrote (the
+  digest alone when that time cannot be read), or `unchanged` when the
+  archive already held its document; a dropped or recorded one wrote
+  nothing. The next entry, in this drain or a later one, takes the archive
+  as the queue left it only while it still has that digest and time:
+  counted as a write, an entry completed because the archive already held
+  its document let the next skip its own stamp and replace a document an
+  older build had served again. An entry completed before
+  `archive_written` was recorded counts as a write of its document, on its
+  digest alone. Each entry also records `archive_stamp`,
   `<baseline>@<modification time in ns>` of the canonical archive file
   when one existed: this build writes an archive only when its text
   differs, but bf1547e, the build a rollback returns to, rewrites it at
@@ -1881,13 +1897,13 @@ The queue keeps the order documents were served in:
   as bytes that must match the digest; when it cannot be read, an entry
   stamped for that baseline waits (`… cannot read the time of the archive
   of …`) instead of being dropped, since a failed lookup is no rewrite, and
-  a document queued then keeps the baseline without a stamp. Cases that
-  still cannot be told apart: an entry queued while
-  the archive was unreadable always completes; a writer that leaves an
-  unchanged archive untouched (no build that ignores the queue does)
+  a document queued then keeps the baseline without a stamp, unless it is
+  a retry (above). Cases that still cannot be told apart: an entry queued
+  while the archive was unreadable always completes; a writer that leaves
+  an unchanged archive untouched (no build that ignores the queue does)
   serving the baseline again looks like no change, as does an older build
-  serving again exactly the document the last completed entry ahead of it
-  archived, or the baseline of an entry queued without a stamp. Each entry records its outcome
+  serving again exactly the document a queue write recorded without its
+  time archived, or the baseline of an entry queued without a stamp. Each entry records its outcome
   (`outcome`: `completed`, `dropped`, or `recorded` for a settled copy)
   durably before the next runs, after
   flushing the history, the issue's archive and both directories (with
@@ -2375,6 +2391,11 @@ absent, and none may be a link.
   leaves no `COMPLETE` there, also when the marker's own flush fails (it is
   removed; if even that fails, the message says to delete `SNAP`), and
   says to delete that directory and save again.
+- Times are compared only where the inventory or plan records them, and
+  every path, type, size and digest always is: a snapshot or recovery
+  plan from a build that recorded no times (9a2f6f3) restores and
+  recovers, without archive times to give back. Compared everywhere, both
+  failed their checks after an upgrade, and the recovery could not finish.
 - `restore` refuses a snapshot without a `COMPLETE` that names its
   inventory, or whose content differs from it in any way (a missing,
   extra, changed or retyped path, at its top level too, where only
