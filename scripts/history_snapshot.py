@@ -294,7 +294,19 @@ def _check(
     found = inventory(root, names)
     if not timed:
         expected, found = _untimed(expected), _untimed(found)
-    _raise_differences(differences(expected, found), what)
+    _raise_differences(differences(expected, _as_recorded(expected, found)), what)
+
+
+def _as_recorded(expected: dict[str, str], found: dict[str, str]) -> dict[str, str]:
+    """``found``, with a time only where ``expected`` records one. Every
+    path, type, size and digest is still compared; a snapshot or recovery
+    plan from a build that recorded no times (9a2f6f3) failed every check
+    against the times found, and could be neither restored nor recovered
+    (2026-12-18 review)."""
+    return {
+        path: kind if TIMED in expected.get(path, "") else kind.split(TIMED)[0]
+        for path, kind in found.items()
+    }
 
 
 def _check_snapshot(

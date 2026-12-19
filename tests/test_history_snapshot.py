@@ -1,6 +1,7 @@
 """``scripts/history_snapshot.py``: the rollback runbook's save and restore
 of the served-history set."""
 
+import hashlib
 import importlib
 import json
 import os
@@ -591,3 +592,36 @@ def test_a_staged_archive_without_its_time_restores_nothing(
     with pytest.raises(snapshot.SnapshotError, match="the staged copy does not match"):
         snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
     _left_as_it_was(snapshot, history, during, tmp_path / "away")
+
+
+def _untimed(entries):
+    return {path: kind.split(" mtime ")[0] for path, kind in entries.items()}
+
+
+def test_a_snapshot_saved_without_times_restores(tmp_path, snapshot):
+    """A snapshot from a build that recorded no times (9a2f6f3) failed the
+    staged check against the times found (2026-12-18 review). Times are
+    compared where the inventory records them; everything else still is."""
+    history = _runtime(tmp_path)
+    saved = snapshot.save(history, tmp_path / "snap").inventory
+    recorded = json.dumps(_untimed(saved), indent=1, sort_keys=True)
+    (tmp_path / "snap" / "INVENTORY.json").write_text(recorded)
+    (tmp_path / "snap" / "COMPLETE").write_text(
+        hashlib.sha256(recorded.encode()).hexdigest() + "\n"
+    )
+    _roll_back(history)
+    snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
+    assert _members(snapshot, history) == saved
+
+
+def test_a_recovery_plan_without_times_recovers(
+    tmp_path, snapshot, monkeypatch, capsys
+):
+    """A plan written by a build that recorded no times moved every member
+    back, then failed its check, and kept failing (2026-12-18 review)."""
+    history, during, plan = _stranded(snapshot, tmp_path, monkeypatch, capsys)
+    raw = json.loads(plan.read_text())
+    raw["before"] = _untimed(raw["before"])
+    plan.write_text(json.dumps(raw, indent=1))
+    assert snapshot.main(["recover", "--plan", str(plan)]) == 0
+    _recovered(snapshot, history, during, tmp_path)

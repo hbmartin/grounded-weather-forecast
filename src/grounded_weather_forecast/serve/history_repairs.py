@@ -42,6 +42,7 @@ HELD_BACK_NOTES = "history_repairs.notes.json"
 COMPLETED = "completed"
 DROPPED = "dropped"
 RECORDED = "recorded"  # rows recorded; a later entry archives the issue
+ARCHIVE_UNCHANGED = "unchanged"  # completed, and wrote no archive
 OUTCOMES = (COMPLETED, DROPPED, RECORDED)
 _ENTRY_NAME = re.compile(
     r"(?P<sequence>\d{20})--(?P<stem>.+)--(?P<digest>[0-9a-f]{16})\.json"
@@ -60,9 +61,13 @@ class HistoryRepair(NamedTuple):
     (``note_attempt``). ``archive_scope`` is ``ARCHIVE_SCOPE`` when
     ``archive_before`` covers the issue's legacy-named files; ``None`` for
     an entry written before that was recorded. ``outcome`` is
-    ``"completed"`` or ``"dropped"`` once the entry ran (``record_outcome``),
-    so an entry that could not be removed is never run again; any other
-    value makes the entry unusable, never finished. ``records_outcome`` is
+    ``"completed"``, ``"dropped"`` or ``"recorded"`` once the entry ran
+    (``record_outcome``), so an entry that could not be removed is never run
+    again; any other value makes the entry unusable, never finished. A
+    completed entry also records ``archive_written``: ``digest@time`` of the
+    archive it wrote, the digest alone when that time could not be read,
+    or ``"unchanged"`` when it wrote none; ``None`` for one completed before
+    that was recorded. ``records_outcome`` is
     true for an entry queued by a build that records outcomes: one without
     it may have run already, unrecorded. ``baseline_unread`` marks an entry
     queued while the archive could not be read, for the same document as a
@@ -91,6 +96,7 @@ class HistoryRepair(NamedTuple):
     records_outcome: bool = False
     baseline_unread: bool = False
     archive_stamp: str | None = None
+    archive_written: str | None = None
 
 
 def repair_directory(history_path: Path) -> Path:
@@ -257,7 +263,11 @@ def _newer_note(
 
 
 def record_outcome(
-    repair: HistoryRepair, outcome: str, *, now: datetime | None = None
+    repair: HistoryRepair,
+    outcome: str,
+    *,
+    now: datetime | None = None,
+    archive_written: str | None = None,
 ) -> None:
     """Durably record that ``repair`` ran, and how; raises ``OSError`` or
     ``ValueError`` when it cannot be.
@@ -269,7 +279,10 @@ def record_outcome(
     (2026-12-18 review). An entry with an outcome never runs again.
     """
     moment = (now or datetime.now(UTC)).isoformat(timespec="microseconds")
-    _rewrite(repair, {"outcome": outcome, "outcome_at": moment})
+    changes = {"outcome": outcome, "outcome_at": moment}
+    if archive_written is not None:
+        changes["archive_written"] = archive_written
+    _rewrite(repair, changes)
 
 
 def rebaseline(repair: HistoryRepair, archive_before: str) -> HistoryRepair:
@@ -346,6 +359,7 @@ def _read_repair(path: Path) -> HistoryRepair:
             raw.get("records_outcome") is True,
             raw.get("baseline_unread") is True,
             _note(raw.get("archive_stamp")),
+            _note(raw.get("archive_written")),
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         return HistoryRepair(
