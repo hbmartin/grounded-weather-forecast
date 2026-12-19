@@ -74,6 +74,7 @@ def test_managed_inputs_ignore_unactivated_releases(tmp_path, monkeypatch):
 
     forbidden = Mock(side_effect=AssertionError("legacy approval read"))
     monkeypatch.setattr(selection, "read_approval_snapshot", forbidden)
+    monkeypatch.setattr("grounded_weather_forecast.policy_inputs._freeze", forbidden)
     prepared = prepare_current(config, runtime, NOW, "auto")
     assert prepared.activation == 0 and not prepared.inputs.selections
     assert prepared.evidence()["dataset"] == prepared.inputs.training.fingerprint

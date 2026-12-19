@@ -119,14 +119,14 @@ def _freeze(
 
 
 def freeze_calibration(
-    config: Config, inputs: ReplayInputs, *, scores: Path, activation: int = 0
+    config: Config, inputs: ReplayInputs, *, scores: Path | None, activation: int = 0
 ) -> PreparedPolicy:
     queries = _Queries()
     replay_policy(config, replace(inputs, pools=queries))
     pools = {}
     missing = []
     for key in queries.requested:
-        pool = _freeze(config, inputs, key, scores)
+        pool = _freeze(config, inputs, key, scores) if scores else None
         if pool is None:
             missing.append(key)
         else:
@@ -139,8 +139,16 @@ def prepare_current(
 ) -> PreparedPolicy:
     """Use only transferred approvals and local inputs. Never scan Lab releases."""
     store.require("runtime")
-    activation = store.head("activations")
-    scores = config.dataset.dir / "scores"
+    through = store.position()
+    ledger = active_snapshot(store, issue, through=through)
+    head = 0
+    activation = None
+    for event in store.scan(stream="activations", through=through):
+        head = event.seq
+        visible = ledger.visibility().get(event.data()["approval"])
+        if visible is not None and visible <= issue:
+            activation = event
+    scores = None
     if activation:
         identity = activation.fact.token.removeprefix("activation/")
         receipt = store.get("calibration/" + identity)
@@ -152,7 +160,6 @@ def prepare_current(
             != receipt.data()
         ):
             raise JournalError("activation calibration changed")
-    ledger = active_snapshot(store, issue)
     semantics = serving_semantics(config, semantics_flag)
     dataset = load_live_snapshot(config)
     choices = load_approved_selections(
@@ -178,5 +185,5 @@ def prepare_current(
         config,
         inputs,
         scores=scores,
-        activation=activation.seq if activation else 0,
+        activation=head,
     )

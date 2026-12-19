@@ -421,13 +421,15 @@ def ingest_evidence(lab: Journal, runtime: Journal, *, limit: int = 128) -> int:
     return end
 
 
-def active_snapshot(runtime: Journal, cutoff: datetime) -> ApprovalSnapshot:
+def active_snapshot(
+    runtime: Journal, cutoff: datetime, *, through: int | None = None
+) -> ApprovalSnapshot:
     """Only activated content can supply a managed serving choice."""
     runtime.require("runtime")
     utc(cutoff)
     releases = {}
     events = []
-    for entry in runtime.scan(stream="activations"):
+    for entry in runtime.scan(stream="activations", through=through):
         data = entry.data()
         release = json.loads(data["release"])
         key = release["release_id"]
