@@ -1,16 +1,18 @@
 """Run selection and evidence updates independently of presentation."""
 
+import base64
 import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 
 import polars as pl
 
 from grounded_weather_forecast.config import Config, config_fingerprint
 from grounded_weather_forecast.contracts import TruthSemantics
-from grounded_weather_forecast.evaluation import code_identity
+from grounded_weather_forecast.evaluation import code_identity, election_identity
 from grounded_weather_forecast.journal import (
     Event,
     Fact,
@@ -311,6 +313,28 @@ def _proposal_facts(
     return result
 
 
+def _sample(frame: pl.DataFrame) -> str:
+    output = BytesIO()
+    frame.rechunk().write_ipc(output)
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def _identity(frame: pl.DataFrame) -> str:
+    # Bound the memory cost to one 64-bit hash per row plus schema.
+    return digest(str(frame.schema).encode() + frame.hash_rows().to_numpy().tobytes())
+
+
+def _prior_decision(
+    lab: Journal, token: str, parameters: dict[str, object], verify_at: int | None
+) -> Event | None:
+    previous = lab.get(token)
+    if previous and previous.data()["inputs"] != parameters:
+        raise JournalError("reused decision ID with different evidence")
+    if verify_at is not None and (previous is None or previous.seq != verify_at):
+        raise JournalError("wrong decision position")
+    return previous
+
+
 def promote(
     lab: Journal,
     config: Config,
@@ -322,6 +346,7 @@ def promote(
     live: selection.LiveEvidence,
     semantics: Mapping[str, TruthSemantics] | None = None,
     scoped: bool = False,
+    verify_at: int | None = None,
 ) -> Event:
     """Publish the decision and optional approval atomically against pinned evidence."""
     lab.require("lab")
@@ -335,12 +360,13 @@ def promote(
         "config": config_fingerprint(config),
         "code": code_identity(),
         "semantics": {k: v.value for k, v in (semantics or {}).items()},
-        "cohorts": [digest(df.write_json().encode()) for df in live],
+        "policy": election_identity(config),
+        "matrices": {name: _identity(frame) for name, frame in matrices.items()},
+        "cohorts": [_sample(df) for df in live],
     }
     token = "decision/" + batch
-    if previous := lab.get(token):
-        if previous.data()["inputs"] != parameters:
-            raise JournalError("reused decision ID with different evidence")
+    previous = _prior_decision(lab, token, parameters, verify_at)
+    if previous and verify_at is None:
         return previous
     files, dataset, products = _verified_inputs(lab, runs, cutoff)
     streams = [
@@ -351,8 +377,8 @@ def promote(
         "datasets",
         *("wealth/" + p for p in sorted(products)),
     ]
-    guards = lab.heads(streams)
-    through = lab.position()
+    guards = previous.data()["heads"] if previous else lab.heads(streams)
+    through = previous.data()["through"] if previous else lab.position()
     snapshot = approvals(lab, cutoff, current=True, through=through)
     scanned = _load_evidence(
         config, Path("detached"), None, semantics, dataset, frozenset(runs), files
@@ -394,11 +420,59 @@ def promote(
     }
     if _verified_inputs(lab, runs, cutoff)[0] != files:
         raise JournalError("changed score object")
+    decision = Fact.json(token, "decisions", "decision", payload)
+    if previous:
+        return _verify_decision(lab, previous, decision, facts)
     return lab.commit(
-        [Fact.json(token, "decisions", "decision", payload), *facts],
+        [decision, *facts],
         expected=guards,
         at=cutoff,
     )[0]
+
+
+def _verify_decision(
+    lab: Journal, previous: Event, decision: Fact, facts: list[Fact]
+) -> Event:
+    if decision != previous.fact or any(
+        (event := lab.get(fact.token)) is None or event.fact != fact for fact in facts
+    ):
+        raise JournalError("election replay differs")
+    return previous
+
+
+def replay_decision(lab: Journal, config: Config, position: int) -> Event:
+    """Recompute against the original approval prefix and pre-election wealth."""
+    lab.require("lab")
+    event = lab.at(position)
+    data = event.data()
+    if event.fact.stream != "decisions" or "inputs" not in data:
+        raise JournalError("expected a catalog election")
+    spec = data["inputs"]
+    generation = lab.get("generation/" + data["dataset"])
+    if generation is None or generation.seq > data["through"]:
+        raise JournalError("decision lacks a retained dataset")
+    matrices = {}
+    for role in ("hourly", "daily"):
+        item = Artifact(**generation.data()["objects"][role + "_matrix"]).local(lab)
+        item.verify()
+        matrices[role] = pl.read_parquet(item.path, glob=False)
+        item.verify()
+    pooled, current = (
+        pl.read_ipc(BytesIO(base64.b64decode(raw, validate=True)))
+        for raw in spec["cohorts"]
+    )
+    return promote(
+        lab,
+        config,
+        tuple(spec["runs"]),
+        batch=event.fact.token.removeprefix("decision/"),
+        cutoff=datetime.fromisoformat(spec["cutoff"]),
+        matrices=matrices,
+        live=selection.LiveEvidence(pooled, current),
+        semantics={k: TruthSemantics(v) for k, v in spec["semantics"].items()} or None,
+        scoped=spec["scoped"],
+        verify_at=position,
+    )
 
 
 def report(binding: Path) -> str:

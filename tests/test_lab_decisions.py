@@ -120,6 +120,16 @@ def test_promote_catalog_then_report_without_side_effects(lab, tmp_path, capsys)
     assert event == lab_decisions.promote(
         lab, config, (run,), batch="x", cutoff=at, **inputs
     )
+    with pytest.raises(JournalError, match="different evidence"):
+        lab_decisions.promote(
+            lab,
+            config,
+            (run,),
+            batch="x",
+            cutoff=at,
+            matrices={"hourly": pl.DataFrame(), "daily": pl.DataFrame()},
+            live=inputs["live"],
+        )
     approval = lab.head("approvals")
     assert approval is not None
     follow = lab_decisions.promote(lab, config, (run,), batch="y", cutoff=at, **inputs)
