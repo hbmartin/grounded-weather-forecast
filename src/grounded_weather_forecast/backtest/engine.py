@@ -27,6 +27,7 @@ from grounded_weather_forecast.backtest.splits import (
     fold_plans,
     holdout_fold,
     hourly_truth_known_at,
+    select_origin,
 )
 from grounded_weather_forecast.blenders.orographic import (
     OROGRAPHIC_METHOD_ID,
@@ -108,6 +109,7 @@ def iter_backtest_scores(
     *,
     factories: dict[str, BlenderFactory] | None = None,
     diagnostics: BacktestDiagnostics | None = None,
+    only_origin: datetime | None = None,
 ) -> Generator[pl.DataFrame, None, None]:
     """Yield bounded categorical scores in fold/variable/method order.
 
@@ -148,6 +150,7 @@ def iter_backtest_scores(
     else:
         fold = holdout_fold(matrix["issue_time"], truth_known, request.holdout_start)
         folds = [fold] if fold is not None else []
+    folds = select_origin(folds, only_origin)
     progress = diagnostics.progress if diagnostics is not None else None
     if progress is not None:
         progress.planned(len(folds))

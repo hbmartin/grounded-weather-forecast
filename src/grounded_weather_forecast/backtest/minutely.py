@@ -47,6 +47,7 @@ from grounded_weather_forecast.backtest.splits import (
     fold_plans,
     hourly_truth_known_at,
     minutely_truth_known_at,
+    select_origin,
 )
 from grounded_weather_forecast.blenders.combine import GroundedEqualWeight
 from grounded_weather_forecast.config import Config
@@ -393,6 +394,7 @@ def iter_minutely_scores(
     config: Config,
     *,
     diagnostics: BacktestDiagnostics | None = None,
+    only_origin: datetime | None = None,
 ) -> Generator[pl.DataFrame, None, None]:
     """Yield bounded categorical scores for the minutely path constructions."""
     if matrix.is_empty() or truth_grid.is_empty():
@@ -423,6 +425,7 @@ def iter_minutely_scores(
         diagnostics=diagnostics,
     )
     hourly_known = hourly_truth_known_at(matrix)
+    folds = select_origin(folds, only_origin)
     progress = diagnostics.progress if diagnostics is not None else None
     if progress is not None:
         progress.planned(len(folds))

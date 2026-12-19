@@ -35,6 +35,16 @@ class Fold:
     test_rows: npt.NDArray[np.int64]
 
 
+def select_origin(folds: list[Fold], origin: datetime | None) -> list[Fold]:
+    """Keep a complete plan or select one unambiguous checkpoint from it."""
+    if origin is None:
+        return folds
+    selected = [fold for fold in folds if fold.origin == origin]
+    if len(selected) != 1:
+        raise ValueError("expected a unique fold origin")
+    return selected
+
+
 def hourly_truth_known_at(frame: pl.DataFrame) -> pl.Series:
     """Interval truth for hour ``[H, H+1)`` is realized by H+1 (+1h ingest lag)."""
     return frame.select(
