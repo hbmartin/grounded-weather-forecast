@@ -226,6 +226,36 @@ def reissues() -> list[dict[str, Any]]:
     return trace
 
 
+def prediction_modes(path: Path) -> dict[str, str]:
+    """Run real archived, forced and no-history CLI paths in the private fixture."""
+    from grounded_weather_forecast.cli import main
+
+    before = path.read_bytes()
+    outputs = {}
+    for mode, flags in (
+        ("archived", []),
+        ("no-history", ["--no-history"]),
+        ("forced", ["--method", "equal_weight", "--no-history"]),
+    ):
+        out = Path(mode + ".json")
+        result = main(
+            [
+                "--config",
+                "config.toml",
+                "predict",
+                "--now",
+                ISSUE.isoformat(),
+                "--out",
+                str(out),
+                *flags,
+            ]
+        )
+        if result or before != path.read_bytes():
+            raise ValueError(f"prediction mode affected evidence: {mode}")
+        outputs[mode] = hashlib.sha256(out.read_bytes()).hexdigest()
+    return outputs
+
+
 def replay() -> dict[str, Any]:
     import polars as pl
 
@@ -277,6 +307,8 @@ def replay() -> dict[str, Any]:
     if archived is None or archived.to_json().encode() != raw:
         raise ValueError("archive replay is incomplete")
     public = mock_delivery(document, raw)
+    modes = prediction_modes(path)
+    activate_served_document(config.artifacts_dir, document.release_ids, output)
     scores = pl.read_parquet(
         sorted(Path("data/scores").glob("*_????????????????.parquet"))
     )
@@ -300,6 +332,7 @@ def replay() -> dict[str, Any]:
     ]
     return {
         "commands": codes,
+        "modes": modes,
         "actions": outcomes,
         "receipt": public,
         "dataset": json.loads(Path("data/manifest.json").read_bytes()),
