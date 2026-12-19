@@ -429,8 +429,10 @@ writer on its own copy, as below, avoids both.
    9a2f6f3 records no archive times; if a queued repair in it recorded
    another time for the bytes its archive holds, in the snapshot or as
    staged (the snapshot was copied without nanosecond times, or the staging
-   copy changed them), it stops before the swap, exit 1, and says how to
-   resolve it: restore the original or a copy made with nanosecond times
+   copy changed them), it stops before the swap, exit 1, and lists each
+   archive under where its time differs, with that case's remedy (a
+   repair of the very document archived is not counted: it completes
+   without a write at any time): restore the original or a copy made with nanosecond times
    (`cp -pR` or `ditto`, not `rsync`, which rounds them on macOS) onto a
    volume that keeps them, or, knowing whether the older writer served
    those issues after the repairs were queued, give the archive in the

@@ -1921,19 +1921,30 @@ The queue keeps the order documents were served in:
   `write_evidence` to the exact stamp stops a rollback to #249 from
   preserving a v2 marker across an overwritten `archive_written`. Where
   such a record is the only reason to replace the archive (the next
-  entry's own baseline does not allow it, and its own stamp has not moved),
-  the next entry waits (`… whose write an earlier build recorded …`). So
+  entry's own baseline does not allow it), or the only reason the archive
+  holds the next entry's baseline rewritten since its stamp, the next entry
+  waits (`… whose write an earlier build recorded …`, with `… rewritten
+  since it was queued against those bytes …` in the second case): an
+  earlier build that drained `A`, `B`, then `A` again rewrote `A` itself,
+  and dropping the entry behind it as served again lost the only queued
+  copy of the newest forecast. So
   does one behind an entry that completed recording no write (including a
   pending entry that noted only a digest, as #249 noted, or an unversioned
   note, and then completed as `unchanged`), whose document the archive
-  holds where the next entry expected another (`… which recorded no write
+  holds where the next entry expected another, or, when that no-op
+  followed another document in the archive, holds the next entry's
+  baseline rewritten since its stamp (`… which recorded no write
   it made: a repair interrupted before it could record its write, by a
   build that did not note writes with their time, looks like another build
-  serving that document …`). Both give the JSON to merge to complete it or
+  serving that document …`). A no-op that followed no other document wrote
+  nothing (every queue build writes the archive only when its text
+  differs), so a rewrite then is another build's, and the next entry is
+  dropped as served again. Both give the JSON to merge to complete it or
   keep the archive, unless an entry behind it settles it as it settles an
   unread copy (below). Only the last completed entry ahead counts, and a
-  dropped entry ahead clears earlier write evidence (it proves an outside
-  writer took over the archive): each completed entry found or left its
+  dropped entry ahead clears earlier write evidence (an operator's drop
+  keeps the archive as another build's, and the drain drops only where that
+  evidence explains nothing in the archive): each completed entry found or left its
   document in the archive, so a write of another document since retires a
   no-op's evidence, a malformed `archive_written` never inherits an earlier
   write of the same document, and the archive holding the no-op's document
@@ -1965,11 +1976,9 @@ The queue keeps the order documents were served in:
   while the archive was unreadable always completes; a writer that leaves
   an unchanged archive untouched (no build that ignores the queue does)
   serving the baseline again looks like no change, as does the baseline of
-  an entry queued without a stamp; and an entry whose own stamp moved is
-  dropped as served again even behind an earlier build's write of that
-  document, so a queue an earlier build drained through `A`, `B`, then `A`
-  again (rewriting `A` itself) drops the entry behind it rather than
-  holding it. Each entry records its outcome
+  an entry queued without a stamp; and an earlier build's record of the
+  write ahead cannot tell its own rewrite from another build's, so the
+  entry behind it waits for an operator (above). Each entry records its outcome
   (`outcome`: `completed`, `dropped`, or `recorded` for a settled copy)
   durably before the next runs, after
   flushing the history, the issue's archive and both directories (with
@@ -2466,7 +2475,15 @@ absent, and none may be a link.
   entry's `archive_stamp` names the bytes its archive holds at another time
   (in the snapshot or as staged — a copy that did not keep times, `cp -R`
   say, or staging onto a coarse volume), `restore` stops before the swap,
-  exit 1, listing each archive, its time and the entry's. Restored with a
+  exit 1, listing each archive with the entry's time, the snapshot's and
+  the staged copy's, under a heading for where they differ, each with its
+  own remedy: the snapshot at another time that staging rounded back to the
+  stamp, the snapshot at another time that staging kept, or the snapshot
+  at the recorded time that staging changed (a mixed batch once named
+  every archive "rounded back", under one remedy that said to retime
+  sources already at the recorded time). An entry whose document is the
+  archived bytes is not counted: the next drain completes it without a
+  write, leaving the archive's bytes and time, whatever that time is. Restored with a
   changed time, the next drain took the new time for another build serving
   the issue and dropped the pending forecast; giving the archive the
   stamp's time would hide a republication that did happen. The snapshot
@@ -2476,10 +2493,11 @@ absent, and none may be a link.
   the staged copy alone, a snapshot holding a later serving, rounded back
   to the stamp by a coarse copy, was. Restore the original, or a copy made
   with nanosecond times (`cp -pR`, `ditto`; `rsync -t` rounds them to the
-  second on macOS, and `cp -R` drops them) onto a volume that keeps them.
-  If no other build served those issues after the repairs were queued,
-  give each archive in the snapshot its recorded time (the message gives
-  the command) and restore again. If one did, `--accept-archive-times`
+  second on macOS, and `cp -R` drops them) onto a volume that keeps them;
+  an archive whose snapshot time is already the recorded one needs only
+  that volume. If no other build served those issues after the repairs
+  were queued, give each archive in the snapshot its recorded time (the
+  message gives the command) and restore again. If one did, `--accept-archive-times`
   restores the staged times as they are and leaves the usual repair
   decisions in effect — the next drain takes each such archive as served
   again, dropping a stamped entry and holding an unread retry of it for an

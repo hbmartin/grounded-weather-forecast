@@ -12,7 +12,23 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import utc
 from filelock import FileLock
+
+from grounded_weather_forecast.serve.history import (
+    append_history,
+    canonical_archive,
+)
+from grounded_weather_forecast.serve.history_repairs import (
+    document_digest,
+    queue_repair,
+)
+from grounded_weather_forecast.serve.schema import (
+    DailyPoint,
+    Forecast,
+    HourlyPoint,
+    MinutelyPoint,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "history_snapshot.py"
@@ -630,32 +646,45 @@ def test_a_recovery_plan_without_times_recovers(
 ARCHIVE_NAME = "2026-03-22T17-00-00_00-00.json"
 
 
-def _legacy_save_with_a_stamped_repair(snapshot, tmp_path):
-    """A save as 9a2f6f3 made it, with no archive times, of a runtime whose
-    queue holds a repair stamped with the archive's time."""
-    history = _runtime(tmp_path)
-    archive = history.parent / "served_forecasts" / ARCHIVE_NAME
+def _stamped_repair(history, archive_name, sequence, document="{}"):
+    """Queue a repair of ``archive_name``'s issue stamped with the archive's
+    bytes and time, as 9a2f6f3 queued it; its stamp's time."""
+    archive = history.parent / "served_forecasts" / archive_name
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     stamped = archive.stat().st_mtime_ns
-    queue = history.parent / "history_repairs"
-    queue.mkdir()
+    stem = archive_name.removesuffix(".json")
     entry = {
-        "issued_at": "2026-03-22T17:00:00+00:00",
+        "issued_at": f"{stem[:10]}T{stem[11:19].replace('-', ':')}+00:00",
         "queued_at": "2026-03-22T17:05:00+00:00",
         "archive_before": digest,
         "archive_stamp": f"{digest}@{stamped}",
         "records_outcome": True,
         "error": "OSError: No space left on device",
-        "document": "{}",
+        "document": document,
     }
-    name = f"{1:020d}--2026-03-22T17-00-00_00-00--{'0' * 16}.json"
+    queue = history.parent / "history_repairs"
+    queue.mkdir(exist_ok=True)
+    name = f"{sequence:020d}--{stem}--{'0' * 16}.json"
     (queue / name).write_text(json.dumps(entry))
+    return stamped
+
+
+def _save_untimed(snapshot, history, tmp_path):
+    """Save as 9a2f6f3 did, recording no archive times."""
     saved = snapshot.save(history, tmp_path / "snap").inventory
     recorded = json.dumps(_untimed(saved), indent=1, sort_keys=True)
     (tmp_path / "snap" / "INVENTORY.json").write_text(recorded)
     (tmp_path / "snap" / "COMPLETE").write_text(
         hashlib.sha256(recorded.encode()).hexdigest() + "\n"
     )
+
+
+def _legacy_save_with_a_stamped_repair(snapshot, tmp_path):
+    """A save as 9a2f6f3 made it, with no archive times, of a runtime whose
+    queue holds a repair stamped with the archive's time."""
+    history = _runtime(tmp_path)
+    stamped = _stamped_repair(history, ARCHIVE_NAME, 1)
+    _save_untimed(snapshot, history, tmp_path)
     return history, stamped
 
 
@@ -710,16 +739,40 @@ def _guides_honestly(message):
     assert "the next drain drops those repairs" not in message
 
 
+HEADINGS = {
+    "masked": "In the snapshot at another time, which staging rounded back",
+    "copied": "In the snapshot at another time, which staging kept",
+    "staged": "In the snapshot at the recorded time, which staging changed",
+}
+
+
+def _sections(message):
+    """The listed lines under each heading of a refusal, by kind."""
+    found = {}
+    kind = None
+    for line in message.splitlines():
+        if (
+            heading := next(
+                (k for k, h in HEADINGS.items() if line.startswith(h)), None
+            )
+        ) is not None:
+            kind = heading
+            found[kind] = []
+        elif line.startswith("  "):
+            found[kind].append(line.strip())
+    return found
+
+
 @pytest.mark.parametrize(
-    ("change", "found"),
+    ("change", "kind"),
     [
-        ("rounded while staged", ["as staged"]),
-        ("retimed after the check", ["in the snapshot", "as staged"]),
-        ("a later source rounded to its stamp", ["in the snapshot"]),
+        ("rounded while staged", "staged"),
+        ("retimed after the check", "copied"),
+        ("a later source rounded to its stamp", "masked"),
     ],
 )
 def test_a_legacy_archive_retimed_while_staged_stops_before_the_swap(
-    tmp_path, snapshot, monkeypatch, change, found
+    tmp_path, snapshot, monkeypatch, change, kind
 ):
     """Checked in the snapshot alone, a copy rounding times to the second,
     or a source retimed between the check and the copy, restored as a
@@ -755,17 +808,19 @@ def test_a_legacy_archive_retimed_while_staged_stops_before_the_swap(
     ) as raised:
         snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
     message = str(raised.value)
-    lines = [line for line in message.splitlines() if line.startswith("  ")]
-    assert len(lines) == len(found)
-    for line, where in zip(lines, found, strict=True):
-        assert f"served_forecasts/{ARCHIVE_NAME} {where} (time " in line
-        assert f"recorded {stamped}" in line
-    if change == "rounded while staged":
-        assert "The snapshot already has each recorded time" in message
-        assert "os.utime" not in message
-    elif change == "a later source rounded to its stamp":
-        assert "replace a later serving" in message
-        assert "--accept-archive-times cannot accept" in message
+    ((listed_kind, (line,)),) = _sections(message).items()
+    assert listed_kind == kind
+    assert line.startswith(f"served_forecasts/{ARCHIVE_NAME}: ")
+    assert f" recorded {stamped}; the snapshot has " in line
+    match kind:
+        case "staged":
+            assert "The snapshot needs no change" in message
+            assert "os.utime" not in message
+        case "copied":
+            _guides_honestly(message)
+        case "masked":
+            assert "replace a later serving" in message
+            assert "--accept-archive-times cannot accept" in message
     _left_as_it_was(snapshot, history, during, tmp_path / "away")
 
 
@@ -850,3 +905,194 @@ def test_retimed_skips_malformed_entry_with_absolute_issued_at(tmp_path, snapsho
     history.write_text("history during")
     snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
     assert history.read_text() == "history before"
+
+
+LATER_ARCHIVE = "2026-03-22T18-00-00_00-00.json"
+
+
+def _rounded(moment):
+    """``moment`` rounded down to a whole second, never to itself."""
+    return moment - (moment % 1_000_000_000 or 1_000_000_000)
+
+
+@pytest.mark.parametrize("accept", [False, True])
+@pytest.mark.parametrize("first", ["masked", "copied"])
+def test_a_mixed_batch_lists_each_archive_under_its_own_remedy(
+    tmp_path, snapshot, monkeypatch, first, accept
+):
+    """17:00's archive held a later time in the snapshot, which staging
+    rounded back to the stamp (or kept), and 18:00's changed only while
+    staged. Both were listed as rounded back to the stamp, under one remedy
+    that said to retime 18:00's source, which already had its time
+    (2026-12-19 review; CodeRabbit). Each is listed under its own heading
+    and remedy; ``--accept-archive-times`` accepts all but the masked one."""
+    history = _runtime(tmp_path)
+    (history.parent / "served_forecasts" / LATER_ARCHIVE).write_text("21")
+    stamped = _stamped_repair(history, ARCHIVE_NAME, 1)
+    later = _stamped_repair(history, LATER_ARCHIVE, 2)
+    _save_untimed(snapshot, history, tmp_path)
+    source = tmp_path / "snap" / "served_forecasts"
+    os.utime(source / ARCHIVE_NAME, ns=(stamped, stamped + 123_456_789))
+    history.write_text("history during")
+    during = _members(snapshot, history)
+    real_copy = snapshot._copy_member
+
+    def copy(member, target):
+        real_copy(member, target)
+        if member != source:
+            return
+        if first == "masked":
+            os.utime(target / ARCHIVE_NAME, ns=(stamped, stamped))
+        os.utime(target / LATER_ARCHIVE, ns=(later, _rounded(later)))
+
+    monkeypatch.setattr(snapshot, "_copy_member", copy)
+    restoring = (history, tmp_path / "snap", tmp_path / "away")
+    if accept and first == "copied":
+        snapshot.restore(*restoring, accept_archive_times=True)
+        assert history.read_text() == "history before"
+        return
+    with pytest.raises(snapshot.SnapshotError) as raised:
+        snapshot.restore(*restoring, accept_archive_times=accept)
+    message = str(raised.value)
+    sections = _sections(message)
+    assert list(sections) == [first, "staged"]
+    (listed,) = sections[first]
+    assert listed.startswith(f"served_forecasts/{ARCHIVE_NAME}: ")
+    (changed,) = sections["staged"]
+    assert changed.startswith(f"served_forecasts/{LATER_ARCHIVE}: ")
+    assert f"; the snapshot has {later}, the staged copy {_rounded(later)}" in changed
+    retime, staged = message.split(HEADINGS["staged"])
+    assert "os.utime" in retime
+    assert "os.utime" not in staged
+    assert "The snapshot needs no change" in staged
+    assert ("cannot accept these" in retime) == (first == "masked")
+    _left_as_it_was(snapshot, history, during, tmp_path / "away")
+
+
+def _forecast(temp, hour=17):
+    issued = utc(2026, 3, 22, hour).isoformat()
+    return Forecast(
+        schema_version=1,
+        issued_at=issued,
+        latitude=34.28,
+        longitude=-117.17,
+        dataset_fingerprint="abc123",
+        sources=["nws"],
+        observation_at=issued,
+        minutely=[MinutelyPoint(valid_time=issued, minutes_ahead=1)],
+        hourly=[
+            HourlyPoint(
+                valid_time=utc(2026, 3, 22, hour + 1).isoformat(),
+                lead_hours=1.0,
+                lead_bucket="1-3h",
+                values={"temp_c": temp},
+                methods={"temp_c": "grounded_equal_weight"},
+            )
+        ],
+        daily=[
+            DailyPoint(
+                date_local="2026-03-23",
+                lead_days=1,
+                values={"temp_max_c": 25.0},
+                methods={"temp_max_c": "gbm"},
+            )
+        ],
+        timezone="America/Los_Angeles",
+    )
+
+
+def _served_with_a_retry(tmp_path, *, another):
+    """A runtime this build served 20 to, with a pending retry of 20 stamped
+    with the archive's bytes and time, and with ``another`` a document
+    queued behind it against the same stamp; its archive and the stamp's
+    time."""
+    history = tmp_path / "data" / HISTORY_NAME
+    history.parent.mkdir(parents=True)
+    served = _forecast(20.0)
+    append_history(served, history, serving_build="a")
+    archive = canonical_archive(history, served.issued_at)
+    digest = document_digest(served.to_json())
+    stamped = archive.stat().st_mtime_ns
+    after = None
+    for document in [served.to_json()] + ([another.to_json()] if another else []):
+        queued = queue_repair(
+            history,
+            issue=served.issued_at,
+            stem=archive.stem,
+            document=document,
+            serving_build="a",
+            archive_before=digest,
+            error="OSError: [Errno 5] Input/output error",
+            after=after,
+            archive_stamp=f"{digest}@{stamped}",
+        )
+        after = int(queued.name[:20])
+    return history, archive, stamped
+
+
+@pytest.mark.parametrize("kind", ["masked", "copied", "staged"])
+def test_a_same_document_retry_restores_whatever_its_time(
+    tmp_path, snapshot, monkeypatch, kind
+):
+    """A pending retry of the very document archived completes without a
+    write at any archive time, keeping the archive's bytes and time, yet a
+    legacy snapshot whose staging rounded a later time back to its stamp
+    was refused even with ``--accept-archive-times`` (2026-12-19 review).
+    It restores without the flag, and the next drain completes it."""
+    history, archive, stamped = _served_with_a_retry(tmp_path, another=None)
+    _save_untimed(snapshot, history, tmp_path)
+    copied = tmp_path / "snap" / "served_forecasts" / archive.name
+    if kind != "staged":
+        os.utime(copied, ns=(stamped, stamped + 123_456_789))
+    real_copy = snapshot._copy_member
+
+    def copy(member, target):
+        real_copy(member, target)
+        if member.name != "served_forecasts":
+            return
+        staged = target / archive.name
+        match kind:
+            case "masked":
+                os.utime(staged, ns=(stamped, stamped))
+            case "staged":
+                os.utime(staged, ns=(stamped, _rounded(stamped)))
+
+    monkeypatch.setattr(snapshot, "_copy_member", copy)
+    snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
+    restored = archive.stat().st_mtime_ns
+    seen = []
+    append_history(_forecast(20.0, hour=18), history, notify=seen.append)
+    assert seen == [
+        "completed the queued history of 2026-03-22T17:00:00+00:00 (build a)"
+    ]
+    assert archive.read_text() == _forecast(20.0).to_json()
+    assert archive.stat().st_mtime_ns == restored
+
+
+def test_another_document_behind_a_same_document_retry_still_stops(
+    tmp_path, snapshot, monkeypatch
+):
+    """The retry's own decision does not turn on the time, but 22's,
+    stamped with the same bytes, does: rounded back to its stamp, the next
+    drain would archive 22 over a later serving. Only 22 is listed."""
+    history, archive, stamped = _served_with_a_retry(tmp_path, another=_forecast(22.0))
+    _save_untimed(snapshot, history, tmp_path)
+    copied = tmp_path / "snap" / "served_forecasts" / archive.name
+    os.utime(copied, ns=(stamped, stamped + 123_456_789))
+    real_copy = snapshot._copy_member
+
+    def copy(member, target):
+        real_copy(member, target)
+        if member.name == "served_forecasts":
+            os.utime(target / archive.name, ns=(stamped, stamped))
+
+    monkeypatch.setattr(snapshot, "_copy_member", copy)
+    with pytest.raises(snapshot.SnapshotError) as raised:
+        snapshot.restore(
+            history, tmp_path / "snap", tmp_path / "away", accept_archive_times=True
+        )
+    sections = _sections(str(raised.value))
+    assert list(sections) == ["masked"]
+    (listed,) = sections["masked"]
+    *_, behind = sorted((history.parent / "history_repairs").iterdir())
+    assert f": {behind.name} recorded {stamped};" in listed

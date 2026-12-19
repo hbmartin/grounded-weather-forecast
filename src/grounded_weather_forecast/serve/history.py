@@ -1500,6 +1500,10 @@ def _run_issue(
         if recorded_entry.outcome == COMPLETED:
             ahead = _after(recorded_entry, ahead)
         elif recorded_entry.outcome == DROPPED:
+            # A drop says the archive is no longer the queue's: an operator's
+            # keeps it as another build's, and ``_superseded`` drops only
+            # where ``ahead`` explains nothing in it (an archive it explains
+            # without proof waits, ``_unproven``), so no evidence is lost.
             ahead = QueueAhead()
     return outcomes, None
 
@@ -1790,7 +1794,12 @@ def _superseded(
     (``_stamp_moved``), and is seen when the entry recorded it; one serving
     again the document the queue last archived ahead of it is seen when the
     queue recorded a proven write with its time (``_left_by_queue``), as
-    long as the modification time changed.
+    long as the modification time changed. Where the archive holds what the
+    last completed entry ahead left there with no write this build proved
+    (``_unproven``), the entry waits for an operator, or is settled by an
+    entry behind it, even when its own stamp moved: an earlier build that
+    drained A, B, then A again rewrote A itself, and its record of that
+    write looks like another build serving A (2026-12-19 review).
 
     An entry queued as absent before legacy files were tracked
     (``_legacy_absent``) cannot tell either, once the canonical name exists:
@@ -1815,18 +1824,8 @@ def _superseded(
     left = _left_by_queue(ahead.write, observed, issue)
     if left and not ahead.legacy:
         return None
-    if _unproven(ahead, current, repair, left=left):
-        if (settling := _settling(later, observed)) is not None:
-            return RECORDED, _settled_by(settling)
-        raise AmbiguousRepairError(
-            _unproven_message(repair, issue, current, legacy=left)
-            + _unsettled(later, observed)
-            + ". If the queue wrote it, merge "
-            + _override(archive_before=current, archive_stamp=None)
-            + " into it to complete it; otherwise merge "
-            + _override(outcome=DROPPED)
-            + " into it to keep the archive"
-        )
+    if current != repair.archive_before and _unproven(ahead, current, left=left):
+        return _held_unproven(repair, observed, later, legacy=left)
     # A copy whose bytes were read when queued, but not their time, came
     # before any different document found now (2026-12-18 review).
     if repair.baseline_unread and (rewritten or not repair.time_unread):
@@ -1845,6 +1844,12 @@ def _superseded(
             + " into it to keep the archive"
         )
     if rewritten:
+        # Its own stamp moved, but the entry ahead may have moved it: an
+        # earlier build draining A, B, then A again rewrote A itself, and
+        # dropping the entry behind lost the newest forecast (2026-12-19
+        # review).
+        if _rewritten_by_queue(ahead, current, left=left):
+            return _held_unproven(repair, observed, later, legacy=left)
         return DROPPED, SERVED_AGAIN
     if _legacy_absent(repair):
         raise AmbiguousRepairError(
@@ -1892,28 +1897,67 @@ def _left_by_queue(
     return observed.mtime == wrote_last.mtime
 
 
-def _unproven(
-    ahead: "QueueAhead", current: str, repair: HistoryRepair, *, left: bool
-) -> bool:
-    """Whether the archive holds, where ``repair`` expected another, the
-    document of the last entry ahead of it with no proven write by this
-    build (an earlier build's write record, or no write recorded at all).
-    When ``current == repair.archive_before`` and the archive was rewritten
-    since ``repair`` stamped it, ``repair``'s own moved stamp governs
-    instead (so a stamped entry drops as served again and an unread retry
-    reaches the ``baseline_unread`` hold)."""
-    return current != repair.archive_before and (left or current == ahead.unwritten)
+def _unproven(ahead: "QueueAhead", current: str, *, left: bool) -> bool:
+    """Whether the archive holds the document of the last completed entry
+    ahead, as it left it, with no write this build proved: it matches an
+    earlier build's record of the write (``left``; this build's own records
+    decide before this), or that entry recorded no write at all
+    (``ahead.unwritten``). The queue may have written it, or another build
+    served it; nothing in the queue tells which, so ``_superseded`` holds an
+    entry that would otherwise replace it."""
+    return left or current == ahead.unwritten
+
+
+def _rewritten_by_queue(ahead: "QueueAhead", current: str, *, left: bool) -> bool:
+    """Whether the last completed entry ahead may have rewritten the
+    archive's document, the one an entry was queued against, with no write
+    this build proved: an earlier build recorded that write (``left``), or a
+    no-op ahead followed another document in the archive
+    (``QueueAhead.after_another``), so an earlier build running it may have
+    written its document back, interrupted before it recorded that. Dropped as served
+    again, the entry behind an earlier build's A, B, then A again lost the
+    newest forecast (2026-12-19 review). A no-op that followed no other
+    document wrote nothing: every queue build writes the archive only when
+    its text differs, so a rewrite then is another build's."""
+    return left or (current == ahead.unwritten and ahead.after_another)
+
+
+def _held_unproven(
+    repair: HistoryRepair,
+    observed: ArchiveObservation,
+    later: Sequence[HistoryRepair],
+    *,
+    legacy: bool,
+) -> tuple[str, str]:
+    """``repair`` recorded without archiving when an entry behind it
+    settles it (``_settling``); otherwise raises ``AmbiguousRepairError``
+    with the JSON that completes it or keeps the archive."""
+    if (settling := _settling(later, observed)) is not None:
+        return RECORDED, _settled_by(settling)
+    issue, current = cast(str, repair.issue), observed.state
+    raise AmbiguousRepairError(
+        _unproven_message(repair, issue, current, legacy=legacy)
+        + _unsettled(later, observed)
+        + ". If the queue wrote it, merge "
+        + _override(archive_before=current, archive_stamp=None)
+        + " into it to complete it; otherwise merge "
+        + _override(outcome=DROPPED)
+        + " into it to keep the archive"
+    )
 
 
 def _unproven_message(
     repair: HistoryRepair, issue: str, current: str, *, legacy: bool
 ) -> str:
     """Why ``repair`` waits for an operator, finding the document of the
-    last entry ahead of it archived where it expected another."""
+    last entry ahead of it archived: where it expected another, or the
+    document it was queued against, rewritten since."""
     held = (
         f"{repair.path.name} finds the archive of {issue} holding the document"
         f" of the last completed entry ahead of it ({current}), "
     )
+    if current == repair.archive_before:
+        held += "rewritten since it was queued against those bytes, "
     if legacy:
         return held + (
             "whose write an earlier build recorded: that build could record"
@@ -1941,16 +1985,25 @@ class QueueAhead(NamedTuple):
     left there, with ``legacy`` when an earlier build recorded it (proving
     no write: ``WRITE_EVIDENCE``), or ``unwritten``, the digest of the last
     of them when it completed without a write and no write of its document
-    precedes it. Each holds only while no entry completed a different
-    document since: every completed entry found or left its document in
-    the archive, so the archive holding an earlier one again shows another
-    build serving it. Carried past a write of another document, a no-op
-    held an entry that an older build serving the no-op's document again
-    should drop (2026-12-18 review)."""
+    precedes it, with ``after_another`` when the entry before it found or
+    left another document in the archive, so an earlier build running the
+    no-op may have written its document back, unrecorded
+    (``_rewritten_by_queue``). Each holds only while no entry completed a
+    different document since: every completed entry found or left its
+    document in the archive, so the archive holding an earlier one again
+    shows another build serving it. Carried past a write of another
+    document, a no-op held an entry that an older build serving the no-op's
+    document again should drop (2026-12-18 review)."""
 
     write: ArchiveObservation | None = None
     legacy: bool = False
     unwritten: str | None = None
+    after_another: bool = False
+
+    def document(self) -> str | None:
+        """The document the last completed entry found or left in the
+        archive, when one is known."""
+        return self.write.state if self.write is not None else self.unwritten
 
 
 def _after(entry: HistoryRepair, ahead: QueueAhead) -> QueueAhead:
@@ -1971,7 +2024,11 @@ def _after(entry: HistoryRepair, ahead: QueueAhead) -> QueueAhead:
         and ahead.write.state == digest
     ):
         return ahead  # it found the queue's write of its document
-    return QueueAhead(unwritten=digest)  # unchanged, or a malformed record
+    prior = ahead.document()
+    # unchanged, or a malformed record
+    return QueueAhead(
+        unwritten=digest, after_another=prior is not None and prior != digest
+    )
 
 
 def _override(**fields: object) -> str:
