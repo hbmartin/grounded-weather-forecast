@@ -128,7 +128,8 @@ def test_divergent_restored_producer_is_fenced(lab, journal, tmp_path):
     assert lab.position() == before
 
 
-def test_artifacts_and_run_outcomes(lab, tmp_path):
+@pytest.mark.parametrize("product", ["hourly", "daily", "minutely"])
+def test_artifacts_and_run_outcomes(lab, tmp_path, product):
     with (
         pytest.raises(RuntimeError),
         catalog.run(lab, "evaluate") as parent,
@@ -138,7 +139,7 @@ def test_artifacts_and_run_outcomes(lab, tmp_path):
     assert lab.head(parent).fact.kind == lab.head(child).fact.kind == "failed"
     frame = pl.DataFrame(
         {
-            "product": ["hourly"],
+            "product": [product],
             "source_kind": ["live"],
             "dataset_fingerprint": ["d"],
             "evaluation_id": ["e"],
@@ -155,14 +156,14 @@ def test_artifacts_and_run_outcomes(lab, tmp_path):
                 "truth": {},
                 "published_at": NOW.isoformat(),
                 "evaluation_id": "e",
-                "product": "hourly",
+                "product": product,
             }
         )
     )
     evaluation = catalog.Evaluation(
         "e",
         "d",
-        "hourly",
+        product,
         "live",
         {},
         catalog.Artifact.read(scores),
@@ -171,6 +172,11 @@ def test_artifacts_and_run_outcomes(lab, tmp_path):
     with pytest.raises(JournalError):
         evaluation.register(lab)
     catalog.dataset(lab, {"fingerprint": "d", "files": {"truth": "t"}})
+    valid = receipt.read_bytes()
+    receipt.write_text(json.dumps(json.loads(valid) | {"token": "wrong"}))
+    with pytest.raises(JournalError, match="unbound"):
+        replace(evaluation, receipt=catalog.Artifact.read(receipt)).register(lab)
+    receipt.write_bytes(valid)
     assert evaluation.register(lab) == evaluation.register(lab)
     with pytest.raises(JournalError):
         replace(evaluation, source_kind="synthetic").register(lab)

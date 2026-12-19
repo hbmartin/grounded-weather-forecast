@@ -113,12 +113,11 @@ class Evaluation:
         self.scores.verify()
         self.receipt.verify()
         receipt = json.loads(Path(self.receipt.path).read_bytes())
-        if self.product in {"hourly", "daily"}:
-            parquet = Path(self.scores.path)
-            if Path(self.receipt.path) != receipt_path(parquet) or not read_receipt(
-                parquet, strict_io=True
-            ):
-                raise JournalError("unbound score receipt")
+        parquet = Path(self.scores.path)
+        if Path(self.receipt.path) != receipt_path(parquet) or not read_receipt(
+            parquet, strict_io=True, allow_minutely=True
+        ):
+            raise JournalError("unbound score receipt")
         if (
             receipt.get("evaluation_id") != self.run
             or receipt.get("product") != self.product
