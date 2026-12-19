@@ -163,3 +163,72 @@ bands, chronology, predictions and provenance.
   the last verified baseline until a replacement has passed the same
   drill. Removing the development worktree also removes its ignored
   evidence. Move any evidence that needs longer retention first.
+
+## Release review
+
+**Keep the existing writer active.** These adapters support isolated review.
+They do not install a scheduler, start a publisher, change a release pointer
+or authorize a cutover. A passing
+[offline rehearsal](reference/cli.md#rehearse-recovery-and-policy-replay)
+still reports `release` as `hold`.
+
+### What to inspect in order
+
+1. **B2.** Create separate Runtime and Lab databases with `Journal.create`.
+   Point `legacy_inventory.inventory` at the unmodified B0 copy and the
+   Runtime database. Record the source digest, member and row counts, distinct
+   slots, station count and findings. Repeat with the same inputs and check
+   the seal and journal position. A seal accounts for the scan. It grants no
+   eligibility. Resolve unknown surrogate indexes, quarantined members,
+   conflicting archives and pending repairs before trusting any migration.
+2. **B3.** Compare `delivery_views.views(store, shadow=True)` to the installed
+   local and station histories after each issue. Verify public receipts against
+   their own documents. Investigate omissions and holds separately. A local
+   write is insufficient evidence of a public push.
+3. **B4.** Use a fresh root and a separate binding for managed rehearsals.
+   Retain request IDs across retries. Check the head before recovering a
+   failed rename. Stop on uncertain remote outcomes and obtain independent
+   evidence before reconciliation. Rebuild projections without dispatching.
+   Fencing a journal generation cannot stop a legacy file writer.
+4. **B5.** Keep immutable artifacts and receipts with their Lab catalog.
+   Import approvals twice and compare the selected plan before, at and after
+   each visibility boundary. Check the Runtime activation and Lab transfer
+   acknowledgement independently. Compare the returned evidence cursor to
+   the Runtime position. A backup of SQLite alone omits referenced files.
+5. **B6–B7.** Use a frozen score batch with `lab_decisions.advance`, supply
+   explicit election inputs to `decide` and persist the decision with
+   `record`. Render the same event twice and compare the checkpoint. Supply
+   snapshots, release visibility and frozen calibration to `replay_policy`.
+   Check attribution and interval bytes as well as point values.
+6. **B8.** Run `fold_catalog.evaluate` cold, interrupted and warm on the same
+   inputs. Check work receipts, fit counts, ordered rows and manifest
+   membership. Keep all partitions reachable from retained manifests.
+   Do not enable deletion based on a partial scan.
+7. **B9.** Keep the complete self-comparison beside the recovery output.
+   Inspect `result.json` for the restored stores and `qualification.json` for
+   the subsequent scientific replay. Confirm both stores reopen, both views
+   rebuild, an acknowledged transfer stays acknowledged and the publisher
+   double sees just one call. The comparison directory remains the source
+   of the retained score files during this exercise.
+
+### Evidence and outstanding decisions
+
+The generated hourly case reproduced 1,380 scores, reused three complete
+folds and reproduced the local document byte for byte on the candidate.
+Against main at `564354e`, the same case changed code and evaluation
+identities, release IDs, serving build and document digests. Point values
+and score measurements agreed. Keep the comparison failing until a reviewer
+has adjudicated the identity changes. Never exclude them from the comparator.
+The separate approval exercise covered 508 release records and 117 historical
+cutoffs. These observations cover one frozen source set and one generated case.
+
+Before a production decision, require reconciliation of all supported formats,
+the remaining consumer and scheduler migrations, an independent backup of
+both stores and their artifacts, and a timed rollback to a verified previous
+installation. Proposed observation windows are seven consecutive shadow days
+including maintenance, a further maintenance cycle after handoff, representative
+30-day scientific replay including outages and clock changes, then seven days
+and two maintenance cycles after the final switch. Record exclusions, actual
+fit counts, resource use and the maintainer's decision. Keep the legacy paths
+and the current schedule until these checks pass. Defer the process split
+until the monolith has qualified.

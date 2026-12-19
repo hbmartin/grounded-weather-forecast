@@ -77,6 +77,7 @@ That works on day one. Everything else needs an archive with some history — se
 |---|---|---|
 | `predict`, `publish` | observe file outcomes in an isolated shadow store | `--shadow-journal` |
 | `predict`, `publish` | rehearse exclusive local delivery in a dedicated installation | `--managed-journal` `--request-id` |
+| `uv run --frozen python scripts/qualify_recovery.py` | verify a local two-store restore, policy replay and fold reuse with generated inputs | `--pair` `--output` |
 | `qc` | summarize station truth quality control | — |
 | `read-daily-report` | read schema-1 daily JSON with write-free SQLite snapshots, fail-closed WAL fallback, deterministic attributed quality using scored-issue recency (unresolved ties stay unknown), and independent component retries; missing realized recency is explicitly null; see [caller contract](https://hbmartin.github.io/grounded-weather-forecast/reference/cli/#read-daily-report) | `--start` `--as-of` `--hours` `--forecast` `--published-station` |
 | `build-dataset` | materialize truth tables and supervised matrices as parquet, after reclaiming abandoned score stages | — |

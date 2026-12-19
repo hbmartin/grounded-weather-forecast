@@ -162,6 +162,34 @@ is applied.
 | 3 | Incomplete, unsafe destination, missing evidence, changed input or worker failure. An early setup error can prevent a report. |
 | 4 | The requested lock differs or a revision predates the attribution interface. Use a compatible environment or a dedicated historical drill. |
 
+### Rehearse recovery and policy replay
+
+```sh
+uv run --frozen python scripts/qualify_baseline.py --reference HEAD --candidate HEAD --output .qualification/self
+uv run --frozen python scripts/qualify_recovery.py --pair .qualification/self --output .qualification/drill
+```
+
+Use an existing private parent directory. Both flags are required.
+`--pair` must be a trusted successful self-comparison using this build and
+the standard generated hourly temperature fixture. The command verifies
+the identities and generated inputs. `--output` must be a new directory
+outside the pair and the documentation build directories.
+
+The command creates two empty candidate databases, imports the approval
+and evaluation, transfers the plan, simulates publication with an offline
+receipt and ingests the results. It backs up both databases and checks the
+restored views, active plan, retained artifact references and acknowledgements.
+It then recalculates the issue in a separate copy, compares exact output,
+applies the statistical update twice and checks fresh and cached folds.
+The initial restore result is in `result.json`. Only `qualification.json`
+records completion of the full exercise.
+
+Exit 0 means the exercise passed. Exit 2 indicates invalid arguments.
+Handled failures exit 3 and leave partial evidence for inspection.
+The release decision remains `hold` on success. No live tasks, external
+publisher, service switch, pruning or release operation is invoked.
+See the [operator checklist](../qualification.md#release-review).
+
 ## Stage a launch bundle
 
 ```text
