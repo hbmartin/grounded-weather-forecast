@@ -1824,6 +1824,29 @@ The flag makes no external calls and confers no production evidence credit.
 Use `delivery_views.views(store, shadow=True)` to compare the local and
 station histories and independently imported public receipts.
 
+## Rehearsing managed local output
+
+For a disposable installation only, pass both `--managed-journal BINDING`
+and `--request-id ID` to `predict` or `publish`. Use the shadow binding
+format above with purpose `managed` and a new, separate Runtime database.
+Configure `data/`, `artifacts/`, `data/predict_history.parquet` and
+`--out forecast.json` under its parent. Keep the first output absent.
+An existing file without a confirmed journal head blocks the first write.
+Exclude all other writers from this root. The flags cannot fence old
+binaries that ignore the journal. No operational switch is authorized.
+
+Use one unique ID per intended emission. Reuse it only to recover that
+request. Retries use its frozen candidate, so never recycle an ID for new
+inputs. Only automatic current file output is supported. Forced, historical,
+stdout, shadow and no-history modes are excluded. Publication can hold a
+ready forecast. The rehearsal path schedules no recovery and invokes no
+external publisher. It exits 0 for confirmed or held output, 75 for a
+file-lock timeout and 1 for errors including uncertain delivery.
+Projection failures log a warning after confirmation. Retry with
+`delivery.rebuild(store)` under the same generation. Never resend a push
+after a timeout. Supply confirmed evidence to `delivery.reconcile`.
+Fencing via `Journal.advance()` invalidates previous bindings.
+
 ## `predict`
 
 > emit the current blended forecast as JSON

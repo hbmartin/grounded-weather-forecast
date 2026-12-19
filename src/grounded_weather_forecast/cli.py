@@ -369,6 +369,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for command in (predict, publish):
         command.add_argument(
+            "--managed-journal",
+            type=Path,
+            help="route file output through a dedicated rehearsal journal",
+        )
+        command.add_argument(
+            "--request-id", help="stable ID for one managed request, including retries"
+        )
+        command.add_argument(
             "--shadow-journal",
             type=Path,
             help="observe file outcomes in an isolated Runtime journal",
@@ -3299,6 +3307,13 @@ def _dispatch(
 def _run_command(
     config: Config, args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> int | CommandOutcome:
+    if args.command in {"predict", "publish"} and (
+        getattr(args, "managed_journal", None)
+        or getattr(args, "request_id", None) is not None
+    ):
+        from grounded_weather_forecast.delivery import managed  # noqa: PLC0415
+
+        return managed(config, args)
     match args.command:
         case "qc":
             return _cmd_qc(config)

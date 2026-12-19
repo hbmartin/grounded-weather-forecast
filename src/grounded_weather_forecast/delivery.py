@@ -1,0 +1,340 @@
+"""Exclusive, opt-in local delivery and restart reconciliation for an isolated root."""
+
+import argparse
+import logging
+import sys
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from filelock import Timeout
+
+from grounded_weather_forecast.config import Config
+from grounded_weather_forecast.delivery_views import (
+    binding,
+    confirm_public,
+    delivery,
+    views,
+)
+from grounded_weather_forecast.evaluation import (
+    activate_served_document,
+    serving_identity,
+)
+from grounded_weather_forecast.journal import (
+    ConflictError,
+    Fact,
+    Journal,
+    JournalError,
+    digest,
+    encode,
+    utc,
+)
+from grounded_weather_forecast.serve.assemble import forecast_document
+from grounded_weather_forecast.serve.history import canonical_archive
+from grounded_weather_forecast.serve.publish import _ready_document
+from grounded_weather_forecast.serve.schema import Forecast
+from grounded_weather_forecast.storage import atomic_write_parquet, atomic_write_text
+
+_LOG = logging.getLogger(__name__)
+
+
+def _visible(target: Path) -> str | None:
+    if target.is_symlink():
+        raise JournalError("redirected managed output")
+    try:
+        return digest(target.read_bytes())
+    except (FileNotFoundError,):  # noqa: B013
+        return None
+
+
+def _key(request: str) -> str:
+    if not request or not request.strip():
+        raise JournalError("a stable request ID is required")
+    return "delivery/" + digest(request.encode())
+
+
+def _target(store: Journal) -> Path:
+    store.require("runtime")
+    return store.path.parent / "forecast.json"
+
+
+def _prepare(
+    store: Journal, key: str, request: str, doc: Forecast, mode: str, now: datetime
+) -> None:
+    target = _target(store)
+    head = store.head("local")
+    prior = _visible(target)
+    if prior != (head.data()["sha256"] if head else None):
+        raise ConflictError("output differs from the confirmed head")
+    issue = utc(datetime.fromisoformat(doc.issued_at))
+    if head and issue < head.data()["issue"]:
+        raise ConflictError("older than local publishing floor")
+    chosen = delivery(key + "/emission", doc.to_json().encode(), serving_identity())
+    intent = {
+        "request": request,
+        "mode": mode,
+        "build": serving_identity(),
+        "expected": head.seq if head else 0,
+        "prior": prior,
+        "document": doc.to_json(),
+        "target": str(target),
+    }
+    hold = (
+        mode == "publish"
+        and doc.status == "degraded"
+        and _ready_document(target, doc, now) is not None
+    )
+    facts = [Fact.json(key + "/intent", key, "prepared", intent)]
+    if hold:
+        facts.append(Fact.json(key + "/result", key, "held", {"prior": prior}))
+    else:
+        facts.append(
+            Fact.json(key + "/start", key, "started", {"sha256": digest(chosen.body)})
+        )
+    store.commit(facts, expected={"local": intent["expected"], key: 0}, at=now)
+
+
+def _confirm(store: Journal, key: str, *, recovering: bool) -> str:
+    intent = store.get(key + "/intent")
+    if not intent or intent.generation != store.generation:
+        raise ConflictError("missing or fenced intent")
+    data = intent.data()
+    head = store.head("local")
+    if data["expected"] != (head.seq if head else 0):
+        raise ConflictError("later head supersedes this request")
+    raw = data["document"].encode()
+    observed = _visible(_target(store))
+    if observed != digest(raw) or (recovering and observed == data["prior"]):
+        store.commit(
+            [
+                Fact.json(
+                    key + "/uncertain",
+                    key,
+                    "uncertain",
+                    {"reason": "no unique installation evidence"},
+                )
+            ]
+        )
+        raise ConflictError("uncertain local outcome, inspect before retry")
+    result = Fact.json(
+        key + "/result", key, "confirmed", {"recovered": recovering, "sha256": observed}
+    )
+    store.commit(
+        [delivery(key + "/emission", raw, data["build"]), result],
+        expected={"local": data["expected"]},
+    )
+    return "confirmed"
+
+
+def project(store: Journal) -> int:
+    """Install derived files under the delivery lock. Publish the cursor last."""
+    root = _target(store).parent
+    snapshot = views(store)
+    head = store.head("local")
+    visible = _visible(_target(store))
+    if visible is not None and (not head or visible != head.data()["sha256"]):
+        raise ConflictError("installed document differs from the confirmed head")
+    history = root / "data/predict_history.parquet"
+    excluded = sorted(
+        {
+            row.isoformat()
+            for row in snapshot.local.filter(
+                snapshot.local["observation_source"].is_not_null()
+            )["issued_at"]
+        }
+    )
+    atomic_write_text(
+        encode(excluded).decode(),
+        history.with_suffix(".surrogate-issues.json"),
+        durable=True,
+    )
+    for raw in snapshot.documents.values():
+        doc = Forecast.from_json(raw.decode())
+        atomic_write_text(
+            raw.decode(), canonical_archive(history, doc.issued_at), durable=True
+        )
+    atomic_write_parquet(snapshot.local, history)
+    # Restoring history into an empty root must not advertise a live release.
+    if head and visible is not None:
+        current = Forecast.from_json(head.data()["document"])
+        activate_served_document(
+            root / "artifacts", current.release_ids, _target(store)
+        )
+    manifest = {
+        "database": store.database_id,
+        "generation": store.generation,
+        "through": snapshot.through,
+        "visible_sha256": visible,
+        "schema": 1,
+        "history_sha256": digest(history.read_bytes()),
+    }
+    atomic_write_text(encode(manifest).decode(), root / "projection.json", durable=True)
+    return snapshot.through
+
+
+def rebuild(store: Journal) -> int:
+    with store.lock():
+        return project(store)
+
+
+def deliver(
+    store: Journal,
+    request: str,
+    doc: Forecast | None,
+    *,
+    mode: str = "predict",
+    now: datetime | None = None,
+) -> str:
+    if mode not in {"predict", "publish"}:
+        raise JournalError("invalid delivery mode")
+    target = _target(store)
+    key = _key(request)
+    with store.lock():
+        intent = store.get(key + "/intent")
+        if intent:
+            data = intent.data()
+            if (
+                (doc is not None and data["document"] != doc.to_json())
+                or data["mode"] != mode
+                or data["target"] != str(target)
+            ):
+                raise ConflictError("request ID already used with a different intent")
+            result = store.get(key + "/result")
+            if result:
+                return result.fact.kind
+            outcome = _confirm(store, key, recovering=True)
+        else:
+            if doc is None:
+                raise ConflictError("no prepared request to resume")
+            _prepare(store, key, request, doc, mode, now or datetime.now(UTC))
+            if store.get(key + "/result"):
+                return "held"
+            atomic_write_text(doc.to_json(), target, durable=True)
+            outcome = _confirm(store, key, recovering=False)
+        try:
+            project(store)
+        except (Exception,) as exc:  # noqa: B013 -- visibility is already confirmed
+            _LOG.warning("Confirmed output, projection deferred: %s", exc)
+        return outcome
+
+
+def dispatch(
+    store: Journal,
+    request: str,
+    remote: str,
+    branch: str,
+    push: Callable[[bytes, str], dict[str, Any]],
+) -> int:
+    """One external attempt, no blind redispatch after lost acknowledgement."""
+    key = _key(request)
+    stream = key + "/push/" + digest(encode([remote, branch]))
+    with store.lock():
+        store.require("runtime")
+        previous = store.get(stream + "/result")
+        if previous:
+            return int(previous.data()["receipt"])
+        if store.head(stream):
+            raise ConflictError("unknown public outcome, reconcile the receipt")
+        event = store.get(key + "/emission")
+        if (
+            not event
+            or event != store.head("local")
+            or event.generation != store.generation
+        ):
+            raise ConflictError("only the current confirmed emission can be dispatched")
+        raw = event.data()["document"].encode()
+        if _visible(_target(store)) != digest(raw):
+            raise ConflictError("installed bytes changed")
+        store.commit(
+            [
+                Fact.json(
+                    stream + "/start",
+                    stream,
+                    "dispatch",
+                    {
+                        "request": request,
+                        "source": event.seq,
+                        "remote": remote,
+                        "branch": branch,
+                    },
+                )
+            ],
+            expected={"local": event.seq},
+        )
+        receipt = push(raw, request)
+        return _ack(store, stream, raw, remote, branch, receipt)
+
+
+def _ack(
+    store: Journal,
+    stream: str,
+    raw: bytes,
+    remote: str,
+    branch: str,
+    receipt: dict[str, Any],
+) -> int:
+    seq = confirm_public(store, remote, branch, receipt, source=raw)
+    store.commit(
+        [Fact.json(stream + "/result", stream, "acknowledged", {"receipt": seq})]
+    )
+    return seq
+
+
+def reconcile(
+    store: Journal, request: str, remote: str, branch: str, receipt: dict[str, Any]
+) -> int:
+    key = _key(request)
+    stream = key + "/push/" + digest(encode([remote, branch]))
+    with store.lock():
+        event = store.get(key + "/emission")
+        if not event or not store.get(stream + "/start"):
+            raise ConflictError("no dispatch to reconcile")
+        return _ack(
+            store, stream, event.data()["document"].encode(), remote, branch, receipt
+        )
+
+
+def managed(config: Config, args: argparse.Namespace) -> int:
+    """Composition boundary for a separate rehearsal installation."""
+    try:
+        if (
+            not args.managed_journal
+            or not args.request_id
+            or args.shadow_journal
+            or getattr(args, "now", None)
+            or getattr(args, "method", "auto") != "auto"
+            or getattr(args, "no_history", False)
+            or getattr(args, "shadow_capture", None)
+        ):
+            raise JournalError(
+                "managed delivery requires automatic file output and a request ID"
+            )
+        store = binding(args.managed_journal, "managed")
+        target = _target(store)
+        root = target.parent
+        if any(
+            p.absolute() != expected or p.resolve() != expected
+            for p, expected in (
+                (Path(args.out), target),
+                (config.predict.history_path, root / "data/predict_history.parquet"),
+                (config.dataset.dir, root / "data"),
+                (config.artifacts_dir, root / "artifacts"),
+            )
+        ):
+            raise JournalError(
+                "managed output, history and artifacts require the dedicated root"
+            )
+        prior = store.get(_key(args.request_id) + "/intent")
+        doc = (
+            None
+            if prior
+            else forecast_document(
+                config, method="auto", semantics_flag=args.semantics, now=None
+            )
+        )
+        print(deliver(store, args.request_id, doc, mode=args.command))
+    except (Exception,) as exc:  # noqa: B013 -- fail closed, never fall through to the legacy writer
+        print("Cannot complete managed delivery", exc, file=sys.stderr)
+        return 75 if isinstance(exc, Timeout) else 1
+    return 0
