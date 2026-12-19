@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 
 import polars as pl
@@ -6,6 +7,9 @@ from conftest import synthetic_hourly_matrix, write_config
 from test_lab_catalog import lab
 
 from grounded_weather_forecast.backtest.engine import BacktestRequest, run_backtest
+from grounded_weather_forecast.cli import main
+from grounded_weather_forecast import lab_catalog as catalog, lab_decisions
+from grounded_weather_forecast.serve.selection import LiveEvidence
 from grounded_weather_forecast.contracts import hourly_variable
 from grounded_weather_forecast.journal import ConflictError, JournalError
 from grounded_weather_forecast.lab_decisions import (
@@ -73,3 +77,70 @@ def test_durable_advance_retries_and_detached_election(tmp_path, lab):
     assert (
         lab.position() == position and not (config.artifacts_dir / "eprocess").exists()
     )
+
+
+def test_promote_catalog_then_report_without_side_effects(lab, tmp_path, capsys):
+    config, scores = scores_fixture(tmp_path)
+    run = scores["evaluation_id"][0]
+    dataset = scores["dataset_fingerprint"][0]
+    catalog.dataset(lab, {"fingerprint": dataset, "files": {"truth": "example"}})
+    path = tmp_path / "data.parquet"
+    scores.write_parquet(path, metadata={"grounded_score_publication_token": "t"})
+    receipt = path.with_suffix(".receipt.json")
+    at = datetime(2032, 1, 1, tzinfo=UTC)
+    receipt.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "token": "t",
+                "truth": {},
+                "published_at": at.isoformat(),
+                "evaluation_id": run,
+                "product": "hourly",
+            }
+        )
+    )
+    catalog.Evaluation(
+        run,
+        dataset,
+        "hourly",
+        "live",
+        {},
+        catalog.Artifact.read(path),
+        catalog.Artifact.read(receipt),
+    ).register(lab)
+    inputs = dict(
+        matrices={"hourly": synthetic_hourly_matrix(days=12), "daily": pl.DataFrame()},
+        live=LiveEvidence(pl.DataFrame(), pl.DataFrame()),
+    )
+    with pytest.raises(JournalError, match="future"):
+        lab_decisions.promote(lab, config, (run,), batch="x", cutoff=NOW, **inputs)
+    event = lab_decisions.promote(lab, config, (run,), batch="x", cutoff=at, **inputs)
+    assert event.data()["approval"]
+    assert event == lab_decisions.promote(
+        lab, config, (run,), batch="x", cutoff=at, **inputs
+    )
+    with pytest.raises(JournalError, match="different evidence"):
+        lab_decisions.promote(
+            lab,
+            config,
+            (run,),
+            batch="x",
+            cutoff=at,
+            matrices={"hourly": pl.DataFrame(), "daily": pl.DataFrame()},
+            live=inputs["live"],
+        )
+    approval = lab.head("approvals")
+    assert approval is not None
+    follow = lab_decisions.promote(lab, config, (run,), batch="y", cutoff=at, **inputs)
+    assert follow.seq > event.seq and not follow.data()["approval"]
+    assert lab.head("approvals") == approval
+    binding = tmp_path / "lab.json"
+    binding.write_text(json.dumps(lab.binding("lab")))
+    start = lab.position()
+    reports = []
+    for _ in range(2):
+        assert main(["report", "--lab-journal", str(binding)]) == 0
+        reports.append(capsys.readouterr().out)
+    assert reports[0] == reports[1] and "hourly" in reports[0]
+    assert lab.position() == start

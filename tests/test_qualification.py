@@ -121,6 +121,33 @@ def test_worker_failures_are_explicit(tmp_path):
         )
 
 
+def test_both_sides_cannot_pass_with_the_same_omission(replay):
+    facts = json.loads((replay / "reference/facts.json").read_bytes())
+    for change in (
+        {"actions": facts["actions"][:-1]},
+        {"corrections": facts["corrections"][:-1]},
+        {"modes": {}},
+        {"scores": [*facts["scores"], facts["scores"][0]]},
+        {"score_receipts": [{"evaluation_id": "other"}]},
+    ):
+        with pytest.raises(
+            ValueError, match=r"incomplete|unexpected|duplicate|wrong score"
+        ):
+            baseline.check_complete(facts | change)
+
+
+def test_refuse_changed_checkout(installation):
+    project, _, _ = installation
+    (project / ".git").mkdir()
+    with (
+        patch.object(
+            snapshot.subprocess, "check_output", return_value=b" M src/file.py"
+        ),
+        pytest.raises(ValueError, match="clean implementation"),
+    ):
+        snapshot.capture(*installation)
+
+
 def test_mismatch_result_has_first_differing_path(tmp_path, replay, monkeypatch):
     def simulate(folder, stage):
         if stage == "fixtures":
