@@ -67,8 +67,9 @@ class HistoryRepair(NamedTuple):
     completed entry also records ``archive_written``: ``digest@time`` of the
     archive it wrote, the digest alone when that time could not be read,
     or ``"unchanged"`` when it wrote none; ``None`` for one completed before
-    that was recorded. A pending entry's ``archive_written``, a digest, says
-    a write of that document began (``note_archive_write``).
+    that was recorded. A pending entry's ``archive_written`` is the stamp of
+    the file it was about to install (``note_archive_write``); a bare digest
+    there, as an earlier build noted, says only that a write began.
     ``time_unread`` marks a ``baseline_unread`` entry queued when the
     archive's bytes were read but not its time: the archive held its
     baseline then, so a different document found later came after it. ``records_outcome`` is
@@ -293,16 +294,17 @@ def record_outcome(
     _rewrite(repair, changes)
 
 
-def note_archive_write(repair: HistoryRepair, digest: str) -> None:
-    """Durably record, before a repair writes the archive, that it is
-    about to write ``digest`` (``archive_written`` while it is pending);
-    raises ``OSError`` or ``ValueError`` when it cannot be.
+def note_archive_write(repair: HistoryRepair, stamp: str) -> None:
+    """Durably record, before a repair installs the archive, the
+    ``digest@time`` of the staged file it is about to install
+    (``archive_written`` while it is pending); raises ``OSError`` or
+    ``ValueError`` when it cannot be, and nothing is installed.
 
     A repair interrupted after its write, flushing or recording its
     outcome, found its document archived when it ran again and recorded no
     write, so the next entry took the queue's own write for another
     build's, and was dropped (2026-12-18 review)."""
-    _rewrite(repair, {"archive_written": digest})
+    _rewrite(repair, {"archive_written": stamp})
 
 
 def rebaseline(repair: HistoryRepair, archive_before: str) -> HistoryRepair:

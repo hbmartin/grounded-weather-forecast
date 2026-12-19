@@ -510,10 +510,10 @@ def test_publish_says_why_a_queued_issue_still_waits(tmp_path, monkeypatch, caps
     with pytest.raises(HistoryDeferredError, match="repair queued"):
         append_history(earlier, config.predict.history_path, serving_build="a")
 
-    def denied(text, target):
+    def denied(text, target, *hook):
         if text == earlier.to_json():
             raise PermissionError(13, "Permission denied")
-        real_write(text, target)
+        real_write(text, target, *hook)
 
     monkeypatch.setattr(history_module, "_write_archive", denied)
     monkeypatch.setattr(

@@ -377,10 +377,11 @@ def _archive_document(
     forecast: Forecast,
     history_path: Path,
     document: str | None = None,
-    before_write: Callable[[], None] | None = None,
+    before_install: Callable[[Path], None] | None = None,
 ) -> bool:
     """Make the canonical archive for this issue hold exactly ``forecast``;
-    whether it wrote it. ``before_write`` runs just before a write.
+    whether it wrote it. ``before_install`` runs on the staged file of a
+    write, before it is installed (``_write_archive``).
 
     Written only when it is missing or differs, so a reissue of the
     document already archived writes nothing, while one that differs only
@@ -400,14 +401,16 @@ def _archive_document(
     current = _retire_equivalent_aliases(history_path, issue, target, current)
     if current == document:
         return False
-    if before_write is not None:
-        before_write()
-    _write_archive(document, target)
+    _write_archive(document, target, before_install)
     return True
 
 
-def _write_archive(text: str, target: Path) -> None:
-    """The text's own bytes, staged beside the target and then swapped in.
+def _write_archive(
+    text: str, target: Path, before_install: Callable[[Path], None] | None = None
+) -> None:
+    """The text's own bytes, staged beside the target and then swapped in;
+    ``before_install`` runs on the staged file just before the swap, which
+    keeps its modification time.
 
     A text-mode write translates line endings, which changed an alias's
     seeded bytes on Windows and every later comparison with them. Written
@@ -418,6 +421,8 @@ def _write_archive(text: str, target: Path) -> None:
     staged = temporary_sibling(target)
     try:
         staged.write_bytes(text.encode("utf-8"))
+        if before_install is not None:
+            before_install(staged)
         # Swaps in a closed staged file with the destination's permissions;
         # nothing in it is specific to Parquet.
         publish_parquet(staged, target)
@@ -1128,7 +1133,11 @@ class _Attempt:
             return KEPT  # it completes whatever the archive holds
         unknown = KEPT if newest.baseline_unread else UNREAD
         if observed is None:
-            return unknown
+            # A copy that read the archive's bytes speaks for its own
+            # serving only: kept for this one, its reading dropped a later
+            # publication as coming before a document served between them
+            # (2026-12-18 review).
+            return UNREAD if newest.time_unread else unknown
         if observed.state not in {
             newest.archive_before,
             document_digest(self.document),
@@ -1552,8 +1561,10 @@ def _complete_repair(
     on disk.
 
     ``ahead`` is what the completed entries ahead of it did to the archive;
-    ``later``, its issue's entries behind it. A write is noted on the entry
-    before it is made, so a repair interrupted after it still records it.
+    ``later``, its issue's entries behind it. The staged file of a write is
+    noted on the entry, with its time, before it is installed, so a repair
+    interrupted after it still records it, and one whose install failed
+    claims no file another build wrote (``_noted_install``).
     """
     document = cast(str, repair.document)
     forecast = Forecast.from_json(document)
@@ -1579,10 +1590,14 @@ def _complete_repair(
             None,
         )
     digest = document_digest(document)
-    wrote = _archive_document(
-        forecast, path, document, lambda: note_archive_write(repair, digest)
-    )
-    wrote = wrote or repair.archive_written == digest  # before an interruption
+    installed: list[str] = []
+
+    def note(staged: Path) -> None:
+        stamp = f"{digest}@{_staged_time(staged)}"
+        note_archive_write(repair, stamp)
+        installed.append(stamp)
+
+    _archive_document(forecast, path, document, note)
     # Complete only once the archive reads back as the document: beside a
     # corrupt legacy file, a repair said it completed and removed its entry
     # while the issue's archive stayed unusable (2026-12-18 review).
@@ -1596,18 +1611,29 @@ def _complete_repair(
         COMPLETED,
         f"completed the queued history of {repair.issue} "
         f"(build {repair.serving_build or 'not recorded'})",
-        _written(path, issue, document) if wrote else ARCHIVE_UNCHANGED,
+        installed[-1] if installed else _noted_install(repair, digest),
     )
 
 
-def _written(history_path: Path, issue: str, document: str) -> str:
-    """``archive_written`` for a repair that wrote ``document``:
-    ``digest@time``, or the digest alone when the time cannot be read."""
-    digest = document_digest(document)
-    observed = _observe_archive(history_path, issue)
-    if observed is not None and observed.state == digest:
-        return observed.stamp() or digest
-    return digest
+def _staged_time(staged: Path) -> str:
+    """The modification time, in nanoseconds, of a staged archive: the time
+    it keeps once installed. Raises ``OSError`` when it cannot be read, and
+    the archive is then not written."""
+    return str(staged.stat().st_mtime_ns)
+
+
+def _noted_install(repair: HistoryRepair, digest: str) -> str:
+    """``archive_written`` for a repair that found its document archived:
+    the file it noted installing, if it noted one with its time (it was
+    interrupted after the write, or the write failed, and the stamp tells
+    the file it installed from one another build wrote since); otherwise
+    ``ARCHIVE_UNCHANGED``. Taken as proof that the queue wrote the archive,
+    a note let the next entry replace a document an older build served
+    after it (2026-12-18 review); a digest alone, as an earlier build
+    noted, cannot tell, so the next entry waits or is settled."""
+    noted = repair.archive_written or ""
+    stamped, _, moment = noted.partition("@")
+    return noted if stamped == digest and moment else ARCHIVE_UNCHANGED
 
 
 def _sync_issue(history_path: Path, issue: str, *, completed: bool) -> None:
@@ -1758,14 +1784,17 @@ def _superseded(
     )
     if current == repair.archive_before and not rewritten:
         return None
-    if current in ahead.unwritten and current != repair.archive_before:
+    if _unvouched(ahead, current, repair):
+        if (settling := _settling(later, observed)) is not None:
+            return RECORDED, _settled_by(settling)
         raise AmbiguousRepairError(
             f"{repair.path.name} finds the archive of {issue} holding the"
             f" document of a completed entry ahead of it ({current}), which"
-            " recorded no write: a repair interrupted before it could record"
-            " its write, by a build that did not note writes first, looks like"
-            " another build serving that document. If the queue wrote it,"
-            " merge "
+            " recorded no write it made: a repair interrupted before it could"
+            " record its write, by a build that did not note writes with"
+            " their time, looks like another build serving that document"
+            + _unsettled(later, observed)
+            + ". If the queue wrote it, merge "
             + _override(archive_before=current, archive_stamp=None)
             + " into it to complete it; otherwise merge "
             + _override(outcome=DROPPED)
@@ -1775,10 +1804,7 @@ def _superseded(
     # before any different document found now (2026-12-18 review).
     if repair.baseline_unread and (rewritten or not repair.time_unread):
         if (settling := _settling(later, observed)) is not None:
-            return RECORDED, (
-                f"{settling.path.name}, served after it with nothing served"
-                " since, archives the issue"
-            )
+            return RECORDED, _settled_by(settling)
         raise AmbiguousRepairError(
             f"{repair.path.name} was served again while the archive of {issue},"
             " or its time, could not be read, so whether it came before or after"
@@ -1838,6 +1864,26 @@ def _left_by_queue(
     return observed.mtime == wrote_last.mtime
 
 
+def _unvouched(ahead: "QueueAhead", current: str, repair: HistoryRepair) -> bool:
+    """Whether the archive holds, where ``repair`` expected another, the
+    document of an entry ahead of it that recorded no write it made, and of
+    no write the queue recorded: that write's time decides instead, and
+    the hold had stopped an entry that an older build's byte-for-byte
+    republication should drop (2026-12-18 review)."""
+    return (
+        current in ahead.unwritten
+        and current != repair.archive_before
+        and (ahead.write is None or ahead.write.state != current)
+    )
+
+
+def _settled_by(settling: HistoryRepair) -> str:
+    return (
+        f"{settling.path.name}, served after it with nothing served since,"
+        " archives the issue"
+    )
+
+
 class QueueAhead(NamedTuple):
     """What the completed entries ahead of one, in its issue, did to the
     archive: ``write``, the last write recorded, and ``unwritten``, the
@@ -1887,8 +1933,9 @@ def _stamp_moved(entry: HistoryRepair, observed: ArchiveObservation) -> bool | N
 def _settling(
     later: Sequence[HistoryRepair], observed: ArchiveObservation
 ) -> HistoryRepair | None:
-    """The first entry behind an unread copy, still to run, queued with the
-    archive read as it is now, and with evidence that nothing served the
+    """The first entry behind an unread copy, or behind one held for a
+    document an entry ahead left unwritten (``_unvouched``), still to run,
+    queued with the archive read as it is now, and with evidence that nothing served the
     issue since: no archive at all, or one whose time is the one it
     recorded. It was served after the archive's document and after the
     copy, and archives the issue after it, so the copy records its rows
