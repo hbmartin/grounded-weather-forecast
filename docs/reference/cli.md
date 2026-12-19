@@ -1885,45 +1885,59 @@ The queue keeps the order documents were served in:
   served the issue after it, and that document must not be replaced. Only
   a write counts: a completed entry records `archive_written`, the
   `<digest>@<modification time in ns>` of the file it installed (the
-  nanoseconds a plain integer), or `unchanged` when the archive already
-  held its document, with `write_evidence: 2`; a dropped or recorded one
-  wrote nothing. The next entry, in this drain or a later one, takes the archive
-  as the queue left it only while it still has that digest and time:
-  counted as a write, an entry completed because the archive already held
-  its document let the next skip its own stamp and replace a document an
-  older build had served again. Before installing, a repair notes in its
-  entry's `archive_written` (durably, as the entry was queued) that stamp
-  of the staged file it is about to install, whose time the install keeps.
-  One interrupted after its install (flushing, or recording its outcome)
-  records that write when it runs again and finds its document archived:
+  nanoseconds a canonical signed integer), with `write_evidence` bound to
+  that exact stamp (`2:<digest>@<ns>`), or `unchanged` when the archive
+  already held its document (with no `write_evidence`); a dropped or
+  recorded one wrote nothing (and clears any pending write note). The next
+  entry, in this drain or a later one, takes the archive as the queue left
+  it only while it still has that digest and time: counted as a write, an
+  entry completed because the archive already held its document let the
+  next skip its own stamp and replace a document an older build had served
+  again. Before installing, a repair notes in its entry's `archive_written`
+  and `write_evidence` (durably, as the entry was queued) that stamp of the
+  staged file it is about to install, whose time the install keeps. One
+  interrupted after its install (flushing, or recording its outcome)
+  records that write when it runs again and finds its document archived,
+  only when its pending `write_evidence` matches that exact stamp:
   recording none, it made the next entry take the queue's own write for
-  another build's, and drop the newest document. One whose install failed,
+  another build's, and drop the newest document; accepting an unversioned
+  pending note promoted an earlier build's note into this build's write
+  evidence. One whose install failed,
   or whose installed file an older build then rewrote byte for byte, finds
   another time there, so the next entry is dropped as after another build
   serving: taken as proof that the queue installed the archive, the note
   let the next entry replace that publication. A file whose staged time
   cannot be read, or that cannot be noted, is not installed, and the entry
-  waits. A note that is not exactly `<digest>@<integer ns>` counts as no
-  note: any suffix was once taken for a time, and a malformed note dropped
-  the next entry. A write an earlier build recorded, without
-  `write_evidence` (none at all, a digest alone, or `<digest>@<ns>`),
+  waits. A note that is not exactly `<digest>@<integer ns>` (or lacks
+  matching `write_evidence`) counts as no note: any suffix was once taken
+  for a time, and a malformed note dropped the next entry. A write an
+  earlier build recorded, without matching `write_evidence` (none at all, a
+  digest alone, `<digest>@<ns>`, a bare integer version, or a token bound
+  to a different stamp after an earlier build overwrote `archive_written`),
   proves none: #249 recorded another build's file as its own after an
   install that failed, in the very format of this build's evidence, and
   the next entry replaced that build's document after an upgrade; draining
-  under #249 first can leave that record behind. Where such a record is
-  the only reason to replace the archive (the next entry's own baseline
-  does not allow it), the next entry waits (`… whose write an earlier
-  build recorded …`). So does one behind an entry that completed recording
-  no write, or noting only a digest, as #249 noted, whose document the
-  archive holds where the next entry expected another (`… which recorded
-  no write it made: a repair interrupted before it could record its write,
-  by a build that did not note writes with their time, looks like another
-  build serving that document …`). Both give the JSON to merge to complete
-  it or keep the archive, unless an entry behind it settles it as it
-  settles an unread copy (below). Only the last completed entry ahead
-  counts: each found or left its document in the archive, so a write of
-  another document since retires a no-op's evidence, and the archive
-  holding the no-op's document again shows another build serving it.
+  under #249 first can leave that record behind, and binding
+  `write_evidence` to the exact stamp stops a rollback to #249 from
+  preserving a v2 marker across an overwritten `archive_written`. Where
+  such a record is the only reason to replace the archive (the next
+  entry's own baseline does not allow it, and its own stamp has not moved),
+  the next entry waits (`… whose write an earlier build recorded …`). So
+  does one behind an entry that completed recording no write (including a
+  pending entry that noted only a digest, as #249 noted, or an unversioned
+  note, and then completed as `unchanged`), whose document the archive
+  holds where the next entry expected another (`… which recorded no write
+  it made: a repair interrupted before it could record its write, by a
+  build that did not note writes with their time, looks like another build
+  serving that document …`). Both give the JSON to merge to complete it or
+  keep the archive, unless an entry behind it settles it as it settles an
+  unread copy (below). Only the last completed entry ahead counts, and a
+  dropped entry ahead clears earlier write evidence (it proves an outside
+  writer took over the archive): each completed entry found or left its
+  document in the archive, so a write of another document since retires a
+  no-op's evidence, a malformed `archive_written` never inherits an earlier
+  write of the same document, and the archive holding the no-op's document
+  again shows another build serving it.
   Carried past such a write, a no-op held an entry an older build's
   republication should drop, offering to complete it over that
   publication. A write the queue recorded ahead decides by its time: held,
@@ -1950,10 +1964,12 @@ The queue keeps the order documents were served in:
   a retry (above). Cases that still cannot be told apart: an entry queued
   while the archive was unreadable always completes; a writer that leaves
   an unchanged archive untouched (no build that ignores the queue does)
-  serving the baseline again looks like no change, as does an older build
-  serving again exactly the document a queue write recorded without its
-  time archived (a write recorded with its time shows it), or the baseline
-  of an entry queued without a stamp. Each entry records its outcome
+  serving the baseline again looks like no change, as does the baseline of
+  an entry queued without a stamp; and an entry whose own stamp moved is
+  dropped as served again even behind an earlier build's write of that
+  document, so a queue an earlier build drained through `A`, `B`, then `A`
+  again (rewriting `A` itself) drops the entry behind it rather than
+  holding it. Each entry records its outcome
   (`outcome`: `completed`, `dropped`, or `recorded` for a settled copy)
   durably before the next runs, after
   flushing the history, the issue's archive and both directories (with
@@ -2447,25 +2463,30 @@ absent, and none may be a link.
   recovers, without archive times to give back. Compared everywhere, both
   failed their checks after an upgrade, and the recovery could not finish.
   Such a snapshot's queued repairs did record times: when a pending
-  entry's `archive_stamp` names the bytes its archive holds in the
-  snapshot at another time (a copy that did not keep times, `cp -R` say),
-  `restore` stops before the swap, exit 1, listing each archive, its time
-  and the entry's. Restored so, the next drain took the new time for
-  another build serving the issue and dropped the pending forecast; giving
-  the archive the stamp's time would hide a republication that did
-  happen. The snapshot and the staged copy are both checked, once staged,
-  just before the swap: checked in the snapshot alone, a time changed
-  while staging (a copy rounding it, or the snapshot retimed meanwhile)
-  was installed; checked in the staged copy alone, a snapshot holding a
-  later serving, rounded back to the stamp by a coarse copy, was. Restore the
-  original, or a copy made with nanosecond times (`cp -pR`, `ditto`;
-  `rsync -t` rounds them to the second on macOS, and `cp -R` drops them).
+  entry's `archive_stamp` names the bytes its archive holds at another time
+  (in the snapshot or as staged — a copy that did not keep times, `cp -R`
+  say, or staging onto a coarse volume), `restore` stops before the swap,
+  exit 1, listing each archive, its time and the entry's. Restored with a
+  changed time, the next drain took the new time for another build serving
+  the issue and dropped the pending forecast; giving the archive the
+  stamp's time would hide a republication that did happen. The snapshot
+  and the staged copy are both checked, once staged, just before the swap:
+  checked in the snapshot alone, a time changed while staging (a copy
+  rounding it, or the snapshot retimed meanwhile) was installed; checked in
+  the staged copy alone, a snapshot holding a later serving, rounded back
+  to the stamp by a coarse copy, was. Restore the original, or a copy made
+  with nanosecond times (`cp -pR`, `ditto`; `rsync -t` rounds them to the
+  second on macOS, and `cp -R` drops them) onto a volume that keeps them.
   If no other build served those issues after the repairs were queued,
   give each archive in the snapshot its recorded time (the message gives
   the command) and restore again. If one did, `--accept-archive-times`
-  restores the times as they are and leaves the usual repair decisions in
-  effect: the next drain takes each such archive as served again, so it
-  drops a stamped entry and holds an unread retry of it for an operator.
+  restores the staged times as they are and leaves the usual repair
+  decisions in effect — the next drain takes each such archive as served
+  again, dropping a stamped entry and holding an unread retry of it for an
+  operator — **except** when a snapshot archive held another time while
+  staging rounded it back to the stamp, which `--accept-archive-times`
+  still refuses because installing it would replace that later serving
+  instead of dropping the repair.
 - `restore` refuses a snapshot without a `COMPLETE` that names its
   inventory, or whose content differs from it in any way (a missing,
   extra, changed or retyped path, at its top level too, where only

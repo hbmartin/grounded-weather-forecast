@@ -582,12 +582,17 @@ adheres to [Semantic Versioning](https://semver.org/).
   with one that is not `<digest>@<integer ns>`), the next entry waits for
   an operator, unless an entry behind it shows nothing was served since,
   and a write the queue recorded ahead of it still shows a republication
-  by its time. Only the last completed entry ahead counts, so a write of
-  another document retires a no-op's evidence. Writes this build records
-  carry `write_evidence: 2`; an earlier build's record proves no write,
-  and holds the next entry where it is the only reason to replace the
-  archive. Telling a byte-for-byte republication apart takes a changed
-  modification time. A retry read without its time
+  by its time. Only the last completed entry ahead counts (a `dropped`
+  entry ahead clears prior write evidence, and a malformed record never
+  inherits a prior write), so a write of another document retires a no-op's
+  evidence. Writes this build records carry `write_evidence` bound to the
+  exact stamp (`2:<digest>@<integer ns>`), checked on both pending notes
+  and completed outcomes; an earlier build's record (or one overwritten by
+  an earlier build) proves no write, and holds the next entry where it is
+  the only reason to replace the archive (never overriding a moved own
+  stamp, and checked only after the entry's own baseline). Telling a
+  byte-for-byte republication apart takes a changed modification time. A
+  retry read without its time
   (`time_unread`) gives way to a different document served after it, and
   a serving after it with the archive unreadable is queued apart. Hold
   messages give
@@ -599,8 +604,10 @@ adheres to [Semantic Versioning](https://semver.org/).
     which restore gives back and compares where recorded, so snapshots and
     recovery plans from 9a2f6f3 still work, absences; such a snapshot whose
     archives lost the times its queued repairs recorded, in the snapshot
-    or as staged, stops the restore before the swap, unless given `--accept-archive-times`, which
-    leaves the usual repair decisions in effect) and a `COMPLETE`
+    or as staged, stops the restore before the swap, unless given
+    `--accept-archive-times`, which leaves the usual repair decisions in
+    effect and still refuses a snapshot archive whose staged time was
+    rounded back to the stamp) and a `COMPLETE`
     marker written last, after every file and directory the inventory
     records is flushed, and removed when its own publication fails; an
     existing snapshot is refused and left as it is;

@@ -30,7 +30,6 @@ from grounded_weather_forecast.serve.history_repairs import (
     DROPPED,
     HELD_BACK_NOTES,
     RECORDED,
-    WRITE_EVIDENCE,
     HistoryRepair,
     document_digest,
     note_archive_write,
@@ -42,6 +41,7 @@ from grounded_weather_forecast.serve.history_repairs import (
     remove_repair,
     repair_directory,
     retire_held_back_notes,
+    write_evidence_for,
 )
 from grounded_weather_forecast.serve.schema import DailyPoint, Forecast, HourlyPoint
 from grounded_weather_forecast.storage import (
@@ -1483,21 +1483,24 @@ def _run_issue(
     outcomes: list[str] = []
     ahead = QueueAhead()
     for index, entry in enumerate(entries):
-        if entry.outcome is None:
+        recorded_entry = entry
+        if recorded_entry.outcome is None:
             try:
                 kind, message, written = _complete_repair(
-                    path, entry, ahead, entries[index + 1 :]
+                    path, recorded_entry, ahead, entries[index + 1 :]
                 )
             except _DEFERRABLE as error:
                 return outcomes, _cause(error)
             outcomes.append(message)
             try:
-                record_outcome(entry, kind, archive_written=written)
+                record_outcome(recorded_entry, kind, archive_written=written)
             except (OSError, ValueError) as error:
                 return outcomes, f"{kind}, but could not record that: {_cause(error)}"
-            entry = _as_recorded(entry, kind, written)  # noqa: PLW2901
-        if entry.outcome == COMPLETED:
-            ahead = _after(entry, ahead)
+            recorded_entry = _as_recorded(recorded_entry, kind, written)
+        if recorded_entry.outcome == COMPLETED:
+            ahead = _after(recorded_entry, ahead)
+        elif recorded_entry.outcome == DROPPED:
+            ahead = QueueAhead()
     return outcomes, None
 
 
@@ -1551,9 +1554,10 @@ def _by_issue(
 def _as_recorded(entry: HistoryRepair, kind: str, written: str | None) -> HistoryRepair:
     """``entry`` as ``record_outcome`` recorded it."""
     if written is None:
-        return entry._replace(outcome=kind)
+        return entry._replace(outcome=kind, archive_written=None, write_evidence=None)
+    evidence = None if written == ARCHIVE_UNCHANGED else write_evidence_for(written)
     return entry._replace(
-        outcome=kind, archive_written=written, write_evidence=WRITE_EVIDENCE
+        outcome=kind, archive_written=written, write_evidence=evidence
     )
 
 
@@ -1633,19 +1637,19 @@ def _staged_time(staged: Path) -> str:
 
 def _noted_install(repair: HistoryRepair, digest: str) -> str:
     """``archive_written`` for a repair that found its document archived:
-    the file it noted installing, if it noted one with its time (it was
-    interrupted after the write, or the write failed, and the stamp tells
-    the file it installed from one another build wrote since); otherwise
-    ``ARCHIVE_UNCHANGED``. Taken as proof that the queue wrote the archive,
-    a note let the next entry replace a document an older build served
-    after it (2026-12-18 review); a digest alone, as an earlier build
-    noted, cannot tell, so the next entry waits or is settled."""
+    the file it noted installing, if this build noted one with its time
+    (matching ``write_evidence_for(stamp)``); otherwise ``ARCHIVE_UNCHANGED``.
+    An unversioned or earlier-build note proves no write (2026-12-19 review),
+    so the next entry waits or is settled."""
     if (moment := _written_time(repair.archive_written, digest)) is None:
         return ARCHIVE_UNCHANGED
-    return f"{digest}@{moment}"
+    stamp = f"{digest}@{moment}"
+    if repair.write_evidence != write_evidence_for(stamp):
+        return ARCHIVE_UNCHANGED
+    return stamp
 
 
-_NANOSECONDS = re.compile(r"0|[1-9][0-9]*")
+_NANOSECONDS = re.compile(r"0|-?[1-9]\d*", re.ASCII)
 
 
 def _written_time(written: str | None, digest: str) -> str | None:
@@ -1784,7 +1788,9 @@ def _superseded(
     history. An older build serving again exactly the document archived
     when the entry was queued shows only in the archive's modification time
     (``_stamp_moved``), and is seen when the entry recorded it; one serving
-    again the document the queue last archived ahead of it cannot be seen.
+    again the document the queue last archived ahead of it is seen when the
+    queue recorded a proven write with its time (``_left_by_queue``), as
+    long as the modification time changed.
 
     An entry queued as absent before legacy files were tracked
     (``_legacy_absent``) cannot tell either, once the canonical name exists:
@@ -1801,15 +1807,15 @@ def _superseded(
     current = observed.state
     if current == document_digest(cast(str, repair.document)):
         return None
-    left = _left_by_queue(ahead.write, observed, issue)
-    if left and not ahead.legacy:
-        return None
     rewritten = (
         current == repair.archive_before and _stamp_moved(repair, observed) is True
     )
     if current == repair.archive_before and not rewritten:
         return None
-    if left or _unvouched(ahead, current, repair):
+    left = _left_by_queue(ahead.write, observed, issue)
+    if left and not ahead.legacy:
+        return None
+    if _unproven(ahead, current, repair, left=left):
         if (settling := _settling(later, observed)) is not None:
             return RECORDED, _settled_by(settling)
         raise AmbiguousRepairError(
@@ -1886,12 +1892,17 @@ def _left_by_queue(
     return observed.mtime == wrote_last.mtime
 
 
-def _unvouched(ahead: "QueueAhead", current: str, repair: HistoryRepair) -> bool:
+def _unproven(
+    ahead: "QueueAhead", current: str, repair: HistoryRepair, *, left: bool
+) -> bool:
     """Whether the archive holds, where ``repair`` expected another, the
-    document of the last entry ahead of it, which recorded no write it
-    made. A write the queue recorded of that document decides instead, by
-    its time (``QueueAhead``)."""
-    return current == ahead.unwritten and current != repair.archive_before
+    document of the last entry ahead of it with no proven write by this
+    build (an earlier build's write record, or no write recorded at all).
+    When ``current == repair.archive_before`` and the archive was rewritten
+    since ``repair`` stamped it, ``repair``'s own moved stamp governs
+    instead (so a stamped entry drops as served again and an unread retry
+    reaches the ``baseline_unread`` hold)."""
+    return current != repair.archive_before and (left or current == ahead.unwritten)
 
 
 def _unproven_message(
@@ -1947,13 +1958,18 @@ def _after(entry: HistoryRepair, ahead: QueueAhead) -> QueueAhead:
     digest = document_digest(cast(str, entry.document))
     written = entry.archive_written
     if (moment := _written_time(written, digest)) is not None:
+        stamp = f"{digest}@{moment}"
         return QueueAhead(
             ArchiveObservation(digest, moment),
-            legacy=entry.write_evidence != WRITE_EVIDENCE,
+            legacy=entry.write_evidence != write_evidence_for(stamp),
         )
     if written is None or written == digest:  # an earlier build's, untimed
         return QueueAhead(ArchiveObservation(digest, None), legacy=True)
-    if ahead.write is not None and ahead.write.state == digest:
+    if (
+        written == ARCHIVE_UNCHANGED
+        and ahead.write is not None
+        and ahead.write.state == digest
+    ):
         return ahead  # it found the queue's write of its document
     return QueueAhead(unwritten=digest)  # unchanged, or a malformed record
 
@@ -1986,7 +2002,8 @@ def _settling(
     later: Sequence[HistoryRepair], observed: ArchiveObservation
 ) -> HistoryRepair | None:
     """The first entry behind an unread copy, or behind one held for a
-    document an entry ahead left unwritten (``_unvouched``), still to run,
+    document an entry ahead left without proven write evidence (``_unproven``),
+    still to run,
     queued with the archive read as it is now, and with evidence that nothing served the
     issue since: no archive at all, or one whose time is the one it
     recorded. It was served after the archive's document and after the

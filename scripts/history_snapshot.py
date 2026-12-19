@@ -27,7 +27,9 @@ the result, times included. Times are compared where the inventory records
 them. Where it records none (a save by 9a2f6f3), a queued repair whose
 stamp names an archive's bytes at another time, in the snapshot or as
 staged, stops the restore before the swap, unless
-``--accept-archive-times`` is given. A failure or an exception at
+``--accept-archive-times`` is given (which still refuses an archive whose
+snapshot time differed from the stamp while staging rounded it back to the
+stamp, since installing it would hide a later serving). A failure or an exception at
 any point of the swap, its check included, undoes every rename, newest
 first; SIGINT, SIGTERM and SIGHUP wait until the swap ends. When an undo
 fails, it stops there and writes the moves that remain to AWAY/RECOVERY.json,
@@ -467,12 +469,10 @@ def restore(
                     _copy_member(snapshot / name, staging / name)
             _retime(staging, recorded)
             _check(recorded, staging, names, "the staged copy")
-            if not accept_archive_times and (
-                retimed := [
-                    *_retimed(snapshot, history, recorded, "in the snapshot"),
-                    *_retimed(staging, history, recorded, "as staged"),
-                ]
-            ):
+            retimed = _retimed(snapshot, staging, history, recorded)
+            if retimed.masked:
+                raise SnapshotError(_masked_message(snapshot, retimed))
+            if not accept_archive_times and (retimed.snapshot or retimed.staged):
                 raise SnapshotError(_retimed_message(snapshot, retimed))
             swap = Swap(history, staging, away, inventory(root, names))
             away.mkdir(mode=0o700)
@@ -495,12 +495,25 @@ def restore(
         return Outcome(recorded, held)
 
 
+class _Retimed(NamedTuple):
+    """Legacy untimed archive mismatches found before the swap.
+
+    ``masked`` lists entries whose snapshot archive differed from the
+    repair's stamp while the staged copy matched the stamp: installing it
+    would hide a later serving even under ``--accept-archive-times``.
+    """
+
+    snapshot: tuple[str, ...]
+    staged: tuple[str, ...]
+    masked: tuple[str, ...]
+
+
 def _retimed(
-    root: Path, history: Path, recorded: dict[str, str], where: str
-) -> list[str]:
-    """Pending repairs in the set under ``root`` (the snapshot, or the
-    staged copy) whose stamp names the bytes their archive holds at another
-    time than it has, where the inventory records no time to give back.
+    snapshot: Path, staging: Path, history: Path, recorded: dict[str, str]
+) -> _Retimed:
+    """Pending repairs in the inventory-verified staged copy whose stamp
+    names the bytes their archive holds at another time than it has in the
+    snapshot or as staged, where the inventory records no time to give back.
 
     A save by 9a2f6f3 recorded no times while its entries recorded stamps:
     copied without its times (``cp -R``), it restored as a success, and the
@@ -512,26 +525,80 @@ def _retimed(
     back to the stamp of a snapshot that held a later serving, and the
     snapshot alone missed a time the staging copy changed, or a source
     retimed after its check (2026-12-18 reviews)."""
-    saved = root / history.name
-    found: list[str] = []
+    if not any(
+        name.startswith(ARCHIVES) and kind.startswith("file ") and TIMED not in kind
+        for name, kind in recorded.items()
+    ):
+        return _Retimed((), (), ())
+    saved = staging / history.name
+    in_snapshot: list[str] = []
+    as_staged: list[str] = []
+    masked: list[str] = []
     for entry in queued_repairs(saved):
         if entry.outcome is not None or entry.archive_stamp is None or not entry.issue:
             continue
         archive = canonical_archive(saved, entry.issue)
-        relative = archive.relative_to(root).as_posix()
+        if not archive.is_relative_to(staging):
+            continue
+        relative = archive.relative_to(staging).as_posix()
         kind = recorded.get(relative, "")
         stamped, _, moment = entry.archive_stamp.rpartition("@")
         if TIMED in kind or kind.split()[2:3] != [stamped]:
             continue  # its time is given back, or the stamp names other bytes
-        if (now := str(archive.lstat().st_mtime_ns)) != moment:
-            found.append(
-                f"{relative} {where} (time {now}): {entry.path.name} recorded {moment}"
+        snap_time = str((snapshot / relative).lstat().st_mtime_ns)
+        staged_time = str(archive.lstat().st_mtime_ns)
+        snap_differs = snap_time != moment
+        staged_differs = staged_time != moment
+        if snap_differs:
+            line = (
+                f"{relative} in the snapshot (time {snap_time}):"
+                f" {entry.path.name} recorded {moment}"
             )
-    return found
+            in_snapshot.append(line)
+            if not staged_differs:
+                masked.append(line)
+        if staged_differs:
+            as_staged.append(
+                f"{relative} as staged (time {staged_time}):"
+                f" {entry.path.name} recorded {moment}"
+            )
+    return _Retimed(tuple(in_snapshot), tuple(as_staged), tuple(masked))
 
 
-def _retimed_message(snapshot: Path, retimed: list[str]) -> str:
-    listed = "\n  ".join(retimed)
+def _masked_message(snapshot: Path, retimed: _Retimed) -> str:
+    listed = "\n  ".join((*retimed.snapshot, *retimed.staged))
+    return (
+        f"{snapshot} records no archive times, and queued repairs recorded"
+        " another time for the bytes these archives hold in the snapshot,"
+        f" while the staged copy was rounded back to the stamp:\n  {listed}\n"
+        "Restored so, the next drain would see the stamp's time and replace"
+        " a later serving instead of dropping the repair. Nothing was moved."
+        " --accept-archive-times cannot accept an archive whose staged time"
+        " was rounded back to the stamp. Restore onto a volume that keeps"
+        " nanosecond times; if no other build served these issues after the"
+        " repairs were queued, give each archive in the snapshot its recorded"
+        " time (uv run python -c 'import os, sys; os.utime(sys.argv[1],"
+        " ns=(int(sys.argv[2]),) * 2)' ARCHIVE TIME) and restore again"
+    )
+
+
+def _retimed_message(snapshot: Path, retimed: _Retimed) -> str:
+    listed = "\n  ".join((*retimed.snapshot, *retimed.staged))
+    if not retimed.snapshot:
+        remedy = (
+            "The snapshot already has each recorded time, but staging changed"
+            " it (for example, onto a volume or through a copy that rounds"
+            " times). Restore onto a volume that keeps nanosecond times."
+        )
+    else:
+        remedy = (
+            "Restore the original snapshot, or a copy made with nanosecond"
+            " times (cp -pR, ditto). If no other build served these issues"
+            " after the repairs were queued, give each archive in the"
+            " snapshot its recorded time (uv run python -c 'import os, sys;"
+            " os.utime(sys.argv[1], ns=(int(sys.argv[2]),) * 2)' ARCHIVE"
+            " TIME) and restore again."
+        )
     return (
         f"{snapshot} records no archive times, and queued repairs recorded"
         " another time for the bytes these archives hold, in the snapshot or"
@@ -539,16 +606,11 @@ def _retimed_message(snapshot: Path, retimed: list[str]) -> str:
         "A copy that does not keep times to the nanosecond changes them"
         " (cp -R; rsync, which rounds them to the second on macOS); restored"
         " so, the next drain would take each for another build serving the"
-        " issue. Nothing was moved. Restore the original snapshot, or a copy"
-        " made with nanosecond times (cp -pR, ditto). If no other build"
-        " served these issues after the repairs were queued, give each"
-        " archive in the snapshot its recorded time"
-        " (uv run python -c 'import os, sys; os.utime(sys.argv[1],"
-        " ns=(int(sys.argv[2]),) * 2)' ARCHIVE TIME) and restore again. If"
-        " one did, --accept-archive-times restores the times as they are and"
-        " leaves the usual repair decisions in effect: the next drain takes"
-        " each such archive as served again, dropping a stamped entry and"
-        " holding an unread retry of it for an operator"
+        f" issue. Nothing was moved. {remedy} If another build did serve"
+        " these issues, --accept-archive-times restores the times as they"
+        " are and leaves the usual repair decisions in effect: the next"
+        " drain takes each such archive as served again, dropping a stamped"
+        " entry and holding an unread retry of it for an operator"
     )
 
 

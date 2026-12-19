@@ -754,11 +754,99 @@ def test_a_legacy_archive_retimed_while_staged_stops_before_the_swap(
         snapshot.SnapshotError, match="records no archive times"
     ) as raised:
         snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
-    listed = "".join(
-        line for line in str(raised.value).splitlines() if line.startswith("  ")
-    )
-    assert [
-        where for where in ("in the snapshot", "as staged") if where in listed
-    ] == found
+    message = str(raised.value)
+    lines = [line for line in message.splitlines() if line.startswith("  ")]
+    assert len(lines) == len(found)
+    for line, where in zip(lines, found, strict=True):
+        assert f"served_forecasts/{ARCHIVE_NAME} {where} (time " in line
+        assert f"recorded {stamped}" in line
+    if change == "rounded while staged":
+        assert "The snapshot already has each recorded time" in message
+        assert "os.utime" not in message
+    elif change == "a later source rounded to its stamp":
+        assert "replace a later serving" in message
+        assert "--accept-archive-times cannot accept" in message
     _left_as_it_was(snapshot, history, during, tmp_path / "away")
-    assert not list(history.parent.glob(".restore-*"))
+
+
+@pytest.mark.parametrize(
+    ("change", "allowed"),
+    [
+        ("a later source rounded to its stamp", False),
+        ("rounded while staged", True),
+        ("retimed after the check", True),
+    ],
+)
+def test_accept_archive_times_refuses_a_later_source_rounded_to_its_stamp(
+    tmp_path, snapshot, monkeypatch, change, allowed
+):
+    """``--accept-archive-times`` must still refuse a legacy snapshot whose
+    archive held another time while staging rounded it back to the repair's
+    stamp: installing that staged file would let the next drain replace the
+    later serving instead of dropping the repair."""
+    history, stamped = _legacy_save_with_a_stamped_repair(snapshot, tmp_path)
+    source = tmp_path / "snap" / "served_forecasts"
+    if change == "a later source rounded to its stamp":
+        os.utime(source / ARCHIVE_NAME, ns=(stamped, stamped + 123_456_789))
+    history.write_text("history during")
+    during = _members(snapshot, history)
+    real_copy = snapshot._copy_member
+
+    def copy(member, target):
+        if member == source and change == "retimed after the check":
+            os.utime(member / ARCHIVE_NAME, ns=(stamped, stamped + 1))
+        real_copy(member, target)
+        if member != source:
+            return
+        match change:
+            case "rounded while staged":
+                whole = stamped - (stamped % 1_000_000_000 or 1_000_000_000)
+                os.utime(target / ARCHIVE_NAME, ns=(whole, whole))
+            case "a later source rounded to its stamp":
+                os.utime(target / ARCHIVE_NAME, ns=(stamped, stamped))
+
+    monkeypatch.setattr(snapshot, "_copy_member", copy)
+    if allowed:
+        snapshot.restore(
+            history, tmp_path / "snap", tmp_path / "away", accept_archive_times=True
+        )
+        assert history.read_text() == "history before"
+    else:
+        with pytest.raises(
+            snapshot.SnapshotError, match="--accept-archive-times cannot accept"
+        ):
+            snapshot.restore(
+                history, tmp_path / "snap", tmp_path / "away", accept_archive_times=True
+            )
+        _left_as_it_was(snapshot, history, during, tmp_path / "away")
+
+
+def test_retimed_skips_malformed_entry_with_absolute_issued_at(tmp_path, snapshot):
+    """A malformed queued repair whose ``issued_at`` is an absolute path must
+    not crash ``restore`` with an uncaught ``ValueError`` from ``relative_to``."""
+    history = _runtime(tmp_path)
+    archive = history.parent / "served_forecasts" / ARCHIVE_NAME
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    stamped = archive.stat().st_mtime_ns
+    queue = history.parent / "history_repairs"
+    queue.mkdir()
+    entry = {
+        "issued_at": "/etc/passwd",
+        "queued_at": "2026-03-22T17:05:00+00:00",
+        "archive_before": digest,
+        "archive_stamp": f"{digest}@{stamped}",
+        "records_outcome": True,
+        "error": "OSError: No space left on device",
+        "document": "{}",
+    }
+    name = f"{1:020d}--2026-03-22T17-00-00_00-00--{'0' * 16}.json"
+    (queue / name).write_text(json.dumps(entry))
+    saved = snapshot.save(history, tmp_path / "snap").inventory
+    recorded = json.dumps(_untimed(saved), indent=1, sort_keys=True)
+    (tmp_path / "snap" / "INVENTORY.json").write_text(recorded)
+    (tmp_path / "snap" / "COMPLETE").write_text(
+        hashlib.sha256(recorded.encode()).hexdigest() + "\n"
+    )
+    history.write_text("history during")
+    snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
+    assert history.read_text() == "history before"

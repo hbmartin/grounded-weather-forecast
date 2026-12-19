@@ -43,11 +43,20 @@ COMPLETED = "completed"
 DROPPED = "dropped"
 RECORDED = "recorded"  # rows recorded; a later entry archives the issue
 ARCHIVE_UNCHANGED = "unchanged"  # completed, and wrote no archive
-# ``write_evidence`` of a write this build records: ``archive_written`` is
-# ``digest@time`` of the staged file it installed, the time read before the
-# install. An earlier build's record has none, and its ``digest@time`` could
-# be another build's file (2026-12-18 review).
+# ``write_evidence`` of a write this build records: ``f"{WRITE_EVIDENCE}:{stamp}"``
+# bound to the exact ``digest@time`` of the staged file it installed (read before
+# the install). Binding the stamp prevents an earlier build (such as #249) from
+# overwriting ``archive_written`` via ``raw | changes`` while leaving a bare
+# version marker intact (2026-12-19 review). An earlier build's record has none,
+# and its ``digest@time`` could be another build's file.
 WRITE_EVIDENCE = 2
+
+
+def write_evidence_for(stamp: str) -> str:
+    """The ``write_evidence`` token proving this build recorded ``stamp``."""
+    return f"{WRITE_EVIDENCE}:{stamp}"
+
+
 OUTCOMES = (COMPLETED, DROPPED, RECORDED)
 _ENTRY_NAME = re.compile(
     r"(?P<sequence>\d{20})--(?P<stem>.+)--(?P<digest>[0-9a-f]{16})\.json"
@@ -75,8 +84,10 @@ class HistoryRepair(NamedTuple):
     ``archive_written`` is the stamp of the file it was about to install
     (``note_archive_write``); a bare digest there, as an earlier build
     noted, says only that a write began. ``write_evidence`` is
-    ``WRITE_EVIDENCE`` when this build recorded ``archive_written``; an
-    earlier build's record, without it, proves no write.
+    ``write_evidence_for(archive_written)`` when this build recorded a
+    timed ``archive_written``; a record without that matching token (from
+    an earlier build, or after an earlier build overwrote ``archive_written``)
+    proves no write.
     ``time_unread`` marks a ``baseline_unread`` entry queued when the
     archive's bytes were read but not its time: the archive held its
     baseline then, so a different document found later came after it. ``records_outcome`` is
@@ -110,7 +121,7 @@ class HistoryRepair(NamedTuple):
     archive_stamp: str | None = None
     archive_written: str | None = None
     time_unread: bool = False
-    write_evidence: int | None = None
+    write_evidence: str | None = None
 
 
 def repair_directory(history_path: Path) -> Path:
@@ -296,11 +307,15 @@ def record_outcome(
     (2026-12-18 review). An entry with an outcome never runs again.
     """
     moment = (now or datetime.now(UTC)).isoformat(timespec="microseconds")
-    changes: dict[str, str | int] = {"outcome": outcome, "outcome_at": moment}
-    if archive_written is not None:
+    changes: dict[str, str | None] = {"outcome": outcome, "outcome_at": moment}
+    if archive_written is None:
+        changes |= {"archive_written": None, "write_evidence": None}
+    elif archive_written == ARCHIVE_UNCHANGED:
+        changes |= {"archive_written": ARCHIVE_UNCHANGED, "write_evidence": None}
+    else:
         changes |= {
             "archive_written": archive_written,
-            "write_evidence": WRITE_EVIDENCE,
+            "write_evidence": write_evidence_for(archive_written),
         }
     _rewrite(repair, changes)
 
@@ -315,7 +330,10 @@ def note_archive_write(repair: HistoryRepair, stamp: str) -> None:
     outcome, found its document archived when it ran again and recorded no
     write, so the next entry took the queue's own write for another
     build's, and was dropped (2026-12-18 review)."""
-    _rewrite(repair, {"archive_written": stamp, "write_evidence": WRITE_EVIDENCE})
+    _rewrite(
+        repair,
+        {"archive_written": stamp, "write_evidence": write_evidence_for(stamp)},
+    )
 
 
 def rebaseline(repair: HistoryRepair, archive_before: str) -> HistoryRepair:
@@ -326,16 +344,21 @@ def rebaseline(repair: HistoryRepair, archive_before: str) -> HistoryRepair:
     return repair._replace(archive_before=archive_before, archive_scope=ARCHIVE_SCOPE)
 
 
-def _rewrite(repair: HistoryRepair, changes: dict[str, str | int]) -> None:
+def _rewrite(repair: HistoryRepair, changes: dict[str, str | None]) -> None:
     """Replace the entry with ``changes`` applied, as durably as it was
     queued: the entry is the only copy of its document, and a note written
-    without a sync could lose it in a crash (2026-12-18 review)."""
+    without a sync could lose it in a crash (2026-12-18 review). Keys set
+    to ``None`` in ``changes`` are removed; existing ``None`` fields in the
+    entry are preserved."""
     raw = json.loads(repair.path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"{repair.path} is not a repair entry")
-    atomic_write_text(
-        json.dumps(raw | changes, sort_keys=True), repair.path, durable=True
-    )
+    updated = {
+        key: value
+        for key, value in (raw | changes).items()
+        if not (key in changes and value is None)
+    }
+    atomic_write_text(json.dumps(updated, sort_keys=True), repair.path, durable=True)
 
 
 def pending_repairs(history_path: Path) -> tuple[HistoryRepair, ...]:
@@ -376,37 +399,37 @@ def _read_repair(path: Path) -> HistoryRepair:
         if named is None:
             raise ValueError("not named as a repair entry")
         return HistoryRepair(
-            path,
-            sequence,
-            stem,
-            _text(raw["issued_at"]),
-            _text(raw["queued_at"]),
-            _optional_text(raw.get("serving_build")),
-            _optional_text(raw.get("archive_before")),
-            str(raw.get("error") or ""),
-            _text(raw["document"]),
-            _note(raw.get("last_error")),
-            _note(raw.get("last_tried_at")),
-            _note(raw.get("archive_scope")),
-            _outcome(raw.get("outcome")),
-            raw.get("records_outcome") is True,
-            raw.get("baseline_unread") is True,
-            _note(raw.get("archive_stamp")),
-            _note(raw.get("archive_written")),
-            raw.get("time_unread") is True,
-            _evidence(raw.get("write_evidence")),
+            path=path,
+            sequence=sequence,
+            stem=stem,
+            issue=_text(raw["issued_at"]),
+            queued_at=_text(raw["queued_at"]),
+            serving_build=_optional_text(raw.get("serving_build")),
+            archive_before=_optional_text(raw.get("archive_before")),
+            error=str(raw.get("error") or ""),
+            document=_text(raw["document"]),
+            last_error=_note(raw.get("last_error")),
+            last_tried_at=_note(raw.get("last_tried_at")),
+            archive_scope=_note(raw.get("archive_scope")),
+            outcome=_outcome(raw.get("outcome")),
+            records_outcome=raw.get("records_outcome") is True,
+            baseline_unread=raw.get("baseline_unread") is True,
+            archive_stamp=_note(raw.get("archive_stamp")),
+            archive_written=_note(raw.get("archive_written")),
+            time_unread=raw.get("time_unread") is True,
+            write_evidence=_evidence(raw.get("write_evidence")),
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         return HistoryRepair(
-            path,
-            sequence,
-            stem,
-            None,
-            "",
-            None,
-            None,
-            f"unreadable repair entry: {type(error).__name__}: {error}",
-            None,
+            path=path,
+            sequence=sequence,
+            stem=stem,
+            issue=None,
+            queued_at="",
+            serving_build=None,
+            archive_before=None,
+            error=f"unreadable repair entry: {type(error).__name__}: {error}",
+            document=None,
         )
 
 
@@ -432,9 +455,9 @@ def _optional_text(value: object) -> str | None:
     return None if value is None else _text(value)
 
 
-def _evidence(value: object) -> int | None:
-    """A version that is not an integer is no version."""
-    return value if type(value) is int else None
+def _evidence(value: object) -> str | None:
+    """A write-evidence token that is not a string proves no write."""
+    return value if isinstance(value, str) else None
 
 
 def _note(value: object) -> str | None:
