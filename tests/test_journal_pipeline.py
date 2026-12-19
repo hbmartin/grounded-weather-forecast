@@ -9,7 +9,7 @@ from test_qualification import replay
 from grounded_weather_forecast.journal import Journal, JournalError
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.config import load_config
-from grounded_weather_forecast import lab_catalog
+from grounded_weather_forecast import lab_catalog, lab_decisions
 from grounded_weather_forecast.policy_inputs import prepare_current
 
 
@@ -61,6 +61,11 @@ def test_isolated_command_handoff_and_receipt_drift(
     assert "hourly" in capsys.readouterr().out
     positions = runtime.position(), lab.position()
     assert runtime.verify() == positions[0] and lab.verify() == positions[1]
+    replayed = lab_decisions.replay_decision(
+        lab, load_config(Path("config.toml")), result["decision"]
+    )
+    assert replayed == lab.head("decisions")
+    assert lab.position() == positions[1]
     approval = lab_catalog.approved_plan(lab, datetime.now(UTC))
     receipt = next((Path("calibration") / approval.identity).glob("*.receipt.json"))
     receipt.write_bytes(b"changed")
