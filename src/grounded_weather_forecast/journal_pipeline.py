@@ -12,9 +12,14 @@ import polars as pl
 from filelock import FileLock
 
 from grounded_weather_forecast import lab_catalog as catalog
-from grounded_weather_forecast.backtest.minutely import MinutelyRequest
+from grounded_weather_forecast.backtest.inputs import (
+    UnusableInputs,
+    matrix_inputs,
+    minutely_inputs,
+)
+from grounded_weather_forecast.backtest.splits import WindowMode
 from grounded_weather_forecast.config import Config
-from grounded_weather_forecast.contracts import TruthSemantics
+from grounded_weather_forecast.contracts import TruthSemantics, VariableSpec
 from grounded_weather_forecast.dataset.matrix import DatasetPaths
 from grounded_weather_forecast.delivery_views import views
 from grounded_weather_forecast.evaluation import serving_identity
@@ -158,29 +163,57 @@ def evidence(
     return LiveEvidence(pooled, current)
 
 
+@dataclass(frozen=True)
+class Scope:
+    variables: tuple[VariableSpec, ...]
+    methods: tuple[str, ...]
+    window: WindowMode
+
+
+def _inputs(
+    data: LiveDatasetSnapshot,
+    name: str,
+    scope: Scope,
+    semantics: Mapping[str, TruthSemantics],
+) -> tuple[pl.DataFrame, Request, pl.DataFrame]:
+    """Use the same validated matrices, truth clocks and requests as a full run."""
+    if name == "minutely":
+        minute = minutely_inputs(data.hourly, data.truth_minute, window=scope.window)
+        if isinstance(minute, UnusableInputs):
+            raise JournalError(minute.reason)
+        return minute.matrix, minute.request, minute.grid
+    daily = name == "daily"
+    matrix = data.daily if daily else data.hourly
+    request = matrix_inputs(
+        matrix,
+        scope.variables,
+        scope.methods,
+        semantics,
+        source="live",
+        window=scope.window,
+        daily=daily,
+    )
+    if isinstance(request, UnusableInputs):
+        raise JournalError(request.reason)
+    return matrix, request, data.truth_daily if daily else data.truth_hourly
+
+
 def _evaluate(
     lab: Journal,
     parent: str,
     config: Config,
     data: LiveDatasetSnapshot,
-    requests: Mapping[str, Request],
+    scopes: Mapping[str, Scope],
+    semantics: Mapping[str, TruthSemantics],
 ) -> tuple[dict[str, str], tuple[str, ...]]:
     outcomes = dict.fromkeys(("hourly", "daily", "minutely"), "unrequested")
     completed = []
-    for name, request in requests.items():
-        daily = name == "daily"
-        matrix = data.daily if daily else data.hourly
-        truth = (
-            data.truth_minute
-            if name == "minutely"
-            else data.truth_daily
-            if daily
-            else data.truth_hourly
-        )
-        if not request.variables:
+    for name, scope in scopes.items():
+        if name != "minutely" and not scope.variables:
             outcomes[name] = "inapplicable"
         else:
             try:
+                matrix, request, truth = _inputs(data, name, scope, semantics)
                 product = evaluate_product(
                     lab, matrix, request, config, truth=truth, parent=parent
                 )
@@ -231,30 +264,22 @@ def cycle(
     lab: Journal,
     runtime: Journal,
     config: Config,
-    requests: Mapping[str, Request],
+    scopes: Mapping[str, Scope],
     semantics: Mapping[str, TruthSemantics],
 ) -> Cycle:
     """Only completed products enter the election. Reports are independent."""
     lab.require("lab")
     runtime.require("runtime")
-    if not requests or lab.station != runtime.station:
+    if not scopes or lab.station != runtime.station:
         raise JournalError("invalid station or empty scope")
-    for name, request in requests.items():
-        expected = (
-            "minutely"
-            if isinstance(request, MinutelyRequest)
-            else "daily"
-            if request.daily
-            else "hourly"
-        )
-        if name != expected:
-            raise JournalError("wrong product request")
+    if not set(scopes) <= {"hourly", "daily", "minutely"}:
+        raise JournalError("wrong product request")
     with (
         FileLock(str(lab.path) + ".jobs.lock", timeout=3),
         catalog.run(lab, "backtest") as parent,
     ):
         data = pin(lab, config)
-        outcomes, runs = _evaluate(lab, parent, config, data, requests)
+        outcomes, runs = _evaluate(lab, parent, config, data, scopes, semantics)
         if not runs:
             return Cycle(outcomes, (), None, None)
         at = datetime.now(UTC)

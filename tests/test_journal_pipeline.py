@@ -73,3 +73,50 @@ def test_isolated_command_handoff_and_receipt_drift(
         prepare_current(
             load_config(Path("config.toml")), runtime, datetime.now(UTC), "auto"
         )
+
+
+def test_journal_uses_minute_grid_and_resolves_daily_truth():
+    import polars as pl
+    from conftest import synthetic_hourly_matrix
+    from grounded_weather_forecast import journal_pipeline as pipeline
+    from grounded_weather_forecast.contracts import TruthSemantics, daily_variable
+    from grounded_weather_forecast.serve.dataset_snapshot import LiveDatasetSnapshot
+
+    hourly = synthetic_hourly_matrix(days=8, max_lead=1)
+    daily = hourly.rename(
+        {
+            "fx__alpha__temp_c": "fxd__alpha__temp_max_c",
+            "fx__beta__temp_c": "fxd__beta__temp_max_c",
+            "t__temp_c__inst": "t__temp_max_c",
+        }
+    ).with_columns(
+        pl.col("valid_time").dt.date().alias("forecast_date"),
+        pl.lit(1).alias("lead_days"),
+    )
+    origin = datetime(2026, 1, 1, tzinfo=UTC)
+    raw = pl.DataFrame(
+        {
+            "ts": [origin.replace(second=17), origin.replace(second=44)],
+            "temp_c": [10.0, 14.0],
+        }
+    )
+    data = LiveDatasetSnapshot("test", hourly, daily, raw)
+    scope = pipeline.Scope(
+        (daily_variable("temp_max_c"),), ("equal_weight",), "expanding"
+    )
+    semantics = {"temp_max_c": TruthSemantics.INTERVAL_MEAN}
+    matrix, request, grid = pipeline._inputs(data, "minutely", scope, semantics)
+    assert matrix is hourly and request.window == "expanding"
+    assert grid.select("valid_time", "temp_c").rows() == [(origin, 12.0)]
+    matrix, request, truth = pipeline._inputs(data, "daily", scope, semantics)
+    assert matrix is daily and truth is data.truth_daily
+    assert request.daily and request.semantics == {
+        "temp_max_c": TruthSemantics.INSTANTANEOUS
+    }
+    with pytest.raises(JournalError, match="no evaluable"):
+        pipeline._inputs(
+            LiveDatasetSnapshot("test", hourly, daily, raw.clear()),
+            "minutely",
+            scope,
+            semantics,
+        )
