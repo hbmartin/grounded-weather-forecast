@@ -12,6 +12,7 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
+import polars as pl
 import pytest
 
 
@@ -57,6 +58,10 @@ def test_fresh_processes_match_and_keep_evidence(replay):
             ["published_ready", 0],
             ["held_last_good", 0],
         ]
+        assert facts["modes"]["archived"]["calls"] == []
+        assert facts["modes"]["forced"]["calls"] == ["equal_weight"]
+        assert facts["modes"]["no-history"]["calls"] == [None]
+        assert facts["schemas"]["station"] == facts["schemas"]["local"]
         assert facts["station"] == facts["local"]
         assert (
             facts["attribution"]["history"]["recorded_digest"] == facts["local_sha256"]
@@ -138,14 +143,79 @@ def test_both_sides_cannot_pass_with_the_same_omission(replay):
 
 def test_refuse_changed_checkout(installation):
     project, _, _ = installation
-    (project / ".git").mkdir()
+    with (
+        patch.object(snapshot, "git_output", return_value=str(project.parent)),
+        pytest.raises(ValueError, match="checkout root"),
+    ):
+        snapshot.checkout_revision(project)
+    with (
+        patch.object(snapshot, "git_output", side_effect=[str(project), "uv.lock"]),
+        pytest.raises(ValueError, match="tracked implementation"),
+    ):
+        snapshot.checkout_revision(project)
     with (
         patch.object(
-            snapshot.subprocess, "check_output", return_value=b" M src/file.py"
+            snapshot,
+            "git_output",
+            side_effect=[
+                str(project),
+                "src/grounded_weather_forecast/cli.py\npyproject.toml\nuv.lock",
+                " M src/file.py",
+            ],
         ),
         pytest.raises(ValueError, match="clean implementation"),
     ):
         snapshot.capture(*installation)
+
+
+def test_schema_catches_equal_serialized_values():
+    original = pl.DataFrame({"when": ["2026-01-01"]})
+    changed = original.with_columns(pl.col("when").str.to_date())
+    assert json.dumps(original.to_dicts()) == json.dumps(
+        changed.to_dicts(), default=str
+    )
+    assert (
+        baseline.difference(
+            worker.frame_schema(original), worker.frame_schema(changed)
+        )["path"]
+        == "$[0][1]"
+    )
+
+
+def test_backup_pins_a_single_generation_while_writers_commit(tmp_path, monkeypatch):
+    path = tmp_path / "source.db"
+    dest = tmp_path / "copy.db"
+    connect = sqlite3.connect
+    with closing(connect(path)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE sample (version INT, data BLOB)")
+        writer.execute("INSERT INTO sample VALUES (0, zeroblob(5000000))")
+        writer.commit()
+        steps = []
+
+        class BusySource(sqlite3.Connection):
+            def backup(self, target, *, progress, **kwargs):
+                def commit(status, remaining, total):
+                    steps.append(remaining)
+                    if len(steps) > 6:
+                        pytest.fail("copy restarted after a concurrent WAL commit")
+                    writer.execute("UPDATE sample SET version=version+1")
+                    writer.commit()
+                    progress(status, remaining, total)
+
+                super().backup(target, progress=commit, **kwargs)
+
+        monkeypatch.setattr(
+            snapshot.sqlite3,
+            "connect",
+            lambda *args, **kwargs: connect(*args, factory=BusySource, **kwargs),
+        )
+        snapshot.backup(path, dest)
+        assert len(steps) > 1
+        assert steps[-1] == 0
+        with closing(connect(dest)) as copy:
+            assert copy.execute("SELECT version FROM sample").fetchone() == (0,)
+        assert writer.execute("SELECT version FROM sample").fetchone() == (len(steps),)
 
 
 def test_mismatch_result_has_first_differing_path(tmp_path, replay, monkeypatch):
@@ -156,6 +226,9 @@ def test_mismatch_result_has_first_differing_path(tmp_path, replay, monkeypatch)
         else:
             facts = json.loads((replay / "reference/facts.json").read_bytes())
             if folder.name == "candidate":
+                facts["actions"][2][0] = "published_ready"
+                facts["corrections"][1]["rows"] = 77
+                facts["schemas"]["scores"][0][1] = "StringChanged"
                 facts["local"][0]["serving_build"] = "incorrect"
                 facts["receipt"]["forecast_sha256"] = "incorrect"
             (folder / "facts.json").write_text(json.dumps(facts))
@@ -165,6 +238,9 @@ def test_mismatch_result_has_first_differing_path(tmp_path, replay, monkeypatch)
     folder = tmp_path / "run"
     assert baseline.qualify(folder, "HEAD", "HEAD") == 1
     report = json.loads((folder / "comparison.json").read_bytes())
+    assert report["differences"]["actions"]["path"] == "$.actions[2][0]"
+    assert report["differences"]["corrections"]["path"] == "$.corrections[1].rows"
+    assert report["differences"]["schemas"]["path"] == "$.schemas.scores[0][1]"
     assert report["differences"]["local"]["path"] == "$.local[0].serving_build"
     assert report["differences"]["receipt"]["path"] == "$.receipt.forecast_sha256"
 
@@ -189,9 +265,15 @@ def installation(tmp_path, monkeypatch):
     ):
         (project / name).write_bytes(b"fixture")
     (runtime / "publish/last-published").write_text("floor")
-    monkeypatch.setattr(
-        snapshot.subprocess, "check_output", lambda *_a, **_kw: "ab" * 20
-    )
+
+    def git_output(root, cmd, *args):
+        if "--show-toplevel" in args:
+            return str(root)
+        if cmd == "ls-files":
+            return "\n".join(args[1:])
+        return "" if cmd == "status" else "ab" * 20
+
+    monkeypatch.setattr(snapshot, "git_output", git_output)
     return project, runtime, tmp_path / "snapshot"
 
 
