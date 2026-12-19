@@ -589,8 +589,12 @@ adheres to [Semantic Versioning](https://semver.org/).
   exact stamp (`2:<digest>@<integer ns>`), checked on both pending notes
   and completed outcomes; an earlier build's record (or one overwritten by
   an earlier build) proves no write, and holds the next entry where it is
-  the only reason to replace the archive (never overriding a moved own
-  stamp, and checked only after the entry's own baseline). Telling a
+  the only reason to replace the archive (checked only after the entry's
+  own baseline), or the only reason its own stamp moved: an entry behind an
+  earlier build's `A`, `B`, then `A` again was dropped as served again,
+  losing the newest forecast; it now waits for an operator or a settling
+  entry, as does one whose own stamp moved behind a no-op that followed
+  another document. Telling a
   byte-for-byte republication apart takes a changed modification time. A
   retry read without its time
   (`time_unread`) gives way to a different document served after it, and
@@ -607,7 +611,10 @@ adheres to [Semantic Versioning](https://semver.org/).
     or as staged, stops the restore before the swap, unless given
     `--accept-archive-times`, which leaves the usual repair decisions in
     effect and still refuses a snapshot archive whose staged time was
-    rounded back to the stamp) and a `COMPLETE`
+    rounded back to the stamp; each archive is listed under where its time
+    differs, with that case's remedy, and a repair of the very document
+    archived, which completes without a write at any time, is not counted)
+    and a `COMPLETE`
     marker written last, after every file and directory the inventory
     records is flushed, and removed when its own publication fails; an
     existing snapshot is refused and left as it is;

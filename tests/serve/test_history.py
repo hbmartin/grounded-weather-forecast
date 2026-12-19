@@ -4100,13 +4100,15 @@ def test_an_unstamped_baseline_or_override_completes_when_archive_time_is_unread
 
 
 @pytest.mark.parametrize("unread_copy", [False, True])
-def test_a_moved_own_stamp_is_not_overridden_by_a_legacy_write_ahead(
+def test_a_moved_own_stamp_behind_a_legacy_write_of_it_waits(
     tmp_path, monkeypatch, unread_copy
 ):
-    """When an entry expected 21 at t0 and the archive now holds 21 at t1
-    (rewritten since), a legacy write of 21 ahead of it must not hold a
-    stamped entry (it drops as served again) nor hijack an unread copy's
-    baseline-rewritten hold message."""
+    """When an entry expected 21 at t0 and the archive now holds 21 at t1,
+    exactly as an earlier build recorded writing it ahead, that build's
+    own rewrite (A, B, then A again) and another build serving 21 look
+    alike. Dropped as served again, the entry lost the newest forecast
+    (2026-12-19 review): a stamped entry waits for an operator, and an
+    unread copy keeps its own hold."""
     path = tmp_path / "history.parquet"
     append_history(make_forecast(), path, serving_build="a")
     _fail_archive_once(monkeypatch, path, make_forecast(21.0))
@@ -4130,15 +4132,193 @@ def test_a_moved_own_stamp_is_not_overridden_by_a_legacy_write_ahead(
     }
     waiting.path.write_text(json.dumps(raw))
     if not unread_copy:
-        assert _next_hour(path) == [
-            f"dropped the queued history of {_issue()}: {history_module.SERVED_AGAIN}"
-        ]
+        (held,) = _next_hour(path)
+        assert "rewritten since it was queued against those bytes" in held
+        assert "whose write an earlier build recorded" in held
         assert _archived(path) == make_forecast(21.0)
+        (_, still) = queued_repairs(path)
+        assert still.outcome is None
+        _follow(held, still)
+        assert _next_hour(path) == [_completed()]
+        assert _archived(path) == make_forecast(22.0)
         assert queued_repairs(path) == ()
     else:
         (held,) = _next_hour(path)
         assert "served again while the archive" in held
         assert "(the archive was rewritten since)" in held
+
+
+def _as_earlier_build(entry, build):
+    """Rewrite ``entry``'s write evidence as ``build`` recorded it: #251
+    wrote a bare integer, #250 none; this build's stays."""
+    raw = json.loads(entry.path.read_text())
+    match build:
+        case "#251":
+            raw["write_evidence"] = 2
+        case "#250":
+            raw.pop("write_evidence", None)
+    entry.path.write_text(json.dumps(raw))
+
+
+def _stopping_at(monkeypatch, forecast):
+    """Stop the drain on an I/O error when it reaches ``forecast``'s
+    entry, before it records any of its rows."""
+    real_complete = history_module._complete_repair
+    stopped = forecast.to_json()
+
+    def complete(path, repair, *rest):
+        if repair.document == stopped:
+            raise OSError(5, "Input/output error")
+        return real_complete(path, repair, *rest)
+
+    monkeypatch.setattr(history_module, "_complete_repair", complete)
+
+
+def _queued_b_a_c(monkeypatch, path):
+    """20 archived at t0; 22, 20 again and 23 queued against it."""
+    append_history(make_forecast(), path, serving_build="a")
+    _fail_archive_once(monkeypatch, path, make_forecast(22.0))
+    _served_while_waiting(monkeypatch, path, make_forecast())
+    _served_while_waiting(monkeypatch, path, make_forecast(23.0))
+
+
+def _drained_b_a(monkeypatch, path, build):
+    """``_queued_b_a_c``, then a drain that writes 22, writes 20 again at
+    t1, and stops before 23 records any rows; ``build`` recorded both
+    writes. Returns 23's entry."""
+    _queued_b_a_c(monkeypatch, path)
+    with monkeypatch.context() as patched:
+        _stopping_at(patched, make_forecast(23.0))
+        *completed, held = _next_hour(path)
+    assert completed == [_completed(), _completed()]
+    assert "Input/output error" in held
+    assert _archived(path) == make_forecast()
+    written_b, written_a, newest = queued_repairs(path)
+    for entry in (written_b, written_a):
+        _as_earlier_build(entry, build)
+    return newest
+
+
+@pytest.mark.parametrize("build", ["this", "#251", "#250"])
+def test_an_earlier_builds_a_b_a_drain_keeps_the_entry_behind_it(
+    tmp_path, monkeypatch, build
+):
+    """20 archived; 22, 20 and 23 queued. A drain wrote 22, then 20 again,
+    and stopped before 23 recorded any rows. Resumed after an upgrade from
+    #251 or #250, 23 was dropped as served again, though the queue itself
+    had rewritten 20, and the only queued copy of the newest forecast was
+    lost (2026-12-19 review). This build's own records complete it; an
+    earlier build's, matching the archive exactly, hold it for an operator,
+    who completes it."""
+    path = tmp_path / "history.parquet"
+    newest = _drained_b_a(monkeypatch, path, build)
+    if build == "this":
+        assert _next_hour(path) == [_completed()]
+    else:
+        (held,) = _next_hour(path)
+        assert "rewritten since it was queued against those bytes" in held
+        assert "whose write an earlier build recorded" in held
+        assert _archived(path) == make_forecast()
+        *_, waiting = queued_repairs(path)
+        assert (waiting.path, waiting.outcome) == (newest.path, None)
+        _follow(held, waiting)
+        assert _next_hour(path) == [_completed()]
+    assert _archived(path) == make_forecast(23.0)
+    assert queued_repairs(path) == ()
+
+
+def test_a_later_entry_settles_one_behind_an_earlier_builds_a_b_a(
+    tmp_path, monkeypatch
+):
+    """24, served after the #251 drain stopped, read 20 as that drain left
+    it, time included: nothing was served since, so 23 records its rows and
+    24 archives the issue."""
+    path = tmp_path / "history.parquet"
+    _drained_b_a(monkeypatch, path, "#251")
+    _served_while_waiting(monkeypatch, path, make_forecast(24.0))
+    *_, settling = queued_repairs(path)
+    assert _next_hour(path) == [_recorded_only(settling), _completed()]
+    assert _archived(path) == make_forecast(24.0)
+    assert queued_repairs(path) == ()
+
+
+def test_an_entry_queued_between_earlier_build_drains_waits_behind_the_hold(
+    tmp_path, monkeypatch
+):
+    """20 archived; 22, 20 and 23 queued. A #251 drain wrote 22 and failed
+    on 20; 24 was queued against 22; the next drain wrote 20 again and
+    stopped before 23. 23 was dropped as served again, which cleared the
+    queue's evidence, so 24 was dropped as replaced by another build
+    (2026-12-19 review). 23 waits, and 24 behind it; completed, both run."""
+    path = tmp_path / "history.parquet"
+    _queued_b_a_c(monkeypatch, path)
+    with monkeypatch.context() as patched:
+        _refusing(patched, make_forecast())
+        completed, held = _next_hour(path)
+    assert completed == _completed()
+    assert "No space left on device" in held
+    _served_while_waiting(monkeypatch, path, make_forecast(24.0))
+    with monkeypatch.context() as patched:
+        _stopping_at(patched, make_forecast(23.0))
+        completed, held = _next_hour(path)
+    assert completed == _completed()
+    assert "Input/output error" in held
+    written_b, written_a, newest, last = queued_repairs(path)
+    assert last.archive_before == _digest(make_forecast(22.0))
+    for entry in (written_b, written_a):
+        _as_earlier_build(entry, "#251")
+    (held,) = _next_hour(path)
+    assert "whose write an earlier build recorded" in held
+    assert [entry.outcome for entry in queued_repairs(path)] == [
+        "completed",
+        "completed",
+        None,
+        None,
+    ]
+    assert _archived(path) == make_forecast()
+    _follow(held, newest)
+    assert _next_hour(path) == [_completed(), _completed()]
+    assert _archived(path) == make_forecast(24.0)
+    assert queued_repairs(path) == ()
+
+
+@pytest.mark.parametrize("build", ["#251", "#250"])
+def test_an_interrupted_rewrite_after_another_document_holds_the_next_entry(
+    tmp_path, monkeypatch, build
+):
+    """As above, but the drain was interrupted after writing 20 again,
+    before recording it: 20 now completes without a write it can prove,
+    and 23, whose own stamp moved with that rewrite, waits instead of
+    being dropped as served again (2026-12-19 review)."""
+    path = tmp_path / "history.parquet"
+    _queued_b_a_c(monkeypatch, path)
+    real_record = history_module.record_outcome
+    interrupted = make_forecast().to_json()
+
+    def record(repair, outcome, **recorded):
+        if repair.document == interrupted:
+            raise OSError(5, "Input/output error")
+        real_record(repair, outcome, **recorded)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history_module, "record_outcome", record)
+        *completed, held = _next_hour(path)
+    assert completed == [_completed(), _completed()]
+    assert "completed, but could not record that" in held
+    written_b, noted_a, newest = queued_repairs(path)
+    assert noted_a.outcome is None
+    assert noted_a.archive_written is not None
+    for entry in (written_b, noted_a):
+        _as_earlier_build(entry, build)
+    completed, held = _next_hour(path)
+    assert completed == _completed()
+    assert "rewritten since it was queued against those bytes" in held
+    assert "which recorded no write it made" in held
+    assert _archived(path) == make_forecast()
+    _follow(held, newest)
+    assert _next_hour(path) == [_completed()]
+    assert _archived(path) == make_forecast(23.0)
+    assert queued_repairs(path) == ()
 
 
 def test_a_later_entry_settles_one_held_behind_a_legacy_write(tmp_path, monkeypatch):
