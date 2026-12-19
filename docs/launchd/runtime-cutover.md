@@ -342,11 +342,13 @@ entry remembers the issue's archive, so the queue drops an entry instead of
 replacing a document the older writer served after it, also when the
 older writer serves the very document the entry found there again, since
 bf1547e rewrites the archive at every serving and the entry records its
-modification time. The queue's own writes are recorded the same way, so
-the older writer serving again exactly the document the queue last wrote
-shows too. It cannot tell when the entry was queued with an unreadable
-archive, or when the queue's last write recorded only its digest, its time
-unreadable then, and the older writer served that document again.
+modification time. The queue's own writes are recorded the same way, by
+the time of the file it installs, noted before the install, so the older
+writer serving again exactly the document the queue last wrote shows too,
+also after an install that failed or was interrupted. It cannot tell when
+the entry was queued with an unreadable archive, or when the queue's last
+write was recorded by its digest alone (by an earlier build) and the older
+writer served that document again.
 An entry that ran records its outcome and never runs again, so a later
 drain only removes it. Two or more entries of an issue queued before
 entries were marked `records_outcome` wait for an operator, so drain the
@@ -420,11 +422,14 @@ writer on its own copy, as below, avoids both.
    its inventory in any way (a missing, extra, changed or retyped path, at
    its top level too), before touching a live file. A snapshot saved by
    9a2f6f3 records no archive times; if a queued repair in it recorded
-   another time for the bytes its archive holds (the snapshot was copied
-   without its times), it stops there, exit 1, and says how to resolve it:
-   restore the original or a copy made with its times, or, knowing whether
-   the older writer served those issues after the repairs were queued,
-   give the archive its recorded time or pass `--accept-archive-times`.
+   another time for the bytes its staged archive holds (the snapshot was
+   copied without nanosecond times, or the staging copy changed them), it
+   stops before the swap, exit 1, and says how to resolve it: restore the
+   original or a copy made with nanosecond times (`cp -pR` or `ditto`, not
+   `rsync`, which rounds them on macOS), or, knowing whether the older
+   writer served those issues after the repairs were queued, give the
+   archive its recorded time or pass `--accept-archive-times`, which
+   leaves the usual repair decisions to the next drain.
    It stages the copy
    beside the live files and checks it against the inventory again,
    renames every member the rollback period left into `AWAY`, then the

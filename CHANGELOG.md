@@ -572,14 +572,19 @@ adheres to [Semantic Versioning](https://semver.org/).
   time cannot be read makes a stamped entry wait, and a retry then is
   queued as an unread copy keeping the entry's baseline and stamp. A
   retry also adds a missing stamp when the archive already holds its
-  document. Completed entries record `archive_written`, the archive's
-  digest and time after their write, or `unchanged`: only a write lets
-  the next entry take the archive as the queue left it, in the same drain
-  or a later one, and only while its time is unchanged. A repair notes the
-  digest before writing, so one interrupted after its write still records
-  it; without a note, the next entry waits for an operator. A retry read
-  without its time (`time_unread`) gives way to a different document
-  served after it. Hold messages give
+  document. Completed entries record `archive_written`, the digest and
+  time of the file they installed, or `unchanged`: only a write lets the
+  next entry take the archive as the queue left it, in the same drain or
+  a later one, and only while its time is unchanged. A repair notes that
+  stamp, its time read from the staged file, before installing it, so one
+  interrupted after its install still records it, and one whose install
+  failed claims no file another build wrote; without a timed note, the
+  next entry waits for an operator, unless an entry behind it shows
+  nothing was served since, and a write the queue recorded ahead of it
+  still shows a republication by its time. A retry read without its time
+  (`time_unread`) gives way to a different document served after it, and
+  a serving after it with the archive unreadable is queued apart. Hold
+  messages give
   the JSON to merge into the entry, clearing its stamp with its baseline. The
   rollback runbook finds the jobs' history and saves and restores the
   served-history set with the new `scripts/history_snapshot.py` (`where`,
@@ -587,8 +592,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   - an exact inventory (types, sizes, SHA-256, archive modification times,
     which restore gives back and compares where recorded, so snapshots and
     recovery plans from 9a2f6f3 still work, absences; such a snapshot whose
-    archives lost the times its queued repairs recorded stops the restore,
-    unless given `--accept-archive-times`) and a `COMPLETE`
+    staged archives lost the times its queued repairs recorded stops the
+    restore before the swap, unless given `--accept-archive-times`, which
+    leaves the usual repair decisions in effect) and a `COMPLETE`
     marker written last, after every file and directory the inventory
     records is flushed, and removed when its own publication fails; an
     existing snapshot is refused and left as it is;

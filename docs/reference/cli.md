@@ -1831,7 +1831,11 @@ The queue keeps the order documents were served in:
   the entry it copies is (`… a document served outside the queue replaced
   its archive …`); only its baseline, found rewritten, leaves the order
   unknown. Held instead, it waited for an operator after an older build
-  served a different document. When it runs, an archive that holds
+  served a different document. Its reading speaks for its own serving
+  only: a serving while the archive cannot be read at all, after such a
+  copy, is queued apart as an unread copy of its own. Taken for the copy's
+  retry, it was dropped with it, though it may have come after the
+  different document, and readers kept it while stations had the other. When it runs, an archive that holds
   that baseline or the document, or what the queue's last write ahead of
   it left, completes it as usual; any other archive holds its issue back
   (`… was served again while the archive of …, or its time, could not be
@@ -1880,28 +1884,39 @@ The queue keeps the order documents were served in:
   a writer that ignores the queue (an older build, during a rollback)
   served the issue after it, and that document must not be replaced. Only
   a write counts: a completed entry records `archive_written`, the
-  `<digest>@<modification time in ns>` of the archive it wrote (the
-  digest alone when that time cannot be read), or `unchanged` when the
-  archive already held its document; a dropped or recorded one wrote
-  nothing. The next entry, in this drain or a later one, takes the archive
+  `<digest>@<modification time in ns>` of the file it installed, or
+  `unchanged` when the archive already held its document; a dropped or
+  recorded one wrote nothing. The next entry, in this drain or a later one, takes the archive
   as the queue left it only while it still has that digest and time:
   counted as a write, an entry completed because the archive already held
   its document let the next skip its own stamp and replace a document an
-  older build had served again. Before writing, a repair notes the
-  document's digest in its entry's `archive_written` (durably, as the entry
-  was queued), so one interrupted after its write (flushing, or recording
-  its outcome) records that write when it runs again and finds its
-  document archived: recording none, it made the next entry take the
-  queue's own write for another build's, and drop the newest document. A
-  write that cannot be noted is not made, and the entry waits. An entry
-  completed before `archive_written` was recorded counts as a write of its
-  document, on its digest alone; one that completed recording no write,
-  whose document the archive holds where the next entry expected another,
-  holds that entry (`… which recorded no write: a repair interrupted before
-  it could record its write, by a build that did not note writes first,
-  looks like another build serving that document …`) with the JSON to
-  merge to complete it or keep the archive, since a build that did not
-  note its writes leaves no other evidence. Each entry also records `archive_stamp`,
+  older build had served again. Before installing, a repair notes in its
+  entry's `archive_written` (durably, as the entry was queued) that stamp
+  of the staged file it is about to install, whose time the install keeps.
+  One interrupted after its install (flushing, or recording its outcome)
+  records that write when it runs again and finds its document archived:
+  recording none, it made the next entry take the queue's own write for
+  another build's, and drop the newest document. One whose install failed,
+  or whose installed file an older build then rewrote byte for byte, finds
+  another time there, so the next entry is dropped as after another build
+  serving: taken as proof that the queue installed the archive, the note
+  let the next entry replace that publication. A file whose staged time
+  cannot be read, or that cannot be noted, is not installed, and the entry
+  waits. An entry completed before `archive_written` was recorded counts
+  as a write of its document, on its digest alone, as does one an earlier
+  build recorded by its digest alone. One that completed recording no
+  write, or noting only a digest, as the previous build noted, whose
+  document the archive holds where the next entry expected another, and
+  where no write the queue recorded ahead holds that document, holds that
+  entry (`… which recorded no write it made: a repair interrupted before
+  it could record its write, by a build that did not note writes with
+  their time, looks like another build serving that document …`) with the
+  JSON to merge to complete it or keep the archive, unless an entry behind
+  it settles it as it settles an unread copy (below). A write the queue
+  recorded ahead decides instead, by its time: held, an entry an older
+  build's byte-for-byte republication should drop waited for an operator,
+  and an entry behind it that showed nothing was served since waited
+  unarchived. Each entry also records `archive_stamp`,
   `<baseline>@<modification time in ns>` of the canonical archive file
   when one existed: this build writes an archive only when its text
   differs, but bf1547e, the build a rollback returns to, rewrites it at
@@ -2422,11 +2437,17 @@ absent, and none may be a link.
   and the entry's. Restored so, the next drain took the new time for
   another build serving the issue and dropped the pending forecast; giving
   the archive the stamp's time would hide a republication that did
-  happen. Restore the original, or a copy made with its times (`cp -p`,
-  `ditto`, `rsync -t`). If no other build served those issues after the
-  repairs were queued, give each archive in the snapshot its recorded time
-  (the message gives the command) and restore again; if one did, restore
-  with `--accept-archive-times`, and the next drain drops those repairs.
+  happen. The staged copy is what is checked, just before the swap:
+  checked in the snapshot, a time changed while staging (a copy rounding
+  it, or the snapshot retimed meanwhile) was installed. Restore the
+  original, or a copy made with nanosecond times (`cp -pR`, `ditto`;
+  `rsync -t` rounds them to the second on macOS, and `cp -R` drops them).
+  If no other build served those issues after the repairs were queued,
+  give each archive in the snapshot its recorded time (the message gives
+  the command) and restore again. If one did, `--accept-archive-times`
+  restores the times as they are and leaves the usual repair decisions in
+  effect: the next drain takes each such archive as served again, so it
+  drops a stamped entry and holds an unread retry of it for an operator.
 - `restore` refuses a snapshot without a `COMPLETE` that names its
   inventory, or whose content differs from it in any way (a missing,
   extra, changed or retyped path, at its top level too, where only
