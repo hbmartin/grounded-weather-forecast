@@ -12,7 +12,7 @@ from grounded_weather_forecast.contracts import (
     hourly_variable,
 )
 from grounded_weather_forecast.journal import Journal, JournalError, utc
-from grounded_weather_forecast.lab_catalog import active_snapshot
+from grounded_weather_forecast.lab_catalog import Artifact, active_snapshot
 from grounded_weather_forecast.serve.assemble import serving_semantics
 from grounded_weather_forecast.serve.dataset_snapshot import load_live_snapshot
 from grounded_weather_forecast.serve.dressing import ResidualDresser
@@ -140,6 +140,18 @@ def prepare_current(
     """Use only transferred approvals and local inputs. Never scan Lab releases."""
     store.require("runtime")
     activation = store.head("activations")
+    scores = config.dataset.dir / "scores"
+    if activation:
+        identity = activation.fact.token.removeprefix("activation/")
+        receipt = store.get("calibration/" + identity)
+        scores = store.path.parent / "calibration" / identity
+        if (
+            not receipt
+            or scores.resolve() != scores
+            or {p.name: Artifact.read(p).sha256 for p in scores.iterdir()}
+            != receipt.data()
+        ):
+            raise JournalError("activation calibration changed")
     ledger = active_snapshot(store, issue)
     semantics = serving_semantics(config, semantics_flag)
     dataset = load_live_snapshot(config)
@@ -165,6 +177,6 @@ def prepare_current(
     return freeze_calibration(
         config,
         inputs,
-        scores=config.dataset.dir / "scores",
+        scores=scores,
         activation=activation.seq if activation else 0,
     )

@@ -1835,6 +1835,24 @@ station histories and independently imported public receipts.
 
 ## Rehearsing managed local output
 
+For an isolated evaluation use `backtest --lab-journal LAB --runtime-journal RUNTIME`.
+Supply both binding files. Use purpose `lab` for Lab and `managed` for Runtime.
+The Runtime parent must own the configured `data/` and `artifacts/`. Use an
+already published, frozen live dataset and a separate empty Lab. Never point
+these bindings at a running installation. The standard product, method,
+variable, window and semantics arguments apply. Synthetic inputs and
+`--skip-if-truth-unchanged` are rejected. Reuse requires verified partitions.
+
+The command retains the dataset, scores each requested product, records
+independent outcomes, verifies station evidence and elects from completed
+products. It advances statistical state and transfers the approved plan and
+calibration files locally. It prints JSON with product and journal positions.
+It writes no legacy ledger, public output or scheduled job. Usage errors
+return 2, contention returns 75 and failed work returns 1. With no completed
+product the existing no-fold exit applies. Use `report --lab-journal LAB`
+for a read-only decision. A managed prediction uses activated choices and
+checks calibration member digests before delivery.
+
 For a disposable installation only, pass both `--managed-journal BINDING`
 and `--request-id ID` to `predict` or `publish`. Use the shadow binding
 format above with purpose `managed` and a new, separate Runtime database.

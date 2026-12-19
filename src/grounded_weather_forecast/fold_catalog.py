@@ -1,11 +1,11 @@
 """Optional single-worker checkpointing around the existing product score engines."""
 
 import hashlib
-import os
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import polars as pl
@@ -22,7 +22,16 @@ from grounded_weather_forecast.backtest.minutely import (
     iter_minutely_scores,
     minutely_methods,
 )
-from grounded_weather_forecast.backtest.scores import SCORES_SCHEMA, empty_scores
+from grounded_weather_forecast.backtest.score_receipt import (
+    evaluation_truth_prefixes,
+    receipt_path,
+)
+from grounded_weather_forecast.backtest.scores import (
+    COMPACT_SCORES_SCHEMA,
+    SCORES_SCHEMA,
+    empty_scores,
+    write_score_batches,
+)
 from grounded_weather_forecast.backtest.splits import (
     Fold,
     daily_truth_known_at,
@@ -40,6 +49,7 @@ from grounded_weather_forecast.dataset.matrix import (
 )
 from grounded_weather_forecast.evaluation import EvaluationRun, dataset_fingerprint
 from grounded_weather_forecast.journal import (
+    Event,
     Fact,
     Journal,
     JournalError,
@@ -47,7 +57,7 @@ from grounded_weather_forecast.journal import (
     encode,
     utc,
 )
-from grounded_weather_forecast.lab_catalog import Artifact
+from grounded_weather_forecast.lab_catalog import Artifact, Evaluation, run
 from grounded_weather_forecast.storage import stage_parquet
 
 type Request = BacktestRequest | MinutelyRequest
@@ -187,26 +197,31 @@ def _check(frame: pl.DataFrame, evaluation: EvaluationRun, origin: datetime) -> 
         raise JournalError("duplicate scored cases")
 
 
-def _install(frame: pl.DataFrame, root: Path) -> Artifact:
+def _register_partition(
+    lab: Journal, root: Path, key: str, frame: pl.DataFrame, origin: datetime
+) -> None:
     temp = stage_parquet(frame, root / "partition.parquet")
     try:
-        with temp.open("rb") as stream:
-            os.fsync(stream.fileno())
-        original = Artifact.read(temp)
-        target = root / (original.sha256 + ".parquet")
-        if not target.exists():
-            os.link(temp, target)
-        directory = os.open(root, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-        artifact = Artifact.read(target)
-        if artifact.sha256 != original.sha256:
-            raise JournalError("partition collision")
-        return artifact
+        with lab.lock():
+            artifact = Artifact.read(temp).retain(lab)
+            data = {
+                "artifact": asdict(artifact),
+                "rows": frame.height,
+                "origin": utc(origin),
+                "computation": frame["evaluation_id"][0] if frame.height else None,
+                "cases": _cases(frame),
+            }
+            lab.commit([Fact.json(key, "partitions", "partition", data)])
     finally:
         temp.unlink(missing_ok=True)
+
+
+def _cases(frame: pl.DataFrame) -> str:
+    return digest(
+        frame.select("variable", "method_id", "issue_time", "valid_time")
+        .write_json()
+        .encode()
+    )
 
 
 def _partition(
@@ -223,24 +238,25 @@ def _partition(
         event = lab.get(key)
         if event:
             data = event.data()
-            artifact = Artifact(**data["artifact"])
+            artifact = Artifact(**data["artifact"]).local(lab)
             artifact.verify()
             frame = pl.read_parquet(artifact.path, glob=False)
             artifact.verify()
-            if data["rows"] != frame.height:
+            if (
+                data["origin"] != utc(origin)
+                or data["cases"] != _cases(frame)
+                or data["rows"] != frame.height
+                or (
+                    frame.height
+                    and set(frame["evaluation_id"]) != {data["computation"]}
+                )
+            ):
                 raise JournalError("changed partition count")
             _check(frame, evaluation, origin)
         else:
             frame = score()
             _check(frame, evaluation, origin)
-            artifact = _install(frame, root)
-            data = {
-                "artifact": asdict(artifact),
-                "rows": frame.height,
-                "origin": utc(origin),
-                "computation": frame["evaluation_id"][0] if frame.height else None,
-            }
-            lab.commit([Fact.json(key, "partitions", "partition", data)])
+            _register_partition(lab, root, key, frame, origin)
         materialized = frame.with_columns(
             pl.lit(evaluation.evaluation_id).alias("evaluation_id"),
             pl.lit(datetime.fromisoformat(evaluation.created_at)).alias(
@@ -258,17 +274,38 @@ def _compute(
     origin: datetime,
     truth: pl.DataFrame | None,
 ) -> pl.DataFrame:
+    planned: list[pl.DataFrame] = []
+
+    def expect(variable: str, method: str, keys: pl.DataFrame) -> None:
+        planned.append(
+            keys.select(
+                pl.lit(variable).alias("variable"),
+                pl.lit(method).alias("method_id"),
+                "issue_time",
+                "valid_time",
+            )
+        )
+
     if isinstance(request, MinutelyRequest):
         if truth is None:
             raise JournalError("missing minute truth")
         batches = list(
-            iter_minutely_scores(matrix, truth, request, config, only_origin=origin)
+            iter_minutely_scores(
+                matrix, truth, request, config, only_origin=origin, planned=expect
+            )
         )
     else:
         batches = list(
-            iter_backtest_scores(matrix, request, config, only_origin=origin)
+            iter_backtest_scores(
+                matrix, request, config, only_origin=origin, planned=expect
+            )
         )
-    return pl.concat(batches).cast(SCORES_SCHEMA) if batches else empty_scores()
+    scores = pl.concat(batches).cast(SCORES_SCHEMA) if batches else empty_scores()
+    if (not planned and scores.height) or (
+        planned and _cases(pl.concat(planned)) != _cases(scores)
+    ):
+        raise JournalError("incomplete or reordered fold coverage")
+    return scores
 
 
 def retained_partitions(lab: Journal) -> tuple[Artifact, ...]:
@@ -278,7 +315,7 @@ def retained_partitions(lab: Journal) -> tuple[Artifact, ...]:
     work: dict[str, tuple[Artifact, int]] = {}
     for event in lab.scan(stream="partitions", through=end):
         data = event.data()
-        artifact = Artifact(**data["artifact"])
+        artifact = Artifact(**data["artifact"]).local(lab)
         artifact.verify()
         work[event.fact.token.removeprefix("partition/")] = artifact, data["rows"]
     for event in lab.scan(stream="manifests", through=end):
@@ -316,6 +353,20 @@ def evaluate(
     plan = [_work(evaluation, request, matrix, config, f, minute_key) for f in folds]
     if len(set(plan)) != len(folds):
         raise JournalError("overlapping work plan")
+    lab.commit(
+        [
+            Fact.json(
+                "plan/" + evaluation.evaluation_id,
+                "plans",
+                "planned",
+                {
+                    "evaluation": asdict(evaluation),
+                    "work": plan,
+                    "origins": [utc(f.origin) for f in folds],
+                },
+            )
+        ]
+    )
     frames = []
     reused = 0
     for fold, key in zip(folds, plan, strict=True):
@@ -333,6 +384,11 @@ def evaluate(
     scores = pl.concat(frames)
     if scores.is_empty():
         raise JournalError("empty evaluation cannot be published")
+    for key in plan:
+        completed = lab.get("partition/" + key)
+        if not completed:
+            raise JournalError("lost partition receipt")
+        Artifact(**completed.data()["artifact"]).local(lab).verify()
     summary = (
         scores.group_by("product", "variable", "method_id", maintain_order=True)
         .len()
@@ -343,6 +399,7 @@ def evaluate(
         "work": plan,
         "rows": [f.height for f in frames],
         "summary": summary,
+        "excluded": _exclusions(evaluation, frames),
         "scores_sha256": _fingerprint(scores),
     }
     manifest = lab.commit(
@@ -353,3 +410,94 @@ def evaluate(
         ]
     )[0]
     return ProductRun(evaluation, scores, reused, manifest.seq)
+
+
+def _exclusions(
+    evaluation: EvaluationRun, frames: list[pl.DataFrame]
+) -> list[dict[str, Any]]:
+    scope = {(v, m) for v in evaluation.semantics for m in evaluation.methods}
+    result = []
+    for index, frame in enumerate(frames):
+        present = set(frame.select("variable", "method_id").unique().rows())
+        for variable, method in sorted(scope - present):
+            result.append(
+                {
+                    "fold": index,
+                    "variable": variable,
+                    "method": method,
+                    "outcome": "no eligible batch",
+                }
+            )
+    return result
+
+
+def publish_product(
+    lab: Journal,
+    product: ProductRun,
+    matrix: pl.DataFrame,
+    request: Request,
+    *,
+    truth: pl.DataFrame,
+) -> Event:
+    """Publish a normal, token-bound long score export only for a sealed product."""
+    lab.require("lab")
+    evaluation = product.evaluation
+    key = evaluation.evaluation_id
+    manifest = lab.get("manifest/" + key)
+    if (
+        not manifest
+        or manifest.seq != product.manifest
+        or manifest.data()["scores_sha256"] != _fingerprint(product.scores)
+        or evaluation.source_kind != "live"
+    ):
+        raise JournalError("expected a complete live product")
+    if existing := lab.get("evaluation/" + key):
+        for name in ("scores", "receipt"):
+            Artifact(**existing.data()[name]).local(lab).verify()
+        return existing
+    prefixes = {}
+    if isinstance(request, BacktestRequest):
+        prefixes = evaluation_truth_prefixes(
+            matrix,
+            truth,
+            request.variables,
+            {v.name: request.semantics_for(v) for v in request.variables},
+            daily=request.daily,
+        )
+    with TemporaryDirectory(dir=lab.path.parent) as folder:
+        result = write_score_batches(
+            (product.scores.cast(COMPACT_SCORES_SCHEMA),),
+            Path(folder),
+            evaluation.product,
+            evaluation.source_kind,
+            evaluation.window,
+            truth_prefixes=prefixes,
+        )
+        if result.evaluation_id != key or result.row_count != product.scores.height:
+            raise JournalError("incomplete long score export")
+        item = Evaluation(
+            key,
+            evaluation.dataset_fingerprint,
+            evaluation.product,
+            evaluation.source_kind,
+            {"manifest": product.manifest},
+            Artifact.read(result.path),
+            Artifact.read(receipt_path(result.path)),
+        )
+        return item.register(lab)
+
+
+def evaluate_product(
+    lab: Journal,
+    matrix: pl.DataFrame,
+    request: Request,
+    config: Config,
+    *,
+    truth: pl.DataFrame,
+    parent: str | None = None,
+) -> ProductRun:
+    """A product failure leaves other products and completed partitions intact."""
+    with run(lab, "evaluate", parent=parent):
+        product = evaluate(lab, matrix, request, config, truth=truth)
+        publish_product(lab, product, matrix, request, truth=truth)
+        return product

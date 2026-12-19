@@ -27,7 +27,7 @@ promotion, selection keys, self-verification joins) absorbs the new product
 by construction.
 """
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -387,6 +387,10 @@ def _snapshot_clock(path_rows: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def _ignore_plan(_variable: str, _method: str, _keys: pl.DataFrame) -> None:
+    """The standard streaming path requires no retained coverage index."""
+
+
 def iter_minutely_scores(
     matrix: pl.DataFrame,
     truth_grid: pl.DataFrame,
@@ -395,6 +399,7 @@ def iter_minutely_scores(
     *,
     diagnostics: BacktestDiagnostics | None = None,
     only_origin: datetime | None = None,
+    planned: Callable[[str, str, pl.DataFrame], None] = _ignore_plan,
 ) -> Generator[pl.DataFrame, None, None]:
     """Yield bounded categorical scores for the minutely path constructions."""
     if matrix.is_empty() or truth_grid.is_empty():
@@ -515,6 +520,7 @@ def iter_minutely_scores(
                     progress.start_method(variable_name, method.method_id)
                 fitted = method.fit(train_frame)
                 prediction = fitted.predict(test_frame)
+                planned(variable_name, method.method_id, keys)
                 yield from stamped_score_batches(
                     keys,
                     evaluation,
