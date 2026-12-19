@@ -201,6 +201,11 @@ def build_parser() -> argparse.ArgumentParser:
         "report", help="render leaderboards and correlation reports from scores"
     )
     report.add_argument(
+        "--lab-journal",
+        type=Path,
+        help="print the last committed Lab decision without updating scientific state",
+    )
+    report.add_argument(
         "--semantics",
         choices=("auto", "inst", "mean"),
         default="auto",
@@ -3307,13 +3312,6 @@ def _dispatch(
 def _run_command(
     config: Config, args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> int | CommandOutcome:
-    if args.command in {"predict", "publish"} and (
-        getattr(args, "managed_journal", None)
-        or getattr(args, "request_id", None) is not None
-    ):
-        from grounded_weather_forecast.delivery import managed  # noqa: PLC0415
-
-        return managed(config, args)
     match args.command:
         case "qc":
             return _cmd_qc(config)
@@ -3520,6 +3518,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     started_at = datetime.now(tz=UTC)
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "report" and getattr(args, "lab_journal", None):
+        from grounded_weather_forecast.lab_decisions import (  # noqa: PLC0415
+            report as lab_report,
+        )
+
+        try:
+            print(lab_report(args.lab_journal))
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            print("Cannot read committed decision", exc, file=sys.stderr)
+            return 1
+        return 0
     if args.command == "read-daily-report":
         # This boundary must precede the invocation recorder's try/finally.
         return _read_daily(args)
@@ -3535,6 +3544,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Read-only: checking a candidate wrote its run ledger (2026-12-17
         # review), so it bypasses the recorder like the importer above.
         return _cmd_verify_attribution(config, args.forecast)
+    # Managed commands own their run boundary. Never write a legacy ledger
+    # (including when a binding is rejected).
+    if args.command in {"predict", "publish"} and (
+        getattr(args, "managed_journal", None)
+        or getattr(args, "request_id", None) is not None
+    ):
+        from grounded_weather_forecast.delivery import managed  # noqa: PLC0415
+
+        return managed(config, args)
     _record_start(config, args, started_at=started_at)
     with diagnostic_progress() as progress:
         outcome: CommandOutcome | None = None

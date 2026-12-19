@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -68,6 +69,15 @@ def test_approval_order_and_crash_between_stores(lab, journal, tmp_path):
     first = catalog.activate(journal, plan)
     assert catalog.transfer(lab, journal, plan) == first
     assert journal.position() == 1
+    assert not catalog.active_snapshot(journal, NOW).records()
+    assert (
+        catalog.active_snapshot(journal, NOW + timedelta(hours=1))
+        .records()[0]
+        .approval_id
+        == plan.approval
+    )
+    with pytest.raises(JournalError):
+        catalog.transfer(lab, journal, replace(plan, visible_at=NOW.isoformat()))
     add_release(tmp_path, 2)
     catalog.import_approvals(lab, tmp_path)
     for hours in (0, 1, 2):
@@ -118,7 +128,8 @@ def test_divergent_restored_producer_is_fenced(lab, journal, tmp_path):
     assert lab.position() == before
 
 
-def test_artifacts_and_run_outcomes(lab, tmp_path):
+@pytest.mark.parametrize("product", ["hourly", "daily", "minutely"])
+def test_artifacts_and_run_outcomes(lab, tmp_path, product):
     with (
         pytest.raises(RuntimeError),
         catalog.run(lab, "evaluate") as parent,
@@ -128,20 +139,31 @@ def test_artifacts_and_run_outcomes(lab, tmp_path):
     assert lab.head(parent).fact.kind == lab.head(child).fact.kind == "failed"
     frame = pl.DataFrame(
         {
-            "product": ["hourly"],
+            "product": [product],
             "source_kind": ["live"],
             "dataset_fingerprint": ["d"],
             "evaluation_id": ["e"],
         }
     )
     scores = tmp_path / "scores.parquet"
-    frame.write_parquet(scores)
-    receipt = tmp_path / "receipt.json"
-    receipt.write_text('{"evaluation_id":"e","product":"hourly"}')
+    frame.write_parquet(scores, metadata={"grounded_score_publication_token": "t"})
+    receipt = scores.with_suffix(".receipt.json")
+    receipt.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "token": "t",
+                "truth": {},
+                "published_at": NOW.isoformat(),
+                "evaluation_id": "e",
+                "product": product,
+            }
+        )
+    )
     evaluation = catalog.Evaluation(
         "e",
         "d",
-        "hourly",
+        product,
         "live",
         {},
         catalog.Artifact.read(scores),
@@ -150,9 +172,46 @@ def test_artifacts_and_run_outcomes(lab, tmp_path):
     with pytest.raises(JournalError):
         evaluation.register(lab)
     catalog.dataset(lab, {"fingerprint": "d", "files": {"truth": "t"}})
+    valid = receipt.read_bytes()
+    receipt.write_text(json.dumps(json.loads(valid) | {"token": "wrong"}))
+    with pytest.raises(JournalError, match="unbound"):
+        replace(evaluation, receipt=catalog.Artifact.read(receipt)).register(lab)
+    receipt.write_bytes(valid)
     assert evaluation.register(lab) == evaluation.register(lab)
     with pytest.raises(JournalError):
         replace(evaluation, source_kind="synthetic").register(lab)
+    restored = tmp_path / "restore"
+    restored.mkdir()
+    replica = catalog.backup_lab(lab, restored / "lab.sqlite")
+    catalog.verify_backup(replica)
     scores.write_bytes(b"changed")
+    receipt.unlink()
+    assert catalog.evaluation_scores(replica, "e").equals(frame)
+    assert catalog.evaluation_scores(lab, "e").equals(frame)
+    Path(next(iter(catalog.retained(replica).values())).path).write_bytes(b"bad")
+    with pytest.raises(JournalError):
+        catalog.verify_backup(replica)
     with pytest.raises(JournalError):
         evaluation.register(lab)
+
+
+def test_generation_pins_and_stale_prune(lab, tmp_path):
+    path = tmp_path / "matrix.parquet"
+    pl.DataFrame({"x": [1, 2]}).write_parquet(path)
+    member = catalog.Artifact.read(path)
+    item = {"rows": 2, "sha256_16": member.sha256[:16]}
+    member.retain(lab)
+    old = catalog.plan_orphans(lab)
+    assert old.candidates == (member.sha256,)
+    catalog.generation(
+        lab, {"fingerprint": "abc", "files": {"matrix": item}}, {"matrix": member}
+    )
+    with pytest.raises(JournalError, match="stale"):
+        catalog.quarantine_orphans(lab, old, at=NOW)
+    path.write_bytes(b"unreferenced")
+    orphan = catalog.Artifact.read(path).retain(lab)
+    plan = catalog.plan_orphans(lab)
+    assert plan.candidates == (orphan.sha256,)
+    catalog.quarantine_orphans(lab, plan, at=NOW)
+    assert (tmp_path / "quarantine" / orphan.sha256).read_bytes() == b"unreferenced"
+    assert set(catalog.retained(lab)) == {member.sha256}

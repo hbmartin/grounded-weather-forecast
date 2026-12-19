@@ -6,6 +6,9 @@ import polars as pl
 import pytest
 from serve.test_predict import NOW, build_fixture
 
+from grounded_weather_forecast.policy_inputs import prepare_current
+from grounded_weather_forecast.journal import Journal
+from grounded_weather_forecast.serve.score_pool import FrozenPool
 from grounded_weather_forecast.contracts import TruthSemantics
 from grounded_weather_forecast.serve import predict as engine
 from grounded_weather_forecast.serve.dataset_snapshot import load_live_snapshot
@@ -62,3 +65,27 @@ def test_frozen_policy_is_causal_and_side_effect_free(tmp_path, monkeypatch):
                 ),
             ),
         )
+
+
+def test_managed_inputs_ignore_unactivated_releases(tmp_path, monkeypatch):
+    config = build_fixture(tmp_path)
+    runtime = Journal.create(tmp_path / "runtime.sqlite", "runtime", "test")
+    from grounded_weather_forecast.serve import selection
+
+    forbidden = Mock(side_effect=AssertionError("legacy approval read"))
+    monkeypatch.setattr(selection, "read_approval_snapshot", forbidden)
+    prepared = prepare_current(config, runtime, NOW, "auto")
+    assert prepared.activation == 0 and not prepared.inputs.selections
+    assert prepared.evidence()["dataset"] == prepared.inputs.training.fingerprint
+    forbidden.assert_not_called()
+    frame = pl.DataFrame({"method_id": ["equal_weight"]})
+    key = ("hourly", "temp_c", "inst", frozenset(["equal_weight"]), ("method_id",))
+    future = FrozenPool(
+        prepared.inputs.training.fingerprint, NOW + timedelta(seconds=1), frame
+    )
+    with pytest.raises(ValueError, match="calibration"):
+        engine.replay_policy(config, replace(prepared.inputs, pools={key: future}))
+    pool = FrozenPool(prepared.inputs.training.fingerprint, NOW, frame)
+    frame[0, 0] = "changed"
+    with pytest.raises(ValueError, match="calibration"):
+        engine.replay_policy(config, replace(prepared.inputs, pools={key: pool}))
