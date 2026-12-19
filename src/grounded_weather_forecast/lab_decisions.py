@@ -325,7 +325,7 @@ def _identity(frame: pl.DataFrame) -> str:
 
 
 def _prior_decision(
-    lab: Journal, token: str, parameters: dict[str, object], verify_at: int | None
+    lab: Journal, token: str, parameters: Mapping[str, object], verify_at: int | None
 ) -> Event | None:
     previous = lab.get(token)
     if previous and previous.data()["inputs"] != parameters:
