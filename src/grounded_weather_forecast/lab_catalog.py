@@ -291,6 +291,11 @@ def approved_plan(lab: Journal, cutoff: datetime) -> Plan:
 
 def activate(runtime: Journal, plan: Plan) -> int:
     runtime.require("runtime")
+    with runtime.lock():
+        return _activate(runtime, plan)
+
+
+def _activate(runtime: Journal, plan: Plan) -> int:
     if runtime.station != plan.station:
         raise ConflictError("wrong station")
     token = "activation/" + plan.identity

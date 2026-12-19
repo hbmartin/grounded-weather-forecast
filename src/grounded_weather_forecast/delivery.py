@@ -32,8 +32,9 @@ from grounded_weather_forecast.journal import (
     encode,
     utc,
 )
-from grounded_weather_forecast.serve.assemble import forecast_document
+from grounded_weather_forecast.policy_inputs import prepare_current
 from grounded_weather_forecast.serve.history import canonical_archive
+from grounded_weather_forecast.serve.predict import replay_policy
 from grounded_weather_forecast.serve.publish import _ready_document
 from grounded_weather_forecast.serve.schema import Forecast
 from grounded_weather_forecast.storage import atomic_write_parquet, atomic_write_text
@@ -62,7 +63,13 @@ def _target(store: Journal) -> Path:
 
 
 def _prepare(
-    store: Journal, key: str, request: str, doc: Forecast, mode: str, now: datetime
+    store: Journal,
+    key: str,
+    request: str,
+    doc: Forecast,
+    mode: str,
+    now: datetime,
+    policy: dict[str, object] | None = None,
 ) -> None:
     target = _target(store)
     head = store.head("local")
@@ -75,6 +82,7 @@ def _prepare(
     delivery(key + "/emission", doc.to_json().encode(), serving_identity())
     intent = {
         "request": request,
+        "policy": policy,
         "mode": mode,
         "build": serving_identity(),
         "expected": head.seq if head else 0,
@@ -90,7 +98,10 @@ def _prepare(
     facts = [Fact.json(key + "/intent", key, "prepared", intent)]
     if hold:
         facts.append(Fact.json(key + "/result", key, "held", {"prior": prior}))
-    store.commit(facts, expected={"local": intent["expected"], key: 0}, at=now)
+    expected = {"local": intent["expected"], key: 0}
+    if policy is not None:
+        expected["activations"] = int(str(policy["activation"]))
+    store.commit(facts, expected=expected, at=now)
 
 
 def _install(store: Journal, key: str) -> str:
@@ -106,6 +117,11 @@ def _install(store: Journal, key: str) -> str:
         raise ConflictError("later head supersedes this request")
     if store.get(key + "/start"):
         return _confirm(store, key, recovering=True)
+    if (
+        data.get("policy") is not None
+        and store.heads(["activations"])["activations"] != data["policy"]["activation"]
+    ):
+        raise ConflictError("another policy was activated before installation")
     if _visible(_target(store)) != data["prior"]:
         raise ConflictError("destination changed after preparation")
     started = Fact.json(
@@ -214,6 +230,7 @@ def deliver(
     mode: str = "predict",
     now: datetime | None = None,
     project_now: bool = True,
+    policy: dict[str, object] | None = None,
 ) -> str:
     if mode not in {"predict", "publish"}:
         raise JournalError("invalid delivery mode")
@@ -235,7 +252,7 @@ def deliver(
         else:
             if doc is None:
                 raise ConflictError("no prepared request to resume")
-            _prepare(store, key, request, doc, mode, now or datetime.now(UTC))
+            _prepare(store, key, request, doc, mode, now or datetime.now(UTC), policy)
             if store.get(key + "/result"):
                 return "held"
         outcome = _install(store, key)
@@ -390,14 +407,18 @@ def managed(config: Config, args: argparse.Namespace) -> int:
                 "managed output, history and artifacts require the dedicated root"
             )
         prior = store.get(_key(args.request_id) + "/intent")
-        doc = (
-            None
-            if prior
-            else forecast_document(
-                config, method="auto", semantics_flag=args.semantics, now=None
-            )
+        issue = datetime.now(UTC).replace(second=0, microsecond=0)
+        policy = (
+            None if prior else prepare_current(config, store, issue, args.semantics)
         )
-        result = deliver(store, args.request_id, doc, mode=args.command)
+        doc = None if policy is None else replay_policy(config, policy.inputs)
+        result = deliver(
+            store,
+            args.request_id,
+            doc,
+            mode=args.command,
+            policy=policy.evidence() if policy else None,
+        )
         print(result)
         if result not in {"confirmed", "held"}:
             return 1

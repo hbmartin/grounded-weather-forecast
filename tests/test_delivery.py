@@ -32,7 +32,10 @@ def test_managed_cli_retry_and_rejected_modes(tmp_path, journal, monkeypatch):
         )
     )
     candidate = Mock(return_value=document())
-    monkeypatch.setattr(delivery, "forecast_document", candidate)
+    prepare = Mock()
+    prepare.return_value.evidence.return_value = {"activation": 0}
+    monkeypatch.setattr(delivery, "prepare_current", prepare)
+    monkeypatch.setattr(delivery, "replay_policy", candidate)
     args = [
         "--config",
         "config.toml",

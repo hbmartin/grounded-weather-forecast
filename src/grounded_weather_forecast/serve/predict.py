@@ -1954,6 +1954,15 @@ def replay_policy(
         )
     ):
         raise ValueError("future or naive policy inputs")
+    for key, pool in inputs.pools.items():
+        if (
+            pool.available_at > issue
+            or pool.dataset != inputs.training.fingerprint
+            or pool.fingerprint() != pool.checksum
+            or tuple(pool.frame.columns) != key[4]
+            or not set(pool.frame["method_id"]) <= key[3]
+        ):
+            raise ValueError("future or inconsistent calibration inputs")
     for frame in (inputs.training.hourly, inputs.training.daily):
         if (
             not frame.is_empty()
