@@ -1,20 +1,23 @@
 """Rehearse the two candidate writers against a B1 self-comparison, entirely offline."""
 
 import json
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from grounded_weather_forecast.dataset.matrix import DatasetPaths
 from grounded_weather_forecast.delivery import deliver, dispatch, rebuild
 from grounded_weather_forecast.delivery_views import views
 from grounded_weather_forecast.evaluation import serving_identity
 from grounded_weather_forecast.journal import Journal, JournalError, digest, encode
+from grounded_weather_forecast.journal_pipeline import install_calibration
+from grounded_weather_forecast.journal_recovery import Stores
 from grounded_weather_forecast.lab_catalog import (
     Artifact,
     Evaluation,
     approved_plan,
-    dataset,
+    generation,
     import_approvals,
     ingest_evidence,
     run,
@@ -45,7 +48,16 @@ def _inputs(pair: Path) -> dict[str, Any]:
 def _catalog(
     lab: Journal, source: Path, facts: dict[str, Any], issue: datetime
 ) -> None:
-    dataset(lab, facts["dataset"])
+    paths = DatasetPaths.in_dir(source / "data")
+    generation(
+        lab,
+        facts["dataset"],
+        {
+            field.name: Artifact.read(getattr(paths, field.name))
+            for field in fields(paths)
+            if field.name != "manifest"
+        },
+    )
     release_dir = source / "artifacts/releases"
     actual = {
         str(p.relative_to(source)): json.loads(p.read_bytes())
@@ -131,7 +143,7 @@ def _verify(
         raise JournalError("incomplete returned evidence")
     for event in lab.scan(stream="evaluations"):
         for name in ("scores", "receipt"):
-            Artifact(**event.data()[name]).verify()
+            Artifact(**event.data()[name]).local(lab).verify()
 
 
 def rehearse(pair: Path, output: Path) -> dict[str, Any]:
@@ -149,20 +161,21 @@ def rehearse(pair: Path, output: Path) -> dict[str, Any]:
     output.mkdir(mode=0o700)
     live = output / "candidate"
     restored = output / "restored"
-    live.mkdir()
-    restored.mkdir()
-    runtime = Journal.create(live / "runtime.sqlite", "runtime", "fixture")
-    lab = Journal.create(live / "lab.sqlite", "lab", "fixture")
+    stores = Stores.create(live, "fixture")
+    runtime, lab = stores.runtime, stores.lab
     with run(lab, "qualify"):
         _catalog(lab, source, facts, issue)
         plan = approved_plan(lab, issue)
+        install_calibration(lab, runtime, plan)
         transfer(lab, runtime, plan)
         _deliver(runtime, doc, issue, facts)
         while ingest_evidence(lab, runtime) < runtime.position():
             pass
     _verify(runtime, lab, issue, facts)
-    recovered = runtime.backup(restored / "runtime.sqlite")
-    catalog = lab.backup(restored / "lab.sqlite")
+    stores.backup(output / "snapshot")
+    Stores.restore(output / "snapshot", restored)
+    reopened = Stores.open(restored)
+    recovered, catalog = reopened.runtime, reopened.lab
     if approved_plan(catalog, issue) != plan:
         raise JournalError("restored approval differs")
     before = catalog.position()

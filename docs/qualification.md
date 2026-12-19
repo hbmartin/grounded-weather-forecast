@@ -174,9 +174,9 @@ still reports `release` as `hold`.
 
 ### What to inspect in order
 
-1. **B2.** Create separate Runtime and Lab databases with `Journal.create`.
-   Point `legacy_inventory.inventory` at the unmodified B0 copy and the
-   Runtime database. Record the source digest, member and row counts, distinct
+1. **B2.** Use [the offline operator](reference/cli.md#operate-isolated-option-b-stores)
+   to create separate Runtime and Lab databases. Run `inventory` against the
+   unmodified B0 copy. Record the source digest, member and row counts, distinct
    slots, station count and findings. Repeat with the same inputs and check
    the seal and journal position. A seal accounts for the scan. It grants no
    eligibility. Resolve unknown surrogate indexes, quarantined members,
@@ -195,21 +195,28 @@ still reports `release` as `hold`.
    each visibility boundary. Check the Runtime activation and Lab transfer
    acknowledgement independently. Compare the returned evidence cursor to
    the Runtime position. A backup of SQLite alone omits referenced files.
-5. **B6–B7.** Use a frozen score batch with `lab_decisions.advance`, supply
-   explicit election inputs to `decide` and persist the decision with
-   `record`. Render the same event twice and compare the checkpoint. Supply
-   snapshots, release visibility and frozen calibration to `replay_policy`.
-   Check attribution and interval bytes as well as point values.
-6. **B8.** Run `fold_catalog.evaluate` cold, interrupted and warm on the same
-   inputs. Check work receipts, fit counts, ordered rows and manifest
-   membership. Keep all partitions reachable from retained manifests.
-   Do not enable deletion based on a partial scan.
-7. **B9.** Keep the complete self-comparison beside the recovery output.
+5. **B6.** Use the decision position from an isolated backtest with
+   `decision --position SEQ --config FILE`. Check policy identity, choices,
+   gate reasons, station cohorts and checkpoint history. Render the same
+   event twice with `report --lab-journal` and compare the checkpoint.
+6. **B7.** Use `prepare_current` and `replay_policy` to check the activated
+   selections and calibration receipts at issue time. Compare attribution
+   and interval bytes as well as point values. A missing receipt on an
+   activated plan blocks serving. A store without a plan uses no loose scores.
+7. **B8.** Run `backtest --lab-journal LAB --runtime-journal RUNTIME` cold,
+   interrupted and warm against identical inputs. Check product outcomes,
+   work receipts, fit counts, ordered rows and manifest membership. Keep all
+   partitions reachable from retained manifests. Do not enable deletion
+   based on a partial scan.
+8. **B9.** Keep the complete self-comparison beside the recovery output.
    Inspect `result.json` for the restored stores and `qualification.json` for
    the subsequent scientific replay. Confirm both stores reopen, both views
    rebuild, an acknowledged transfer stays acknowledged and the publisher
-   double sees just one call. The comparison directory remains the source
-   of the retained score files during this exercise.
+   double sees just one call. Restore the backup to a different root with
+   the old installation unavailable. All retained partitions, scores,
+   receipts, calibration and datasets must open from the restored root.
+   Retain the comparison separately for its original configuration, raw
+   provider and station fixtures and expected results.
 
 ### Evidence and outstanding decisions
 

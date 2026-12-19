@@ -177,8 +177,10 @@ outside the pair and the documentation build directories.
 
 The command creates two empty candidate databases, imports the approval
 and evaluation, transfers the plan, simulates publication with an offline
-receipt and ingests the results. It backs up both databases and checks the
-restored views, active plan, retained artifact references and acknowledgements.
+receipt and ingests the results. It backs up both databases, dataset, scores, calibration and receipts.
+It checks restored views, the active plan, retained objects and acknowledgements.
+The scientific replay reads restored artifacts and uses the original pair
+only for the fixed upstream databases, configuration and expected results.
 It then recalculates the issue in a separate copy, compares exact output,
 applies the statistical update twice and checks fresh and cached folds.
 The initial restore result is in `result.json`. Only `qualification.json`
@@ -189,6 +191,64 @@ Handled failures exit 3 and leave partial evidence for inspection.
 The release decision remains `hold` on success. No live tasks, external
 publisher, service switch, pruning or release operation is invoked.
 See the [operator checklist](../qualification.md#release-review).
+
+## Operate isolated Option B stores
+
+The offline operator uses an explicit private root. Use a disposable
+installation, a trusted B0 copy and a separate, private backup parent.
+No command starts scheduled work, installs a public document or pushes data.
+
+```text
+uv run --frozen python scripts/option_b.py --root .qualification/trial init --station example
+uv run --frozen python scripts/option_b.py --root .qualification/trial audit
+uv run --frozen python scripts/option_b.py --root .qualification/trial backup --output .qualification/saved
+uv run --frozen python scripts/option_b.py --root .qualification/saved restore --output .qualification/new
+```
+
+* Put `--root` before the action. `init --station NAME` creates a private
+  directory and the Lab and managed Runtime bindings `lab.json` and
+  `runtime.json`. Use these with the isolated backtest and prediction flags.
+  Keep shadow capture in a different installation.
+* `inventory --source DIR` records the member inventory of a frozen B0
+  directory. Check the returned counts and findings before using the data.
+  The seal records the source digest. Keep the legacy directory separately.
+* `audit` verifies integrity, lineage, retained objects, calibration,
+  activation and evidence cursors. It checks the projection when a local
+  emission exists. `rebuild` recreates the private projections from
+  committed local events and checks the cursor. A conflicting visible
+  document blocks rebuild. Inspect such conflicts before restarting.
+* `backup --output NEW` takes separate SQLite backups, copies all referenced
+  objects and calibration files, then verifies the source and copy agree.
+  Stop writers for the exercise. A changing source can invalidate the
+  snapshot. Only a successful set contains the final `snapshot.json`.
+  Store configuration, raw upstream inputs, legacy copies, deployment
+  credentials and source separately. Keep these outside a public tree.
+* `restore --output NEW` takes the backup directory as `--root`. It verifies
+  the set, copies to a fresh root, advances both writer generations,
+  reconstructs projections and issues fresh bindings. This does not stop
+  the original installation. Keep it isolated. Old pending intents remain
+  evidence and cannot authorize dispatch in the new generation.
+* `dataset --fingerprint ID --output NEW` materializes a registered
+  generation in a fresh directory with its manifest written last.
+  Use the dataset ID recorded in the decision. Output directories must
+  be absent and have existing parents.
+* `decision --position SEQ --config FILE` reruns an isolated backtest
+  election from the retained input generation, score receipts, original
+  station cohorts, approval prefix and statistical checkpoints. Use the
+  original configuration and software. A changed policy, missing dataset
+  or differing decision fails. No approvals or checkpoints are written.
+* `replay --issue ISO_TIME` writes the exact confirmed document bytes to
+  stdout for a timezone-aware issue. Optional `--revision N` selects a
+  one-based revision. Use `--source DIR` instead of a revision to read an
+  unambiguous archived issue from an already sealed B0 inventory.
+* `reconcile --request-id ID --receipt FILE` records a verified JSON receipt
+  for an existing uncertain dispatch to the receipt's remote and branch.
+  Obtain independent evidence of the remote outcome first. The command
+  cannot determine that outcome or retry a push.
+
+Successful actions return 0 and print JSON except for raw document replay.
+Usage errors return 2. Operation failures return 1. Retain partial output
+for investigation and use fresh destinations on the next attempt.
 
 ## Stage a launch bundle
 
