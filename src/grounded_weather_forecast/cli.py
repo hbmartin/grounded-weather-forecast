@@ -3527,15 +3527,8 @@ def _record_start(
 def _journal_backtest(config: Config, args: argparse.Namespace) -> int:
     from filelock import Timeout  # noqa: PLC0415
 
-    from grounded_weather_forecast.backtest.engine import (  # noqa: PLC0415
-        BacktestRequest,
-    )
-    from grounded_weather_forecast.backtest.minutely import (  # noqa: PLC0415
-        MinutelyRequest,
-    )
-    from grounded_weather_forecast.fold_catalog import Request  # noqa: PLC0415
     from grounded_weather_forecast.journal import Journal  # noqa: PLC0415
-    from grounded_weather_forecast.journal_pipeline import cycle  # noqa: PLC0415
+    from grounded_weather_forecast.journal_pipeline import Scope, cycle  # noqa: PLC0415
 
     if (
         not args.lab_journal
@@ -3558,19 +3551,17 @@ def _journal_backtest(config: Config, args: argparse.Namespace) -> int:
             raise ValueError("use an isolated generation under the Runtime root")
         methods, products = _backtest_targets(config, args)
         semantics = _semantics_by_variable(config, args.semantics, HOURLY_VARIABLES)
-        requests: dict[str, Request] = {}
-        for product in products:
-            if product == "minutely":
-                requests[product] = MinutelyRequest(window=args.window)
-            else:
-                requests[product] = BacktestRequest(
-                    _applicable_variables(args, product, methods),
-                    methods,
-                    window=args.window,
-                    daily=product == "daily",
-                    semantics=semantics,
-                )
-        result = cycle(lab, runtime, config, requests, semantics)
+        scopes = {
+            product: Scope(
+                ()
+                if product == "minutely"
+                else _applicable_variables(args, product, methods),
+                methods,
+                args.window,
+            )
+            for product in products
+        }
+        result = cycle(lab, runtime, config, scopes, semantics)
     except (Timeout,):  # noqa: B013
         return EXIT_CONTENTION
     except (Exception,) as exc:  # noqa: B013 -- never fall through to the legacy writer
