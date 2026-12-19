@@ -13,7 +13,7 @@ from grounded_weather_forecast.journal import (
     JournalError,
     digest,
 )
-from grounded_weather_forecast.legacy_inventory import inventory
+from grounded_weather_forecast.legacy_inventory import inventory, read_legacy
 from grounded_weather_forecast.serve.history import canonical_archive, forecast_to_rows
 from grounded_weather_forecast.serve.schema import Forecast, HourlyPoint
 
@@ -130,6 +130,55 @@ def test_offline_legacy_duplicates_aliases_and_corruption(journal, tmp_path):
     assert report.findings["surrogate-index"] == "unknown"
     assert report.findings["data/served_forecasts/bad.json"]
     assert corrupt.read_bytes() == b"{"
+    views = read_legacy(root, journal)
+    assert views.local.height == 760 and views.station.is_empty()
+    assert not views.documents
+    assert views.local["serving_build"].null_count() == 760
     corrupt.write_text("changed")
     with pytest.raises(ConflictError):
         inventory(root, journal)
+
+
+def test_binding_and_migration_guard(journal, tmp_path):
+    binding = tmp_path / "binding"
+    binding.write_text(json.dumps(journal.binding("shadow")))
+    assert Journal.bound(binding, "runtime", "shadow") == journal
+    with pytest.raises(JournalError):
+        Journal.bound(binding, "runtime", "managed")
+    assert journal.heads(["a"]) == {"a": 0}
+    with pytest.raises(JournalError):
+        journal.at(1)
+    with journal.connection(write=True) as db:
+        db.execute("DELETE FROM migrations")
+    with pytest.raises(JournalError, match="migration"):
+        journal.verify()
+
+
+def test_sealed_read_only_legacy(journal, tmp_path):
+    root = tmp_path / "frozen"
+    path = root / "data/predict_history.parquet"
+    doc = document()
+    archive = canonical_archive(path, doc.issued_at)
+    archive.parent.mkdir(parents=True)
+    archive.write_text(doc.to_json())
+    path.with_suffix(".surrogate-issues.json").write_text("[]")
+    forecast_to_rows(doc).write_parquet(path)
+    files = {
+        str(p.relative_to(root)): {
+            "bytes": p.stat().st_size,
+            "sha256": digest(p.read_bytes()),
+        }
+        for p in root.rglob("*")
+        if p.is_file()
+    }
+    (root / "inventory.json").write_text(json.dumps({"schema": 1, "files": files}))
+    with pytest.raises(JournalError, match="sealed"):
+        read_legacy(root, journal)
+    report = inventory(root, journal)
+    view = read_legacy(root, journal)
+    assert report.station == view.station.height == 1
+    assert view.replay(datetime.fromisoformat(doc.issued_at)) == doc.to_json().encode()
+    assert journal.head("local") is None
+    archive.write_text("{}")
+    with pytest.raises(JournalError, match="changed source"):
+        read_legacy(root, journal)
