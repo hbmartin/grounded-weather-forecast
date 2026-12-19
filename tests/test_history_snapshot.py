@@ -685,9 +685,10 @@ def test_a_retimed_snapshot_without_times_stops_before_the_swap(
         case "stopped":
             with pytest.raises(
                 snapshot.SnapshotError, match="records no archive times"
-            ):
+            ) as stopped:
                 snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
             _left_as_it_was(snapshot, history, during, tmp_path / "away")
+            _guides_honestly(str(stopped.value))
         case "accepted":
             assert snapshot.main([*arguments, "--accept-archive-times"]) == 0
             assert history.read_text() == "history before"
@@ -696,3 +697,44 @@ def test_a_retimed_snapshot_without_times_stops_before_the_swap(
             assert snapshot.main(arguments) == 0
             archive = history.parent / "served_forecasts" / ARCHIVE_NAME
             assert archive.stat().st_mtime_ns == stamped
+
+
+def _guides_honestly(message):
+    """The copies named keep nanoseconds, and the override is not said to
+    decide the repairs: rsync rounds times to the second on macOS, and the
+    drain after an accepted restore dropped the stamped entry but held its
+    unread retry (2026-12-18 review)."""
+    assert "cp -pR, ditto" in message
+    assert "rsync -t" not in message
+    assert "leaves the usual repair decisions in effect" in message
+    assert "the next drain drops those repairs" not in message
+
+
+@pytest.mark.parametrize("change", ["rounded while staged", "retimed after the check"])
+def test_a_legacy_archive_retimed_while_staged_stops_before_the_swap(
+    tmp_path, snapshot, monkeypatch, change
+):
+    """The guard read the snapshot's times, and the staged copy was then
+    installed unchecked: a copy rounding times to the second, or a source
+    retimed between the check and the copy, restored as a success, and the
+    next drain dropped the served forecast (2026-12-18 review). The staged
+    times are checked before the swap."""
+    history, stamped = _legacy_save_with_a_stamped_repair(snapshot, tmp_path)
+    source = tmp_path / "snap" / "served_forecasts"
+    history.write_text("history during")
+    during = _members(snapshot, history)
+    real_copy = snapshot._copy_member
+
+    def copy(member, target):
+        if member == source and change == "retimed after the check":
+            os.utime(member / ARCHIVE_NAME, ns=(stamped, stamped + 1))
+        real_copy(member, target)
+        if member == source and change == "rounded while staged":
+            whole = stamped - (stamped % 1_000_000_000 or 1_000_000_000)
+            os.utime(target / ARCHIVE_NAME, ns=(whole, whole))
+
+    monkeypatch.setattr(snapshot, "_copy_member", copy)
+    with pytest.raises(snapshot.SnapshotError, match="as staged"):
+        snapshot.restore(history, tmp_path / "snap", tmp_path / "away")
+    _left_as_it_was(snapshot, history, during, tmp_path / "away")
+    assert not list(history.parent.glob(".restore-*"))
