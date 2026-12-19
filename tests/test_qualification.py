@@ -1,0 +1,291 @@
+"""Offline B0 inventory and B1 differential qualification gates."""
+
+import hashlib
+import importlib.util
+import json
+import shutil
+import sqlite3
+from contextlib import closing
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+
+def load_script(name):
+    path = Path(__file__).resolve().parents[1] / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+snapshot = load_script("qualification_snapshot")
+baseline = load_script("qualify_baseline")
+restore = load_script("qualification_restore")
+worker = load_script("qualification_replay")
+
+
+@pytest.fixture(scope="module")
+def replay(tmp_path_factory):
+    output = tmp_path_factory.mktemp("qualification") / "run"
+    assert baseline.qualify(output, "HEAD", "HEAD") == 0
+    return output
+
+
+def test_fresh_processes_match_and_keep_evidence(replay):
+    summary = json.loads((replay / "comparison.json").read_bytes())
+    left, right = (summary["runs"][side] for side in ("reference", "candidate"))
+    assert left["facts_sha256"] == right["facts_sha256"]
+    assert left["counts"]["scores"] > 0
+    assert summary["result"] == "match"
+    assert summary["differences"] == {}
+    assert set(summary["inputs"]) == set(baseline.INPUTS)
+    for side in ("reference", "candidate"):
+        folder = replay / side
+        facts = json.loads((folder / "facts.json").read_bytes())
+        assert summary["runs"][side]["peak_rss_bytes"] > 0
+        assert facts["dataset_sha256"]["manifest.json"] == baseline.digest(
+            folder / "data/manifest.json"
+        )
+        assert facts["active"]["release_ids"] == facts["forecast"]["release_ids"]
+        assert facts["actions"] == [
+            ["published_ready", len(facts["local"])],
+            ["published_ready", 0],
+            ["held_last_good", 0],
+        ]
+        assert facts["station"] == facts["local"]
+        assert (
+            facts["attribution"]["history"]["recorded_digest"] == facts["local_sha256"]
+        )
+        assert facts["receipt"]["forecast_sha256"] == baseline.digest(
+            folder / "public.json"
+        )
+        assert facts["receipt"]["source_sha256"] == baseline.digest(
+            folder / "forecast.json"
+        )
+        assert [
+            step["station"][0]["serving_build"] for step in facts["corrections"]
+        ] == ["build-1", "build-2", "build-1", "build-4"]
+        assert [step["rows"] for step in facts["corrections"]] == [1, 2, 2, 3]
+        for name, digest in summary["inputs"].items():
+            assert baseline.digest(folder / name) == digest
+
+
+@pytest.mark.parametrize(
+    ("field", "key", "replacement"),
+    [
+        ("scores", "source_kind", "synthetic"),
+        ("scores", "y_pred", 999.0),
+        ("station", "serving_build", "another build"),
+        ("local", "release_id", "wrong release"),
+        ("local", "quantiles_json", "{}"),
+        ("score_receipts", "published_at", "2100-01-01T00:00:00+00:00"),
+    ],
+)
+def test_changed_case_cannot_pass(replay, field, key, replacement):
+    original = json.loads((replay / "reference/facts.json").read_bytes())[field]
+    changed = deepcopy(original)
+    changed[0][key] = replacement
+    assert baseline.difference(original, changed)["path"] == f"$[0].{key}"
+
+
+def test_duplicate_missing_or_empty_is_not_parity(replay):
+    facts = json.loads((replay / "reference/facts.json").read_bytes())
+    rows = facts["local"]
+    assert baseline.difference(rows, rows[:-1])["path"] == "$.length"
+    assert baseline.difference(rows, [*rows, rows[-1]])["path"] == "$.length"
+    assert baseline.difference(1, right=True)
+    assert baseline.difference({"a": None}, {})["missing"] == "candidate"
+    with pytest.raises(ValueError, match="missing station"):
+        baseline.check_complete(facts | {"station": []})
+    with pytest.raises(ValueError, match="wrong source kind"):
+        baseline.check_complete(facts | {"scores": [{"source_kind": "synthetic"}]})
+    with pytest.raises(FileExistsError):
+        baseline.qualify(replay, "HEAD", "HEAD")
+
+
+def test_worker_failures_are_explicit(tmp_path):
+    for error, code in (
+        (baseline.UnsupportedInputsError("version"), 4),
+        (OSError("interrupted"), 3),
+    ):
+        folder = tmp_path / str(code)
+        with patch.object(baseline, "extract", side_effect=error):
+            assert baseline.qualify(folder, "HEAD", "HEAD") == code
+        assert json.loads((folder / "comparison.json").read_bytes())["error"] == str(
+            error
+        )
+
+
+def test_mismatch_result_has_first_differing_path(tmp_path, replay, monkeypatch):
+    def simulate(folder, stage):
+        if stage == "fixtures":
+            for name in baseline.INPUTS:
+                shutil.copyfile(replay / "reference" / name, folder / name)
+        else:
+            facts = json.loads((replay / "reference/facts.json").read_bytes())
+            if folder.name == "candidate":
+                facts["local"][0]["serving_build"] = "incorrect"
+                facts["receipt"]["forecast_sha256"] = "incorrect"
+            (folder / "facts.json").write_text(json.dumps(facts))
+        return {}
+
+    monkeypatch.setattr(baseline, "worker", simulate)
+    folder = tmp_path / "run"
+    assert baseline.qualify(folder, "HEAD", "HEAD") == 1
+    report = json.loads((folder / "comparison.json").read_bytes())
+    assert report["differences"]["local"]["path"] == "$.local[0].serving_build"
+    assert report["differences"]["receipt"]["path"] == "$.receipt.forecast_sha256"
+
+
+@pytest.fixture
+def installation(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    for path in (project / "data", project / "artifacts", runtime / "publish"):
+        path.mkdir(parents=True)
+    for source in ("station", "forecasts"):
+        with closing(sqlite3.connect(project / f"{source}.db")) as db:
+            db.execute("CREATE TABLE sample (x INT)")
+    (project / "config.toml").write_text(
+        '[station]\ndb_path="station.db"\n[forecasts]\ndb_path="forecasts.db"\n'
+    )
+    for name in (
+        "data/manifest.json",
+        "data/predict_history.parquet",
+        "artifacts/active_release.json",
+        "forecast.json",
+    ):
+        (project / name).write_bytes(b"fixture")
+    (runtime / "publish/last-published").write_text("floor")
+    monkeypatch.setattr(
+        snapshot.subprocess, "check_output", lambda *_a, **_kw: "ab" * 20
+    )
+    return project, runtime, tmp_path / "snapshot"
+
+
+def test_capture_copies_sqlite_and_never_overwrites(installation):
+    project, runtime, dest = installation
+    original = (project / "forecast.json").read_bytes()
+    result = snapshot.capture(*installation)
+    assert "data/history_repairs" in result["missing"]
+    assert (
+        result["files"]["project/forecast.json"]["sha256"]
+        == hashlib.sha256(original).hexdigest()
+    )
+    assert (dest / "publish/last-published").read_text() == "floor"
+    assert not list(dest.rglob("config.toml"))
+    assert json.loads((dest / "inventory.json").read_bytes()) == result
+    with closing(sqlite3.connect(dest / "station.sqlite")) as db:
+        assert db.execute("select count(*) from sample").fetchone() == (0,)
+    with pytest.raises(FileExistsError):
+        snapshot.capture(*installation)
+    with pytest.raises(ValueError, match="outside input"):
+        snapshot.capture(project, runtime, project / "output")
+    with pytest.raises(ValueError, match="outside input"):
+        snapshot.capture(project, runtime, runtime / "output")
+
+
+def test_moving_snapshot_never_marked_complete(installation, monkeypatch):
+    project, _, dest = installation
+    original = shutil.copy2
+
+    def change(*args, **kwargs):
+        result = original(*args, **kwargs)
+        (project / "data/new.json").write_text("{}")
+        return result
+
+    monkeypatch.setattr(snapshot.shutil, "copy2", change)
+    with pytest.raises(ValueError, match="source set changed"):
+        snapshot.capture(*installation)
+    assert not (dest / "inventory.json").exists()
+
+
+def test_changed_deployment_cannot_be_a_baseline(installation):
+    with (
+        patch.object(snapshot, "checkout_revision", side_effect=["a" * 40, "b" * 40]),
+        pytest.raises(ValueError, match="source set changed"),
+    ):
+        snapshot.capture(*installation)
+    assert not (installation[2] / "inventory.json").exists()
+
+
+@pytest.mark.parametrize("directory", [".cache", "site", "docs"])
+def test_private_evidence_stays_out_of_docs_and_cleaned_dirs(installation, directory):
+    project, runtime, _ = installation
+    destination = snapshot.ROOT / directory / "private-evidence"
+    with pytest.raises(ValueError, match="build directories"):
+        snapshot.capture(project, runtime, destination)
+    with pytest.raises(ValueError, match="build directories"):
+        baseline.qualify(destination, "HEAD", "HEAD")
+
+
+@pytest.mark.parametrize(
+    "redirect",
+    [
+        '[predict]\nhistory_path = "../other.parquet"',
+        '[artifacts]\ndir = "/another/location"',
+        '[reports.publication]\narchive_dir = "/another/archive"',
+        '[station]\ndb_path = "/outside/station.db"',
+    ],
+)
+def test_rejects_external_fixture_paths(tmp_path, redirect):
+    for name in baseline.INPUTS:
+        (tmp_path / name).touch()
+    (tmp_path / "config.toml").write_text(redirect)
+    with pytest.raises(ValueError, match="fixture"):
+        baseline.validate_fixture(tmp_path)
+
+
+def test_no_links_or_overlapping_capture(installation):
+    project, _, dest = installation
+    (project / "data/scores").symlink_to(project / "artifacts")
+    with pytest.raises(ValueError, match="linked snapshot"):
+        snapshot.capture(*installation)
+    assert not dest.exists()
+
+
+def test_restore_rejects_modified_and_uncontained_files(installation, tmp_path):
+    _, _, dest = installation
+    manifest = snapshot.capture(*installation)
+    restore.restore_members(dest, tmp_path / "restored", manifest["files"])
+    (dest / "project/forecast.json").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="snapshot verification failed"):
+        restore.restore_members(dest, tmp_path / "corrupt", manifest["files"])
+    with pytest.raises(ValueError, match="invalid snapshot member"):
+        restore.restore_members(dest, tmp_path / "unsafe", {"../config.toml": {}})
+    with pytest.raises(ValueError, match="full Git commit"):
+        restore.restore_sources("HEAD", tmp_path)
+
+
+def test_public_bytes_choice_and_bands_are_significant(replay):
+    facts = json.loads((replay / "reference/facts.json").read_bytes())
+    changed = deepcopy(facts)
+    changed["forecast"]["hourly"][0]["methods"]["temp_c"] = "different"
+    changed["receipt"]["forecast_base64"] += "AA=="
+    changed["corrections"][0]["station"][0]["quantiles_json"] = "{}"
+    for key, path in (
+        ("forecast", "$.hourly[0].methods.temp_c"),
+        ("receipt", "$.forecast_base64"),
+        ("corrections", "$[0].station[0].quantiles_json"),
+    ):
+        assert baseline.difference(facts[key], changed[key])["path"] == path
+
+
+@pytest.mark.parametrize(
+    "event", ["socket.connect", "socket.getaddrinfo", "subprocess.Popen", "os.system"]
+)
+def test_replay_disallows_network_and_external_jobs(event):
+    with pytest.raises(RuntimeError, match="offline qualification"):
+        worker.offline(event, ())
+
+
+def test_worker_refuses_unrelated_working_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(worker.sys, "argv", ["qualification_replay.py", "fixtures"])
+    (tmp_path / "config.toml").write_bytes(b"existing")
+    with pytest.raises(SystemExit, match="isolated"):
+        worker.run()
+    assert (tmp_path / "config.toml").read_bytes() == b"existing"

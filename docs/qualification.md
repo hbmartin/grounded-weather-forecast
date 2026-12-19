@@ -1,0 +1,165 @@
+# Option B baseline and comparison
+
+**B0 freezes the deployed evidence. B1 measures changes between committed
+revisions.** A successful comparison on generated data says nothing about
+whether the current reader can safely replace an older writer on a live
+installation. Keep the two results separate. See
+[ADR 0008](adr/0008-qualify-before-replacing-writers.md) for the proposed
+decisions and [CLI reference](reference/cli.md#offline-qualification-tools)
+for arguments, scope and failure modes.
+
+## B0 record for 19 December 2026
+
+The station maintainer owns the snapshot, source inventory, eventual
+migration and rollback decision. The same maintainer can act as scientific
+reviewer and release owner. Record the reviewer and an explicit decision
+for any change of winner, output, evidence or availability before enabling
+a writer. No operator approval or installation change is implied here.
+
+| Role | Pinned revision | What was exercised |
+|---|---|---|
+| Deployed checkout, private tag `b0-deployed-20261219` | `bf1547e5b4544d44466df3659333a3ef2945612f` | Restored private data and archived local output using the corresponding source |
+| Development reader, private tag `b0-reader-20261219` | `564354e0476b3d932f142ac77b0aa9cf9cf3d596` | Latest main at worktree creation. B1 self-comparisons and production of current-format fixture histories |
+| Negative control | `0675f68` | Prior main with a different serving identity |
+| Future store target | Unassigned | No migration, import, schema bump or dual writer in B0 or B1 |
+
+The tags live in an ignored private bare archive. The full IDs above can
+be used in a development clone with those objects. The branch, the
+deployed revision and a historical row's writer are three different
+identities. A checkout hash cannot establish the original writer of a
+legacy row.
+
+### What was preserved
+
+The retained private snapshot covers 4,795 files totaling 9,765,964,036 bytes.
+Capture ran from 18:57:01 to 18:57:48 UTC. Local history runs from
+16 July 23:57 to 19 December 17:45 UTC in 2026. There were 2,519 stored
+issue documents, 39 approval events, 42 files under scores including
+staged material and receipts, 1,353 observability records and six publisher
+files. No history repair directory or configured public receipt archive
+was present. Treat a
+staged score as uncommitted until verified. A missing directory cannot
+prove that no past repairs were attempted.
+
+| Evidence | Writer and readers | Supported interpretation in this phase |
+|---|---|---|
+| Two upstream SQLite sources | Station collector and provider collector feed dataset building and prediction | One consistent backup per database with a quick check. No global instant across the pair. Retain source time bounds and the separate station receiver sidecars. |
+| Truth, matrices, ensemble data and manifest | Dataset build and ingestion feed scoring and serving | Preserve live and synthetic generations separately. Check manifest membership, per-file bytes, both truth semantics, coverage and cutoffs. Never fill missing truth. |
+| Scores, receipts, ledgers and statistical state | Backtest, maintenance, reporting and retention | Preserve partitions, approvals, per-slice evidence, quality records, operational runs and cursors. Compare live rows in B1. A missing legacy receipt remains unknown. |
+| Local schema 6 forecast, legacy 14-column history, issue archive and surrogate index | Installed prediction path writes local output. Verification, election and reports consume it. | Deployed restore only. These rows lack revision, serving build and document digest. Preserve duplicates. Do not invent provenance, collapse the input or count repeated rows as additional verification cases. |
+| Current history, corrections and attribution | Current history writer, station reader and attribution report | Exercise current revision, build and document digest on generated data. Repeated content can reuse an earlier revision. Unsupported intermediate formats need separate examples and a migration decision. |
+| Approval events, release objects and active pointer | Backtest authorizes selections. The serving CLI records what actually became visible. | Check selected release references independently of the pointer. The restore drill covers the multi-ID pointer format with at least one release. A legacy single-ID pointer needs its own drill. |
+| Publication floor, held forecast, station staging and public receipts | External Open Sun publisher and receipt importer feed public verification | Preserve the floor and staged files. B1 reads mock receipt version 1 with public payload version 2. No delivery can be inferred from a local output or an upload attempt. |
+
+The installed daily maintenance job was scheduled at 06:30 local time,
+ensemble ingestion every six hours, prediction at minute 45 and served
+verification at minute 20. The hourly wrapper calls prediction and then
+the external publisher. Weekly maintenance was disabled. No separate
+grounded neighbour job was identified. These are observations of installed
+job files, not proof that each scheduled job completed. Manual `predict`,
+`publish`, `maintain`, `backtest`, recovery, ingestion, receipt import
+and pruning can also write. Recheck the launchers, schedule overrides,
+collectors, manual writers and consumers before a switch. Reports and
+the dashboard read derived views. Keep existing
+[retention rules](reference/outputs.md) intact, including score protection
+by references, and keep the private baseline out of pruning.
+
+### Rehearsal and capacity
+
+* The deployed checkout and both comparison revisions shared a dependency
+  lock. The drill used CPython 3.13.15 on macOS arm64, ten logical CPUs,
+  system zone data 2026f.1.0, Polars 1.42.1, PyArrow 26.0.0, NumPy 2.5.1,
+  SciPy 1.18.0, LightGBM 4.7.0 and scoringrules 0.11.0. The local scheduler
+  uses Pacific time. The maintenance, prediction and verification definitions
+  set `POLARS_MAX_THREADS=2`. The replay fixes its numerical thread controls
+  at one and runs in UTC.
+* The local target was a regular file on the configured external volume.
+  The destination had 667,735,588,864 free bytes before capture. The largest
+  single score file was 965,655,875 bytes. A staged score alone used
+  879,574,114 bytes. Both upstream WAL files measured zero bytes in a
+  separate observation. A point measurement gives no upper bound on growth.
+  Reserve additional space for active generations, WAL growth, staging,
+  backups and simultaneous readers. Do not use the only rollback copy as
+  scratch space.
+* The repeatable restore verified all member hashes and both SQLite copies.
+  It checked the active references and returned the archived forecast
+  byte-for-byte, matched 75,128 hourly history rows and produced 10,941
+  hourly temperature scores in a seven-day equal-weight holdout. It took
+  75.88 seconds in that run. This is a narrow archive and evaluation drill.
+  It does not establish a fresh refit of the deployed winners, public
+  verification, launcher recovery or the duration of an all-product rebuild.
+* An ignored operator supplement records launcher hashes, selected launcher
+  copies, receiver sidecars and the installation inventory separately from
+  the data snapshot. The snapshot stores a config digest. Retain the exact
+  settings privately through the operator's existing config backup. A changed
+  config fails the restore. The tools do not install jobs or copy secrets
+  into the repository.
+
+## B1 comparison procedure
+
+From a development worktree with the locked development environment, use
+fresh destinations for each run. B1 needs no station paths. Keep these
+results under the ignored `.qualification/` directory. A clean documentation
+build clears the project's `.cache/` directory.
+
+```sh
+mkdir -p -m 700 .qualification
+uv run --frozen python scripts/qualify_baseline.py --reference 564354e --candidate 564354e --output .qualification/self-a
+uv run --frozen python scripts/qualify_baseline.py --reference 564354e --candidate 564354e --output .qualification/self-b
+uv run --frozen python scripts/qualify_baseline.py --reference 564354e --candidate HEAD --output .qualification/candidate
+```
+
+1. Read each `comparison.json`. Check the resolved commits, interpreter,
+   package versions, worker and fixture hashes, lock, input hashes and
+   nonzero row counts. Compare all four self-run facts digests across
+   the two reports before interpreting a candidate.
+2. Inspect the first differing path per section. Open each side's
+   `facts.json`, raw files and logs to locate the case. Treat missing
+   rows, extra rows, different order, types, timestamps, changes in a
+   digest, or changed approval and release IDs as differences. The only
+   path mapping is the active output path, checked against each run's
+   own absolute target before reducing it to `forecast.json`.
+3. Keep build changes visible even where predictions agree. Explain each
+   change in terms of the actual import closure or an independently
+   reviewed behaviour change. Add a fixture before accepting that change.
+   Never update the reference solely to make the comparison pass.
+
+The generated case uses 15 days of SQLite-shaped station and provider
+inputs, a fixed clock, empty starting state and five hourly temperature
+methods. The fixture represents the **live source kind** using invented
+observations. It never pools live and backfilled rows. It exercises
+dataset generation, backtest, approval, automatic routing, local
+publication, identical retry, hold-last-good, mock public delivery and
+a separate A → B → A → C same-issue correction sequence.
+
+Two independent self-comparisons on the pinned reader produced the same
+facts digest across all four replays, 1,380 scores, 97 local rows and
+97 station rows per replay. Comparing `0675f68` to `564354e` changed
+the build, local and station build fields and attribution. The forecast
+bytes stayed equal. This is the kind of change that output-only testing
+would miss. The focused tests also plant changes in bytes, method,
+bands, chronology, predictions and provenance.
+
+## Before extending the scope
+
+* Keep the [cutover runbook](launchd/runtime-cutover.md) authoritative.
+  Check job ownership, the required mount, missing-mount behaviour, exact
+  executable and settings, logs and publisher state again on the day.
+  Confirm actual WAL growth under load and time to the next scheduled
+  publication. A verified private copy on the same volume still needs
+  independent disaster recovery protection.
+* Before accepting legacy import, inventory intermediate writers and
+  prove how every record is accounted for. Include the 760 duplicated
+  slots, UTC aliases, unknown surrogate status, conflicting archives,
+  partial directories and corrupt repair entries. Keep unresolved rows
+  available for inspection.
+* Add differential fixtures before changing each further path. Cover
+  late truth and DST, precipitation and daily/minutely decisions, pins
+  and outages, incumbent retention, cache reuse and skipped elections,
+  queued repairs, rejected publishes, missing receipts, scheduler
+  contention and interruptions. Exercise the real publisher separately
+  on an offline target. The current double models the temperature view.
+* Keep staging, logs and private copies out of public artifacts. Preserve
+  the last verified baseline until a replacement has passed the same
+  drill. Removing the development worktree also removes its ignored
+  evidence. Move any evidence that needs longer retention first.

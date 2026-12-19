@@ -106,6 +106,9 @@ That works on day one. Everything else needs an archive with some history — se
 | `uv run python scripts/benchmark_selection_memory.py` | compare full selection runs against a Git baseline in fresh processes | `--baseline` `--runs` `--evaluations` `--cases` |
 | `uv run python scripts/benchmark_backtest_memory.py` | compare streamed score generation and writing against an immutable Git baseline | `--baseline` `--runs` `--rows` `--output` |
 | `uv run python scripts/benchmark_fit_diagnostics.py` | compare diagnostic collection and real fitting with verified source imports; journal completed samples, refuse overwrites, and rescue failed runs | `--baseline` `--runs` `--output` |
+| `uv run --frozen python scripts/qualification_snapshot.py` | capture a private station baseline and two SQLite backups | `--project` `--runtime` `--output` |
+| `uv run --frozen python -I -B scripts/qualification_restore.py` | verify and exercise a disposable restore with the captured revision | `--snapshot` `--config` `--report` |
+| `uv run --frozen python scripts/qualify_baseline.py` | compare two trusted Git revisions offline with identical generated inputs | `--reference` `--candidate` `--output` |
 | `uv run python scripts/benchmark_score_readers.py` | compare selection, dashboard, and report score readers; journal completed samples, use unique ignored outputs, and rescue failed runs | `--baseline` `--runs` `--evaluations` `--cases` `--output` |
 
 Global: `--config PATH` (default `config.toml`), `--version`. Exit codes: `0` ok,
