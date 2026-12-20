@@ -8,9 +8,15 @@ from datetime import datetime
 from pathlib import Path
 
 from grounded_weather_forecast.config import load_config
-from grounded_weather_forecast.delivery import check_projection, rebuild, reconcile
+from grounded_weather_forecast.delivery import (
+    check_projection,
+    rebuild,
+    reconcile,
+    refuse_dispatch,
+    resolve_local,
+)
 from grounded_weather_forecast.delivery_views import confirm_public, unresolved, views
-from grounded_weather_forecast.journal import Journal, JournalError, utc
+from grounded_weather_forecast.journal import Event, Journal, JournalError, digest, utc
 from grounded_weather_forecast.journal_recovery import Stores, export_dataset
 from grounded_weather_forecast.lab_decisions import replay_decision
 from grounded_weather_forecast.legacy_inventory import inventory, read_legacy
@@ -39,9 +45,13 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("audit")
     commands.add_parser("pending")
     commands.add_parser("resume-local")
-    retire = commands.add_parser("retire-local")
-    retire.add_argument("--position", required=True, type=int)
-    retire.add_argument("--reason", required=True)
+    for command in ("retire-local", "resolve-local"):
+        local = commands.add_parser(command)
+        local.add_argument("--position", required=True, type=int)
+        local.add_argument("--reason", required=True)
+    refused = commands.add_parser("refuse-dispatch")
+    refused.add_argument("--position", required=True, type=int)
+    refused.add_argument("--evidence", required=True, type=Path)
     verify = commands.add_parser("decision")
     verify.add_argument("--position", type=int, required=True)
     verify.add_argument("--config", type=Path, required=True)
@@ -114,6 +124,32 @@ def _shadow(args: argparse.Namespace) -> object:
     }
 
 
+def _pending(runtime: Journal, event: Event) -> dict[str, object]:
+    record: dict[str, object] = {
+        "seq": event.seq,
+        "generation": event.generation,
+        "kind": event.fact.kind,
+        "stream": event.fact.stream,
+        "at": event.observed.isoformat(),
+    }
+    if event.fact.kind == "dispatch":
+        push = event.data()
+        record.update(
+            request=push["request"],
+            remote=push["remote"],
+            branch=push["branch"],
+            source_sha256=runtime.at(push["source"]).data()["sha256"],
+        )
+    elif intent := runtime.get(event.fact.stream + "/intent"):
+        data = intent.data()
+        record.update(
+            request=data["request"],
+            prior_sha256=data["prior"],
+            candidate_sha256=digest(data["document"].encode()),
+        )
+    return record
+
+
 def execute(args: argparse.Namespace) -> object:
     if args.command.startswith("shadow-"):
         return _shadow(args)
@@ -129,21 +165,17 @@ def execute(args: argparse.Namespace) -> object:
             events = unresolved(runtime, through)
             return {
                 "station": runtime.station,
+                "database_id": runtime.database_id,
                 "through": through,
-                "pending": [
-                    {
-                        "seq": event.seq,
-                        "generation": event.generation,
-                        "kind": event.fact.kind,
-                        "stream": event.fact.stream,
-                        "at": event.observed.isoformat(),
-                        "request": event.data().get("request"),
-                        "remote": event.data().get("remote"),
-                        "branch": event.data().get("branch"),
-                    }
-                    for event in events
-                ],
+                "pending": [_pending(runtime, event) for event in events],
             }
+        case "resolve-local":
+            return {"resolved": resolve_local(runtime, args.position, args.reason)}
+        case "refuse-dispatch":
+            evidence = json.loads(args.evidence.read_bytes())
+            if not isinstance(evidence, dict):
+                raise JournalError("expected a non-delivery record")
+            return {"refused": refuse_dispatch(runtime, args.position, evidence)}
         case "retire-local":
             return {"retired": stores.retire_local(args.position, args.reason)}
         case "resume-local":
@@ -174,7 +206,9 @@ def execute(args: argparse.Namespace) -> object:
                 if args.revision is not None:
                     raise JournalError("legacy sources do not carry revision order")
                 return read_legacy(args.source, runtime).replay(args.issue)
-            return views(runtime).replay(args.issue, revision=args.revision)
+            return views(runtime, local_only=True).replay(
+                args.issue, revision=args.revision
+            )
         case "reconcile":
             data = json.loads(args.receipt.read_bytes())
             position = reconcile(

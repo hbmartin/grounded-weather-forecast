@@ -66,7 +66,7 @@ def _catalog(
     if actual != facts["approvals"]:
         raise JournalError("release records changed")
     import_approvals(lab, release_dir)
-    plan = approved_plan(lab, issue)
+    plan = approved_plan(lab, issue, simulated_at=issue)
     if json.loads(plan.payload)["release_id"] not in facts["forecast"]["release_ids"]:
         raise JournalError("unexpected release")
     (scores,) = list((source / "data/scores").glob("scores_*.parquet"))
@@ -122,6 +122,16 @@ def _deliver(
 def _verify(
     runtime: Journal, lab: Journal, issue: datetime, facts: dict[str, Any]
 ) -> None:
+    activation = runtime.head("activations")
+    calibration = runtime.head("calibration")
+    if (
+        not activation
+        or not calibration
+        or activation.observed != issue
+        or calibration.observed != issue
+        or not activation.data()["simulated"]
+    ):
+        raise JournalError("unexpected rehearsal clock")
     evidence = views(runtime)
     history = runtime.path.parent / "data/predict_history.parquet"
     if (
@@ -135,9 +145,14 @@ def _verify(
         ("local", evidence.local, load_history),
         ("station", evidence.station, read_station_history),
     ):
-        if json.loads(json.dumps(frame.to_dicts(), default=str)) != facts[
-            key
-        ] or not frame.equals(read(history)):
+        restored = read(history)
+        if (
+            [[name, repr(dtype)] for name, dtype in frame.schema.items()]
+            != facts["schemas"][key]
+            or json.loads(json.dumps(frame.to_dicts(), default=str)) != facts[key]
+            or frame.schema != restored.schema
+            or not frame.equals(restored)
+        ):
             raise JournalError(f"restored {key} view differs")
     if len(list(lab.scan(stream="verification"))) != 2:
         raise JournalError("incomplete returned evidence")
@@ -165,9 +180,9 @@ def rehearse(pair: Path, output: Path) -> dict[str, Any]:
     runtime, lab = stores.runtime, stores.lab
     with run(lab, "qualify"):
         _catalog(lab, source, facts, issue)
-        plan = approved_plan(lab, issue)
-        install_calibration(lab, runtime, plan)
-        transfer(lab, runtime, plan)
+        plan = approved_plan(lab, issue, simulated_at=issue)
+        install_calibration(lab, runtime, plan, simulated_at=issue)
+        transfer(lab, runtime, plan, simulated_at=issue)
         _deliver(runtime, doc, issue, facts)
         while ingest_evidence(lab, runtime) < runtime.position():
             pass
@@ -176,10 +191,10 @@ def rehearse(pair: Path, output: Path) -> dict[str, Any]:
     Stores.restore(output / "snapshot", restored)
     reopened = Stores.open(restored)
     recovered, catalog = reopened.runtime, reopened.lab
-    if approved_plan(catalog, issue) != plan:
+    if approved_plan(catalog, issue, simulated_at=issue) != plan:
         raise JournalError("restored approval differs")
     before = catalog.position()
-    transfer(catalog, recovered, plan)
+    transfer(catalog, recovered, plan, simulated_at=issue)
     ingest_evidence(catalog, recovered)
     if before != catalog.position() or recovered.position() != runtime.position():
         raise JournalError("recovery changed committed evidence")
@@ -188,6 +203,7 @@ def rehearse(pair: Path, output: Path) -> dict[str, Any]:
     result = {
         "drill": "passed",
         "release": "hold",
+        "simulated_at": issue.isoformat(),
         "runtime": recovered.verify(),
         "lab": catalog.verify(),
         "local_sha256": facts["local_sha256"],

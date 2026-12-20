@@ -188,8 +188,13 @@ outside the pair and the documentation build directories.
 
 The command creates two empty candidate databases, imports the approval
 and evaluation, transfers the plan, simulates publication with an offline
-receipt and ingests the results. It backs up both databases, dataset, scores, calibration and receipts.
-It checks restored views, the active plan, retained objects and acknowledgements.
+receipt and ingests the results. It backs up both databases, dataset,
+scores, calibration and receipts.
+It records Runtime calibration and activation under the generated issue clock
+and labels that simulated deployment in `result.json` as `simulated_at`.
+This exercises replay at a known instant. It does not establish when a live
+installation first received the plan. The drill checks the reconstructed
+views, ordered schemas, active plan, retained objects and acknowledgements.
 The scientific replay reads restored artifacts and uses the original pair
 only for the fixed upstream databases, configuration and expected results.
 It then recalculates the issue in a separate copy, compares exact output,
@@ -276,9 +281,18 @@ uv run --frozen python scripts/option_b.py --root .qualification/saved restore -
   reconstructs projections and issues fresh bindings. This does not stop
   the original installation. Keep it isolated. Old pending intents remain
   evidence and cannot authorize dispatch in the new generation.
-* `pending` lists unresolved events, their stream, position and writer
-  generation. Inspect local attempts separately from remote dispatches.
-  After isolating a restored root and stopping all previous writers,
+* `pending` lists the database ID, unresolved attempts, request IDs,
+  positions and writer generations. It shows prior and candidate digests for
+  local attempts and the destination and source digest for a dispatch.
+* In the original installation stop the prior writer and inspect the visible
+  bytes. A same-generation retry can recover a distinct candidate. To settle
+  an interrupted or fenced attempt in place, run
+  `resolve-local --position SEQ --reason TEXT` using the current binding.
+  Use the exact position from `pending`. The operator adopts a uniquely
+  identified installed candidate or records an unknown outcome if the old
+  head remains visible. It leaves unexpected bytes unresolved and never
+  rewrites the forecast. Run `rebuild` after confirmation.
+* After isolating a restored root and stopping all previous writers,
   `retire-local --position SEQ --reason TEXT` can record the reason for
   retiring an unresolved local attempt from the old generation. Its outcome
   stays unknown. This action cannot confirm a delivery or resolve a push.
@@ -305,6 +319,17 @@ uv run --frozen python scripts/option_b.py --root .qualification/saved restore -
   for an existing uncertain dispatch to the receipt's remote and branch.
   Obtain independent evidence of the remote outcome first. The command
   cannot determine that outcome or retry a push.
+* `refuse-dispatch --position SEQ --evidence FILE` closes a dispatch only
+  when an independent authority confirms that nothing was sent. Use a JSON
+  object with `outcome` set to `not_sent`, the exact `database_id`, integer
+  `dispatch` position, `request`, `remote`, `branch` and `source_sha256` from
+  `pending`, and two nonempty strings. Name the independent source in
+  `authority` and provide the supporting record in `evidence`. The operator
+  verifies the binding and records the supplied evidence in the journal.
+  It cannot verify the external claim. A timeout or missing receipt alone
+  is insufficient. Leave uncertain attempts pending. A matching public
+  receipt requires reconciliation instead. A refusal never retries the
+  attempt. Use a fresh request ID for a later emission.
 
 Successful actions return 0 and print JSON except for raw document replay.
 Usage errors return 2. Operation failures return 1. Retain partial output

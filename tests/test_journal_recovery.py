@@ -227,3 +227,119 @@ def test_operator_compares_all_three_shadow_views(tmp_path):
     with pytest.raises(JournalError, match="unconfirmed 1"):
         run(*compare)
     assert run(*compare, "--through", "2")["station"] == 1
+
+
+def test_operator_resolves_in_place_and_records_proven_refusal(tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[1] / "scripts/option_b.py"
+    operator = runpy.run_path(str(script))
+    root = tmp_path / "operator"
+    runtime = Stores.create(root, "fixture").runtime
+
+    def run(*args):
+        parsed = operator["parser"]().parse_args(["--root", str(root), *args])
+        return operator["execute"](parsed)
+
+    def lose_confirmation(*args, **kwargs):
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "_confirm", lose_confirmation)
+        with pytest.raises(OSError):
+            deliver(runtime, "local", document())
+    (attempt,) = run("pending")["pending"]
+    assert attempt["request"] == "local"
+    assert attempt["candidate_sha256"] == digest((root / "forecast.json").read_bytes())
+    resolved = run(
+        "resolve-local",
+        "--position",
+        str(attempt["seq"]),
+        "--reason",
+        "inspected output",
+    )
+    assert runtime.at(resolved["resolved"]).fact.kind == "confirmed"
+    assert run("rebuild")["projection"] == runtime.position()
+    assert (
+        run("replay", "--issue", document().issued_at) == document().to_json().encode()
+    )
+    with pytest.raises(OSError):
+        delivery.dispatch(runtime, "local", "publisher", "branch", lose_confirmation)
+    pending = run("pending")
+    (attempt,) = pending["pending"]
+    evidence = {
+        "outcome": "not_sent",
+        "database_id": pending["database_id"],
+        "dispatch": attempt["seq"],
+        "authority": "offline publisher",
+        "evidence": "record #1, rejected before send",
+        **{k: attempt[k] for k in ("request", "branch", "remote", "source_sha256")},
+    }
+    proof = tmp_path / "refusal.json"
+    proof.write_text(json.dumps(evidence))
+    response = run(
+        "refuse-dispatch", "--position", str(attempt["seq"]), "--evidence", str(proof)
+    )
+    assert runtime.at(response["refused"]).data() == evidence
+    assert not run("pending")["pending"]
+    assert not runtime.head("public")
+
+
+def test_recovery_with_multiple_destinations_allows_local_replay(tmp_path):
+    from reports.test_publications import REMOTE
+    from test_delivery import _receipt
+
+    source = Stores.create(tmp_path / "source", "fixture")
+    doc = document()
+    deliver(source.runtime, "first", doc)
+    for branch in ("data", "next"):
+        delivery.dispatch(
+            source.runtime,
+            "first",
+            REMOTE,
+            branch,
+            lambda raw, request, name=branch: _receipt(doc, name),
+        )
+    source.backup(tmp_path / "snapshot")
+    root = tmp_path / "restored"
+    recovered = Stores.restore(tmp_path / "snapshot", root)
+    assert check_projection(recovered.runtime) == recovered.runtime.position()
+    script = Path(__file__).resolve().parents[1] / "scripts/option_b.py"
+    operator = runpy.run_path(str(script))
+    args = operator["parser"]().parse_args(
+        ["--root", str(root), "replay", "--issue", doc.issued_at]
+    )
+    assert operator["execute"](args) == doc.to_json().encode()
+
+
+def test_refusal_cannot_override_an_unacknowledged_receipt(tmp_path):
+    from reports.test_publications import REMOTE
+    from test_delivery import _receipt
+    from grounded_weather_forecast.delivery_views import confirm_public, unresolved
+
+    runtime = Stores.create(tmp_path / "source", "fixture").runtime
+    doc = document()
+    deliver(runtime, "publish", doc)
+    record = _receipt(doc, "data")
+
+    def crash_after_receipt(raw, request):
+        confirm_public(runtime, REMOTE, "data", record, source=raw)
+        raise OSError("lost acknowledgement")
+
+    with pytest.raises(OSError):
+        delivery.dispatch(runtime, "publish", REMOTE, "data", crash_after_receipt)
+    (pending,) = unresolved(runtime, runtime.position())
+    evidence = {
+        "request": "publish",
+        "remote": REMOTE,
+        "branch": "data",
+        "source_sha256": record["source_sha256"],
+        "dispatch": pending.seq,
+        "database_id": runtime.database_id,
+        "outcome": "not_sent",
+        "authority": "offline mock",
+        "evidence": "contradictory log entry",
+    }
+    with pytest.raises(JournalError, match="matching public receipt"):
+        delivery.refuse_dispatch(runtime, pending.seq, evidence)
+    assert unresolved(runtime, runtime.position()) == (pending,)
+    delivery.reconcile(runtime, "publish", REMOTE, "data", record)
+    assert not unresolved(runtime, runtime.position())

@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -15,10 +16,24 @@ def test_recovery_and_hold(replay, tmp_path):
     result = rehearse(replay, output)
     assert result["drill"] == "passed"
     assert result["release"] == "hold"
+    facts = json.loads((replay / "candidate/facts.json").read_bytes())
+    assert result["simulated_at"] == facts["forecast"]["issued_at"]
     assert result == json.loads((output / "result.json").read_bytes())
     assert result["station_rows"] > 0
     assert (output / "restored/projection.json").exists()
     assert not (output / "restored/forecast.json").exists()
+    from grounded_weather_forecast.journal_recovery import Stores
+    from grounded_weather_forecast.recovery_drill import _verify
+
+    restored = Stores.open(output / "restored")
+    facts["schemas"]["local"][0][1] = "wrong-type"
+    with pytest.raises(JournalError, match="local view differs"):
+        _verify(
+            restored.runtime,
+            restored.lab,
+            datetime.fromisoformat(result["simulated_at"]),
+            facts,
+        )
     with pytest.raises(FileExistsError):
         rehearse(replay, output)
 

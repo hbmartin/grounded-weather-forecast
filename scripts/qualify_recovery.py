@@ -68,6 +68,9 @@ def _evaluation(
     config = load_config(Path("config.toml"))
     lab = Journal.create(Path("work.sqlite"), "lab", "fixture")
     scores = evaluation_scores(stores.lab, facts["scores"][0]["evaluation_id"])
+    schema = [[name, repr(dtype)] for name, dtype in scores.schema.items()]
+    if schema != facts["schemas"]["scores"]:
+        raise JournalError("score schema differs from the comparison")
     if json.loads(json.dumps(scores.to_dicts(), default=str)) != facts["scores"]:
         raise JournalError("score rows differ from the comparison")
     event = advance(lab, config, scores, batch="baseline", expected=0, at=issue)

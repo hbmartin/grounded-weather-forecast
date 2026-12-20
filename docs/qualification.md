@@ -188,8 +188,10 @@ still reports `release` as `hold`.
 3. **B4.** Use a fresh root and a separate binding for managed rehearsals.
    Retain request IDs across retries. Check the head before recovering a
    failed rename. Stop on uncertain remote outcomes and obtain independent
-   evidence before reconciliation. Rebuild projections without dispatching.
-   Fencing a journal generation cannot stop a legacy file writer.
+   evidence before reconciliation. Use `refuse-dispatch` only for proven
+   non-delivery. For a fenced local attempt inspect the candidate digest
+   and run `resolve-local` in its original root. Rebuild projections without
+   dispatching. Fencing a journal generation cannot stop a legacy file writer.
 4. **B5.** Keep immutable artifacts and receipts with their Lab catalog.
    Import approvals twice and compare the selected plan before, at and after
    each visibility boundary. Check the Runtime activation and Lab transfer
@@ -209,12 +211,13 @@ still reports `release` as `hold`.
    partitions reachable from retained manifests. Do not enable deletion
    based on a partial scan.
 8. **B9.** Keep the complete self-comparison beside the recovery output.
-   Inspect `result.json` for the restored stores and `qualification.json` for
-   the subsequent scientific replay. Confirm both stores reopen, both views
-   rebuild, an acknowledged transfer stays acknowledged and the publisher
-   double sees just one call. Restore the backup to a different root with
-   the old installation unavailable. All retained partitions, scores,
-   receipts, calibration and datasets must open from the restored root.
+   Inspect `result.json` for the restored stores and the simulated Runtime
+   arrival clock, then `qualification.json` for the scientific replay. Confirm
+   both stores reopen, both views rebuild, an acknowledged transfer stays
+   acknowledged and the publisher double sees just one call. Restore the
+   backup to a different root with the old installation unavailable. All
+   retained partitions, scores, receipts, calibration and datasets must
+   open from the restored root.
    Retain the comparison separately for its original configuration, raw
    provider and station fixtures and expected results.
 
