@@ -269,6 +269,15 @@ def test_artifacts_and_run_outcomes(lab, tmp_path, product):
     with pytest.raises(JournalError, match="unbound"):
         replace(evaluation, receipt=catalog.Artifact.read(receipt)).register(lab)
     receipt.write_bytes(valid)
+    for bad in (
+        frame.clear(),
+        pl.concat([frame, frame.with_columns(pl.lit("other").alias("evaluation_id"))]),
+        frame.with_columns(pl.lit(None, dtype=pl.String).alias("source_kind")),
+    ):
+        bad.write_parquet(scores, metadata={"grounded_score_publication_token": "t"})
+        with pytest.raises(JournalError, match="inconsistent evaluation provenance"):
+            replace(evaluation, scores=catalog.Artifact.read(scores)).register(lab)
+    frame.write_parquet(scores, metadata={"grounded_score_publication_token": "t"})
     assert evaluation.register(lab) == evaluation.register(lab)
     with pytest.raises(JournalError, match="live evaluations"):
         replace(evaluation, source_kind="synthetic").register(lab)
