@@ -230,6 +230,34 @@ filesystem caching and other reads. These are fixture measurements. Use
 fixed thread settings and record machine load for any performance claim.
 Usage errors return 2 and incomplete trials return 1.
 
+## Measure score publication memory
+
+```text
+nice -n 15 uv run --frozen python scripts/qualify_score_memory.py --folds 30
+```
+
+`--folds` is a positive integer, default 30. Each three-day test fold has
+72 hourly issues, 48 leads, two variables and five methods. The default
+produces 1,036,800 long score rows. Start with `--folds 2` for a small
+check. The script creates generated inputs and disposable Lab stores in
+the system temporary directory. No station database or network is needed.
+
+The script runs each trial in a fresh process with one numerical thread.
+It measures the managed publisher and a control that materializes the
+entire product before the same conversion, writer and registration steps.
+Each runs once with cold folds and again with all folds reused. The JSON
+on stdout includes cumulative process peak resident memory in bytes before
+publication, before registration and after registration. This includes imports
+and input creation. Elapsed seconds cover evaluation and
+publication. After recording the peak, the script verifies row counts and
+ordered case and score digests, excluding the allocated evaluation ID and
+creation time. A mismatch fails the run. Exit 0 indicates matching trials,
+2 an argument error and 1 an incomplete experiment.
+
+The measurements cover this generated workload only. They exclude selection,
+statistical updates and the later digest verification. A reused fold can
+still be read from disk. Time comparisons depend on cache state and machine load.
+
 ## Operate isolated Option B stores
 
 The offline operator uses an explicit private root. Use a disposable
