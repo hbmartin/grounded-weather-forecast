@@ -3,10 +3,13 @@ import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
+import polars as pl
 import pytest
+from filelock import Timeout
 from test_qualification import replay
 
-from grounded_weather_forecast.journal import Journal, JournalError
+from grounded_weather_forecast.journal import BusyError, Fact, Journal, JournalError
+from grounded_weather_forecast import journal_pipeline as pipeline
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.config import load_config
 from grounded_weather_forecast import lab_catalog, lab_decisions
@@ -45,6 +48,56 @@ def test_isolated_command_handoff_and_receipt_drift(
     assert main(args) == 2
     args.extend(["--runtime-journal", "runtime.json"])
     assert main([*args, "--source", "synthetic"]) == 2
+    for invalid in (
+        ["--methods", "bad_method"],
+        ["--hourly-variables", "bad_variable"],
+        ["--products", "bogus"],
+        ["--products", "daily", "--methods", "persistence"],
+    ):
+        assert main([*args, *invalid]) == 2
+    assert lab.position() == 0
+    for contention in (Timeout("fold.lock"), BusyError("contended")):
+
+        def busy(*_args, error=contention, **_kwargs):
+            raise error
+
+        with monkeypatch.context() as stage:
+            stage.setattr(pipeline, "evaluate_product", busy)
+            assert main(args) == 75
+    assert not lab.head("products")
+    original = pipeline._members
+    with monkeypatch.context() as stage:
+
+        def carry(store, release):
+            return original(
+                store,
+                {
+                    **release,
+                    "evaluation_ids": [*release["evaluation_ids"], "uncatalogued"],
+                },
+            )
+
+        stage.setattr(pipeline, "_members", carry)
+        assert main(args) == 1
+        assert "missing calibration evaluation" in capsys.readouterr().err
+    assert not lab.head("decisions")
+    assert not lab.head("wealth/hourly")
+    assert not runtime.head("activations")
+    prior = lab.commit(
+        [
+            Fact.json(
+                "wealth/hourly/legacy",
+                "wealth/hourly",
+                "checkpoint",
+                {
+                    "code": "old",
+                    "config": "old",
+                    "entries": {"unrelated": {}},
+                    "resets": 2,
+                },
+            )
+        ]
+    )[0]
     capsys.readouterr()
     assert main(args) == 0
     result = json.loads(capsys.readouterr().out)
@@ -54,7 +107,9 @@ def test_isolated_command_handoff_and_receipt_drift(
         "minutely": "unrequested",
     }
     assert result["activation"] and result["decision"]
-    assert lab.head("wealth/hourly") and lab.head("quality")
+    assert lab.head("wealth/hourly").data()["resets"] == 3
+    assert lab.head("wealth/hourly").data()["prior"] == prior.seq
+    assert lab.head("quality")
     assert lab.head("acks") and not Path("artifacts/releases").exists()
     assert not Path("data/runs.parquet").exists()
     assert main(["report", "--lab-journal", "lab.json"]) == 0
@@ -73,12 +128,33 @@ def test_isolated_command_handoff_and_receipt_drift(
         prepare_current(
             load_config(Path("config.toml")), runtime, datetime.now(UTC), "auto"
         )
+    assert main([*args, "--resume-handoff"]) == 0
+    assert json.loads(capsys.readouterr().out)["activation"] == result["activation"]
+    assert receipt.read_bytes() != b"changed"
+    damaged = next(Path("calibration").glob("*.damaged-*"))
+    assert (damaged / receipt.name).read_bytes() == b"changed"
+    assert (runtime.position(), lab.position()) == positions
+
+    # A completed candidate may fail before its first durable Runtime receipt.
+    other = Journal.create(tmp_path / "second.sqlite", "runtime", "fixture")
+    original_sync = pipeline._sync
+
+    def interrupt(path):
+        if path.name == "calibration":
+            raise OSError("interrupted sync")
+        original_sync(path)
+
+    with monkeypatch.context() as stage:
+        stage.setattr(pipeline, "_sync", interrupt)
+        with pytest.raises(OSError, match="interrupted sync"):
+            pipeline.install_calibration(lab, other, approval)
+    assert not other.head("calibration")
+    pipeline.install_calibration(lab, other, approval)
+    assert other.head("calibration")
 
 
 def test_journal_uses_minute_grid_and_resolves_daily_truth():
-    import polars as pl
     from conftest import synthetic_hourly_matrix
-    from grounded_weather_forecast import journal_pipeline as pipeline
     from grounded_weather_forecast.contracts import TruthSemantics, daily_variable
     from grounded_weather_forecast.serve.dataset_snapshot import LiveDatasetSnapshot
 
@@ -120,3 +196,60 @@ def test_journal_uses_minute_grid_and_resolves_daily_truth():
             scope,
             semantics,
         )
+
+
+def test_independent_product_failures_and_shared_integrity(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from conftest import write_config
+    from grounded_weather_forecast.contracts import hourly_variable
+
+    config = write_config(tmp_path)
+    lab = Journal.create(tmp_path / "products.sqlite", "lab", "fixture")
+    data = pipeline.LiveDatasetSnapshot(
+        "unknown", pl.DataFrame(), pl.DataFrame(), pl.DataFrame()
+    )
+    scope = pipeline.Scope((hourly_variable("temp_c"),), ("equal_weight",), "expanding")
+    scopes = dict.fromkeys(("hourly", "daily"), scope)
+    monkeypatch.setattr(
+        pipeline, "_inputs", lambda _data, name, *_rest: (name, None, None)
+    )
+
+    def evaluate(_lab, name, *_args, pinned_dataset, **_kwargs):
+        assert pinned_dataset == data.fingerprint
+        if name == "hourly":
+            raise RuntimeError("estimator failed")
+        return SimpleNamespace(evaluation=SimpleNamespace(evaluation_id="daily-only"))
+
+    monkeypatch.setattr(pipeline, "evaluate_product", evaluate)
+    outcomes, runs = pipeline._evaluate(lab, "parent", config, data, scopes, {})
+    assert outcomes == {
+        "hourly": "failed",
+        "daily": "completed",
+        "minutely": "unrequested",
+    }
+    assert runs == ("daily-only",)
+    assert (
+        lab.get("parent/hourly/error").data()["reason"]
+        == "RuntimeError: estimator failed"
+    )
+
+    def changed(*_args, **_kwargs):
+        raise JournalError("changed partition")
+
+    monkeypatch.setattr(pipeline, "evaluate_product", changed)
+    with pytest.raises(JournalError, match="changed partition"):
+        pipeline._evaluate(lab, "next", config, data, scopes, {})
+    assert lab.get("next/daily") is None
+
+    def change_generation(*_args, **_kwargs):
+        config.dataset.dir.mkdir(exist_ok=True)
+        (config.dataset.dir / "manifest.json").write_text('{"fingerprint":"B"}')
+        return SimpleNamespace(
+            evaluation=SimpleNamespace(evaluation_id="hourly-before-swap")
+        )
+
+    monkeypatch.setattr(pipeline, "evaluate_product", change_generation)
+    with pytest.raises(JournalError, match="dataset changed"):
+        pipeline._evaluate(lab, "changed", config, data, scopes, {})
+    assert lab.get("changed/hourly").data()["generation"] == "unknown"
+    assert lab.get("changed/daily") is None

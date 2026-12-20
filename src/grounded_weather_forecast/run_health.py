@@ -18,10 +18,8 @@ STARTED_KIND = "started"
 _LONG_COMMANDS = frozenset({"backfill", "backtest", "maintain", "recover", "report"})
 _LONG_RUN_LIMIT = timedelta(hours=24)
 _RUN_LIMIT = timedelta(hours=6)
-# Arguments that decide whether a run does its work, not which work it is: a
-# scheduled backtest that may skip unchanged truth and a restore that always
-# evaluates do the same work.
-_NON_WORK_ARGS = frozenset({"skip_if_truth_unchanged"})
+# Optional observation and skip policy leave the scheduled work unchanged.
+_NON_WORK_ARGS = frozenset({"skip_if_truth_unchanged", "shadow_journal"})
 _OPEN_RUNS_SCHEMA = pl.Schema(
     {
         "command": pl.String(),

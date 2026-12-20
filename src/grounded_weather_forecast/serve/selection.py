@@ -1429,6 +1429,7 @@ def propose(
     checkpoints: Mapping[str, EProcessStore] | None = None,
     matrices: Mapping[str, pl.DataFrame] | None = None,
     live: "LiveEvidence | None" = None,
+    telemetry: _PromotionTelemetry | None = None,
 ) -> Proposal:
     """Apply the same scope, carry, pins and gate for both approval repositories."""
     slices = {
@@ -1465,6 +1466,10 @@ def propose(
     diagnostics = _gate_completed(
         config, selections, contexts, candidates, products, scanned, snapshot, live=live
     )
+    if telemetry is not None:
+        # The file writer records these in its finally block even if building
+        # or validating the release evidence fails after the gate.
+        telemetry.verdicts = diagnostics
     final_contexts = ValidatedContexts(
         tuple(
             _project_context(contexts[key], key)
@@ -1511,8 +1516,8 @@ def _promote_methods(
         semantics,
         products,
         scoped=evaluations is not None or files is not None,
+        telemetry=telemetry,
     )
-    telemetry.verdicts = diagnostics
     records = _approved_records(config, snapshot=snapshot)
     current = records[0] if records else None
     if not selections or _selection_payload(selections) == _selection_payload(carried):

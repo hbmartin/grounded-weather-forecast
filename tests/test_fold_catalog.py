@@ -92,7 +92,7 @@ def test_resume_reuses_only_verified_complete_folds(lab, tmp_path):
     assert evaluate(lab, changed, request, config).reused == 0
     assert len(fold_catalog.retained_partitions(lab)) >= fresh.reused
     artifact = next(lab.scan(stream="partitions")).data()["artifact"]
-    Path(artifact["path"]).write_bytes(b"broken")
+    Path(catalog.Artifact(**artifact).local(lab).path).write_bytes(b"broken")
     with pytest.raises(JournalError):
         fold_catalog.retained_partitions(lab)
     with pytest.raises(JournalError):
@@ -119,7 +119,7 @@ def test_minute_clock_and_truth_invalidation(lab, tmp_path):
     )
 
 
-def test_complete_product_reopens_after_original_is_absent(lab, tmp_path):
+def test_complete_product_reopens_after_original_is_absent(lab, tmp_path, monkeypatch):
     config = write_config(
         tmp_path, extra_toml="[backtest]\ninitial_train_days=4\nstep_days=3\n"
     )
@@ -129,15 +129,26 @@ def test_complete_product_reopens_after_original_is_absent(lab, tmp_path):
     truth = matrix.select(
         pl.col("valid_time").alias("valid_hour"), "t__temp_c__inst"
     ).unique("valid_hour")
-    result = fold_catalog.evaluate_product(lab, matrix, request, config, truth=truth)
+
+    def forbidden(_self):
+        pytest.fail("managed publication materialized the product")
+
+    with monkeypatch.context() as stream:
+        stream.setattr(fold_catalog.ProductRun, "scores", property(forbidden))
+        result = fold_catalog.evaluate_product(
+            lab, matrix, request, config, truth=truth
+        )
+    expected = result.scores
+    assert len(lab.head("manifests").data()["partitions"]) > 1
     run = result.evaluation.evaluation_id
     assert lab.head("evaluations").data()["run"] == run
     with pytest.raises(JournalError, match="complete live"):
         fold_catalog.publish_product(
             lab,
-            replace(result, scores=result.scores.head(1)),
+            replace(result, manifest=result.manifest - 1),
             matrix,
             request,
+            config=config,
             truth=truth,
         )
     folder = tmp_path / "restored"
@@ -146,7 +157,7 @@ def test_complete_product_reopens_after_original_is_absent(lab, tmp_path):
     for obj in catalog.retained(lab).values():
         Path(obj.path).unlink()
     catalog.verify_backup(restored)
-    assert_frame_equal(catalog.evaluation_scores(restored, run), result.scores)
+    assert_frame_equal(catalog.evaluation_scores(restored, run), expected)
     resumed = evaluate(restored, matrix, request, config)
     assert resumed.reused == len(fold_catalog.retained_partitions(restored))
 
@@ -166,3 +177,54 @@ def test_dropped_score_batch_blocks_manifest(lab, tmp_path, monkeypatch):
     with pytest.raises(JournalError, match="coverage"):
         evaluate(lab, synthetic_hourly_matrix(days=12), request, config)
     assert lab.head("plans") and not lab.head("manifests")
+
+
+def test_pinned_identity_rejects_dataset_swap_before_planning_and_at_commit(
+    lab, tmp_path
+):
+    config = write_config(
+        tmp_path, extra_toml="[backtest]\ninitial_train_days=4\nstep_days=3\n"
+    )
+    request = BacktestRequest((hourly_variable("temp_c"),), ("equal_weight",))
+    matrix = synthetic_hourly_matrix(days=13)
+    with pytest.raises(fold_catalog.DatasetChangedError):
+        evaluate(lab, matrix, request, config, pinned_dataset="generation-A")
+    assert lab.head("plans") is None
+
+    def swap(_index):
+        (config.dataset.dir / "manifest.json").write_text(
+            '{"fingerprint":"generation-B"}'
+        )
+
+    with pytest.raises(fold_catalog.DatasetChangedError):
+        evaluate(
+            lab, matrix, request, config, after_fold=swap, pinned_dataset="unknown"
+        )
+    assert lab.head("manifests") is None
+
+
+def test_empty_fold_outcomes_require_maturity_evidence(lab, tmp_path, monkeypatch):
+    config = write_config(
+        tmp_path, extra_toml="[backtest]\ninitial_train_days=4\nstep_days=3\n"
+    )
+    request = BacktestRequest((hourly_variable("temp_c"),), ("equal_weight",))
+    with pytest.raises(fold_catalog.EmptyProductError) as short:
+        evaluate(lab, synthetic_hourly_matrix(days=2), request, config)
+    assert short.value.outcome.pending_reason == "insufficient_history"
+    matrix = synthetic_hourly_matrix(days=13)
+    monkeypatch.setattr(
+        fold_catalog, "_compute", lambda *args: fold_catalog.empty_scores()
+    )
+    with pytest.raises(fold_catalog.EmptyProductError) as mature:
+        evaluate(lab, matrix, request, config)
+    assert mature.value.outcome.status == "failed"
+
+    def waiting(*args):
+        args[-1].awaiting_tests += 1
+        return fold_catalog.empty_scores()
+
+    monkeypatch.setattr(fold_catalog, "_compute", waiting)
+    with pytest.raises(fold_catalog.EmptyProductError) as future:
+        evaluate(lab, matrix, request, config)
+    assert future.value.outcome.pending_reason == "awaiting_truth"
+    assert lab.head("manifests") is None

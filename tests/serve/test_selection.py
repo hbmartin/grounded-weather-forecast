@@ -4200,9 +4200,11 @@ def test_blocked_gate_measurements_do_not_rotate_approval(
     assert ledger["n"].to_list() == [30, 31]
 
 
-@pytest.mark.parametrize("publication_fails", [False, True])
+@pytest.mark.parametrize(
+    "failure", [None, "publish_approval", "from_validated_contexts"]
+)
 def test_gate_telemetry_uses_supplied_identity_after_unlock_even_on_publication_error(
-    approved_archive, monkeypatch, publication_fails
+    approved_archive, monkeypatch, failure
 ):
     from grounded_weather_forecast.reports import evidence
     from grounded_weather_forecast.storage import locked_path
@@ -4243,12 +4245,17 @@ def test_gate_telemetry_uses_supplied_identity_after_unlock_even_on_publication_
         original(*args, **kwargs)
 
     monkeypatch.setattr(evidence, "record_live_gate", record)
-    if publication_fails:
+    if failure:
 
         def fail(*_a, **_k):
             raise OSError("approval publication fixture")
 
-        monkeypatch.setattr(selection_module, "publish_approval", fail)
+        target = (
+            selection_module
+            if failure == "publish_approval"
+            else selection_module.EvidenceSummary
+        )
+        monkeypatch.setattr(target, failure, fail)
         with pytest.raises(OSError, match="approval publication fixture"):
             selection_module.promote_methods(
                 config, config.dataset.dir / "scores", dataset_id="supplied-snapshot"

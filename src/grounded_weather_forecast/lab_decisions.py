@@ -1,18 +1,24 @@
 """Run selection and evidence updates independently of presentation."""
 
 import base64
+import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 
 from grounded_weather_forecast.config import Config, config_fingerprint
 from grounded_weather_forecast.contracts import TruthSemantics
-from grounded_weather_forecast.evaluation import code_identity, election_identity
+from grounded_weather_forecast.evaluation import (
+    ModelRelease,
+    code_identity,
+    election_identity,
+)
 from grounded_weather_forecast.journal import (
     Event,
     Fact,
@@ -51,6 +57,12 @@ from grounded_weather_forecast.serve.selection import (
     apply_live_gate,
 )
 from grounded_weather_forecast.storage import FileSignature, regular_signature
+
+_SCORE_CHUNK = 4096
+_SCORE_FORMAT = "csv-v1"
+_COHORT_FORMAT = "arrow-ipc-v1"
+
+type ReleaseValidator = Callable[[Mapping[str, Any]], None]
 
 
 @dataclass(frozen=True)
@@ -117,15 +129,34 @@ def checkpoint(config: Config, previous: Event | None) -> EProcessStore:
     )
     if previous is not None:
         data = previous.data()
+        state.resets = data.get("resets", 0)
         if (
             data["code"] != state.code_version
             or data["config"] != state.config_fingerprint
         ):
-            raise JournalError("incompatible statistical checkpoint")
+            state.resets += 1
+            return state
         state.entries = {
             key: EProcessEntry(**entry) for key, entry in data["entries"].items()
         }
     return state
+
+
+def _score_digest(scores: pl.DataFrame) -> str:
+    """Hash the ordered typed board with bounded scratch space, retaining nonfinite values."""
+    schema = [(name, str(dtype)) for name, dtype in scores.schema.items()]
+    checksum = hashlib.sha256(encode(schema))
+    for chunk in scores.iter_slices(n_rows=_SCORE_CHUNK):
+        checksum.update(chunk.write_csv(include_header=False).encode())
+    return checksum.hexdigest()
+
+
+def _require_format(data: Mapping[str, Any], expected: str) -> None:
+    if data.get("format") != expected or data.get("polars") != pl.__version__:
+        raise JournalError(
+            f"replay requires the original format {data.get('format')} "
+            f"and Polars {data.get('polars')}"
+        )
 
 
 def advance(
@@ -149,14 +180,18 @@ def advance(
     product = str(scores["product"][0])
     stream = "wealth/" + product
     token = stream + "/" + batch
-    source = digest(scores.write_json().encode())
+    source = _score_digest(scores)
     if not batch.strip():
         raise JournalError("missing checkpoint batch")
     if previous := lab.get(token):
+        _require_format(previous.data(), _SCORE_FORMAT)
         if (
             previous.data()["input"] != source
             or previous.data()["prior"] != expected
             or previous.data()["as_of"] != utc(at)
+            or previous.data()["config"] != config_fingerprint(config)
+            or previous.data()["code"]
+            != code_identity("grounded_weather_forecast.reports.eprocess")
         ):
             raise JournalError("batch key already committed with different inputs")
         return previous
@@ -181,6 +216,9 @@ def advance(
             "product": product,
             "evaluation": scores["evaluation_id"][0],
             "input": source,
+            "format": _SCORE_FORMAT,
+            "polars": pl.__version__,
+            "resets": store.resets,
             "config": store.config_fingerprint,
             "code": store.code_version,
             "prior": expected,
@@ -269,36 +307,68 @@ def _verified_inputs(
     return files, datasets.pop(), frozenset(products)
 
 
-def _proposal_facts(
-    lab: Journal,
+def _candidate(
     config: Config,
     proposed: selection.Proposal,
     snapshot: ApprovalSnapshot,
     dataset: str,
-    cutoff: datetime,
-) -> list[Fact]:
-    if not proposed.selections or _selection_payload(
+    validate_release: ReleaseValidator | None,
+) -> ModelRelease | None:
+    records = snapshot.records()
+    current = records[0].release if records else None
+    candidate = None
+    if proposed.selections and _selection_payload(
         proposed.selections
-    ) == _selection_payload(proposed.carried):
+    ) != _selection_payload(proposed.carried):
+        candidate = _make_release(
+            config,
+            proposed.selections,
+            proposed.evidence,
+            dataset,
+            carried_forward=_carried_forward(proposed.carried, proposed.selections),
+            promoted_at=snapshot.cutoff,
+        )
+        if current and current["release_id"] == candidate.release_id:
+            candidate = None
+    # Preflight a handoff before committing either the election or its approval.
+    # An unchanged election still needs the current release's calibration.
+    if validate_release is not None:
+        if candidate:
+            validate_release(asdict(candidate))
+        elif current:
+            validate_release(current)
+    return candidate
+
+
+def _proposal_facts(
+    lab: Journal,
+    candidate: ModelRelease | None,
+    snapshot: ApprovalSnapshot,
+    through: int,
+    committed_at: datetime,
+) -> list[Fact]:
+    if candidate is None:
         return []
-    release = _make_release(
-        config,
-        proposed.selections,
-        proposed.evidence,
-        dataset,
-        carried_forward=_carried_forward(proposed.carried, proposed.selections),
-        promoted_at=cutoff,
-    )
-    key = release.release_id
+    key = candidate.release_id
     sequence = snapshot.reserved_sequence + 1
     token = f"{sequence:020d}-{key}"
-    visible = max([utc(cutoff), *(utc(v) for v in snapshot.visibility().values())])
-    approval = ApprovalEvent(token, key, utc(cutoff), sequence, visible)
+    moment = utc(committed_at)
     result = []
-    if not lab.get("release/" + key):
+    prior = lab.get("release/" + key)
+    if prior is not None and prior.seq <= through:
+        published = utc(datetime.fromisoformat(prior.data()["promoted_at"]))
+    else:
+        published = moment
         result.append(
-            Fact.json("release/" + key, "releases", "release", asdict(release))
+            Fact.json(
+                "release/" + key,
+                "releases",
+                "release",
+                asdict(candidate) | {"promoted_at": published},
+            )
         )
+    visible = max(moment, published, *(utc(v) for v in snapshot.visibility().values()))
+    approval = ApprovalEvent(token, key, moment, sequence, visible)
     result.extend(
         [
             Fact.json("approval/" + token, "approvals", "approval", asdict(approval)),
@@ -313,96 +383,75 @@ def _proposal_facts(
     return result
 
 
+def _matrices(
+    lab: Journal,
+    dataset: str,
+    through: int,
+    supplied: Mapping[str, pl.DataFrame] | None,
+) -> tuple[dict[str, pl.DataFrame], dict[str, str]]:
+    """Elect from the very objects replay will load, including their schema."""
+    generation = lab.get("generation/" + dataset)
+    if generation is None or generation.seq > through:
+        raise JournalError("decision lacks a retained dataset")
+    if supplied is not None and set(supplied) != {"hourly", "daily"}:
+        raise JournalError("expected only hourly and daily matrices")
+    frames = {}
+    identities = {}
+    objects = generation.data()["objects"]
+    for role in ("hourly", "daily"):
+        if (ref := objects.get(role + "_matrix")) is None:
+            raise JournalError("missing retained matrix")
+        item = Artifact(**ref).local(lab)
+        item.verify()
+        frame = pl.read_parquet(item.path, glob=False)
+        item.verify()
+        if supplied is not None and (
+            supplied[role].schema != frame.schema or not supplied[role].equals(frame)
+        ):
+            raise JournalError(
+                "matrix differs from retained generation (different evidence)"
+            )
+        frames[role] = frame
+        identities[role] = item.sha256
+    return frames, identities
+
+
 def _sample(frame: pl.DataFrame) -> str:
     output = BytesIO()
     frame.rechunk().write_ipc(output)
     return base64.b64encode(output.getvalue()).decode("ascii")
 
 
-def _identity(frame: pl.DataFrame) -> str:
-    # Bound the memory cost to one 64-bit hash per row plus schema.
-    return digest(str(frame.schema).encode() + frame.hash_rows().to_numpy().tobytes())
-
-
-def _prior_decision(
-    lab: Journal, token: str, parameters: Mapping[str, object], verify_at: int | None
-) -> Event | None:
-    previous = lab.get(token)
-    if previous and previous.data()["inputs"] != parameters:
-        raise JournalError("reused decision ID with different evidence")
-    if verify_at is not None and (previous is None or previous.seq != verify_at):
-        raise JournalError("wrong decision position")
-    return previous
-
-
-def promote(
-    lab: Journal,
-    config: Config,
-    runs: tuple[str, ...],
-    *,
-    batch: str,
-    cutoff: datetime,
-    matrices: Mapping[str, pl.DataFrame],
-    live: selection.LiveEvidence,
-    semantics: Mapping[str, TruthSemantics] | None = None,
-    scoped: bool = False,
-    verify_at: int | None = None,
-) -> Event:
-    """Publish the decision and optional approval atomically against pinned evidence."""
-    lab.require("lab")
-    _require_servable_config(config)
-    if not batch.strip() or not {"hourly", "daily"} <= matrices.keys():
-        raise JournalError("incomplete election inputs")
-    parameters = {
-        "runs": list(runs),
-        "cutoff": utc(cutoff),
-        "scoped": scoped,
-        "config": config_fingerprint(config),
-        "code": code_identity(),
-        "semantics": {k: v.value for k, v in (semantics or {}).items()},
-        "policy": election_identity(config),
-        "matrices": {name: _identity(frame) for name, frame in matrices.items()},
-        "cohorts": [_sample(df) for df in live],
-    }
-    token = "decision/" + batch
-    previous = _prior_decision(lab, token, parameters, verify_at)
-    if previous and verify_at is None:
-        return previous
-    files, dataset, products = _verified_inputs(lab, runs, cutoff)
-    streams = [
-        "approvals",
-        "evaluations",
-        "verification",
-        "decisions",
-        "datasets",
-        *("wealth/" + p for p in sorted(products)),
-    ]
-    guards = previous.data()["heads"] if previous else lab.heads(streams)
-    through = previous.data()["through"] if previous else lab.position()
-    snapshot = approvals(lab, cutoff, current=True, through=through)
-    scanned = _load_evidence(
-        config, Path("detached"), None, semantics, dataset, frozenset(runs), files
+def _read_cohorts(spec: Mapping[str, Any]) -> selection.LiveEvidence:
+    _require_format(spec, _COHORT_FORMAT)
+    pooled, current = (
+        pl.read_ipc(BytesIO(base64.b64decode(raw, validate=True)))
+        for raw in spec["cohorts"]
     )
-    if {key[0] for key in scanned.slices} != products:
-        raise JournalError("no compatible completed scope")
-    states = {
-        p: checkpoint(config, lab.at(seq) if (seq := guards["wealth/" + p]) else None)
-        for p in products
-    }
-    proposed = selection.propose(
-        config,
-        scanned,
-        dataset,
-        snapshot,
-        semantics,
-        products,
-        scoped=scoped,
-        checkpoints=states,
-        matrices=matrices,
-        live=live,
-    )
-    facts = _proposal_facts(lab, config, proposed, snapshot, dataset, cutoff)
-    payload = {
+    return selection.LiveEvidence(pooled, current)
+
+
+def _cohorts(previous: Event | None, live: selection.LiveEvidence) -> list[str]:
+    if previous is None:
+        return [_sample(frame) for frame in live]
+    spec = previous.data()["inputs"]
+    # Replaying deserialized IPC need not produce byte-identical IPC. Compare
+    # typed values and keep the original archival bytes in the fact.
+    for supplied, original in zip(live, _read_cohorts(spec), strict=True):
+        if original.schema != supplied.schema or not original.equals(supplied):
+            raise JournalError("reused decision ID with different evidence")
+    return spec["cohorts"]
+
+
+def _decision_payload(
+    proposed: selection.Proposal,
+    through: int,
+    parameters: Mapping[str, object],
+    guards: Mapping[str, int],
+    dataset: str,
+    facts: list[Fact],
+) -> dict[str, object]:
+    return {
         "through": through,
         "inputs": parameters,
         "heads": guards,
@@ -418,15 +467,99 @@ def promote(
         "verdicts": [asdict(v) for v in proposed.verdicts],
         "undecided": [row._asdict() for row in proposed.undecided],
     }
+
+
+def promote(
+    lab: Journal,
+    config: Config,
+    runs: tuple[str, ...],
+    *,
+    batch: str,
+    cutoff: datetime,
+    matrices: Mapping[str, pl.DataFrame] | None = None,
+    live: selection.LiveEvidence,
+    semantics: Mapping[str, TruthSemantics] | None = None,
+    scoped: bool = True,
+    verify_at: int | None = None,
+    simulated_at: datetime | None = None,
+    validate_release: ReleaseValidator | None = None,
+) -> Event:
+    """Elect from explicit runs. Only isolated rehearsals can supply a commit clock."""
+    lab.require("lab")
+    _require_servable_config(config)
+    if not batch.strip():
+        raise JournalError("missing decision batch")
+    if not scoped:
+        raise JournalError("explicit evaluations require a scoped election")
+    if utc(cutoff) > utc(simulated_at or datetime.now(UTC)):
+        raise JournalError("future election cutoff")
+    token = "decision/" + batch
+    previous = lab.get(token)
+    if verify_at is not None and (previous is None or previous.seq != verify_at):
+        raise JournalError("wrong decision position")
+    files, dataset, products = _verified_inputs(lab, runs, cutoff)
+    streams = [
+        "releases",
+        "approvals",
+        "evaluations",
+        "verification",
+        "decisions",
+        "datasets",
+        "generations",
+    ]
+    guards = previous.data()["heads"] if previous else lab.heads(streams)
+    through = previous.data()["through"] if previous else lab.position()
+    retained, identities = _matrices(lab, dataset, through, matrices)
+    parameters = {
+        "runs": list(runs),
+        "cutoff": utc(cutoff),
+        "simulated_at": utc(simulated_at) if simulated_at else None,
+        "scoped": scoped,
+        "config": config_fingerprint(config),
+        "code": code_identity(),
+        "semantics": {k: v.value for k, v in (semantics or {}).items()},
+        "policy": election_identity(config),
+        "matrices": identities,
+        "cohorts": _cohorts(previous, live),
+        "format": _COHORT_FORMAT,
+        "polars": pl.__version__,
+    }
+    if previous and previous.data()["inputs"] != parameters:
+        raise JournalError("reused decision ID with different evidence")
+    if previous and verify_at is None:
+        return previous
+    snapshot = approvals(
+        lab, cutoff, current=True, through=through, simulated_at=simulated_at
+    )
+    scanned = _load_evidence(
+        config, Path("detached"), None, semantics, dataset, frozenset(runs), files
+    )
+    if {key[0] for key in scanned.slices} != products:
+        raise JournalError("no compatible completed scope")
+    proposed = selection.propose(
+        config,
+        scanned,
+        dataset,
+        snapshot,
+        semantics,
+        products,
+        scoped=True,
+        matrices=retained,
+        live=live,
+    )
+    candidate = _candidate(config, proposed, snapshot, dataset, validate_release)
     if _verified_inputs(lab, runs, cutoff)[0] != files:
         raise JournalError("changed score object")
+    committed_at = previous.observed if previous else simulated_at or datetime.now(UTC)
+    facts = _proposal_facts(lab, candidate, snapshot, through, committed_at)
+    payload = _decision_payload(proposed, through, parameters, guards, dataset, facts)
     decision = Fact.json(token, "decisions", "decision", payload)
     if previous:
         return _verify_decision(lab, previous, decision, facts)
     return lab.commit(
         [decision, *facts],
         expected=guards,
-        at=cutoff,
+        at=committed_at,
     )[0]
 
 
@@ -441,37 +574,26 @@ def _verify_decision(
 
 
 def replay_decision(lab: Journal, config: Config, position: int) -> Event:
-    """Recompute against the original approval prefix and pre-election wealth."""
+    """Recompute against the original approval prefix, retained inputs and scope."""
     lab.require("lab")
     event = lab.at(position)
     data = event.data()
     if event.fact.stream != "decisions" or "inputs" not in data:
         raise JournalError("expected a catalog election")
     spec = data["inputs"]
-    generation = lab.get("generation/" + data["dataset"])
-    if generation is None or generation.seq > data["through"]:
-        raise JournalError("decision lacks a retained dataset")
-    matrices = {}
-    for role in ("hourly", "daily"):
-        item = Artifact(**generation.data()["objects"][role + "_matrix"]).local(lab)
-        item.verify()
-        matrices[role] = pl.read_parquet(item.path, glob=False)
-        item.verify()
-    pooled, current = (
-        pl.read_ipc(BytesIO(base64.b64decode(raw, validate=True)))
-        for raw in spec["cohorts"]
-    )
     return promote(
         lab,
         config,
         tuple(spec["runs"]),
         batch=event.fact.token.removeprefix("decision/"),
         cutoff=datetime.fromisoformat(spec["cutoff"]),
-        matrices=matrices,
-        live=selection.LiveEvidence(pooled, current),
+        live=_read_cohorts(spec),
         semantics={k: TruthSemantics(v) for k, v in spec["semantics"].items()} or None,
         scoped=spec["scoped"],
         verify_at=position,
+        simulated_at=datetime.fromisoformat(spec["simulated_at"])
+        if spec["simulated_at"]
+        else None,
     )
 
 

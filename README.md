@@ -75,10 +75,10 @@ That works on day one. Everything else needs an archive with some history — se
 
 | Command | What it does | Flags |
 |---|---|---|
-| `backtest` | run an isolated Lab evaluation, decision and Runtime handoff | `--lab-journal BINDING` `--runtime-journal BINDING` |
+| `backtest` | run an isolated Lab evaluation, or retry its prepared Runtime handoff without advancing statistics | `--lab-journal BINDING` `--runtime-journal BINDING` `--resume-handoff` |
 | `report` | print the last committed Lab election without changing the evidence | `--lab-journal BINDING` |
-| `predict`, `publish` | observe file outcomes in an isolated shadow store | `--shadow-journal` |
-| `predict`, `publish` | rehearse exclusive local delivery in a dedicated installation | `--managed-journal` `--request-id` |
+| `predict`, `publish` | observe file outcomes after writer bookkeeping in an isolated shadow store without changing run identity | `--shadow-journal` |
+| `predict`, `publish` | rehearse activated policies with online fit state, a shared ready-forecast hold and frozen retries | `--managed-journal` `--request-id` |
 | `uv run --frozen python scripts/qualify_reuse.py` | compare three fold reuse trials against independent fits | `--pair` `--output` |
 | `uv run --frozen python scripts/option_b.py` | compare shadow capture with frozen evidence | `--root` `shadow-init --station` `shadow-receipt --receipt` `shadow-compare --history --public --through` `--remote` `--branch` |
 | `uv run --frozen python scripts/option_b.py` | initialize, inspect, back up, restore and replay isolated journals | `--root` `init --station` `inventory --source` `audit` `pending` `retire-local --position --reason` `resume-local` `backup --output` `restore --output` `dataset --fingerprint --output` `rebuild` `decision --position --config` `replay --issue --revision --source` `reconcile --request-id --receipt` |
@@ -114,9 +114,9 @@ That works on day one. Everything else needs an archive with some history — se
 | `uv run python scripts/benchmark_selection_memory.py` | compare full selection runs against a Git baseline in fresh processes | `--baseline` `--runs` `--evaluations` `--cases` |
 | `uv run python scripts/benchmark_backtest_memory.py` | compare streamed score generation and writing against an immutable Git baseline | `--baseline` `--runs` `--rows` `--output` |
 | `uv run python scripts/benchmark_fit_diagnostics.py` | compare diagnostic collection and real fitting with verified source imports; journal completed samples, refuse overwrites, and rescue failed runs | `--baseline` `--runs` `--output` |
-| `uv run --frozen python scripts/qualification_snapshot.py` | capture a private station baseline and two SQLite backups | `--project` `--runtime` `--output` |
+| `uv run --frozen python scripts/qualification_snapshot.py` | capture a clean Git checkout’s private station baseline and bounded SQLite backups | `--project` `--runtime` `--output` |
 | `uv run --frozen python -I -B scripts/qualification_restore.py` | verify a disposable restore with the original private config on standard input | `--snapshot` `--config-stdin` `--report` |
-| `uv run --frozen python scripts/qualify_baseline.py` | compare two trusted Git revisions offline with identical generated inputs | `--reference` `--candidate` `--output` |
+| `uv run --frozen python scripts/qualify_baseline.py` | compare stored Parquet schemas, typed evidence, and archived and fresh predictions offline on identical generated inputs | `--reference` `--candidate` `--output` |
 | `uv run python scripts/benchmark_score_readers.py` | compare selection, dashboard, and report score readers; journal completed samples, use unique ignored outputs, and rescue failed runs | `--baseline` `--runs` `--evaluations` `--cases` `--output` |
 
 Global: `--config PATH` (default `config.toml`), `--version`. Exit codes: `0` ok,

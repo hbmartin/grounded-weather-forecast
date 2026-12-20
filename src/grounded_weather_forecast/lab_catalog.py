@@ -3,11 +3,12 @@
 import hashlib
 import json
 import os
+import re
 import shutil
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -32,10 +33,13 @@ from grounded_weather_forecast.serve.approvals import (
     read_approval_snapshot,
 )
 from grounded_weather_forecast.storage import (
+    FileSignature,
     open_regular_file,
     regular_signature,
     require_unchanged_file,
 )
+
+_OBJECT_NAME = re.compile("[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -57,41 +61,72 @@ class Artifact:
     def local(self, lab: Journal) -> "Artifact":
         """Resolve a retained object only under the currently opened Lab root."""
         lab.require("lab")
-        if len(self.sha256) != 64 or any(
-            c not in "0123456789abcdef" for c in self.sha256
-        ):
+        if not _OBJECT_NAME.fullmatch(self.sha256):
             raise JournalError("invalid object digest")
         path = lab.path.parent / "objects" / self.sha256
         if path.resolve() != path:
             raise JournalError("redirected object")
         return replace(self, path=str(path))
 
+    def reference(self) -> "Artifact":
+        """Paths inside immutable records must also replay after a restore."""
+        return replace(self, path="objects/" + self.sha256)
+
     def retain(self, lab: Journal) -> "Artifact":
+        """Install a complete object. Use retain_for_commit to pin a new reference."""
+        with retain_for_commit(lab, [self]) as objects:
+            return objects[0]
+
+    def _stage(self, lab: Journal) -> tuple["Artifact", FileSignature]:
+        """Do all hashing and copying outside the lock shared with reclamation."""
         self.verify()
         obj = self.local(lab)
         dest = Path(obj.path)
         dest.parent.mkdir(mode=0o700, exist_ok=True)
         if not dest.exists():
-            with NamedTemporaryFile(dir=dest.parent) as stage:
-                with Path(self.path).open("rb") as source:
+            with NamedTemporaryFile(dir=dest.parent, prefix=".stage-") as stage:
+                path = Path(self.path)
+                if not (signature := regular_signature(path)):
+                    raise JournalError("missing regular artifact")
+                with open_regular_file(path, signature) as source:
                     shutil.copyfileobj(source, stage)
+                    require_unchanged_file(path, source, signature)
                 stage.flush()
                 os.fsync(stage.fileno())
                 if Artifact.read(Path(stage.name)).sha256 != self.sha256:
                     raise JournalError("artifact changed during staging")
-                with suppress(FileExistsError):
-                    os.link(stage.name, dest)
-                directory = os.open(dest.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                with lab.lock():
+                    lab.position()  # Check the writer generation before publishing.
+                    with suppress(FileExistsError):
+                        os.link(stage.name, dest)
+                    directory = os.open(dest.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+        if not (installed := regular_signature(dest)):
+            raise ConflictError("object moved during registration")
         obj.verify()
-        return obj
+        return obj, installed
 
     def verify(self) -> None:
         if self != Artifact.read(Path(self.path)):
             raise JournalError("artifact identity changed")
+
+
+@contextmanager
+def retain_for_commit(
+    lab: Journal, sources: Sequence[Artifact]
+) -> Iterator[tuple[Artifact, ...]]:
+    """Recheck each verified file under the short lock held through catalog commit."""
+    lab.require("lab")
+    staged = [source._stage(lab) for source in sources]  # noqa: SLF001 -- shared stage and commit boundary
+    with lab.lock():
+        lab.position()
+        for obj, signature in staged:
+            if regular_signature(Path(obj.local(lab).path)) != signature:
+                raise ConflictError("object moved during registration")
+        yield tuple(obj for obj, _ in staged)
 
 
 @dataclass(frozen=True)
@@ -106,10 +141,10 @@ class Evaluation:
 
     def register(self, lab: Journal) -> Event:
         lab.require("lab")
-        if self.source_kind not in {"live", "synthetic"} or not lab.get(
-            "dataset/" + self.dataset
-        ):
-            raise JournalError("unregistered dataset or source kind")
+        if self.source_kind != "live":
+            raise JournalError("Lab publication receipts require live evaluations")
+        if not lab.get("dataset/" + self.dataset):
+            raise JournalError("unregistered dataset")
         self.scores.verify()
         self.receipt.verify()
         receipt = json.loads(Path(self.receipt.path).read_bytes())
@@ -131,11 +166,12 @@ class Evaluation:
         )
         if cases.rows() != [(self.product, self.source_kind, self.dataset, self.run)]:
             raise JournalError("inconsistent evaluation provenance")
-        self.scores.verify()
-        self.receipt.verify()
-        with lab.lock():
+        with retain_for_commit(lab, [self.scores, self.receipt]) as (
+            scores,
+            receipt_object,
+        ):
             registered = replace(
-                self, scores=self.scores.retain(lab), receipt=self.receipt.retain(lab)
+                self, scores=scores.reference(), receipt=receipt_object.reference()
             )
             return lab.commit(
                 [
@@ -149,17 +185,25 @@ class Evaluation:
             )[0]
 
 
-def dataset(lab: Journal, manifest: dict[str, Any]) -> Event:
+def _dataset_facts(lab: Journal, manifest: dict[str, Any]) -> list[Fact]:
+    """Keep the first restorable manifest and record subsequent captures separately."""
     lab.require("lab")
     if not manifest["files"] or not manifest["fingerprint"]:
         raise JournalError("empty dataset")
-    return lab.commit(
-        [
-            Fact.json(
-                "dataset/" + manifest["fingerprint"], "datasets", "dataset", manifest
-            )
-        ]
-    )[0]
+    token = "dataset/" + manifest["fingerprint"]
+    if previous := lab.get(token):
+        if previous.data()["files"] != manifest["files"]:
+            raise ConflictError("dataset fingerprint reused for different files")
+        original = previous.fact
+    else:
+        original = Fact.json(token, "datasets", "dataset", manifest)
+    capture = "capture/" + digest(encode(manifest))
+    return [original, Fact.json(capture, "dataset-captures", "capture", manifest)]
+
+
+def dataset(lab: Journal, manifest: dict[str, Any]) -> Event:
+    with lab.lock():
+        return lab.commit(_dataset_facts(lab, manifest))[0]
 
 
 def import_approvals(lab: Journal, directory: Path) -> int:
@@ -202,11 +246,25 @@ def import_approvals(lab: Journal, directory: Path) -> int:
     return lab.commit(facts)[-1].seq
 
 
+def _cutoff(cutoff: datetime, simulated_at: datetime | None) -> datetime:
+    """Only an explicit offline rehearsal can observe a future instant."""
+    utc(cutoff)
+    if simulated_at is None:
+        return min(cutoff, datetime.now(UTC))
+    utc(simulated_at)
+    return min(cutoff, simulated_at)
+
+
 def approvals(
-    lab: Journal, cutoff: datetime, *, current: bool = False, through: int | None = None
+    lab: Journal,
+    cutoff: datetime,
+    *,
+    current: bool = False,
+    through: int | None = None,
+    simulated_at: datetime | None = None,
 ) -> ApprovalSnapshot:
     lab.require("lab")
-    utc(cutoff)
+    cutoff = _cutoff(cutoff, simulated_at)
     end = lab.position() if through is None else through
     releases = tuple(e.data() for e in lab.scan(stream="releases", through=end))
     events = tuple(
@@ -225,25 +283,58 @@ def approvals(
 def run(lab: Journal, command: str, *, parent: str | None = None) -> Iterator[str]:
     lab.require("lab")
     key = "run/" + uuid4().hex
-    if parent and (not lab.get(parent + "/start") or lab.get(parent + "/end")):
-        raise JournalError("no active parent run")
+    guards = {key: 0}
+    if parent:
+        start = lab.get(parent + "/start")
+        if (
+            not start
+            or start.generation != lab.generation
+            or start.fact.stream != parent
+            or lab.get(parent + "/end")
+        ):
+            raise JournalError("no active parent run")
+        guards[parent] = start.seq
     lab.commit(
         [
             Fact.json(
                 key + "/start", key, "started", {"command": command, "parent": parent}
             )
         ],
-        expected={key: 0},
+        expected=guards,
     )
     try:
         yield key
-    except (Exception,) as exc:  # noqa: B013 -- retain the exception class and propagate
-        lab.commit(
-            [Fact.json(key + "/end", key, "failed", {"error": type(exc).__name__})]
-        )
+    except (BaseException,) as exc:  # noqa: B013 -- unwind cancellations too
+        kind = "failed" if isinstance(exc, Exception) else "cancelled"
+        try:
+            lab.commit(
+                [Fact.json(key + "/end", key, kind, {"error": type(exc).__name__})]
+            )
+        except (Exception,) as error:  # noqa: B013 -- preserve the original failure
+            exc.add_note(f"Could not record {key} outcome: {error}")
         raise
     else:
         lab.commit([Fact.json(key + "/end", key, "completed", {})])
+
+
+def reconcile_interrupted_runs(lab: Journal) -> int:
+    """Close only starts fenced by an explicit writer-generation change."""
+    lab.require("lab")
+    closed = 0
+    for start in lab.scan():
+        key = start.fact.stream
+        if (
+            start.generation < lab.generation
+            and key.startswith("run/")
+            and start.fact.token == key + "/start"
+            and not lab.get(key + "/end")
+        ):
+            lab.commit(
+                [Fact.json(key + "/end", key, "interrupted", {"start": start.seq})],
+                expected={key: start.seq},
+            )
+            closed += 1
+    return closed
 
 
 @dataclass(frozen=True)
@@ -273,8 +364,10 @@ class Plan:
         )
 
 
-def approved_plan(lab: Journal, cutoff: datetime) -> Plan:
-    records = approvals(lab, cutoff).records()
+def approved_plan(
+    lab: Journal, cutoff: datetime, *, simulated_at: datetime | None = None
+) -> Plan:
+    records = approvals(lab, cutoff, simulated_at=simulated_at).records()
     if not records or not records[0].approval_id:
         raise JournalError("no visible managed approval")
     chosen = records[0]
@@ -289,13 +382,8 @@ def approved_plan(lab: Journal, cutoff: datetime) -> Plan:
     )
 
 
-def activate(runtime: Journal, plan: Plan) -> int:
-    runtime.require("runtime")
-    with runtime.lock():
-        return _activate(runtime, plan)
-
-
-def _activate(runtime: Journal, plan: Plan) -> int:
+def _activate(runtime: Journal, plan: Plan, simulated_at: datetime | None) -> int:
+    """Only called after validation against the owning Lab, under the Runtime lock."""
     if runtime.station != plan.station:
         raise ConflictError("wrong station")
     token = "activation/" + plan.identity
@@ -317,18 +405,22 @@ def _activate(runtime: Journal, plan: Plan) -> int:
             "approval": plan.approval,
             "approved_at": plan.approved_at,
             "visible_at": plan.visible_at,
+            "simulated": simulated_at is not None,
             "release": plan.payload.decode(),
             "prior": active.seq if active else None,
         },
     )
     return runtime.commit(
-        [fact], expected={"activations": active.seq if active else 0}
+        [fact], expected={"activations": active.seq if active else 0}, at=simulated_at
     )[0].seq
 
 
-def transfer(lab: Journal, runtime: Journal, plan: Plan) -> int:
+def transfer(
+    lab: Journal, runtime: Journal, plan: Plan, *, simulated_at: datetime | None = None
+) -> int:
     """A crash after activation can repeat this exchange without reactivation."""
     lab.require("lab")
+    runtime.require("runtime")
     event = lab.get("approval/" + plan.approval)
     if (
         not event
@@ -338,15 +430,25 @@ def transfer(lab: Journal, runtime: Journal, plan: Plan) -> int:
     ):
         raise JournalError("unknown plan")
     release = lab.get("release/" + event.data()["release_id"])
-    if not release or encode(release.data()) != plan.payload:
+    if (
+        not release
+        or encode(release.data()) != plan.payload
+        or not release.data().get("release_id")
+        or release.data()["release_id"] != event.data()["release_id"]
+        or plan.approval != f"{plan.sequence:020d}-{event.data()['release_id']}"
+    ):
         raise JournalError("release changed")
-    actual = approvals(lab, datetime.fromisoformat(plan.visible_at))
+    visible = datetime.fromisoformat(plan.visible_at)
+    actual = approvals(lab, visible, simulated_at=simulated_at)
     if (
         utc(datetime.fromisoformat(event.data()["approved_at"])) != plan.approved_at
+        or plan.approval not in actual.visibility()
         or utc(actual.visibility()[plan.approval]) != plan.visible_at
+        or visible > actual.cutoff
     ):
         raise JournalError("approval clocks changed")
-    activation = activate(runtime, plan)
+    with runtime.lock():
+        activation = _activate(runtime, plan, simulated_at)
     lab.commit(
         [
             Fact.json(
@@ -422,15 +524,21 @@ def ingest_evidence(lab: Journal, runtime: Journal, *, limit: int = 128) -> int:
 
 
 def active_snapshot(
-    runtime: Journal, cutoff: datetime, *, through: int | None = None
+    runtime: Journal,
+    cutoff: datetime,
+    *,
+    through: int | None = None,
+    simulated_at: datetime | None = None,
 ) -> ApprovalSnapshot:
     """Only activated content can supply a managed serving choice."""
     runtime.require("runtime")
-    utc(cutoff)
+    cutoff = _cutoff(cutoff, simulated_at)
     releases = {}
     events = []
     for entry in runtime.scan(stream="activations", through=through):
         data = entry.data()
+        if entry.observed > cutoff:
+            continue
         release = json.loads(data["release"])
         key = release["release_id"]
         releases[key] = release
@@ -440,7 +548,7 @@ def active_snapshot(
                 key,
                 data["approved_at"],
                 data["sequence"],
-                data["visible_at"],
+                max(utc(entry.observed), data["visible_at"]),
             )
         )
     return ApprovalSnapshot(
@@ -486,24 +594,26 @@ def generation(
         or set(members) != set(manifest["files"])
     ):
         raise JournalError("incomplete dataset generation")
-    with lab.lock():
-        artifacts = {}
-        for name, artifact in members.items():
-            info = manifest["files"][name]
-            if (
-                artifact.sha256[:16] != info["sha256_16"]
-                or pl.scan_parquet(artifact.path, glob=False)
-                .select(pl.len())
-                .collect()
-                .item()
-                != info["rows"]
-            ):
-                raise JournalError("dataset member differs from manifest")
-            artifacts[name] = asdict(artifact.retain(lab))
+    for name, artifact in members.items():
+        info = manifest["files"][name]
+        if (
+            artifact.sha256[:16] != info["sha256_16"]
+            or pl.scan_parquet(artifact.path, glob=False)
+            .select(pl.len())
+            .collect()
+            .item()
+            != info["rows"]
+        ):
+            raise JournalError("dataset member differs from manifest")
+    with retain_for_commit(lab, list(members.values())) as objects:
+        artifacts = {
+            name: asdict(obj.reference())
+            for name, obj in zip(members, objects, strict=True)
+        }
         key = manifest["fingerprint"]
         return lab.commit(
             [
-                Fact.json("dataset/" + key, "datasets", "dataset", manifest),
+                *_dataset_facts(lab, manifest),
                 Fact.json(
                     "generation/" + key,
                     "generations",
@@ -511,7 +621,7 @@ def generation(
                     {"objects": artifacts, "dataset": key},
                 ),
             ]
-        )[1]
+        )[-1]
 
 
 def backup_lab(lab: Journal, destination: Path) -> Journal:
@@ -521,9 +631,10 @@ def backup_lab(lab: Journal, destination: Path) -> Journal:
     if root.resolve() == lab.path.parent or (root / "objects").exists():
         raise JournalError("use a fresh recovery directory")
     copy = lab.backup(destination)
-    with lab.lock():
-        for artifact in retained(lab, through=copy.position()).values():
-            artifact.retain(copy)
+    # Every referenced object in this immutable prefix remains a retention
+    # root even as the source journal advances.
+    for artifact in retained(lab, through=copy.position()).values():
+        artifact.retain(copy)
     roots = retained(copy)
     seal = {
         "database": copy.database_id,
@@ -572,49 +683,62 @@ class PrunePlan:
 def plan_orphans(lab: Journal) -> PrunePlan:
     """Limit reclamation to never-referenced object installs. All evidence stays pinned."""
     lab.require("lab")
-    with lab.lock():
-        through = lab.verify()
-        roots = retained(lab, through=through)
-        objects = lab.path.parent / "objects"
-        candidates = []
-        if objects.exists():
-            for path in objects.iterdir():
-                if path.name not in roots and path.name == Artifact.read(path).sha256:
-                    candidates.append(path.name)
-        return PrunePlan(
-            lab.database_id, lab.generation, through, tuple(sorted(candidates))
-        )
+    through = lab.verify()
+    roots = retained(lab, through=through)
+    objects = lab.path.parent / "objects"
+    candidates = []
+    if objects.resolve() != objects:
+        raise JournalError("redirected objects")
+    if objects.exists():
+        for path in objects.iterdir():
+            if (
+                _OBJECT_NAME.fullmatch(path.name)
+                and path.name not in roots
+                and path.name == Artifact.read(path).sha256
+            ):
+                candidates.append(path.name)
+    return PrunePlan(
+        lab.database_id, lab.generation, through, tuple(sorted(candidates))
+    )
 
 
 def quarantine_orphans(lab: Journal, plan: PrunePlan, *, at: datetime) -> int:
     """Keep a recoverable copy. Never delete a retained object or a staging writer."""
     lab.require("lab")
+    if (lab.database_id, lab.generation, lab.verify()) != (
+        plan.database,
+        plan.generation,
+        plan.position,
+    ):
+        raise ConflictError("stale prune plan")
+    roots = retained(lab, through=plan.position)
+    if roots.keys() & set(plan.candidates):
+        raise ConflictError("retained object in prune plan")
+    folder = lab.path.parent / "quarantine"
+    if folder.resolve() != folder:
+        raise JournalError("redirected quarantine")
+    folder.mkdir(mode=0o700, exist_ok=True)
+    signatures = {}
+    for name in plan.candidates:
+        src = Path(Artifact("", name, 0).local(lab).path)
+        dst = folder / name
+        signatures[src] = regular_signature(src)
+        signatures[dst] = regular_signature(dst)
+        if Artifact.read(src).sha256 != name:
+            raise JournalError("orphan changed")
+        if dst.exists() and Artifact.read(dst).sha256 != name:
+            raise JournalError("conflicting quarantine object")
     with lab.lock():
-        if (lab.database_id, lab.generation, lab.verify()) != (
-            plan.database,
-            plan.generation,
-            plan.position,
+        if lab.position() != plan.position or any(
+            path.resolve() != path or regular_signature(path) != signature
+            for path, signature in signatures.items()
         ):
             raise ConflictError("stale prune plan")
-        roots = retained(lab)
-        if roots.keys() & set(plan.candidates):
-            raise ConflictError("retained object in prune plan")
-        folder = lab.path.parent / "quarantine"
-        if folder.resolve() != folder:
-            raise JournalError("redirected quarantine")
-        folder.mkdir(mode=0o700, exist_ok=True)
-        for name in plan.candidates:
-            obj = Artifact("", name, 0).local(lab)
-            path = Path(obj.path)
-            if Artifact.read(path).sha256 != name:
-                raise JournalError("orphan changed")
         token = f"quarantine/{plan.position}"
         lab.commit([Fact.json(token, "retention", "planned", asdict(plan))], at=at)
         for name in plan.candidates:
             src = lab.path.parent / "objects" / name
             dst = folder / name
-            if dst.exists() and Artifact.read(dst).sha256 != name:
-                raise JournalError("conflicting quarantine object")
             src.replace(dst)
         return lab.commit(
             [Fact.json(token + "/result", "retention", "quarantined", asdict(plan))],
