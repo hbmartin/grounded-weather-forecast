@@ -153,7 +153,11 @@ def _read_receipt_bytes(receipt: Path) -> bytes:
 
 
 def read_receipt(
-    path: Path, *, parquet_token: bytes | None = None, strict_io: bool = False
+    path: Path,
+    *,
+    parquet_token: bytes | None = None,
+    strict_io: bool = False,
+    allow_minutely: bool = False,
 ) -> ScoreReceipt | None:
     """Read matching evidence, reusing an already verified token when supplied."""
     from pyarrow.parquet import read_metadata  # noqa: PLC0415
@@ -183,7 +187,10 @@ def read_receipt(
             return None
         prefixes = _read_prefixes(raw["truth"])
         evaluation_id, product = raw["evaluation_id"], raw["product"]
-        if not isinstance(evaluation_id, str) or product not in ("hourly", "daily"):
+        if not isinstance(evaluation_id, str) or (
+            product not in ("hourly", "daily")
+            and not (allow_minutely and product == "minutely")
+        ):
             return None
         return ScoreReceipt(evaluation_id, product, when, prefixes)
     except (FileNotFoundError, FileChangedError, KeyError, TypeError, ValueError):
