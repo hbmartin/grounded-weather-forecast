@@ -11,6 +11,7 @@ import pytest
 from grounded_weather_forecast import journal as journal_module
 from grounded_weather_forecast import legacy_inventory
 from grounded_weather_forecast.journal import (
+    BusyError,
     ConflictError,
     Fact,
     Journal,
@@ -217,7 +218,7 @@ def test_busy_reader_is_retryable(tmp_path, monkeypatch, owner):
     monkeypatch.setattr(journal_module, "_BUSY_TIMEOUT", 0.01)
     store = Journal.create(tmp_path / "db", owner, "station")
     fact = Fact.json("a", "s", "first", {})
-    with store.connection(), pytest.raises(ConflictError, match="busy"):
+    with store.connection(), pytest.raises(BusyError, match="busy"):
         store.commit([fact])
     assert store.position() == 0
     store.commit([fact])

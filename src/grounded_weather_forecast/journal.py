@@ -54,6 +54,10 @@ class ConflictError(JournalError):
     """A stale writer or conflicting retry must reconcile before proceeding."""
 
 
+class BusyError(ConflictError):
+    """Transient SQLite contention may retry without changing the request."""
+
+
 def utc(value: datetime) -> str:
     if value.utcoffset() is None:
         raise JournalError("expected an aware instant")
@@ -267,7 +271,7 @@ class Journal:
                 sqlite3.SQLITE_BUSY,
                 sqlite3.SQLITE_LOCKED,
             ):
-                raise ConflictError("journal busy, retry the transaction") from error
+                raise BusyError("journal busy, retry the transaction") from error
             raise
 
     @contextmanager
