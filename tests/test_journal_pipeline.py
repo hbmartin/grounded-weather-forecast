@@ -1,19 +1,25 @@
 import json
 import shutil
-from datetime import UTC, datetime
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import polars as pl
 import pytest
+from conftest import write_config
 from filelock import Timeout
 from test_qualification import replay
 
-from grounded_weather_forecast.journal import BusyError, Fact, Journal, JournalError
 from grounded_weather_forecast import journal_pipeline as pipeline
+from grounded_weather_forecast import lab_catalog, lab_decisions
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.config import load_config
-from grounded_weather_forecast import lab_catalog, lab_decisions
+from grounded_weather_forecast.evaluation import dataset_fingerprint
+from grounded_weather_forecast.journal import BusyError, Fact, Journal, JournalError
 from grounded_weather_forecast.policy_inputs import prepare_current
+from grounded_weather_forecast.status import EXIT_NO_FOLDS
 
 
 def test_isolated_command_handoff_and_receipt_drift(
@@ -253,3 +259,274 @@ def test_independent_product_failures_and_shared_integrity(tmp_path, monkeypatch
         pipeline._evaluate(lab, "changed", config, data, scopes, {})
     assert lab.get("changed/hourly").data()["generation"] == "unknown"
     assert lab.get("changed/daily") is None
+
+
+def _setup_isolated_replay(
+    replay: Path, root: Path
+) -> tuple[Journal, Journal, list[str]]:
+    source = replay / "candidate"
+    for name in ("config.toml", "fx.sqlite", "station.db"):
+        shutil.copyfile(source / name, root / name)
+    shutil.copytree(
+        source / "data",
+        root / "data",
+        ignore=shutil.ignore_patterns(
+            "scores", "runs*", "served_forecasts", "predict_history*"
+        ),
+    )
+    runtime = Journal.create(root / "runtime.sqlite", "runtime", "fixture")
+    lab = Journal.create(root / "lab.sqlite", "lab", "fixture")
+    (root / "lab.json").write_text(json.dumps(lab.binding("lab")))
+    (root / "runtime.json").write_text(json.dumps(runtime.binding("managed")))
+    args = [
+        "backtest",
+        "--products",
+        "hourly",
+        "--hourly-variables",
+        "temp_c",
+        "--methods",
+        "equal_weight,best_provider,climatology,damped_grounded_equal_weight,grounded_equal_weight",
+        "--lab-journal",
+        "lab.json",
+        "--runtime-journal",
+        "runtime.json",
+    ]
+    return lab, runtime, args
+
+
+def _append_station_observation(station_db: Path) -> None:
+    with closing(sqlite3.connect(station_db)) as db:
+        (latest,) = db.execute("SELECT MAX(ts) FROM observations").fetchone()
+        next_ts = (datetime.fromisoformat(latest) + timedelta(minutes=1)).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        db.execute(
+            "INSERT INTO observations (ts, outTemp, outHumi) VALUES (?, ?, ?)",
+            (next_ts, 71.5, 45.0),
+        )
+        db.commit()
+
+
+def test_resume_handoff_succeeds_after_subsequent_build_dataset(
+    replay, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    lab, runtime, args = _setup_isolated_replay(replay, tmp_path)
+    assert main(args) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["activation"]
+    config = load_config(Path("config.toml"))
+    before_fp = dataset_fingerprint(config)
+    positions_before = runtime.position(), lab.position()
+
+    approval = lab_catalog.approved_plan(lab, datetime.now(UTC))
+    receipt = next((Path("calibration") / approval.identity).glob("*.receipt.json"))
+    expected_bytes = receipt.read_bytes()
+    receipt.write_bytes(b"damaged-after-rebuild")
+
+    _append_station_observation(Path("station.db"))
+    assert main(["build-dataset"]) == 0
+    capsys.readouterr()
+    assert dataset_fingerprint(config) != before_fp
+
+    assert main([*args, "--resume-handoff"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["activation"] == first["activation"]
+    assert receipt.read_bytes() == expected_bytes
+    damaged = list(Path("calibration").glob(f"{approval.identity}.damaged-*"))
+    assert len(damaged) == 1
+    assert (damaged[0] / receipt.name).read_bytes() == b"damaged-after-rebuild"
+    assert (runtime.position(), lab.position()) == positions_before
+
+
+@pytest.mark.parametrize("recovery", ["resume_handoff", "next_cycle"])
+def test_crash_between_promote_and_handoff_commit_recovers_cleanly(
+    replay, tmp_path, monkeypatch, capsys, recovery
+):
+    monkeypatch.chdir(tmp_path)
+    lab, runtime, args = _setup_isolated_replay(replay, tmp_path)
+    original_commit = Journal.commit
+
+    def crash_on_handoff(self, facts, *, expected=None, at=None):
+        if any(fact.stream.startswith("handoff/") for fact in facts):
+            raise OSError("simulated crash before handoff commit")
+        return original_commit(self, facts, expected=expected, at=at)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Journal, "commit", crash_on_handoff)
+        assert main(args) == 1
+    capsys.readouterr()
+
+    decision = lab.head("decisions")
+    assert decision is not None
+    assert decision.data().get("approval") is not None
+    assert lab.head("handoff/" + runtime.database_id) is None
+    assert runtime.head("activations") is None
+    assert runtime.head("calibration") is None
+
+    if recovery == "resume_handoff":
+        assert main([*args, "--resume-handoff"]) == 0
+        resumed = json.loads(capsys.readouterr().out)
+        activation = resumed["activation"]
+        assert activation > 0
+        assert runtime.head("activations").seq == activation
+        assert (
+            runtime.head("activations").data()["approval"]
+            == decision.data()["approval"]
+        )
+        assert runtime.head("calibration") is not None
+        assert lab.head("acks") is not None
+        assert len(list(runtime.scan(stream="activations"))) == 1
+        assert len(list(lab.scan(stream="approvals"))) == 1
+
+        positions = runtime.position(), lab.position()
+        assert main([*args, "--resume-handoff"]) == 0
+        assert json.loads(capsys.readouterr().out)["activation"] == activation
+        assert (runtime.position(), lab.position()) == positions
+    else:
+        assert main(args) == 0
+        recovered = json.loads(capsys.readouterr().out)
+        activation = recovered["activation"]
+        assert activation > 0
+        assert runtime.head("activations").seq == activation
+        assert runtime.head("calibration") is not None
+        assert lab.head("handoff/" + runtime.database_id) is not None
+        assert lab.head("wealth/hourly") is not None
+        assert lab.head("acks") is not None
+        assert len(list(runtime.scan(stream="activations"))) == 1
+
+    active = lab_catalog.active_snapshot(runtime, datetime.now(UTC)).records()
+    assert len(active) == 1
+    assert active[0].approval_id == runtime.head("activations").data()["approval"]
+    assert runtime.verify() == runtime.position()
+    assert lab.verify() == lab.position()
+
+
+def test_install_calibration_quarantines_damaged_dest_without_prior_receipt(
+    replay, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    lab, _runtime, args = _setup_isolated_replay(replay, tmp_path)
+    assert main(args) == 0
+    capsys.readouterr()
+    approval = lab_catalog.approved_plan(lab, datetime.now(UTC))
+
+    fresh_dir = tmp_path / "fresh_runtime"
+    fresh_dir.mkdir()
+    fresh_runtime = Journal.create(fresh_dir / "runtime.sqlite", "runtime", "fixture")
+    assert fresh_runtime.get("calibration/" + approval.identity) is None
+
+    dest = fresh_dir / "calibration" / approval.identity
+    dest.mkdir(parents=True)
+    (dest / "corrupt.receipt.json").write_bytes(b"corrupt-payload")
+
+    installed = pipeline.install_calibration(lab, fresh_runtime, approval)
+    assert installed == dest
+    receipt_event = fresh_runtime.get("calibration/" + approval.identity)
+    assert receipt_event is not None
+    assert not (dest / "corrupt.receipt.json").exists()
+    assert {
+        p.name: lab_catalog.Artifact.read(p).sha256 for p in dest.iterdir()
+    } == receipt_event.data()
+    damaged_dirs = list(
+        (fresh_dir / "calibration").glob(f"{approval.identity}.damaged-*")
+    )
+    assert len(damaged_dirs) == 1
+    assert (damaged_dirs[0] / "corrupt.receipt.json").read_bytes() == b"corrupt-payload"
+
+    # A non-directory destination without a prior receipt is still rejected.
+    file_dir = tmp_path / "file_runtime"
+    file_dir.mkdir()
+    file_runtime = Journal.create(file_dir / "runtime.sqlite", "runtime", "fixture")
+    bad_dest = file_dir / "calibration" / approval.identity
+    bad_dest.parent.mkdir(parents=True)
+    bad_dest.write_bytes(b"not-a-directory")
+    with pytest.raises(JournalError, match="unrecognized calibration destination"):
+        pipeline.install_calibration(lab, file_runtime, approval)
+
+
+def test_cli_lab_report_and_backtest_exit_codes(tmp_path, monkeypatch, capsys):
+    write_config(tmp_path)
+    lab = Journal.create(tmp_path / "lab.sqlite", "lab", "fixture")
+    runtime = Journal.create(tmp_path / "runtime.sqlite", "runtime", "fixture")
+    lab_binding = tmp_path / "lab.json"
+    runtime_binding = tmp_path / "runtime.json"
+    lab_binding.write_text(json.dumps(lab.binding("lab")))
+    runtime_binding.write_text(json.dumps(runtime.binding("managed")))
+
+    for override in ("inst", "mean"):
+        assert (
+            main(["report", "--lab-journal", str(lab_binding), "--semantics", override])
+            == 2
+        )
+        assert "do not accept --semantics overrides" in capsys.readouterr().err
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lab_decisions, "report", Mock(side_effect=BusyError("contended")))
+        assert main(["report", "--lab-journal", str(lab_binding)]) == 75
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            lab_decisions,
+            "report",
+            Mock(side_effect=sqlite3.DatabaseError("database disk image is malformed")),
+        )
+        assert main(["report", "--lab-journal", str(lab_binding)]) == 1
+        assert "Cannot read committed decision" in capsys.readouterr().err
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_runtime = Journal.create(
+        outside_dir / "runtime.sqlite", "runtime", "fixture"
+    )
+    outside_binding = tmp_path / "outside_runtime.json"
+    outside_binding.write_text(json.dumps(outside_runtime.binding("managed")))
+    assert (
+        main(
+            [
+                "--config",
+                str(tmp_path / "config.toml"),
+                "backtest",
+                "--lab-journal",
+                str(lab_binding),
+                "--runtime-journal",
+                str(outside_binding),
+            ]
+        )
+        == 2
+    )
+    assert "isolated generation under the Runtime root" in capsys.readouterr().err
+
+    backtest_args = [
+        "--config",
+        str(tmp_path / "config.toml"),
+        "backtest",
+        "--products",
+        "hourly",
+        "--hourly-variables",
+        "temp_c",
+        "--methods",
+        "equal_weight",
+        "--lab-journal",
+        str(lab_binding),
+        "--runtime-journal",
+        str(runtime_binding),
+    ]
+    for pending_cycle in (
+        pipeline.Cycle(
+            {"hourly": "pending", "daily": "unrequested", "minutely": "unrequested"},
+            (),
+            None,
+            None,
+        ),
+        pipeline.Cycle(
+            {"hourly": "completed", "daily": "pending", "minutely": "unrequested"},
+            ("eval-1",),
+            1,
+            None,
+        ),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(pipeline, "cycle", Mock(return_value=pending_cycle))
+            assert main(backtest_args) == EXIT_NO_FOLDS == 3
+        capsys.readouterr()

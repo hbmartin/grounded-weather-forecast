@@ -7,12 +7,18 @@ from pathlib import Path
 from typing import Any
 
 from grounded_weather_forecast.dataset.matrix import DatasetPaths
-from grounded_weather_forecast.delivery import deliver, dispatch, rebuild
+from grounded_weather_forecast.delivery import deliver, dispatch
 from grounded_weather_forecast.delivery_views import views
 from grounded_weather_forecast.evaluation import serving_identity
-from grounded_weather_forecast.journal import Journal, JournalError, digest, encode
+from grounded_weather_forecast.journal import (
+    ConflictError,
+    Journal,
+    JournalError,
+    digest,
+    encode,
+)
 from grounded_weather_forecast.journal_pipeline import install_calibration
-from grounded_weather_forecast.journal_recovery import Stores
+from grounded_weather_forecast.journal_recovery import Stores, _write_bytes_exclusive
 from grounded_weather_forecast.lab_catalog import (
     Artifact,
     Evaluation,
@@ -35,11 +41,14 @@ def _inputs(pair: Path) -> dict[str, Any]:
     for field in ("commit", "build", "facts_sha256"):
         if runs["reference"][field] != runs["candidate"][field]:
             raise JournalError("different baselines")
+    candidate_raw = b""
     for side in ("reference", "candidate"):
         raw = (pair / side / "facts.json").read_bytes()
         if digest(raw) != runs[side]["facts_sha256"]:
             raise JournalError("changed comparison evidence")
-    facts = json.loads((pair / "candidate/facts.json").read_bytes())
+        if side == "candidate":
+            candidate_raw = raw
+    facts = json.loads(candidate_raw)
     if facts["build"] != serving_identity():
         raise JournalError("replay this build before recovery")
     return facts
@@ -60,7 +69,7 @@ def _catalog(
     )
     release_dir = source / "artifacts/releases"
     actual = {
-        str(p.relative_to(source)): json.loads(p.read_bytes())
+        p.relative_to(source).as_posix(): json.loads(p.read_bytes())
         for p in release_dir.rglob("*.json")
     }
     if actual != facts["approvals"]:
@@ -69,21 +78,29 @@ def _catalog(
     plan = approved_plan(lab, issue, simulated_at=issue)
     if json.loads(plan.payload)["release_id"] not in facts["forecast"]["release_ids"]:
         raise JournalError("unexpected release")
-    (scores,) = list((source / "data/scores").glob("scores_*.parquet"))
-    receipt = scores.with_suffix(".receipt.json")
-    if [json.loads(receipt.read_bytes())] != facts["score_receipts"]:
+    score_files = sorted((source / "data/scores").glob("scores_*.parquet"))
+    receipts = [
+        json.loads(scores.with_suffix(".receipt.json").read_bytes())
+        for scores in score_files
+    ]
+    if not score_files or receipts != facts["score_receipts"]:
         raise JournalError("wrong score receipt")
-    row = facts["scores"][0]
-    evaluation = Evaluation(
-        row["evaluation_id"],
-        row["dataset_fingerprint"],
-        row["product"],
-        row["source_kind"],
-        {"window": row["window"], "code": row["code_version"]},
-        Artifact.read(scores),
-        Artifact.read(receipt),
-    )
-    evaluation.register(lab)
+    by_evaluation = {row["evaluation_id"]: row for row in facts["scores"]}
+    for scores, receipt_data in zip(score_files, receipts, strict=True):
+        receipt = scores.with_suffix(".receipt.json")
+        row = by_evaluation.get(receipt_data["evaluation_id"])
+        if row is None:
+            raise JournalError("missing scored evaluation")
+        evaluation = Evaluation(
+            row["evaluation_id"],
+            row["dataset_fingerprint"],
+            row["product"],
+            row["source_kind"],
+            {"window": row["window"], "code": row["code_version"]},
+            Artifact.read(scores),
+            Artifact.read(receipt),
+        )
+        evaluation.register(lab)
 
 
 def _deliver(
@@ -154,7 +171,10 @@ def _verify(
             or not frame.equals(restored)
         ):
             raise JournalError(f"restored {key} view differs")
-    if len(list(lab.scan(stream="verification"))) != 2:
+    returned = list(lab.scan(stream="verification"))
+    if {e.data()["view"] for e in returned} != {"local", "public"} or len(
+        returned
+    ) != 2:
         raise JournalError("incomplete returned evidence")
     for event in lab.scan(stream="evaluations"):
         for name in ("scores", "receipt"):
@@ -191,6 +211,12 @@ def rehearse(pair: Path, output: Path) -> dict[str, Any]:
     Stores.restore(output / "snapshot", restored)
     reopened = Stores.open(restored)
     recovered, catalog = reopened.runtime, reopened.lab
+    try:
+        replace(runtime, path=recovered.path).position()
+    except (ConflictError,):  # noqa: B013
+        pass
+    else:
+        raise JournalError("restored runtime did not fence old generation")
     if approved_plan(catalog, issue, simulated_at=issue) != plan:
         raise JournalError("restored approval differs")
     before = catalog.position()
@@ -198,7 +224,6 @@ def rehearse(pair: Path, output: Path) -> dict[str, Any]:
     ingest_evidence(catalog, recovered)
     if before != catalog.position() or recovered.position() != runtime.position():
         raise JournalError("recovery changed committed evidence")
-    rebuild(recovered)
     _verify(recovered, catalog, issue, facts)
     result = {
         "drill": "passed",
@@ -218,5 +243,5 @@ def rehearse(pair: Path, output: Path) -> dict[str, Any]:
             "release owner decision",
         ],
     }
-    (output / "result.json").write_bytes(encode(result) + b"\n")
+    _write_bytes_exclusive(output / "result.json", encode(result) + b"\n")
     return result

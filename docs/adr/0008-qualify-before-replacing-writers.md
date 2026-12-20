@@ -3,9 +3,11 @@
 ## Status
 
 The B0 inventory and B1 offline comparison are implemented for the scope
-in the [qualification record](../qualification.md). The changes to storage,
-publishing and distribution below are proposed. This decision gives no
-permission to switch a writer or install a job.
+in the [qualification record](../qualification.md). The B2–B9 isolated
+rehearsal adapters are documented in
+[ADR 0009](0009-option-b-rehearsal-stores-and-scoped-elections.md) and remain
+opt-in under `release: hold`. This decision gives no permission to switch a
+production writer or install a job.
 
 ## Context
 
@@ -52,9 +54,11 @@ two committed source trees on one frozen input set before changing these paths.
 
 ## Consequences
 
-No new persistent schema is accepted by this decision. A B1 mismatch
-requires an explanation and an independent regression case before anyone
-classifies it as an intentional change. The [existing operational
+No production persistent schema switch is accepted by this decision; the
+isolated rehearsal store schema is governed by
+[ADR 0009](0009-option-b-rehearsal-stores-and-scoped-elections.md). A B1
+mismatch requires an explanation and an independent regression case before
+anyone classifies it as an intentional change. The [existing operational
 runbook](../launchd/runtime-cutover.md) remains in force. Until a writer
 switch there is no live rollback step for B0 or B1. Stop using the tools
 and retain the private evidence under the operator's retention policy.

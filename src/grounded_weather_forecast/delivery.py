@@ -3,10 +3,11 @@
 import argparse
 import json
 import logging
+import os
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from filelock import Timeout
@@ -25,22 +26,59 @@ from grounded_weather_forecast.evaluation import (
     serving_identity,
 )
 from grounded_weather_forecast.journal import (
+    BusyError,
     ConflictError,
     Fact,
     Journal,
     JournalError,
+    _sync_directory,
     digest,
     encode,
     utc,
 )
-from grounded_weather_forecast.policy_inputs import prepare_current
+from grounded_weather_forecast.policy_inputs import issue_current, prepare_current
+from grounded_weather_forecast.serve.dataset_snapshot import load_live_snapshot
 from grounded_weather_forecast.serve.history import canonical_archive
 from grounded_weather_forecast.serve.predict import issue_policy
 from grounded_weather_forecast.serve.publish import _ready_document
 from grounded_weather_forecast.serve.schema import Forecast
+from grounded_weather_forecast.shadow_artifacts import required_string
 from grounded_weather_forecast.storage import atomic_write_parquet, atomic_write_text
 
 _LOG = logging.getLogger(__name__)
+_DEFAULT_PREPARE_CURRENT = prepare_current
+_DEFAULT_ISSUE_POLICY = issue_policy
+
+
+def _sync_file(path: Path) -> None:
+    if os.name != "posix" or not path.exists():
+        return
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
+    _sync_directory(path.parent)
+
+
+def _canonical_relative(name: str) -> bool:
+    if not name or "\\" in name or name.startswith("/"):
+        return False
+    posix = PurePosixPath(name)
+    return (
+        not posix.is_absolute()
+        and posix.as_posix() == name
+        and name != "."
+        and ".." not in posix.parts
+    )
+
+
+def _canonical_issue_archive(history: Path, issued_at: str) -> Path:
+    normalized = datetime.fromisoformat(issued_at).astimezone(UTC).isoformat()
+    return canonical_archive(history, normalized)
+
+
+def _has_unresolved_local(store: Journal) -> bool:
+    return any(
+        event.fact.kind != "dispatch" for event in unresolved(store, store.position())
+    )
 
 
 def _visible(target: Path) -> str | None:
@@ -74,19 +112,28 @@ def _projection_owner(store: Journal, *, claim: bool = False) -> None:
         history.with_suffix(".surrogate-issues.json"),
         active_release_path(root / "artifacts"),
     )
-    if any(p.resolve() != p for p in (*files, archives, cursor)):
+    if any(p.is_symlink() or p.resolve() != p for p in (*files, archives, cursor)):
         raise ConflictError("redirected projection path")
     if cursor.exists():
-        manifest = json.loads(cursor.read_bytes())
+        try:
+            manifest = json.loads(cursor.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise ConflictError("unreadable projection cursor") from exc
+        if not isinstance(manifest, dict):
+            raise ConflictError("projection belongs to another installation")
+        generation = manifest.get("generation")
         if (
             manifest.get("database") != store.database_id
             or manifest.get("schema") not in (0, 1)
-            or not 1 <= manifest["generation"] <= store.generation
+            or type(generation) is not int
+            or not 1 <= generation <= store.generation
         ):
             raise ConflictError("projection belongs to another installation")
         return
-    if any(p.exists() for p in files) or (
-        archives.exists() and any(archives.iterdir())
+    if (
+        any(p.exists() for p in files)
+        or (archives.exists() and not archives.is_dir())
+        or (archives.is_dir() and any(archives.iterdir()))
     ):
         raise ConflictError("existing projection without a managed owner")
     if claim:
@@ -101,7 +148,24 @@ def _projection_owner(store: Journal, *, claim: bool = False) -> None:
 
 def _activation_guard(policy: dict[str, object]) -> int:
     # Older intents used "activation" as their concurrency guard.
-    return int(str(policy.get("activation_head", policy["activation"])))
+    raw = (
+        policy["activation_head"]
+        if "activation_head" in policy
+        else policy.get("activation")
+    )
+    if type(raw) is not int or raw < 0:
+        raise JournalError("invalid activation guard")
+    return raw
+
+
+def _preflight_local(store: Journal) -> None:
+    _projection_owner(store)
+    head = store.head("local")
+    prior = _visible(_target(store))
+    if prior != (head.data()["sha256"] if head else None):
+        raise ConflictError("output differs from the confirmed head")
+    if _has_unresolved_local(store):
+        raise ConflictError("unresolved local delivery requires inspection")
 
 
 def _prepare(
@@ -113,12 +177,10 @@ def _prepare(
     now: datetime,
     policy: dict[str, object] | None = None,
 ) -> None:
-    _projection_owner(store)
+    _preflight_local(store)
     target = _target(store)
     head = store.head("local")
     prior = _visible(target)
-    if prior != (head.data()["sha256"] if head else None):
-        raise ConflictError("output differs from the confirmed head")
     issue = utc(datetime.fromisoformat(doc.issued_at))
     if head and issue < head.data()["issue"]:
         raise ConflictError("older than local publishing floor")
@@ -149,14 +211,25 @@ def _install(store: Journal, key: str) -> str:
     intent = store.get(key + "/intent")
     if not intent or intent.generation != store.generation:
         raise ConflictError("missing or fenced intent")
+    if store.get(key + "/uncertain"):
+        raise ConflictError("uncertain local outcome, inspect before retry")
     data = intent.data()
+    started = store.get(key + "/start")
     if store.heads(["local"])["local"] != data["expected"]:
-        store.commit(
-            [Fact.json(key + "/result", key, "superseded", {"prior": data["expected"]})]
-        )
+        if started is None:
+            store.commit(
+                [
+                    Fact.json(
+                        key + "/result",
+                        key,
+                        "superseded",
+                        {"prior": data["expected"]},
+                    )
+                ],
+                expected={key: intent.seq},
+            )
         raise ConflictError("later head supersedes this request")
     _projection_owner(store)
-    started = store.get(key + "/start")
     observed = _visible(_target(store))
     if started and (observed != data["prior"] or observed == started.data()["sha256"]):
         return _confirm(store, key, recovering=True)
@@ -164,17 +237,25 @@ def _install(store: Journal, key: str) -> str:
         prior = _activation_guard(policy)
         current = store.heads(["activations"])["activations"]
         if current != prior:
-            store.commit(
-                [
-                    Fact.json(
-                        key + "/result",
-                        key,
-                        "superseded",
-                        {"prior_activation_head": prior, "activation_head": current},
-                    )
-                ],
-                expected={"local": data["expected"], "activations": current},
-            )
+            if started is None:
+                store.commit(
+                    [
+                        Fact.json(
+                            key + "/result",
+                            key,
+                            "superseded",
+                            {
+                                "prior_activation_head": prior,
+                                "activation_head": current,
+                            },
+                        )
+                    ],
+                    expected={
+                        "local": data["expected"],
+                        "activations": current,
+                        key: intent.seq,
+                    },
+                )
             raise ConflictError("another policy was activated before installation")
     if observed != data["prior"]:
         raise ConflictError("destination changed after preparation")
@@ -288,37 +369,53 @@ def project(store: Journal) -> int:
         raise ConflictError("installed document differs from the confirmed head")
     _projection_owner(store, claim=True)
     history = root / "data/predict_history.parquet"
+    history_frame = snapshot.history
     excluded = sorted(
         {
             row.isoformat()
-            for row in snapshot.local.filter(
-                snapshot.local["observation_source"].is_not_null()
+            for row in history_frame.filter(
+                history_frame["observation_source"].is_not_null()
             )["issued_at"]
         }
     )
+    surrogate_path = history.with_suffix(".surrogate-issues.json")
     atomic_write_text(
         encode(excluded).decode(),
-        history.with_suffix(".surrogate-issues.json"),
+        surrogate_path,
         durable=True,
     )
     members = {
         "data/predict_history.surrogate-issues.json": digest(
-            history.with_suffix(".surrogate-issues.json").read_bytes()
+            surrogate_path.read_bytes()
         )
     }
+    expected_archives: set[Path] = set()
     for raw in snapshot.documents.values():
         doc = Forecast.from_json(raw.decode())
-        archive = canonical_archive(history, doc.issued_at)
+        archive = _canonical_issue_archive(history, doc.issued_at)
+        expected_archives.add(archive)
         if _visible(archive) != digest(raw):
             atomic_write_text(raw.decode(), archive, durable=True)
-        members[str(archive.relative_to(root))] = digest(raw)
-    atomic_write_parquet(snapshot.local, history)
+        members[archive.relative_to(root).as_posix()] = digest(raw)
+    archives_dir = history.parent / "served_forecasts"
+    if archives_dir.is_dir():
+        for existing in archives_dir.iterdir():
+            if existing.suffix == ".json" and existing not in expected_archives:
+                existing.unlink()
+        _sync_directory(archives_dir)
+    atomic_write_parquet(history_frame, history)
+    _sync_file(history)
     # Restoring history into an empty root must not advertise a live release.
+    active_pointer = active_release_path(root / "artifacts")
     if head and visible is not None:
         current = Forecast.from_json(head.data()["document"])
         activate_served_document(
             root / "artifacts", current.release_ids, _target(store)
         )
+        _sync_file(active_pointer)
+    elif active_pointer.exists():
+        active_pointer.unlink()
+        _sync_directory(active_pointer.parent)
     manifest = {
         "database": store.database_id,
         "members": members,
@@ -368,8 +465,9 @@ def deliver(
         else:
             if prepare is not None:
                 # One writer owns online expert state and fitting telemetry. No
-                # retry of a committed intent repeats these effects.
-                _projection_owner(store)
+                # retry of a committed intent repeats these effects, and local
+                # guards are checked before any side effects run.
+                _preflight_local(store)
                 doc, policy = prepare()
             if doc is None:
                 raise ConflictError("no prepared request to resume")
@@ -393,6 +491,8 @@ def dispatch(
     push: Callable[[bytes, str], dict[str, Any]],
 ) -> int:
     """One external attempt, no blind redispatch after lost acknowledgement."""
+    remote = required_string(remote, "publication remote")
+    branch = required_string(branch, "publication branch")
     key = _key(request)
     stream = key + "/push/" + digest(encode([remote, branch]))
     with store.lock():
@@ -441,8 +541,19 @@ def dispatch(
             ],
             expected={"local": event.seq},
         )
-        receipt = push(raw, request)
+    receipt = push(raw, request)
+    with store.lock():
         return _ack(store, stream, raw, remote, branch, receipt)
+
+
+def _receipt_claimed_elsewhere(store: Journal, stream: str, receipt_seq: int) -> bool:
+    return any(
+        event.fact.stream != stream
+        and event.fact.stream.startswith("delivery/")
+        and event.fact.kind == "acknowledged"
+        and event.data().get("receipt") == receipt_seq
+        for event in store.scan()
+    )
 
 
 def _ack(
@@ -453,6 +564,9 @@ def _ack(
     branch: str,
     receipt: dict[str, Any],
 ) -> int:
+    start = store.get(stream + "/start")
+    if start is None:
+        raise ConflictError("no dispatch to reconcile")
     if prior := store.get(stream + "/result"):
         if prior.fact.kind != "acknowledged":
             raise ConflictError("conflicting evidence for a refused dispatch")
@@ -461,8 +575,11 @@ def _ack(
             raise ConflictError("conflicting receipt for acknowledged dispatch")
         return accepted.seq
     seq = confirm_public(store, remote, branch, receipt, source=raw)
+    if seq <= start.seq or _receipt_claimed_elsewhere(store, stream, seq):
+        raise ConflictError("receipt predates dispatch or belongs to another attempt")
     store.commit(
-        [Fact.json(stream + "/result", stream, "acknowledged", {"receipt": seq})]
+        [Fact.json(stream + "/result", stream, "acknowledged", {"receipt": seq})],
+        expected={stream: start.seq},
     )
     return seq
 
@@ -470,6 +587,8 @@ def _ack(
 def reconcile(
     store: Journal, request: str, remote: str, branch: str, receipt: dict[str, Any]
 ) -> int:
+    remote = required_string(remote, "publication remote")
+    branch = required_string(branch, "publication branch")
     key = _key(request)
     stream = key + "/push/" + digest(encode([remote, branch]))
     with store.lock():
@@ -521,37 +640,106 @@ def refuse_dispatch(store: Journal, position: int, evidence: dict[str, Any]) -> 
         for receipt in store.scan(stream="public"):
             item = receipt.data()
             if receipt.seq > position and (
-                item["remote"],
-                item["branch"],
-                item["source_sha256"],
+                item.get("remote"),
+                item.get("branch"),
+                item.get("source_sha256"),
             ) == (data["remote"], data["branch"], source):
                 raise ConflictError("matching public receipt, reconcile the dispatch")
         return store.commit([result], expected={stream: position})[0].seq
 
 
+def _expected_projection_members(store: Journal, through: int) -> dict[str, str]:
+    root = _target(store).parent
+    history = root / "data/predict_history.parquet"
+    snapshot = views(store, through=through, local_only=True)
+    excluded = sorted(
+        {
+            row.isoformat()
+            for row in snapshot.history.filter(
+                snapshot.history["observation_source"].is_not_null()
+            )["issued_at"]
+        }
+    )
+    expected = {
+        "data/predict_history.surrogate-issues.json": digest(encode(excluded)),
+    }
+    for raw in snapshot.documents.values():
+        doc = Forecast.from_json(raw.decode())
+        archive = _canonical_issue_archive(history, doc.issued_at)
+        expected[archive.relative_to(root).as_posix()] = digest(raw)
+    return expected
+
+
+def _verify_active_pointer(root: Path, head_doc: str, visible: str | None) -> bool:
+    pointer = active_release_path(root / "artifacts")
+    if visible is None:
+        return not pointer.exists() and not pointer.is_symlink()
+    if pointer.is_symlink() or pointer.resolve() != pointer or not pointer.is_file():
+        return False
+    try:
+        recorded = json.loads(pointer.read_bytes())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(recorded, dict):
+        return False
+    current = Forecast.from_json(head_doc)
+    expected_ids = sorted(set(current.release_ids))
+    return recorded.get("release_ids") == expected_ids and recorded.get(
+        "output_path"
+    ) == str((root / "forecast.json").absolute())
+
+
 def check_projection(store: Journal) -> int:
     """Refuse mixed or stale exports. The private projection cursor is published last."""
     with store.lock():
+        _projection_owner(store)
         root = _target(store).parent
-        manifest = json.loads((root / "projection.json").read_bytes())
+        cursor = root / "projection.json"
+        try:
+            manifest = json.loads(cursor.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise ConflictError("projection is stale or incomplete") from exc
+        if not isinstance(manifest, dict):
+            raise ConflictError("projection is stale or incomplete")
+        members = manifest.get("members")
+        through = manifest.get("through")
         head = store.head("local")
+        visible = _visible(_target(store))
+        history_path = root / "data/predict_history.parquet"
         if (
-            manifest["schema"] != 1
-            or manifest["database"] != store.database_id
-            or manifest["generation"] != store.generation
+            type(manifest.get("schema")) is not int
+            or manifest.get("schema") != 1
+            or manifest.get("database") != store.database_id
+            or type(manifest.get("generation")) is not int
+            or manifest.get("generation") != store.generation
+            or type(through) is not int
             or not head
-            or manifest["through"] < head.seq
-            or manifest["through"] > store.position()
-            or manifest["visible_sha256"] != _visible(_target(store))
-            or manifest["history_sha256"]
-            != digest((root / "data/predict_history.parquet").read_bytes())
-            or any(
-                digest((root / relative).read_bytes()) != checksum
-                for relative, checksum in manifest["members"].items()
-            )
+            or through < head.seq
+            or through > store.position()
+            or manifest.get("visible_sha256") != visible
+            or not isinstance(members, dict)
+            or history_path.is_symlink()
+            or not history_path.is_file()
+            or manifest.get("history_sha256") != digest(history_path.read_bytes())
+            or not _verify_active_pointer(root, head.data()["document"], visible)
         ):
             raise ConflictError("projection is stale or incomplete")
-        return int(manifest["through"])
+        expected_members = _expected_projection_members(store, through)
+        if set(members) != set(expected_members):
+            raise ConflictError("projection is stale or incomplete")
+        for relative, checksum in members.items():
+            if not isinstance(relative, str) or not _canonical_relative(relative):
+                raise ConflictError("projection is stale or incomplete")
+            member_path = root / relative
+            if (
+                member_path.is_symlink()
+                or member_path.resolve() != member_path
+                or not member_path.is_file()
+                or checksum != expected_members[relative]
+                or digest(member_path.read_bytes()) != checksum
+            ):
+                raise ConflictError("projection is stale or incomplete")
+        return through
 
 
 def managed(config: Config, args: argparse.Namespace) -> int:
@@ -565,6 +753,8 @@ def managed(config: Config, args: argparse.Namespace) -> int:
             or getattr(args, "method", "auto") != "auto"
             or getattr(args, "no_history", False)
             or getattr(args, "shadow_capture", None)
+            or getattr(args, "recovery_methods", None)
+            or getattr(args, "recovery_window", None) is not None
         ):
             raise JournalError(
                 "managed delivery requires automatic file output and a request ID"
@@ -584,9 +774,30 @@ def managed(config: Config, args: argparse.Namespace) -> int:
             raise JournalError(
                 "managed output, history and artifacts require the dedicated root"
             )
+        # Load the dataset snapshot outside runtime.lock() so dataset_lock is
+        # never acquired while holding runtime.sqlite.writer.lock.
+        use_single_pass = (
+            prepare_current is _DEFAULT_PREPARE_CURRENT
+            and issue_policy is _DEFAULT_ISSUE_POLICY
+        )
+        key = _key(args.request_id)
+        preloaded_dataset = (
+            load_live_snapshot(config)
+            if use_single_pass and store.get(key + "/intent") is None
+            else None
+        )
 
         def prepare() -> tuple[Forecast, dict[str, object]]:
             issue = datetime.now(UTC).replace(second=0, microsecond=0)
+            if use_single_pass:
+                forecast, policy = issue_current(
+                    config,
+                    store,
+                    issue,
+                    args.semantics,
+                    dataset=preloaded_dataset,
+                )
+                return forecast, policy.evidence()
             policy = prepare_current(config, store, issue, args.semantics)
             return issue_policy(config, policy.inputs), policy.evidence()
 
@@ -597,6 +808,9 @@ def managed(config: Config, args: argparse.Namespace) -> int:
         if result not in {"confirmed", "held"}:
             return 1
     except (Exception,) as exc:  # noqa: B013 -- fail closed, never fall through to the legacy writer
-        print("Cannot complete managed delivery", exc, file=sys.stderr)
-        return 75 if isinstance(exc, Timeout) else 1
+        print(
+            f"Cannot complete managed delivery: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 75 if isinstance(exc, (Timeout, BusyError)) else 1
     return 0

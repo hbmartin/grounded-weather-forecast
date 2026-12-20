@@ -2,10 +2,11 @@
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, cast
 
 import polars as pl
 
@@ -68,29 +69,60 @@ class LegacyViews:
         return self.documents[utc(issue)]
 
 
+def _canonical_relative(name: str) -> bool:
+    if not name or "\\" in name or name.startswith("/"):
+        return False
+    posix = PurePosixPath(name)
+    return (
+        not posix.is_absolute()
+        and posix.as_posix() == name
+        and name != "."
+        and ".." not in posix.parts
+    )
+
+
+def _read_regular_bytes(path: Path) -> bytes:
+    if path.is_symlink() or path.resolve(strict=True) != path:
+        raise JournalError("unsafe inventory file")
+    signature = regular_signature(path)
+    if signature is None:
+        raise JournalError("unsafe inventory file")
+    with open_regular_file(path, signature) as stream:
+        raw = stream.read()
+        require_unchanged_file(path, stream, signature)
+    return raw
+
+
 def _is_archive(name: str) -> bool:
     path = Path(name)
     return path.parent == _ARCHIVES and path.suffix == ".json"
 
 
 def _membership(root: Path) -> set[str]:
-    try:
-        return {
-            file.relative_to(root).as_posix()
-            for file in (root / _ARCHIVES).iterdir()
-            if file.suffix == ".json"
-        }
-    except (FileNotFoundError,):  # noqa: B013 -- no archive directory
+    directory = root / _ARCHIVES
+    if directory.is_symlink():
+        raise JournalError("unsafe archive directory")
+    if not directory.exists():
         return set()
+    if not directory.is_dir() or directory.resolve(strict=True) != directory:
+        raise JournalError("unsafe archive directory")
+    members: set[str] = set()
+    for file in directory.iterdir():
+        if file.suffix != ".json":
+            continue
+        if regular_signature(file) is None or file.resolve(strict=True) != file:
+            raise JournalError("unsafe archive member")
+        members.add(file.relative_to(root).as_posix())
+    return members
 
 
-def _check(root: Path, name: str, info: dict[str, Any]) -> bytes | None:
+def _check(root: Path, name: str, info: Mapping[str, Any]) -> bytes | None:
     """Read evidence once. Stream unrelated, potentially multi-GB members."""
+    if not _canonical_relative(name):
+        raise JournalError("unsafe source member")
     file = root / name
     if (
-        Path(name).is_absolute()
-        or ".." in Path(name).parts
-        or file.resolve(strict=True) != file
+        file.resolve(strict=True) != file
         or (signature := regular_signature(file)) is None
     ):
         raise JournalError("unsafe source member")
@@ -223,12 +255,16 @@ class _Evidence:
         if _membership(root) != {name for name in files if _is_archive(name)}:
             self.findings["archives"] = "membership-mismatch"
         # An unreadable alias excludes its own issue only. Global gaps (e.g.
-        # unknown surrogate set or pending repairs) still block station credit.
-        return all(_is_archive(name) for name in self.findings)
+        # unknown surrogate set or pending repairs) or non-issue archive files
+        # still block station credit.
+        return all(
+            _is_archive(name) and _archived_issue(Path(name)) is not None
+            for name in self.findings
+        )
 
 
 def _member(
-    root: Path, stream: str, name: str, info: dict[str, Any], evidence: _Evidence
+    root: Path, stream: str, name: str, info: Mapping[str, Any], evidence: _Evidence
 ) -> Fact:
     # Changes or access failures must abort before committing a classification.
     raw = _check(root, name, info)
@@ -258,10 +294,17 @@ def _member(
 def inventory(root: Path, store: Journal | None = None) -> Inventory:
     """Each batch can be retried. Only a complete source set receives a seal."""
     root = root.resolve(strict=True)
-    raw = (root / "inventory.json").read_bytes()
+    raw = _read_regular_bytes(root / "inventory.json")
     manifest = json.loads(raw)
-    files = manifest["files"]
-    if manifest["schema"] != 1 or not files:
+    if not isinstance(manifest, dict):
+        raise JournalError("unsupported or empty inventory")
+    files = manifest.get("files")
+    if (
+        type(manifest.get("schema")) is not int
+        or manifest.get("schema") != 1
+        or not isinstance(files, dict)
+        or not files
+    ):
         raise JournalError("unsupported or empty inventory")
     if manifest.get("members", len(files)) != len(files):
         raise JournalError("incomplete source set")
@@ -269,12 +312,18 @@ def inventory(root: Path, store: Journal | None = None) -> Inventory:
         store.require("runtime")
         if store.path.resolve().is_relative_to(root):
             raise JournalError("import destination must be outside the source set")
+    if _membership(root) != {name for name in files if _is_archive(name)}:
+        raise JournalError("changed archive membership")
     source = digest(raw)
     stream = "legacy/" + source
     evidence = _Evidence()
     pending: list[Fact] = []
     for name, info in sorted(files.items()):
-        pending.append(_member(root, stream, name, info, evidence))
+        if not isinstance(name, str) or not isinstance(info, dict):
+            raise JournalError("unsupported or empty inventory")
+        pending.append(
+            _member(root, stream, name, cast(dict[str, Any], info), evidence)
+        )
         if store and len(pending) >= 128:
             store.commit(pending)
             pending.clear()
@@ -317,7 +366,7 @@ def read_legacy(root: Path, store: Journal) -> LegacyViews:
     """Reopen only members proven by the seal, without using mutable live paths."""
     store.require("runtime")
     root = root.resolve(strict=True)
-    source = digest((root / "inventory.json").read_bytes())
+    source = digest(_read_regular_bytes(root / "inventory.json"))
     stream = "legacy/" + source
     seal = store.get(stream + "/seal")
     if not seal:
@@ -338,7 +387,14 @@ def read_legacy(root: Path, store: Journal) -> LegacyViews:
             kind = evidence.classify(name, _check(root, name, item["member"]))
             if kind != event.fact.kind:
                 raise JournalError("inconsistent legacy member")
-    if evidence.history is None or members != summary["members"]:
+    missing_history_sealed = (
+        evidence.history is None
+        and summary["rows"] == 0
+        and _HISTORY in summary["findings"]
+    )
+    if (evidence.history is None and not missing_history_sealed) or members != summary[
+        "members"
+    ]:
         raise JournalError("incomplete legacy history")
     if listed != _membership(root):
         raise JournalError("changed archive membership")
@@ -347,9 +403,11 @@ def read_legacy(root: Path, store: Journal) -> LegacyViews:
     )
     if views.station.height != summary["station"]:
         raise JournalError("station evidence changed")
+    actual_rows = evidence.history.height if evidence.history is not None else 0
     if (
         views.local.height != summary["distinct"]
-        or evidence.history.height != summary["rows"]
+        or actual_rows != summary["rows"]
+        or evidence.summarize(views.local) != summary["issues"]
     ):
         raise JournalError("inconsistent legacy counts")
     return views

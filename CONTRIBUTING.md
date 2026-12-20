@@ -40,9 +40,9 @@ the list below is exactly what `.github/workflows/ci.yml` executes.
 uv lock --check
 uv run --no-project python scripts/check_lock_hosts.py
 
-# 2. Lint and format  (CI checks `ruff format --check src tests` — note: src AND tests)
-uv run ruff check src --fix
-uv run ruff format src tests
+# 2. Lint and format  (CI checks `ruff format --check src scripts tests`)
+uv run ruff check src scripts --fix
+uv run ruff format src scripts tests
 
 # 3. Semgrep guardrails (project-specific invariants, with their own test files)
 uvx --from semgrep==1.170.0 semgrep scan --test --config semgrep/provider-qc.yml semgrep/tests/provider_qc_grouping.py
@@ -52,14 +52,16 @@ uvx --from semgrep==1.170.0 semgrep scan --metrics=off --error --config semgrep/
 
 # 4. Type checking — both, because their disagreements have been useful
 uv run pyrefly check src
+uv run pyrefly check --search-path scripts scripts
 uv run ty check src
+uv run ty check --extra-search-path scripts scripts
 
 # 5. Packaging and dependency hygiene
 uv run deptry src
 uv run pyroma --strict --min 10 .
 
 # 6. Complexity and duplication (ceiling 27; the exclusion skips vendored Chart.js)
-uv run lizard -Eduplicate -C 27 -x "*/dashboard/assets/*" src
+uv run lizard -Eduplicate -C 27 -x "*/dashboard/assets/*" src scripts
 
 # 7. Tests and coverage
 uv run pytest tests/ --cov=src --cov-report=term-missing

@@ -22,6 +22,7 @@ from grounded_weather_forecast.backtest.scores import (
     stamped_score_batches,
 )
 from grounded_weather_forecast.backtest.splits import (
+    Fold,
     WindowMode,
     daily_truth_known_at,
     fold_plans,
@@ -106,39 +107,13 @@ def _ignore_plan(_variable: str, _method: str, _keys: pl.DataFrame) -> None:
     """The standard streaming path requires no retained coverage index."""
 
 
-def iter_backtest_scores(
+def _plan_backtest_folds(
     matrix: pl.DataFrame,
     request: BacktestRequest,
     config: Config,
-    *,
-    factories: dict[str, BlenderFactory] | None = None,
-    diagnostics: BacktestDiagnostics | None = None,
-    only_origin: datetime | None = None,
-    planned: Callable[[str, str, pl.DataFrame], None] = _ignore_plan,
-) -> Generator[pl.DataFrame, None, None]:
-    """Yield bounded categorical scores in fold/variable/method order.
-
-    ``factories`` overrides registry lookup (used by leakage tests to observe
-    instance lifecycles).
-    """
-    if matrix.is_empty():
-        return
-    kind = assert_single_kind(matrix)
-    product = "daily" if request.daily else "hourly"
-    product_kind = Product.DAILY if request.daily else Product.HOURLY
-    semantics_by_variable = {
-        variable.name: request.semantics_for(variable) for variable in request.variables
-    }
-    evaluation = EvaluationRun.create(
-        config,
-        source_kind=kind,
-        source_set=matrix_sources(matrix),
-        feature_set=matrix_feature_columns(matrix),
-        product=product,
-        window=request.window,
-        semantics=semantics_by_variable,
-        methods=request.methods,
-    )
+    diagnostics: BacktestDiagnostics | None,
+    only_origin: datetime | None,
+) -> tuple[list[Fold], pl.Series]:
     truth_known = (
         daily_truth_known_at(matrix, config.station.timezone)
         if request.daily
@@ -155,7 +130,49 @@ def iter_backtest_scores(
     else:
         fold = holdout_fold(matrix["issue_time"], truth_known, request.holdout_start)
         folds = [fold] if fold is not None else []
-    folds = select_origin(folds, only_origin)
+    return select_origin(folds, only_origin), truth_known
+
+
+def iter_backtest_scores(
+    matrix: pl.DataFrame,
+    request: BacktestRequest,
+    config: Config,
+    *,
+    factories: dict[str, BlenderFactory] | None = None,
+    diagnostics: BacktestDiagnostics | None = None,
+    only_origin: datetime | None = None,
+    planned: Callable[[str, str, pl.DataFrame], None] = _ignore_plan,
+    pinned_dataset: str | None = None,
+) -> Generator[pl.DataFrame, None, None]:
+    """Yield bounded categorical scores in fold/variable/method order.
+
+    ``factories`` overrides registry lookup (used by leakage tests to observe
+    instance lifecycles).
+    """
+    if matrix.is_empty():
+        if only_origin is not None:
+            select_origin([], only_origin)
+        return
+    kind = assert_single_kind(matrix)
+    product = "daily" if request.daily else "hourly"
+    product_kind = Product.DAILY if request.daily else Product.HOURLY
+    semantics_by_variable = {
+        variable.name: request.semantics_for(variable) for variable in request.variables
+    }
+    evaluation = EvaluationRun.create(
+        config,
+        source_kind=kind,
+        source_set=matrix_sources(matrix),
+        feature_set=matrix_feature_columns(matrix),
+        product=product,
+        window=request.window,
+        semantics=semantics_by_variable,
+        methods=request.methods,
+        pinned_dataset=pinned_dataset,
+    )
+    folds, truth_known = _plan_backtest_folds(
+        matrix, request, config, diagnostics, only_origin
+    )
     progress = diagnostics.progress if diagnostics is not None else None
     if progress is not None:
         progress.planned(len(folds))

@@ -17,12 +17,14 @@ from uuid import uuid4
 import polars as pl
 
 from grounded_weather_forecast.backtest.score_receipt import read_receipt, receipt_path
+from grounded_weather_forecast.backtest.scores import scan_score_file
 from grounded_weather_forecast.journal import (
     ConflictError,
     Event,
     Fact,
     Journal,
     JournalError,
+    _sync_directory,
     digest,
     encode,
     utc,
@@ -99,11 +101,7 @@ class Artifact:
                     lab.position()  # Check the writer generation before publishing.
                     with suppress(FileExistsError):
                         os.link(stage.name, dest)
-                    directory = os.open(dest.parent, os.O_RDONLY)
-                    try:
-                        os.fsync(directory)
-                    finally:
-                        os.close(directory)
+                    _sync_directory(dest.parent)
         if not (installed := regular_signature(dest)):
             raise ConflictError("object moved during registration")
         obj.verify()
@@ -147,35 +145,43 @@ class Evaluation:
             raise JournalError("unregistered dataset")
         self.scores.verify()
         self.receipt.verify()
-        receipt = json.loads(Path(self.receipt.path).read_bytes())
         parquet = Path(self.scores.path)
-        if Path(self.receipt.path) != receipt_path(parquet) or not read_receipt(
-            parquet, strict_io=True, allow_minutely=True
-        ):
+        if Path(self.receipt.path) != receipt_path(parquet):
             raise JournalError("unbound score receipt")
-        if (
-            receipt.get("evaluation_id") != self.run
-            or receipt.get("product") != self.product
-        ):
+        parsed = read_receipt(parquet, strict_io=True, allow_minutely=True)
+        if parsed is None:
+            raise JournalError("unbound score receipt")
+        if parsed.evaluation_id != self.run or parsed.product != self.product:
             raise JournalError("wrong evaluation receipt")
         # Only retain two scalar reductions, even for long minutely products.
-        rows, consistent = (
-            pl.scan_parquet(self.scores.path, glob=False)
-            .select(
-                pl.len(),
-                pl.all_horizontal(
-                    pl.col("product") == self.product,
-                    pl.col("source_kind") == self.source_kind,
-                    pl.col("dataset_fingerprint") == self.dataset,
-                    pl.col("evaluation_id") == self.run,
+        try:
+            scan = pl.scan_parquet(self.scores.path, glob=False)
+            schema = scan.collect_schema()
+            if not {
+                "product",
+                "source_kind",
+                "dataset_fingerprint",
+                "evaluation_id",
+            } <= set(schema.names()):
+                raise JournalError("inconsistent evaluation provenance")
+            rows, consistent = (
+                scan.select(
+                    pl.len(),
+                    pl.all_horizontal(
+                        pl.col("product") == self.product,
+                        pl.col("source_kind") == self.source_kind,
+                        pl.col("dataset_fingerprint") == self.dataset,
+                        pl.col("evaluation_id") == self.run,
+                    )
+                    .fill_null(value=False)
+                    .all()
+                    .alias("consistent"),
                 )
-                .fill_null(value=False)
-                .all()
-                .alias("consistent"),
+                .collect(engine="streaming")
+                .row(0)
             )
-            .collect(engine="streaming")
-            .row(0)
-        )
+        except (pl.exceptions.PolarsError,) as exc:  # noqa: B013
+            raise JournalError("inconsistent evaluation provenance") from exc
         if not rows or not consistent:
             raise JournalError("inconsistent evaluation provenance")
         with retain_for_commit(lab, [self.scores, self.receipt]) as (
@@ -218,9 +224,22 @@ def dataset(lab: Journal, manifest: dict[str, Any]) -> Event:
         return lab.commit(_dataset_facts(lab, manifest))[0]
 
 
+def _read_legacy_release(path: Path) -> bytes:
+    if path.is_symlink() or path.resolve(strict=True) != path:
+        raise JournalError("redirected release file")
+    signature = regular_signature(path)
+    if signature is None:
+        raise JournalError("missing regular release file")
+    with open_regular_file(path, signature) as stream:
+        raw = stream.read()
+        require_unchanged_file(path, stream, signature)
+    return raw
+
+
 def import_approvals(lab: Journal, directory: Path) -> int:
     """One atomic migration of the reader's validated release and approval facts."""
     lab.require("lab")
+    directory = directory.resolve(strict=True)
     snapshot = read_approval_snapshot(directory)
     if snapshot.issues or not snapshot.releases:
         raise JournalError("empty or unreadable release ledger")
@@ -230,11 +249,17 @@ def import_approvals(lab: Journal, directory: Path) -> int:
         e.release_id not in releases for e in events
     ):
         raise JournalError("ambiguous sequence or dangling approval")
-    facts = []
+    managed_ids = {event.release_id for event in events}
+    facts: list[Fact] = []
     for key, raw in sorted(releases.items()):
         # Historical, unmanaged releases can contain NaN. Preserve the exact
-        # legacy document. New plan transfers still use strict JSON.
-        original = (directory / f"{key}.json").read_bytes()
+        # legacy document, while requiring strict JSON for managed releases.
+        original = _read_legacy_release(directory / f"{key}.json")
+        if key in managed_ids:
+            try:
+                encode(raw)
+            except (TypeError, ValueError) as exc:
+                raise JournalError("managed release contains non-JSON values") from exc
         if json.loads(original) != raw:
             raise JournalError("release changed during migration")
         facts.append(Fact("release/" + key, "releases", "release", original))
@@ -255,7 +280,36 @@ def import_approvals(lab: Journal, directory: Path) -> int:
                 ),
             )
         )
-    return lab.commit(facts)[-1].seq
+    with lab.lock():
+        through, guards = lab.snapshot_heads(
+            ("releases", "approvals", "approval-index")
+        )
+        existing_max = max(
+            (
+                e.data()["sequence"]
+                for e in lab.scan(stream="approvals", through=through)
+            ),
+            default=0,
+        )
+        new_facts: list[Fact] = []
+        last_seq = through
+        for fact in facts:
+            if existing := lab.get(fact.token):
+                if existing.fact != fact:
+                    raise ConflictError(f"conflicting retry of {fact.token}")
+                last_seq = existing.seq
+            else:
+                new_facts.append(fact)
+        new_sequences = [
+            event.sequence
+            for event in events
+            if lab.get("approval/" + event.approval_id) is None
+        ]
+        if new_sequences and min(new_sequences) <= existing_max:
+            raise ConflictError("out-of-order approval migration")
+        if not new_facts:
+            return last_seq
+        return lab.commit(new_facts, expected=guards)[-1].seq
 
 
 def _cutoff(cutoff: datetime, simulated_at: datetime | None) -> datetime:
@@ -277,7 +331,10 @@ def approvals(
 ) -> ApprovalSnapshot:
     lab.require("lab")
     cutoff = _cutoff(cutoff, simulated_at)
-    end = lab.position() if through is None else through
+    position = lab.position()
+    end = position if through is None else through
+    if end < 0 or end > position:
+        raise JournalError("invalid snapshot bounds")
     releases = tuple(e.data() for e in lab.scan(stream="releases", through=end))
     events = tuple(
         ApprovalEvent(**e.data()) for e in lab.scan(stream="approvals", through=end)
@@ -394,7 +451,13 @@ def approved_plan(
     )
 
 
-def _activate(runtime: Journal, plan: Plan, simulated_at: datetime | None) -> int:
+def _activate(
+    lab: Journal,
+    runtime: Journal,
+    plan: Plan,
+    approval_lineage: str,
+    simulated_at: datetime | None,
+) -> int:
     """Only called after validation against the owning Lab, under the Runtime lock."""
     if runtime.station != plan.station:
         raise ConflictError("wrong station")
@@ -402,11 +465,25 @@ def _activate(runtime: Journal, plan: Plan, simulated_at: datetime | None) -> in
     if previous := runtime.get(token):
         return previous.seq
     active = runtime.head("activations")
-    if active and (
-        active.data()["origin"] != plan.origin
-        or active.data()["sequence"] >= plan.sequence
+    if active:
+        active_data = active.data()
+        if (
+            active_data["origin"] != plan.origin
+            or active_data["sequence"] >= plan.sequence
+        ):
+            raise ConflictError("stale plan or changed Lab")
+        prior_approval = lab.get("approval/" + str(active_data["approval"]))
+        recorded_lineage = active_data.get("approval_lineage")
+        if prior_approval is None or (
+            recorded_lineage is not None and prior_approval.lineage != recorded_lineage
+        ):
+            raise ConflictError("divergent approval history")
+    visible_dt = datetime.fromisoformat(plan.visible_at).astimezone(UTC)
+    commit_at = (simulated_at or datetime.now(UTC)).astimezone(UTC)
+    if commit_at < visible_dt or (
+        active and commit_at < active.observed.astimezone(UTC)
     ):
-        raise ConflictError("stale plan or changed Lab")
+        raise ConflictError("non-monotonic activation clock")
     fact = Fact.json(
         token,
         "activations",
@@ -415,6 +492,7 @@ def _activate(runtime: Journal, plan: Plan, simulated_at: datetime | None) -> in
             "origin": plan.origin,
             "sequence": plan.sequence,
             "approval": plan.approval,
+            "approval_lineage": approval_lineage,
             "approved_at": plan.approved_at,
             "visible_at": plan.visible_at,
             "simulated": simulated_at is not None,
@@ -423,7 +501,7 @@ def _activate(runtime: Journal, plan: Plan, simulated_at: datetime | None) -> in
         },
     )
     return runtime.commit(
-        [fact], expected={"activations": active.seq if active else 0}, at=simulated_at
+        [fact], expected={"activations": active.seq if active else 0}, at=commit_at
     )[0].seq
 
 
@@ -460,7 +538,7 @@ def transfer(
     ):
         raise JournalError("approval clocks changed")
     with runtime.lock():
-        activation = _activate(runtime, plan, simulated_at)
+        activation = _activate(lab, runtime, plan, event.lineage, simulated_at)
     lab.commit(
         [
             Fact.json(
@@ -545,22 +623,30 @@ def active_snapshot(
     """Only activated content can supply a managed serving choice."""
     runtime.require("runtime")
     cutoff = _cutoff(cutoff, simulated_at)
+    position = runtime.position()
+    end = position if through is None else through
+    if end < 0 or end > position:
+        raise JournalError("invalid snapshot bounds")
     releases = {}
     events = []
-    for entry in runtime.scan(stream="activations", through=through):
+    for entry in runtime.scan(stream="activations", through=end):
         data = entry.data()
         if entry.observed > cutoff:
             continue
-        release = json.loads(data["release"])
+        release = json.loads(data["release"]) | {"approval_required": True}
         key = release["release_id"]
         releases[key] = release
+        visible_dt = max(
+            entry.observed.astimezone(UTC),
+            datetime.fromisoformat(data["visible_at"]).astimezone(UTC),
+        )
         events.append(
             ApprovalEvent(
                 data["approval"],
                 key,
                 data["approved_at"],
                 data["sequence"],
-                max(utc(entry.observed), data["visible_at"]),
+                utc(visible_dt),
             )
         )
     return ApprovalSnapshot(
@@ -575,8 +661,12 @@ def active_snapshot(
 def retained(lab: Journal, *, through: int | None = None) -> dict[str, Artifact]:
     """Every catalogued evaluation, data generation and partial partition is a root."""
     lab.require("lab")
+    position = lab.position()
+    end = position if through is None else through
+    if end < 0 or end > position:
+        raise JournalError("invalid snapshot bounds")
     found = {}
-    for event in lab.scan(through=through):
+    for event in lab.scan(through=end):
         match event.fact.stream:
             case "evaluations":
                 data = event.data()
@@ -607,15 +697,18 @@ def generation(
     ):
         raise JournalError("incomplete dataset generation")
     for name, artifact in members.items():
+        artifact.verify()
         info = manifest["files"][name]
-        if (
-            artifact.sha256[:16] != info["sha256_16"]
-            or pl.scan_parquet(artifact.path, glob=False)
-            .select(pl.len())
-            .collect()
-            .item()
-            != info["rows"]
-        ):
+        try:
+            row_count = (
+                pl.scan_parquet(artifact.path, glob=False)
+                .select(pl.len())
+                .collect()
+                .item()
+            )
+        except (pl.exceptions.PolarsError,) as exc:  # noqa: B013
+            raise JournalError("dataset member differs from manifest") from exc
+        if artifact.sha256[:16] != info["sha256_16"] or row_count != info["rows"]:
             raise JournalError("dataset member differs from manifest")
     with retain_for_commit(lab, list(members.values())) as objects:
         artifacts = {
@@ -639,10 +732,18 @@ def generation(
 def backup_lab(lab: Journal, destination: Path) -> Journal:
     """Copy a bounded database snapshot and its objects, marking success last."""
     lab.require("lab")
+    destination = destination.absolute()
     root = destination.parent
-    if root.resolve() == lab.path.parent or (root / "objects").exists():
+    recovery = root / "recovery.json"
+    if (
+        root.resolve() == lab.path.parent
+        or (root / "objects").exists()
+        or recovery.exists()
+        or recovery.is_symlink()
+    ):
         raise JournalError("use a fresh recovery directory")
     copy = lab.backup(destination)
+    root = copy.path.parent
     # Every referenced object in this immutable prefix remains a retention
     # root even as the source journal advances.
     for artifact in retained(lab, through=copy.position()).values():
@@ -653,15 +754,31 @@ def backup_lab(lab: Journal, destination: Path) -> Journal:
         "through": copy.verify(),
         "objects": sorted(roots),
     }
-    with (root / "recovery.json").open("xb") as f:
-        f.write(encode(seal))
-        f.flush()
-        os.fsync(f.fileno())
+    stage: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            dir=root, prefix=".recovery.json.", suffix=".tmp", delete=False
+        ) as f:
+            f.write(encode(seal))
+            f.flush()
+            os.fsync(f.fileno())
+            stage = Path(f.name)
+        os.link(stage, root / "recovery.json")
+        _sync_directory(root)
+    finally:
+        if stage is not None:
+            stage.unlink(missing_ok=True)
     return copy
 
 
 def verify_backup(lab: Journal) -> None:
-    seal = json.loads((lab.path.parent / "recovery.json").read_bytes())
+    recovery = lab.path.parent / "recovery.json"
+    if recovery.is_symlink():
+        raise JournalError("redirected recovery manifest")
+    try:
+        seal = json.loads(recovery.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise JournalError("unreadable recovery manifest") from exc
     if seal != {
         "database": lab.database_id,
         "through": lab.verify(),
@@ -670,7 +787,9 @@ def verify_backup(lab: Journal) -> None:
         raise JournalError("restored catalog does not match recovery manifest")
 
 
-def evaluation_scores(lab: Journal, identifier: str) -> pl.DataFrame:
+def evaluation_scores(
+    lab: Journal, identifier: str, *, compact: bool = False
+) -> pl.DataFrame:
     lab.require("lab")
     event = lab.get("evaluation/" + identifier)
     if not event:
@@ -679,7 +798,12 @@ def evaluation_scores(lab: Journal, identifier: str) -> pl.DataFrame:
     Artifact(**data["receipt"]).local(lab).verify()
     obj = Artifact(**data["scores"]).local(lab)
     obj.verify()
-    frame = pl.read_parquet(obj.path, glob=False)
+    if compact:
+        frame = scan_score_file(Path(obj.path), compact=True).collect(
+            engine="streaming"
+        )
+    else:
+        frame = pl.read_parquet(obj.path, glob=False)
     obj.verify()
     return frame
 
@@ -706,6 +830,7 @@ def plan_orphans(lab: Journal) -> PrunePlan:
             if (
                 _OBJECT_NAME.fullmatch(path.name)
                 and path.name not in roots
+                and regular_signature(path) is not None
                 and path.name == Artifact.read(path).sha256
             ):
                 candidates.append(path.name)
@@ -717,10 +842,22 @@ def plan_orphans(lab: Journal) -> PrunePlan:
 def quarantine_orphans(lab: Journal, plan: PrunePlan, *, at: datetime) -> int:
     """Keep a recoverable copy. Never delete a retained object or a staging writer."""
     lab.require("lab")
+    token = f"quarantine/{plan.position}"
+    planned = lab.get(token)
+    resuming = (
+        planned is not None
+        and planned.fact.stream == "retention"
+        and planned.fact.kind == "planned"
+        and planned.data() == json.loads(encode(asdict(plan)))
+        and lab.get(token + "/result") is None
+    )
+    expected_position = (
+        planned.seq if resuming and planned is not None else plan.position
+    )
     if (lab.database_id, lab.generation, lab.verify()) != (
         plan.database,
         plan.generation,
-        plan.position,
+        expected_position,
     ):
         raise ConflictError("stale prune plan")
     roots = retained(lab, through=plan.position)
@@ -736,22 +873,28 @@ def quarantine_orphans(lab: Journal, plan: PrunePlan, *, at: datetime) -> int:
         dst = folder / name
         signatures[src] = regular_signature(src)
         signatures[dst] = regular_signature(dst)
-        if Artifact.read(src).sha256 != name:
+        if src.exists():
+            if Artifact.read(src).sha256 != name:
+                raise JournalError("orphan changed")
+        elif not (resuming and dst.exists()):
             raise JournalError("orphan changed")
         if dst.exists() and Artifact.read(dst).sha256 != name:
             raise JournalError("conflicting quarantine object")
     with lab.lock():
-        if lab.position() != plan.position or any(
+        if lab.position() != expected_position or any(
             path.resolve() != path or regular_signature(path) != signature
             for path, signature in signatures.items()
         ):
             raise ConflictError("stale prune plan")
-        token = f"quarantine/{plan.position}"
-        lab.commit([Fact.json(token, "retention", "planned", asdict(plan))], at=at)
+        if not resuming:
+            lab.commit([Fact.json(token, "retention", "planned", asdict(plan))], at=at)
         for name in plan.candidates:
             src = lab.path.parent / "objects" / name
             dst = folder / name
-            src.replace(dst)
+            if src.exists():
+                src.replace(dst)
+        _sync_directory(folder)
+        _sync_directory(lab.path.parent / "objects")
         return lab.commit(
             [Fact.json(token + "/result", "retention", "quarantined", asdict(plan))],
             at=at,

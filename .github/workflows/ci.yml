@@ -44,11 +44,11 @@ jobs:
 
       - name: Run Ruff check
         run: |
-          uv run ruff check src
+          uv run ruff check src scripts
 
       - name: Check Ruff formatting
         run: |
-          uv run ruff format --check src tests
+          uv run ruff format --check src scripts tests
 
       - name: Run Semgrep guardrails
         run: |
@@ -60,10 +60,12 @@ jobs:
       - name: Run Pyrefly check
         run: |
           uv run pyrefly check src
+          uv run pyrefly check --search-path scripts scripts
 
       - name: Run ty check
         run: |
           uv run ty check src
+          uv run ty check --extra-search-path scripts scripts
 
       - name: Check dependencies with Deptry
         run: |
@@ -75,7 +77,7 @@ jobs:
 
       - name: Check complexity and duplication with Lizard
         run: |
-          uv run lizard -Eduplicate -C 27 -x "*/dashboard/assets/*" src
+          uv run lizard -Eduplicate -C 27 -x "*/dashboard/assets/*" src scripts
 
       - name: Run tests
         run: |

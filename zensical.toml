@@ -64,7 +64,7 @@ nav = [
   ] },
   { "Project" = [
     { "Architecture" = "architecture.md" },
-    { "Option B baseline and comparison" = "qualification.md" },
+    { "Option B qualification and release review" = "qualification.md" },
     { "Limitations" = "limitations.md" },
     { "Future Work" = "future-work.md" },
     { "Research notes" = [
@@ -89,6 +89,7 @@ nav = [
       { "Neighbour observations are features, not truth" = "adr/0006-neighbour-observations-are-features-not-truth.md" },
       { "Evidence identity is the evaluation import closure" = "adr/0007-evidence-identity-is-the-evaluation-import-closure.md" },
       { "Qualify the existing writers before replacing them" = "adr/0008-qualify-before-replacing-writers.md" },
+      { "Option B rehearsal stores and scoped elections" = "adr/0009-option-b-rehearsal-stores-and-scoped-elections.md" },
     ] },
   ] },
 ]

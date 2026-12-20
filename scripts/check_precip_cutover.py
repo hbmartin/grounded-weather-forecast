@@ -510,11 +510,13 @@ def shared_mae(
     joined = rows(residual, left).join(rows(served, right), on=KEY, suffix="_served")
     if joined.is_empty():
         return None
-    return (
-        float((joined["y_pred"] - joined["y_true"]).abs().mean()),
-        float((joined["y_pred_served"] - joined["y_true_served"]).abs().mean()),
-        joined.height,
-    )
+    left_mae = (joined["y_pred"] - joined["y_true"]).abs().mean()
+    right_mae = (joined["y_pred_served"] - joined["y_true_served"]).abs().mean()
+    if not isinstance(left_mae, (int, float)) or not isinstance(
+        right_mae, (int, float)
+    ):
+        return None
+    return float(left_mae), float(right_mae), joined.height
 
 
 def compare(

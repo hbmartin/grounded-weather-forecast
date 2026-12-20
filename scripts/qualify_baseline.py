@@ -20,10 +20,28 @@ WORKER = ROOT / "scripts/qualification_replay.py"
 INPUTS = ("station.db", "fx.sqlite", "config.toml")
 THREADS = (
     "POLARS_MAX_THREADS",
+    "RAYON_NUM_THREADS",
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
     "MKL_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+_GIT_LOCAL_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+)
+_REQUIRED_CONTRACTS = (
+    "src/grounded_weather_forecast/serve/attribution.py",
+    "src/grounded_weather_forecast/serve/publications.py",
+    "src/grounded_weather_forecast/shadow_artifacts.py",
+    "src/grounded_weather_forecast/backtest/score_receipt.py",
 )
 MISMATCH = 1
 INCOMPLETE = 3
@@ -40,7 +58,14 @@ def digest(path: Path) -> str:
 
 
 def git(*args: str) -> bytes:
-    return subprocess.check_output(["git", *args], cwd=ROOT)  # noqa: S603, S607
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCAL_ENV}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return subprocess.check_output(  # noqa: S603
+        ["git", *args],  # noqa: S607
+        cwd=ROOT,
+        env=env,
+        timeout=60,
+    )
 
 
 def extract(revision: str, folder: Path) -> str:
@@ -49,6 +74,10 @@ def extract(revision: str, folder: Path) -> str:
         .decode()
         .strip()
     )
+    try:
+        git("cat-file", "-e", f"{commit}:uv.lock")
+    except (subprocess.CalledProcessError,) as exc:  # noqa: B013
+        raise UnsupportedInputsError(f"{commit} predates uv.lock") from exc
     folder.mkdir(mode=0o700)
     archive = folder / "source.tar"
     archive.write_bytes(git("archive", "--format=tar", commit, "src", "uv.lock"))
@@ -58,8 +87,9 @@ def extract(revision: str, folder: Path) -> str:
         tar.extractall(folder, filter="data")
     if digest(folder / "uv.lock") != digest(ROOT / "uv.lock"):
         raise UnsupportedInputsError(f"{commit} needs its own locked environment")
-    if not (folder / "src/grounded_weather_forecast/serve/attribution.py").is_file():
-        raise UnsupportedInputsError(f"{commit} predates the attribution contract")
+    for rel in _REQUIRED_CONTRACTS:
+        if not (folder / rel).is_file():
+            raise UnsupportedInputsError(f"{commit} predates {rel}")
     return commit
 
 
@@ -90,7 +120,9 @@ def worker(folder: Path, stage: str) -> dict[str, float]:
         )
     metrics = {"seconds": round(time.monotonic() - started, 4)}
     if stage == "replay":
-        metrics["peak_rss_bytes"] = int((folder / "peak_rss_bytes").read_text())
+        metrics["peak_rss_bytes"] = int(
+            (folder / "peak_rss_bytes").read_text(encoding="utf-8")
+        )
     return metrics
 
 
@@ -141,33 +173,27 @@ def check_behavior(facts: dict[str, Any]) -> None:
         raise ValueError("wrong score receipt")
 
 
-def check_complete(facts: dict[str, Any], *, expected: bool = True) -> None:
-    for name in (
-        "commands",
-        "actions",
-        "receipt",
-        "scores",
-        "dataset",
-        "dataset_sha256",
-        "active",
-        "approvals",
-        "forecast",
-        "local_sha256",
-        "build",
-        "attribution",
-        "local",
-        "station",
-        "score_receipts",
-        "corrections",
-    ):
-        if not facts.get(name):
-            raise ValueError(f"incomplete comparison, missing {name}")
-    if not any("/approvals/" in p for p in facts["approvals"]):
-        raise ValueError("missing approval event")
-    if not facts["forecast"].get("release_ids") or not facts["forecast"].get("hourly"):
-        raise ValueError("fixture did not serve approved values")
-    if any(row["source_kind"] != "live" for row in facts["scores"]):
-        raise ValueError("fixture used the wrong source kind")
+_REQUIRED_FACTS = (
+    "commands",
+    "actions",
+    "receipt",
+    "scores",
+    "dataset",
+    "dataset_sha256",
+    "active",
+    "approvals",
+    "forecast",
+    "local_sha256",
+    "build",
+    "attribution",
+    "local",
+    "station",
+    "score_receipts",
+    "corrections",
+)
+
+
+def _check_schemas(facts: dict[str, Any]) -> None:
     if any(
         not facts.get("schemas", {}).get(key) for key in ("scores", "station", "local")
     ):
@@ -179,6 +205,9 @@ def check_complete(facts: dict[str, Any], *, expected: bool = True) -> None:
         or not all(stored["scores"].values())
     ):
         raise ValueError("incomplete physical schema")
+
+
+def _check_sequences(facts: dict[str, Any]) -> None:
     modes = facts.get("modes", {})
     if set(modes) != {"archived", "no-history", "forced"} or any(
         not (
@@ -206,6 +235,20 @@ def check_complete(facts: dict[str, Any], *, expected: bool = True) -> None:
         for pair in facts["actions"]
     ):
         raise ValueError("incomplete delivery sequence")
+
+
+def check_complete(facts: dict[str, Any], *, expected: bool = True) -> None:
+    for name in _REQUIRED_FACTS:
+        if not facts.get(name):
+            raise ValueError(f"incomplete comparison, missing {name}")
+    if not any("/approvals/" in p for p in facts["approvals"]):
+        raise ValueError("missing approval event")
+    if not facts["forecast"].get("release_ids") or not facts["forecast"].get("hourly"):
+        raise ValueError("fixture did not serve approved values")
+    if any(row["source_kind"] != "live" for row in facts["scores"]):
+        raise ValueError("fixture used the wrong source kind")
+    _check_schemas(facts)
+    _check_sequences(facts)
     if any(not receipt.get("evaluation_id") for receipt in facts["score_receipts"]):
         raise ValueError("incomplete score receipt")
     if expected:
@@ -239,9 +282,11 @@ def validate_fixture(folder: Path) -> None:
         ("artifacts", "dir", "artifacts"),
         ("predict", "history_path", "data/predict_history.parquet"),
     ):
-        if config.get(section, {}).get(field, expected) != expected:
+        table = config.get(section, {})
+        if not isinstance(table, dict) or table.get(field, expected) != expected:
             raise ValueError(f"unsafe fixture setting: {section}.{field}")
-    if "publication" in config.get("reports", {}):
+    reports = config.get("reports", {})
+    if not isinstance(reports, dict) or "publication" in reports:
         raise ValueError("fixture cannot configure external publication")
 
 
@@ -309,12 +354,18 @@ def qualify(output: Path, reference: str, candidate: str) -> int:
         "platform": platform.platform(),
         "versions": {
             name: version(name)
-            for name in ("polars", "pyarrow", "numpy", "scipy", "lightgbm")
+            for name in (
+                "polars",
+                "pyarrow",
+                "numpy",
+                "scipy",
+                "lightgbm",
+                "scoringrules",
+            )
         },
         "threads": dict.fromkeys(THREADS, 1),
         "seed": 0,
         "worker_sha256": digest(WORKER),
-        "fixtures_sha256": digest(ROOT / "tests/conftest.py"),
         "lock_sha256": digest(ROOT / "uv.lock"),
     }
     try:
@@ -339,9 +390,11 @@ def qualify(output: Path, reference: str, candidate: str) -> int:
         UNSUPPORTED: "unsupported",
     }[code]
     report = output / "comparison.json"
-    report.write_text(
+    staged = output / "comparison.partial"
+    staged.write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+    staged.replace(report)
     print(summary["result"], report)
     return code
 

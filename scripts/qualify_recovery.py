@@ -2,28 +2,58 @@
 
 import argparse
 import json
+import os
+import random
 import sys
 from contextlib import chdir
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import polars as pl
-from qualify_baseline import validate_fixture
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-from grounded_weather_forecast.backtest.engine import BacktestRequest
-from grounded_weather_forecast.config import load_config
-from grounded_weather_forecast.contracts import hourly_variable
-from grounded_weather_forecast.fold_catalog import evaluate
-from grounded_weather_forecast.journal import Journal, JournalError, digest
-from grounded_weather_forecast.journal_recovery import Stores, export_dataset
-from grounded_weather_forecast.lab_catalog import evaluation_scores
-from grounded_weather_forecast.lab_decisions import advance
-from grounded_weather_forecast.policy_inputs import prepare_current
-from grounded_weather_forecast.recovery_drill import rehearse
-from grounded_weather_forecast.serve.predict import replay_policy
+for _var in (
+    "POLARS_MAX_THREADS",
+    "RAYON_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_var, "1")
+os.environ.setdefault("TZ", "UTC")
+os.environ.setdefault("LC_ALL", "C")
+
+import numpy as np  # noqa: E402
+import polars as pl  # noqa: E402
+import pyarrow as pa  # noqa: E402
+from qualification_replay import offline  # noqa: E402
+from qualify_baseline import validate_fixture  # noqa: E402
+
+from grounded_weather_forecast.backtest.engine import BacktestRequest  # noqa: E402
+from grounded_weather_forecast.config import load_config  # noqa: E402
+from grounded_weather_forecast.contracts import hourly_variable  # noqa: E402
+from grounded_weather_forecast.fold_catalog import evaluate  # noqa: E402
+from grounded_weather_forecast.journal import (  # noqa: E402
+    Journal,
+    JournalError,
+    digest,
+)
+from grounded_weather_forecast.journal_recovery import (  # noqa: E402
+    Stores,
+    export_dataset,
+)
+from grounded_weather_forecast.lab_catalog import evaluation_scores  # noqa: E402
+from grounded_weather_forecast.lab_decisions import advance  # noqa: E402
+from grounded_weather_forecast.policy_inputs import prepare_current  # noqa: E402
+from grounded_weather_forecast.recovery_drill import rehearse  # noqa: E402
+from grounded_weather_forecast.serve.predict import replay_policy  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+_AUDIT_INSTALLED = False
 
 
 def _copy_fixture(pair: Path, output: Path, stores: Stores) -> None:
@@ -40,7 +70,11 @@ def _copy_fixture(pair: Path, output: Path, stores: Stores) -> None:
         (output / name).write_bytes(raw)
     for key, checksum in facts["dataset_sha256"].items():
         relative = Path("data/manifest.json") if key == "manifest.json" else Path(key)
-        if relative.parent != Path("data"):
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or relative.parent != Path("data")
+        ):
             raise JournalError("invalid dataset location")
         raw = (output / relative).read_bytes()
         if digest(raw) != checksum:
@@ -91,6 +125,13 @@ def _evaluation(
     return {"scores": scores.height, "folds_reused": second.reused}
 
 
+def _install_offline_guard() -> None:
+    global _AUDIT_INSTALLED  # noqa: PLW0603
+    if not _AUDIT_INSTALLED:
+        sys.addaudithook(offline)
+        _AUDIT_INSTALLED = True
+
+
 def qualify(pair: Path, output: Path) -> dict[str, Any]:
     pair = pair.resolve(strict=True)
     if output.is_symlink() or any(
@@ -99,18 +140,37 @@ def qualify(pair: Path, output: Path) -> dict[str, Any]:
     ):
         raise JournalError("unsafe output directory")
     output = output.resolve()
+    pa.set_cpu_count(1)
+    pa.set_io_thread_count(1)
+    random.seed(0)
+    np.random.seed(0)  # noqa: NPY002 -- match B1 deterministic replay seed
+    _install_offline_guard()
     result = rehearse(pair, output)
     facts = json.loads((pair / "candidate/facts.json").read_bytes())
     issue = datetime.fromisoformat(facts["forecast"]["issued_at"])
     stores = Stores.open(output / "restored")
     sandbox = output / "scientific-replay"
-    _copy_fixture(pair, sandbox, stores)
-    # This standalone command preserves the fixture's relative config identity.
-    with chdir(sandbox):
-        _recalculate(facts, issue, stores)
-        counts = _evaluation(facts, issue, stores)
+    try:
+        _copy_fixture(pair, sandbox, stores)
+        # This standalone command preserves the fixture's relative config identity.
+        with chdir(sandbox):
+            _recalculate(facts, issue, stores)
+            counts = _evaluation(facts, issue, stores)
+    except (Exception,) as exc:  # noqa: B013 -- mark incomplete rehearsal on disk
+        failed = output / "qualification.partial"
+        failed.write_text(
+            json.dumps(
+                result | {"policy_replay": "failed", "error": str(exc)}, indent=2
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        failed.replace(output / "qualification.json")
+        raise
     complete = result | counts | {"policy_replay": "identical"}
-    (output / "qualification.json").write_text(json.dumps(complete, indent=2) + "\n")
+    staged = output / "qualification.partial"
+    staged.write_text(json.dumps(complete, indent=2) + "\n", encoding="utf-8")
+    staged.replace(output / "qualification.json")
     return complete
 
 

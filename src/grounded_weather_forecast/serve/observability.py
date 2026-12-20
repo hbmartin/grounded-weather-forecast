@@ -86,13 +86,16 @@ def snapshot_observability(
     variable: str,
     config: Config,
     issue_time: datetime,
+    dataset_id: str | None = None,
 ) -> None:
     """Persist a compact snapshot of a fitted blender; never raises."""
     try:
         state = observability_state(blender)
         if state is None:
             return
-        fingerprint = dataset_fingerprint(config)
+        fingerprint = (
+            dataset_id if dataset_id is not None else dataset_fingerprint(config)
+        )
         store = ArtifactStore(observability_root(config))
         store.save(
             fingerprint=fingerprint,

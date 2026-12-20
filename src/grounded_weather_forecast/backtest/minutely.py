@@ -400,9 +400,12 @@ def iter_minutely_scores(
     diagnostics: BacktestDiagnostics | None = None,
     only_origin: datetime | None = None,
     planned: Callable[[str, str, pl.DataFrame], None] = _ignore_plan,
+    pinned_dataset: str | None = None,
 ) -> Generator[pl.DataFrame, None, None]:
     """Yield bounded categorical scores for the minutely path constructions."""
     if matrix.is_empty() or truth_grid.is_empty():
+        if only_origin is not None:
+            select_origin([], only_origin)
         return
     kind = assert_single_kind(matrix)
     methods = minutely_methods()
@@ -415,11 +418,14 @@ def iter_minutely_scores(
         window=request.window,
         semantics=dict.fromkeys(request.variables, TruthSemantics.INSTANTANEOUS),
         methods=tuple(method.method_id for method in methods),
+        pinned_dataset=pinned_dataset,
     )
     path_rows = matrix.filter(pl.col("lead_hours") <= _PATH_MAX_LEAD_HOURS).sort(
         "issue_time", "lead_hours"
     )
     if path_rows.is_empty():
+        if only_origin is not None:
+            select_origin([], only_origin)
         return
     snapshots = _snapshot_clock(path_rows)
     folds = fold_plans(
@@ -474,7 +480,7 @@ def iter_minutely_scores(
                 fitted: GroundedEqualWeight = proxy,
                 sources: tuple[str, ...] = trained_sources,
             ) -> MinuteFrame:
-                rows = path_rows.filter(pl.col("issue_time").is_in(issues))
+                rows = path_rows.filter(pl.col("issue_time").is_in(issues.implode()))
                 if rows.is_empty():
                     return minute_frame(rows, truth_grid, name, np.empty(0), 1)
                 base = fitted.predict(

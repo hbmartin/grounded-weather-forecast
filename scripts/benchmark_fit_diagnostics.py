@@ -22,6 +22,7 @@ import tempfile
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 # Resolve sibling tooling explicitly, including under -P, -I, and PYTHONSAFEPATH.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -107,8 +108,10 @@ def worker(args: argparse.Namespace) -> dict[str, object]:
             "fx__open_meteo__temp_c": [3.0],
         }
     )
-    selection = {
-        ("hourly", "temp_c", hourly_bucket(1.0)): Selection(
+    bucket = hourly_bucket(1.0)
+    assert bucket is not None
+    selection: dict[tuple[str, str, str], Selection] = {
+        ("hourly", "temp_c", bucket): Selection(
             "equal_weight", "promoted", release_id="release", truth_semantics="inst"
         )
     }
@@ -136,7 +139,7 @@ dir = "{directory / "data"}"
                 if updated:
                     diagnostics.capture_training("hourly", raw)
                 else:
-                    diagnostics.capture_training(
+                    cast(Any, diagnostics).capture_training(
                         "hourly", raw, eligible, has_forecasts=True
                     )
                 return {"raw_rows": diagnostics.training["hourly"].raw_rows}
@@ -155,6 +158,7 @@ dir = "{directory / "data"}"
             )
             if updated:
                 diagnostics.resolve_training("hourly", raw, now)
+            assert result is not None
             if args.workload == "successful_fit":
                 assert result.release_ids == ["release"]
                 assert not diagnostics.failures

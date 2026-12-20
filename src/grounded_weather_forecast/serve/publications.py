@@ -233,7 +233,12 @@ def _decode(value: object) -> tuple[dict[str, Any], Publication]:
 
 
 def _destination(record: dict[str, Any], remote: str, branch: str) -> None:
-    if record.get("remote") != remote or record.get("branch") != branch:
+    expected_remote = required_string(remote, "publication remote")
+    expected_branch = required_string(branch, "publication branch")
+    if (
+        record.get("remote") != expected_remote
+        or record.get("branch") != expected_branch
+    ):
         raise EvidenceError(
             "publication destination differs from configured remote and branch"
         )

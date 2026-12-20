@@ -4,10 +4,11 @@ import base64
 import hashlib
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import polars as pl
@@ -44,9 +45,12 @@ from grounded_weather_forecast.reports.leaderboard import (
 from grounded_weather_forecast.serve import selection
 from grounded_weather_forecast.serve.approvals import ApprovalEvent, ApprovalSnapshot
 from grounded_weather_forecast.serve.evidence import GateVerdict
+from grounded_weather_forecast.serve.score_scan import ScoreScanResult
 from grounded_weather_forecast.serve.selection import (
+    EligibleReleases,
     Selection,
     SliceKey,
+    _approved_records,
     _carried_forward,
     _elect_slices,
     _load_evidence,
@@ -61,6 +65,14 @@ from grounded_weather_forecast.storage import FileSignature, regular_signature
 _SCORE_CHUNK = 4096
 _SCORE_FORMAT = "csv-v1"
 _COHORT_FORMAT = "arrow-ipc-v1"
+_PRODUCTS = frozenset({"hourly", "daily", "minutely"})
+_QUALITY_SORT_KEYS = (
+    "product",
+    "variable",
+    "truth_semantics",
+    "lead_bucket",
+    "method_id",
+)
 
 type ReleaseValidator = Callable[[Mapping[str, Any]], None]
 
@@ -75,7 +87,7 @@ class Election:
     checkpoints: Mapping[str, EProcessStore]
     station: pl.DataFrame
     current: pl.DataFrame
-    eligible: frozenset[str]
+    eligible: frozenset[str] | EligibleReleases
     scoped: bool = False
 
 
@@ -88,12 +100,18 @@ class Decision:
 
 def decide(config: Config, inputs: Election) -> Decision:
     """Evaluate the existing policy on detached checkpoints, including scoped scratch bets."""
-    for scores in inputs.slices.values():
-        if scores.is_empty() or set(scores["source_kind"]) != {"live"}:
+    _require_servable_config(config)
+    ordered_slices = dict(sorted(inputs.slices.items()))
+    for scores in ordered_slices.values():
+        if (
+            scores.is_empty()
+            or "source_kind" not in scores.columns
+            or set(scores["source_kind"]) != {"live"}
+        ):
             raise JournalError("only live election scores are eligible")
     selected, candidates, undecided = _elect_slices(
         config,
-        inputs.slices,
+        ordered_slices,
         inputs.dataset,
         inputs.cutoffs,
         inputs.approvals,
@@ -102,9 +120,14 @@ def decide(config: Config, inputs: Election) -> Decision:
         checkpoints=inputs.checkpoints,
     )
     verdicts: list[GateVerdict] = []
-    choices = {**inputs.incumbents, **selected}
-    completed = {key[0] for key in inputs.slices}
     pins = _pins(config)
+    choices = {
+        key: replace(value, pinned=True)
+        if key[:2] in pins and not value.pinned
+        else value
+        for key, value in sorted({**inputs.incumbents, **selected}.items())
+    }
+    completed = {key[0] for key in ordered_slices}
     gated = apply_live_gate(
         {k: v for k, v in choices.items() if k[0] in completed and k[:2] not in pins},
         inputs.station,
@@ -116,7 +139,7 @@ def decide(config: Config, inputs: Election) -> Decision:
         current_build=inputs.current,
     )
     choices.update(gated)
-    return Decision(choices, tuple(undecided), tuple(verdicts))
+    return Decision(choices, tuple(sorted(undecided)), tuple(verdicts))
 
 
 def checkpoint(config: Config, previous: Event | None) -> EProcessStore:
@@ -137,7 +160,15 @@ def checkpoint(config: Config, previous: Event | None) -> EProcessStore:
             state.resets += 1
             return state
         state.entries = {
-            key: EProcessEntry(**entry) for key, entry in data["entries"].items()
+            key: EProcessEntry(
+                log_e=entry.get("log_e", 0.0),
+                t=entry.get("t", 0),
+                lam=entry.get("lam", EProcessEntry.lam),
+                ons_a=entry.get("ons_a", 1.0),
+                scale=entry.get("scale", 0.0),
+                cursor_valid_time=entry.get("cursor_valid_time"),
+            )
+            for key, entry in data["entries"].items()
         }
     return state
 
@@ -159,6 +190,10 @@ def _require_format(data: Mapping[str, Any], expected: str) -> None:
         )
 
 
+def _promotion_digest(config: Config) -> str:
+    return digest(encode(repr(config.promotion)))
+
+
 def advance(
     lab: Journal,
     config: Config,
@@ -170,28 +205,41 @@ def advance(
 ) -> Event:
     """One ordered board, one cursor and state commit. No rendering dependency."""
     lab.require("lab")
+    if not batch.strip():
+        raise JournalError("missing checkpoint batch")
+    timestamp = utc(at)
+    required = {"source_kind", "product", "evaluation_id"}
+    if not required <= set(scores.columns) or not evidence_matches(config, scores):
+        raise JournalError("expected one current live evaluation")
     if (
-        not evidence_matches(config, scores)
-        or set(scores["source_kind"]) != {"live"}
+        set(scores["source_kind"]) != {"live"}
+        or scores["product"].null_count()
+        or scores["evaluation_id"].null_count()
         or scores["product"].n_unique() != 1
         or scores["evaluation_id"].n_unique() != 1
     ):
         raise JournalError("expected one current live evaluation")
     product = str(scores["product"][0])
+    evaluation_id = str(scores["evaluation_id"][0])
+    if product not in _PRODUCTS or not evaluation_id.strip():
+        raise JournalError("expected one current live evaluation")
     stream = "wealth/" + product
     token = stream + "/" + batch
+    policy = _promotion_digest(config)
     source = _score_digest(scores)
-    if not batch.strip():
-        raise JournalError("missing checkpoint batch")
     if previous := lab.get(token):
-        _require_format(previous.data(), _SCORE_FORMAT)
+        if previous.fact.stream != stream or previous.fact.kind != "checkpoint":
+            raise JournalError("batch key already committed with different inputs")
+        prev_data = previous.data()
+        _require_format(prev_data, _SCORE_FORMAT)
         if (
-            previous.data()["input"] != source
-            or previous.data()["prior"] != expected
-            or previous.data()["as_of"] != utc(at)
-            or previous.data()["config"] != config_fingerprint(config)
-            or previous.data()["code"]
+            prev_data["input"] != source
+            or prev_data["prior"] != expected
+            or prev_data["as_of"] != timestamp
+            or prev_data["config"] != config_fingerprint(config)
+            or prev_data["code"]
             != code_identity("grounded_weather_forecast.reports.eprocess")
+            or prev_data.get("promotion") != policy
         ):
             raise JournalError("batch key already committed with different inputs")
         return previous
@@ -208,21 +256,25 @@ def advance(
         store=store,
     )
     sample = quality_rows(scores, board, now=at)
+    sort_cols = [col for col in _QUALITY_SORT_KEYS if col in sample.columns]
+    if sort_cols and not sample.is_empty():
+        sample = sample.sort(sort_cols)
     fact = Fact.json(
         token,
         stream,
         "checkpoint",
         {
             "product": product,
-            "evaluation": scores["evaluation_id"][0],
+            "evaluation": evaluation_id,
             "input": source,
             "format": _SCORE_FORMAT,
             "polars": pl.__version__,
             "resets": store.resets,
             "config": store.config_fingerprint,
             "code": store.code_version,
+            "promotion": policy,
             "prior": expected,
-            "as_of": utc(at),
+            "as_of": timestamp,
             "entries": {key: asdict(value) for key, value in store.entries.items()},
             "comparison": comparison.write_json(),
             "quality": sample.write_json(),
@@ -253,13 +305,16 @@ def record(
             ]
             for key, value in sorted(decision.choices.items())
         ],
-        "undecided": decision.undecided,
+        "undecided": [list(key) for key in sorted(decision.undecided)],
         "verdicts": [asdict(v) for v in decision.verdicts],
     }
     return lab.commit(
         [
             Fact.json(
-                "decision/" + digest(encode(payload)), "decisions", "decision", payload
+                "recorded-decision/" + digest(encode(payload)),
+                "decisions",
+                "decision",
+                payload,
             )
         ]
     )[0]
@@ -314,12 +369,24 @@ def _candidate(
     dataset: str,
     validate_release: ReleaseValidator | None,
 ) -> ModelRelease | None:
-    records = snapshot.records()
-    current = records[0].release if records else None
+    managed = [r for r in snapshot.records() if r.approval_id is not None]
+    latest_overall = managed[0].release if managed else None
+    compatible = [
+        r
+        for r in _approved_records(config, snapshot=snapshot)
+        if r.approval_id is not None
+    ]
+    current = compatible[0].release if compatible else None
+    selections_changed = _selection_payload(proposed.selections) != _selection_payload(
+        proposed.carried
+    )
+    needs_approval = bool(proposed.selections) and (
+        current is None
+        or latest_overall is None
+        or latest_overall["release_id"] != current["release_id"]
+    )
     candidate = None
-    if proposed.selections and _selection_payload(
-        proposed.selections
-    ) != _selection_payload(proposed.carried):
+    if proposed.selections and (selections_changed or needs_approval):
         candidate = _make_release(
             config,
             proposed.selections,
@@ -328,7 +395,7 @@ def _candidate(
             carried_forward=_carried_forward(proposed.carried, proposed.selections),
             promoted_at=snapshot.cutoff,
         )
-        if current and current["release_id"] == candidate.release_id:
+        if latest_overall and latest_overall["release_id"] == candidate.release_id:
             candidate = None
     # Preflight a handoff before committing either the election or its approval.
     # An unchanged election still needs the current release's calibration.
@@ -336,7 +403,7 @@ def _candidate(
         if candidate:
             validate_release(asdict(candidate))
         elif current:
-            validate_release(current)
+            validate_release(MappingProxyType(current))
     return candidate
 
 
@@ -460,13 +527,45 @@ def _decision_payload(
         "choices": [
             [list(key), choice]
             for key, choice in sorted(
-                (tuple(k.split(".")), v)
+                (tuple(k.split(".", maxsplit=2)), v)
                 for k, v in _selection_payload(proposed.selections).items()
             )
         ],
         "verdicts": [asdict(v) for v in proposed.verdicts],
         "undecided": [row._asdict() for row in proposed.undecided],
     }
+
+
+def _check_scanned_scope(
+    runs: tuple[str, ...],
+    products: frozenset[str],
+    scanned: ScoreScanResult,
+    cutoff: datetime,
+    committed_at: datetime,
+) -> None:
+    if {key[0] for key in scanned.slices} != products:
+        raise JournalError("no compatible completed scope")
+    loaded_runs = set(scanned.contexts)
+    if not set(runs) <= loaded_runs:
+        raise JournalError("incompatible evaluation in scope")
+    cutoff_utc = cutoff.astimezone(UTC)
+    commit_utc = committed_at.astimezone(UTC)
+    for slice_cutoff in scanned.cutoffs.values():
+        if slice_cutoff is not None and slice_cutoff.astimezone(UTC) > cutoff_utc:
+            raise JournalError("future evaluation score rows")
+    for frame in scanned.slices.values():
+        if "evaluation_created_at" in frame.columns and not frame.is_empty():
+            created_values = frame["evaluation_created_at"].drop_nulls().unique()
+            for created in created_values.to_list():
+                created_dt: datetime | None = None
+                if isinstance(created, datetime):
+                    created_dt = created
+                elif isinstance(created, str):
+                    created_dt = datetime.fromisoformat(created)
+                if created_dt is not None and (
+                    created_dt.tzinfo is None or created_dt.astimezone(UTC) > commit_utc
+                ):
+                    raise JournalError("future evaluation metadata")
 
 
 def promote(
@@ -497,6 +596,10 @@ def promote(
     previous = lab.get(token)
     if verify_at is not None and (previous is None or previous.seq != verify_at):
         raise JournalError("wrong decision position")
+    if previous is not None and (
+        "inputs" not in previous.data() or "heads" not in previous.data()
+    ):
+        raise JournalError("reused decision ID with non-catalog record")
     files, dataset, products = _verified_inputs(lab, runs, cutoff)
     streams = [
         "releases",
@@ -507,8 +610,12 @@ def promote(
         "datasets",
         "generations",
     ]
-    guards = previous.data()["heads"] if previous else lab.heads(streams)
-    through = previous.data()["through"] if previous else lab.position()
+    if previous is not None:
+        prev_data = previous.data()
+        guards = prev_data["heads"]
+        through = prev_data["through"]
+    else:
+        through, guards = lab.snapshot_heads(streams)
     retained, identities = _matrices(lab, dataset, through, matrices)
     parameters = {
         "runs": list(runs),
@@ -534,8 +641,8 @@ def promote(
     scanned = _load_evidence(
         config, Path("detached"), None, semantics, dataset, frozenset(runs), files
     )
-    if {key[0] for key in scanned.slices} != products:
-        raise JournalError("no compatible completed scope")
+    committed_at = previous.observed if previous else simulated_at or datetime.now(UTC)
+    _check_scanned_scope(runs, products, scanned, cutoff, committed_at)
     proposed = selection.propose(
         config,
         scanned,
@@ -550,7 +657,6 @@ def promote(
     candidate = _candidate(config, proposed, snapshot, dataset, validate_release)
     if _verified_inputs(lab, runs, cutoff)[0] != files:
         raise JournalError("changed score object")
-    committed_at = previous.observed if previous else simulated_at or datetime.now(UTC)
     facts = _proposal_facts(lab, candidate, snapshot, through, committed_at)
     payload = _decision_payload(proposed, through, parameters, guards, dataset, facts)
     decision = Fact.json(token, "decisions", "decision", payload)

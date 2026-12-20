@@ -837,7 +837,9 @@ def station_rows(
         .unique()
     )
     confirmed: list[pl.DataFrame] = []
-    for (issued_at,), rows in history.drop_nulls("issued_at").group_by("issued_at"):
+    for (issued_at,), rows in history.drop_nulls("issued_at").group_by(
+        "issued_at", maintain_order=True
+    ):
         issue = issued_at.isoformat()
         if issue in excluded:
             continue

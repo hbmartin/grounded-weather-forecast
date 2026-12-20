@@ -78,8 +78,13 @@ def evaluation_truth_prefixes(
 ) -> dict[str, TruthPrefix]:
     key = "forecast_date" if daily else "valid_time"
     columns = [
-        truth_column_for(variable, semantics[variable.name]) for variable in variables
+        column
+        for variable in variables
+        if (column := truth_column_for(variable, semantics[variable.name]))
+        in matrix.columns
     ]
+    if not columns:
+        return {}
     ends = matrix.select(
         pl.col(key).filter(pl.col(column).is_finite()).max().alias(column)
         for column in columns
@@ -187,9 +192,13 @@ def read_receipt(
             return None
         prefixes = _read_prefixes(raw["truth"])
         evaluation_id, product = raw["evaluation_id"], raw["product"]
-        if not isinstance(evaluation_id, str) or (
-            product not in ("hourly", "daily")
-            and not (allow_minutely and product == "minutely")
+        if (
+            not isinstance(evaluation_id, str)
+            or not evaluation_id
+            or (
+                product not in ("hourly", "daily")
+                and not (allow_minutely and product == "minutely")
+            )
         ):
             return None
         return ScoreReceipt(evaluation_id, product, when, prefixes)

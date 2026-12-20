@@ -663,6 +663,25 @@ schema migration.
 
 ---
 
+## Isolated Option B rehearsal roots
+
+Opt-in Option B rehearsal tools (`scripts/option_b.py` and the `--shadow-journal`,
+`--managed-journal`, `--lab-journal`, and `--runtime-journal` CLI flags) write
+exclusively inside caller-supplied private roots outside `data/`, `artifacts/`,
+and `reports/` while production remains under `release: hold` (see
+[ADR 0009](../adr/0009-option-b-rehearsal-stores-and-scoped-elections.md)):
+
+| Path inside rehearsal root | Contents |
+|---|---|
+| `runtime.sqlite`, `lab.sqlite` | append-only hash-chained v1 SQLite fact logs with stream `heads` and monotonic writer `generation` |
+| `runtime.json`, `lab.json`, `shadow.json` | private writer/reader binding JSON files (`purpose`, resolved DB path, `station`, `database_id`, `generation`) |
+| `objects/<sha256>` | immutable content-addressed Lab artifacts (pinned datasets, fold partitions, published scores, receipts) |
+| `calibration/<release_id>/` | verified Runtime calibration copies installed from Lab; damaged directories moved aside with `.damaged-*` suffix during recovery |
+| `projection.json` | Runtime cursor pinning the owning database and checksums of rebuilt `data/predict_history.parquet`, `data/served_forecasts/`, and `artifacts/active_release.json` |
+| `snapshot.json`, `restored.json`, `recovery.json` | backup completion marker, restore lineage marker, and backup-media recovery metadata (not copied into restored live roots) |
+
+---
+
 ## Backup priority
 
 If you back up only some of this:

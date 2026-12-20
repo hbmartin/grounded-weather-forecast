@@ -43,6 +43,28 @@ def stamp(path: Path) -> Stamp:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+_GIT_LOCAL_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+)
+
+
+def _sync_dir(directory: Path) -> None:
+    if os.name != "posix":
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def members(folder: Path) -> list[Path]:
     if folder.is_symlink():
         raise ValueError(f"linked snapshot source: {folder}")
@@ -50,8 +72,8 @@ def members(folder: Path) -> list[Path]:
         return [
             file
             for child in sorted(folder.iterdir())
+            if not child.name.endswith(".lock")
             for file in members(child)
-            if not file.name.endswith(".lock")
         ]
     stamp(folder)
     return [folder]
@@ -122,9 +144,12 @@ def backup(source: Path, destination: Path) -> None:
 
 
 def git_output(project: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCAL_ENV}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
     return subprocess.check_output(  # noqa: S603
         ["git", "-C", str(project), *args],  # noqa: S607
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        env=env,
+        timeout=60,
         text=True,
     ).strip()
 
@@ -154,19 +179,9 @@ def checkout_revision(project: Path) -> str:
     return git_output(project, "rev-parse", "--verify", "HEAD")
 
 
-def capture(project: Path, runtime: Path, output: Path) -> dict[str, Any]:
-    if output.is_symlink():
-        raise ValueError("linked output directory")
-    project = project.resolve(strict=True)
-    runtime = runtime.resolve(strict=True)
-    output = output.resolve()
-    if any(output.is_relative_to(ROOT / name) for name in (".cache", "site", "docs")):
-        raise ValueError(
-            "private snapshots cannot go in documentation or build directories"
-        )
-    config = project / "config.toml"
-    initial = stamp(config)
-    raw = tomllib.loads(config.read_text(encoding="utf-8"))
+def _resolve_roots(
+    project: Path, runtime: Path, raw: dict[str, Any], output: Path
+) -> tuple[dict[str, Path], dict[str, Path]]:
     roots = {
         "project": project,
         "data": project / raw.get("dataset", {}).get("dir", "data"),
@@ -187,22 +202,54 @@ def capture(project: Path, runtime: Path, output: Path) -> dict[str, Any]:
         for p in (runtime, *roots.values(), *(db.parent for db in sources.values()))
     ):
         raise ValueError("snapshot destination must be outside input roots")
-    revision = checkout_revision(project)
-    before, absent = inventory(roots)
+    return roots, sources
+
+
+def _check_required_and_space(
+    output: Path, before: dict[str, Stamp], sources: dict[str, Path]
+) -> tuple[int, int]:
     for required in (
         "data/manifest.json",
         "data/predict_history.parquet",
         "project/forecast.json",
+        "project/uv.lock",
         "artifacts/active_release.json",
     ):
         if required not in before:
             raise ValueError(f"missing required baseline member: {required}")
     free = shutil.disk_usage(output.parent).free
-    total = sum(value[2] for value in before.values()) + sum(
-        stamp(db)[2] for db in sources.values()
+    wal_bytes = sum(
+        wal.stat().st_size
+        for db in sources.values()
+        if (wal := Path(f"{db}-wal")).is_file()
+    )
+    total = (
+        sum(value[2] for value in before.values())
+        + sum(stamp(db)[2] for db in sources.values())
+        + wal_bytes
     )
     if free < 2 * total:
         raise ValueError("insufficient room for snapshot and restore")
+    return free, total
+
+
+def capture(project: Path, runtime: Path, output: Path) -> dict[str, Any]:
+    if output.is_symlink():
+        raise ValueError("linked output directory")
+    project = project.resolve(strict=True)
+    runtime = runtime.resolve(strict=True)
+    output = output.resolve()
+    if any(output.is_relative_to(ROOT / name) for name in (".cache", "site", "docs")):
+        raise ValueError(
+            "private snapshots cannot go in documentation or build directories"
+        )
+    config = project / "config.toml"
+    initial = stamp(config)
+    raw = tomllib.loads(config.read_text(encoding="utf-8"))
+    roots, sources = _resolve_roots(project, runtime, raw, output)
+    revision = checkout_revision(project)
+    before, absent = inventory(roots)
+    free, total = _check_required_and_space(output, before, sources)
     output.mkdir(mode=0o700)
     metadata: dict[str, Any] = {
         "schema": 1,
@@ -251,10 +298,14 @@ def capture(project: Path, runtime: Path, output: Path) -> dict[str, Any]:
         entry["bytes"] for entry in metadata["files"].values()
     )
     staged = output / "inventory.partial"
-    staged.write_text(
-        json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    with staged.open("wb") as stream:
+        stream.write(
+            (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        )
+        stream.flush()
+        os.fsync(stream.fileno())
     staged.replace(output / "inventory.json")
+    _sync_dir(output)
     return metadata
 
 

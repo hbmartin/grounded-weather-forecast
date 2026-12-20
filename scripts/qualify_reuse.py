@@ -2,27 +2,55 @@
 
 import argparse
 import json
+import multiprocessing
+import os
 import resource
+import shutil
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import chdir
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-import polars as pl
-from qualify_baseline import validate_fixture
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-from grounded_weather_forecast.backtest import engine
-from grounded_weather_forecast.blenders.registry import get_factory
-from grounded_weather_forecast.config import Config, load_config
-from grounded_weather_forecast.contracts import hourly_variable
-from grounded_weather_forecast.fold_catalog import evaluate
-from grounded_weather_forecast.journal import Journal, JournalError, digest
-from grounded_weather_forecast.lab_catalog import Artifact
-from grounded_weather_forecast.recovery_drill import _inputs
+_THREADS = (
+    "POLARS_MAX_THREADS",
+    "RAYON_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+for _var in _THREADS:
+    os.environ.setdefault(_var, "1")
+os.environ.setdefault("TZ", "UTC")
+
+import polars as pl  # noqa: E402
+import pyarrow as pa  # noqa: E402
+from qualify_baseline import validate_fixture  # noqa: E402
+
+from grounded_weather_forecast.backtest import engine  # noqa: E402
+from grounded_weather_forecast.blenders.registry import get_factory  # noqa: E402
+from grounded_weather_forecast.config import Config, load_config  # noqa: E402
+from grounded_weather_forecast.contracts import hourly_variable  # noqa: E402
+from grounded_weather_forecast.fold_catalog import evaluate  # noqa: E402
+from grounded_weather_forecast.journal import (  # noqa: E402
+    Journal,
+    JournalError,
+    digest,
+)
+from grounded_weather_forecast.lab_catalog import Artifact  # noqa: E402
+from grounded_weather_forecast.recovery_drill import _inputs  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass
@@ -103,7 +131,9 @@ def _measure(
         raise JournalError("unchanged work was fitted again")
     if scenario == "append" and (not result.reused or not counts.fits):
         raise JournalError("expected reuse and an updated tail")
-    if scenario == "correction" and not counts.fits:
+    if scenario == "correction" and (
+        result.reused != 0 or counts.fits != reference.fits
+    ):
         raise JournalError("missed changed truth")
     if scenario == "interrupted" and (
         result.reused != 1 or counts.fits != reference.fits
@@ -124,32 +154,45 @@ def _measure(
     }
 
 
-def _run(
-    matrix: pl.DataFrame, config: Config, request: engine.BacktestRequest, folder: Path
-) -> list[dict[str, Any]]:
-    folder.mkdir(mode=0o700)
-    store = Journal.create(folder / "lab.sqlite", "lab", "fixture")
-    partial = matrix.filter(pl.col("issue_time") < pl.col("issue_time").max())
-    truth = "t__temp_c__inst"
-    first = matrix.filter(pl.col(truth).is_finite())["valid_time"].min()
-    corrected = matrix.with_columns(
-        pl.when(pl.col("valid_time") == first)
-        .then(pl.col(truth) + 1.0)
-        .otherwise(pl.col(truth))
-        .alias(truth)
-    )
-    cases = [
-        ("cold", partial),
-        ("unchanged", partial),
-        ("append", matrix),
-        ("correction", corrected),
-    ]
-    results = [_measure(store, frame, request, config, case) for case, frame in cases]
-    recovery = folder / "restart"
-    recovery.mkdir()
-    interrupted = Journal.create(recovery / "lab.sqlite", "lab", "fixture")
-    results.append(_measure(interrupted, matrix, request, config, "interrupted"))
-    return results
+def _trial_worker(
+    output: Path,
+    trial_name: str,
+    matrix_path: Path,
+    config_path: Path,
+    methods: tuple[str, ...],
+) -> tuple[list[dict[str, Any]], int]:
+    pa.set_cpu_count(1)
+    pa.set_io_thread_count(1)
+    config = load_config(config_path)
+    matrix = pl.read_parquet(matrix_path, glob=False)
+    request = engine.BacktestRequest((hourly_variable("temp_c"),), methods)
+    with chdir(output):
+        folder = Path(trial_name)
+        folder.mkdir(mode=0o700)
+        store = Journal.create(folder / "lab.sqlite", "lab", "fixture")
+        partial = matrix.filter(pl.col("issue_time") < pl.col("issue_time").max())
+        truth = "t__temp_c__inst"
+        first = matrix.filter(pl.col(truth).is_finite())["valid_time"].min()
+        corrected = matrix.with_columns(
+            pl.when(pl.col("valid_time") == first)
+            .then(pl.col(truth) + 1.0)
+            .otherwise(pl.col(truth))
+            .alias(truth)
+        )
+        cases = [
+            ("cold", partial),
+            ("unchanged", partial),
+            ("append", matrix),
+            ("correction", corrected),
+        ]
+        results = [
+            _measure(store, frame, request, config, case) for case, frame in cases
+        ]
+        recovery = folder / "restart"
+        recovery.mkdir()
+        interrupted = Journal.create(recovery / "lab.sqlite", "lab", "fixture")
+        results.append(_measure(interrupted, matrix, request, config, "interrupted"))
+        return results, pl.thread_pool_size()
 
 
 def qualify(pair: Path, output: Path) -> dict[str, Any]:
@@ -161,28 +204,60 @@ def qualify(pair: Path, output: Path) -> dict[str, Any]:
     inputs = json.loads((pair / "comparison.json").read_bytes())["inputs"]
     if digest(config_path.read_bytes()) != inputs["config.toml"]:
         raise JournalError("fixture config differs")
-    config = load_config(config_path)
     path = "data/hourly_matrix_live.parquet"
     artifact = Artifact.read(source / path)
     if artifact.sha256 != facts["dataset_sha256"][path]:
         raise JournalError("changed fixture matrix")
-    matrix = pl.read_parquet(artifact.path, glob=False)
-    artifact.verify()
     methods = tuple(dict.fromkeys(row["method_id"] for row in facts["scores"]))
-    request = engine.BacktestRequest((hourly_variable("temp_c"),), methods)
-    if output.is_symlink() or output.resolve().is_relative_to(pair):
-        raise JournalError("use a new directory outside the pair")
+    if (
+        output.is_symlink()
+        or output.resolve().is_relative_to(pair)
+        or any(
+            output.resolve().is_relative_to(ROOT / name)
+            for name in (".cache", "site", "docs")
+        )
+    ):
+        raise JournalError("use a new directory outside the pair and repo build trees")
     output = output.resolve()
     output.mkdir(mode=0o700)
-    with chdir(output):
-        trials = [_run(matrix, config, request, Path(str(i))) for i in range(3)]
+    # Mount the verified fixture data directory so dataset_fingerprint resolves
+    # to the real fixture generation rather than silently falling back to "unknown".
+    data_dir = output / "data"
+    data_dir.mkdir(mode=0o700)
+    for rel, expected_sha in facts["dataset_sha256"].items():
+        rel_path = Path("data/manifest.json") if rel == "manifest.json" else Path(rel)
+        src_file = source / rel_path
+        dst_file = output / rel_path
+        shutil.copyfile(src_file, dst_file)
+        if digest(dst_file.read_bytes()) != expected_sha:
+            raise JournalError("changed fixture dataset member")
+    env_threads = {**dict.fromkeys(_THREADS, "1"), "TZ": "UTC"}
+    trials: list[list[dict[str, Any]]] = []
+    threads = 1
+    with patch.dict(os.environ, env_threads):
+        for i in range(3):
+            with ProcessPoolExecutor(
+                max_workers=1, mp_context=multiprocessing.get_context("spawn")
+            ) as executor:
+                trial, threads = executor.submit(
+                    _trial_worker,
+                    output,
+                    str(i),
+                    Path(artifact.path),
+                    config_path,
+                    methods,
+                ).result()
+            trials.append(trial)
     result = {
         "build": facts["build"],
         "matrix": artifact.sha256,
+        "dataset_fingerprint": facts["dataset"]["fingerprint"],
         "trials": trials,
-        "threads": pl.thread_pool_size(),
+        "threads": threads,
     }
-    (output / "reuse.json").write_text(json.dumps(result, indent=2) + "\n")
+    staged = output / "reuse.partial"
+    staged.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    staged.replace(output / "reuse.json")
     return result
 
 
