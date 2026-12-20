@@ -44,6 +44,7 @@ from grounded_weather_forecast.contracts import (
     BlendResult,
     FloatArray,
     ForecastMatrix,
+    MixedProvenanceError,
     Product,
     SupervisedSlice,
     TruthSemantics,
@@ -107,7 +108,12 @@ from grounded_weather_forecast.serve.schema import (
     HourlyPoint,
     MinutelyPoint,
 )
-from grounded_weather_forecast.serve.score_pool import FrozenPool, PoolContext, PoolKey
+from grounded_weather_forecast.serve.score_pool import (
+    CalibrationIntegrityError,
+    FrozenPool,
+    PoolContext,
+    PoolKey,
+)
 from grounded_weather_forecast.serve.selection import (
     DEGRADED_METHODS,
     FALLBACK_METHOD,
@@ -300,6 +306,8 @@ def _stateful_blender(
     config: Config,
     product: str,
     variable_name: str,
+    *,
+    dataset_id: str | None = None,
 ) -> Blender:
     """Warm-started online experts: validate state, advance its cursors, save.
 
@@ -316,7 +324,7 @@ def _stateful_blender(
     )
 
     store = ArtifactStore(config.artifacts_dir / "state")
-    fingerprint = dataset_fingerprint(config)
+    fingerprint = dataset_id if dataset_id is not None else dataset_fingerprint(config)
     blender = None
     try:
         _, state = store.load_latest_state(
@@ -356,6 +364,7 @@ def _fit_methods(
     issue_time: datetime | None = None,
     fit_diagnostics: FitDiagnostics | None = None,
     detached: bool = False,
+    dataset_id: str | None = None,
 ) -> tuple[dict[str, BlendResult], ForecastMatrix] | None:
     """Fit each needed method on history and predict the snapshot's rows."""
     product = "daily" if daily else "hourly"
@@ -386,7 +395,12 @@ def _fit_methods(
     for method_id in sorted(method_ids):
         if not detached and config is not None and method_id in _STATEFUL_METHODS:
             blender = _stateful_blender(
-                method_id, slice_, config, product, variable.name
+                method_id,
+                slice_,
+                config,
+                product,
+                variable.name,
+                dataset_id=dataset_id,
             )
         elif method_id == RAIN_AMOUNT_METHOD:
             from grounded_weather_forecast.blenders.orographic import (  # noqa: PLC0415
@@ -409,6 +423,7 @@ def _fit_methods(
                 variable=variable.name,
                 config=config,
                 issue_time=issue_time,
+                dataset_id=dataset_id,
             )
         results[method_id] = blender.predict(x)
     return results, x
@@ -766,6 +781,8 @@ def _blend_variable(
         force_method=force_method,
         rain_prior_available=rain_prior_available,
     )
+    dresser_context = getattr(dresser, "context", None)
+    dataset_id = dresser_context.dataset if dresser_context is not None else None
     fitted = _fit_methods(
         train,
         predict_frame,
@@ -777,6 +794,7 @@ def _blend_variable(
         config=config,
         issue_time=issue_time,
         fit_diagnostics=fit_diagnostics,
+        dataset_id=dataset_id,
     )
     if fitted is None:
         if fit_diagnostics is not None:
@@ -819,36 +837,17 @@ def _blend_variable(
         not (variable.name in RAIN_VARIABLES and selection.degraded)
         for selection in chosen
     )
-    quantile_sources: tuple[str | None, ...] | None = None
-    if dresser is not None:
-        # Dressing is strictly additive; any failure leaves the bare points.
-        try:
-            quantile_sources = dress_variable(
-                dresser,
-                variable,
-                semantics,
-                chosen,
-                lead_buckets,
-                point,
-                quantiles,
-                eligible_rows=eligible_rows,
-            )
-        except (OSError, ValueError, pl.exceptions.PolarsError):
-            quantile_sources = None
-    if recalibrator is not None:
-        # Recalibration touches only rows with native quantiles; dressed rows
-        # are already split-conformal and keep their label and values.
-        with suppress(OSError, ValueError, pl.exceptions.PolarsError):
-            quantile_sources = recalibrate_variable(
-                recalibrator,
-                variable,
-                semantics,
-                chosen,
-                lead_buckets,
-                quantiles,
-                quantile_sources,
-                eligible_rows=eligible_rows,
-            )
+    quantile_sources = _apply_calibration(
+        dresser,
+        recalibrator,
+        variable,
+        semantics,
+        chosen,
+        lead_buckets,
+        point,
+        quantiles,
+        eligible_rows,
+    )
     for index, selection in enumerate(chosen):
         if variable.name in RAIN_VARIABLES and selection.degraded:
             quantiles[index] = {}
@@ -1951,6 +1950,120 @@ def issue_policy(config: Config, inputs: ReplayInputs) -> Forecast:
     return _run_policy(config, inputs, force_method=None, detached=False)
 
 
+def _apply_calibration(
+    dresser: ResidualDresser | None,
+    recalibrator: QuantileRecalibrator | None,
+    variable: VariableSpec,
+    semantics: TruthSemantics,
+    chosen: list[Selection],
+    lead_buckets: list[str | None],
+    point: FloatArray,
+    quantiles: list[dict[str, float]],
+    eligible_rows: tuple[bool, ...],
+) -> tuple[str | None, ...] | None:
+    quantile_sources: tuple[str | None, ...] | None = None
+    if dresser is not None:
+        try:
+            quantile_sources = dress_variable(
+                dresser,
+                variable,
+                semantics,
+                chosen,
+                lead_buckets,
+                point,
+                quantiles,
+                eligible_rows=eligible_rows,
+            )
+        except (MixedProvenanceError, CalibrationIntegrityError):
+            raise
+        except (OSError, ValueError, pl.exceptions.PolarsError):
+            quantile_sources = None
+    if recalibrator is not None:
+        try:
+            quantile_sources = recalibrate_variable(
+                recalibrator,
+                variable,
+                semantics,
+                chosen,
+                lead_buckets,
+                quantiles,
+                quantile_sources,
+                eligible_rows=eligible_rows,
+            )
+        except (MixedProvenanceError, CalibrationIntegrityError):
+            raise
+        except (OSError, ValueError, pl.exceptions.PolarsError):
+            pass
+    return quantile_sources
+
+
+def _validate_live_frame(frame: pl.DataFrame, *, require_column: bool) -> None:
+    if frame.is_empty():
+        return
+    if "source_kind" not in frame.columns:
+        if require_column:
+            raise ValueError("policy replay requires live training inputs")
+        return
+    kinds = set(frame["source_kind"].drop_nulls().unique().to_list())
+    if len(kinds) > 1:
+        msg = f"policy replay mixes source kinds {sorted(map(str, kinds))}"
+        raise MixedProvenanceError(msg)
+    if frame["source_kind"].null_count() or kinds != {"live"}:
+        raise ValueError("policy replay requires live inputs")
+
+
+def _validate_policy_pools(inputs: ReplayInputs, issue: datetime) -> None:
+    signatures = {
+        "hourly": (
+            frozenset(matrix_sources(inputs.training.hourly)),
+            matrix_feature_columns(inputs.training.hourly),
+        ),
+        "daily": (
+            frozenset(matrix_sources(inputs.training.daily)),
+            matrix_feature_columns(inputs.training.daily),
+        ),
+    }
+    for key, pool in inputs.pools.items():
+        expected_signature = signatures.get(key[0])
+        if (
+            pool.available_at > issue
+            or pool.dataset != inputs.training.fingerprint
+            or pool.fingerprint() != pool.checksum
+            or "method_id" not in pool.frame.columns
+            or tuple(pool.frame.columns) != key[4]
+            or not set(pool.frame["method_id"]) <= key[3]
+            or (
+                pool.signature is not None
+                and expected_signature is not None
+                and pool.signature != expected_signature
+            )
+        ):
+            raise CalibrationIntegrityError("future or inconsistent calibration inputs")
+
+
+def _validate_snapshot_clocks(snapshot: Snapshot, issue: datetime) -> None:
+    for frame in (snapshot.hourly, snapshot.daily, snapshot.minutely):
+        for clock in ("issue_time", "fetched_at", "completed_at"):
+            if (
+                clock in frame.columns
+                and frame.filter(
+                    pl.col(clock).is_null() | (pl.col(clock) > issue)
+                ).height
+            ):
+                raise ValueError("unavailable provider data at issue")
+    for frame in (snapshot.hourly, snapshot.daily):
+        if (
+            "issue_time" in frame.columns
+            and frame.filter(pl.col("issue_time") != issue).height
+        ):
+            raise ValueError("unavailable provider data at issue")
+    for name in snapshot.hourly.columns:
+        if (name.startswith("age__") or name.endswith("__age_min")) and (
+            snapshot.hourly.filter(pl.col(name).is_finite() & (pl.col(name) < 0)).height
+        ):
+            raise ValueError("unavailable provider data at issue")
+
+
 def _run_policy(
     config: Config, inputs: ReplayInputs, *, force_method: str | None, detached: bool
 ) -> Forecast:
@@ -1965,36 +2078,19 @@ def _run_policy(
         )
     ):
         raise ValueError("future or naive policy inputs")
-    for key, pool in inputs.pools.items():
-        if (
-            pool.available_at > issue
-            or pool.dataset != inputs.training.fingerprint
-            or pool.fingerprint() != pool.checksum
-            or tuple(pool.frame.columns) != key[4]
-            or not set(pool.frame["method_id"]) <= key[3]
-        ):
-            raise ValueError("future or inconsistent calibration inputs")
+    _validate_policy_pools(inputs, issue)
     for frame in (inputs.training.hourly, inputs.training.daily):
-        if (
-            not frame.is_empty()
-            and "source_kind" in frame.columns
-            and set(frame["source_kind"]) != {"live"}
-        ):
-            raise ValueError("policy replay requires live training inputs")
-    for frame in (snapshot.hourly, snapshot.daily, snapshot.minutely):
-        for clock in ("issue_time", "fetched_at", "completed_at"):
-            if (
-                clock in frame.columns
-                and frame.filter(
-                    pl.col(clock).is_null() | (pl.col(clock) > issue)
-                ).height
-            ):
-                raise ValueError("unavailable provider data at issue")
-    if any(
-        s.training_cutoff is not None and s.training_cutoff > issue
-        for s in inputs.selections.values()
-    ):
-        raise ValueError("training cutoff follows issuance")
+        _validate_live_frame(frame, require_column=True)
+    for frame in (snapshot.hourly, snapshot.daily):
+        _validate_live_frame(frame, require_column=True)
+    _validate_live_frame(snapshot.minutely, require_column=False)
+    _validate_snapshot_clocks(snapshot, issue)
+    for selection in inputs.selections.values():
+        if selection.training_cutoff is not None:
+            if selection.training_cutoff.utcoffset() is None:
+                raise ValueError("future or naive policy inputs")
+            if selection.training_cutoff > issue:
+                raise ValueError("training cutoff follows issuance")
     return _calculate(
         config,
         inputs.selections,

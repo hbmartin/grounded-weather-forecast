@@ -29,7 +29,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 # Resolve sibling tooling explicitly, including under -P, -I, and PYTHONSAFEPATH.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -92,7 +92,7 @@ def digest_payload(payload: object) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def dashboard_payload(path: Path) -> object:
+def dashboard_payload(path: Path) -> dict[str, Any]:
     match = re.search(
         r'<script[^>]*id="dashboard-data"[^>]*>(.*?)</script>',
         path.read_text(),
@@ -100,7 +100,10 @@ def dashboard_payload(path: Path) -> object:
     )
     if match is None:
         raise RuntimeError("dashboard payload missing")
-    return json.loads(match.group(1))
+    payload = json.loads(match.group(1))
+    if not isinstance(payload, dict):
+        raise RuntimeError("dashboard payload must be a JSON object")
+    return payload
 
 
 def canonical_markdown(markdown: str) -> str:
@@ -120,9 +123,10 @@ def worker(source: Path, fixtures: Path, workload: str, policy: str) -> dict:
     import grounded_weather_forecast.evaluation as evaluation
     from grounded_weather_forecast.config import load_config
 
-    evaluation.code_identity = lambda: "code-fixed"
-    evaluation.config_fingerprint = lambda _: "config-fixed"
-    evaluation.dataset_fingerprint = lambda _: "dataset-fixed"
+    evaluation_module = cast(Any, evaluation)
+    evaluation_module.code_identity = lambda: "code-fixed"
+    evaluation_module.config_fingerprint = lambda _: "config-fixed"
+    evaluation_module.dataset_fingerprint = lambda _: "dataset-fixed"
     import grounded_weather_forecast.serve.selection as selection
 
     if not Path(selection.__file__).is_relative_to(source):
@@ -140,16 +144,16 @@ def worker(source: Path, fixtures: Path, workload: str, policy: str) -> dict:
         kwargs.update(parallel=parallel, low_memory=low_memory)
         return real_scan(path, **kwargs)
 
-    pl.scan_parquet = scan
+    cast(Any, pl).scan_parquet = scan
     from grounded_weather_forecast.backtest import scores as score_module
 
     real_load = score_module.load_scores
 
     def load(path: Path | str, **kwargs: Any) -> pl.DataFrame:
         reads.append(Path(path).name)
-        return real_load(path, **kwargs)
+        return real_load(Path(path), **kwargs)
 
-    score_module.load_scores = load
+    cast(Any, score_module).load_scores = load
     config = load_config(fixtures / "config.toml")
     with tempfile.TemporaryDirectory(prefix="score-reader-worker-") as temporary:
         directory = Path(temporary)
@@ -193,6 +197,8 @@ def worker(source: Path, fixtures: Path, workload: str, policy: str) -> dict:
             )
             dashboard.write_dashboard = partial(dashboard.write_dashboard, now=moment)
         started = time.perf_counter()
+        payload: dict[str, Any]
+        report_tables: dict[str, str] | None = None
         if workload in WORKLOADS[:2]:
             selected = selection.select_methods(config, fixtures / scenario)
             payload = selection._selection_payload(selected)
@@ -205,11 +211,12 @@ def worker(source: Path, fixtures: Path, workload: str, policy: str) -> dict:
                 code = _cmd_report(config)
             if code != 0:
                 raise RuntimeError(f"report exited {code}")
+            report_tables = {
+                path.name: path.read_text()
+                for path in sorted(config.reports_dir.glob("leaderboard_*.md"))
+            }
             payload = {
-                "tables": {
-                    path.name: path.read_text()
-                    for path in sorted(config.reports_dir.glob("leaderboard_*.md"))
-                },
+                "tables": report_tables,
                 "charts": dashboard_payload(config.reports_dir / "dashboard.html")[
                     "charts"
                 ],
@@ -217,10 +224,10 @@ def worker(source: Path, fixtures: Path, workload: str, policy: str) -> dict:
         seconds = time.perf_counter() - started
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         rendered_digest = digest_payload(payload)
-        if workload == "report":
+        if report_tables is not None:
             payload["tables"] = {
                 name: canonical_markdown(markdown)
-                for name, markdown in payload["tables"].items()
+                for name, markdown in report_tables.items()
             }
         return {
             "workload": workload,
@@ -324,7 +331,7 @@ def collect(
             for name in SCENARIOS
         }
         environment = os.environ | THREADS
-        payloads = {}
+        payloads: dict[str, Any] = {}
         for workload in WORKLOADS:
             for repetition in range(args.runs):
                 for variant, policies in (

@@ -1,11 +1,14 @@
-# Option B baseline and comparison
+# Option B qualification and release review
 
 **B0 freezes the deployed evidence. B1 measures changes between committed
 revisions.** A successful comparison on generated data says nothing about
 whether the current reader can safely replace an older writer on a live
 installation. Keep the two results separate. See
-[ADR 0008](adr/0008-qualify-before-replacing-writers.md) for the proposed
-decisions and [CLI reference](reference/cli.md#offline-qualification-tools)
+[ADR 0008](adr/0008-qualify-before-replacing-writers.md) for the B0/B1
+qualification boundary,
+[ADR 0009](adr/0009-option-b-rehearsal-stores-and-scoped-elections.md) for the
+B2–B9 isolated rehearsal schema and scoped election rules, and
+[CLI reference](reference/cli.md#offline-qualification-tools)
 for arguments, scope and failure modes.
 
 ## B0 record for 19 December 2026
@@ -198,13 +201,19 @@ still reports `release` as `hold`.
    acknowledgement independently. Compare the returned evidence cursor to
    the Runtime position. A backup of SQLite alone omits referenced files.
 5. **B6.** Use the decision position from an isolated backtest with
-   `decision --position SEQ --config FILE`. Check policy identity, choices,
-   gate reasons, station cohorts and checkpoint history. Render the same
-   event twice with `report --lab-journal` and compare the checkpoint.
-6. **B7.** Use `prepare_current` and `replay_policy` to check the activated
-   selections and calibration receipts at issue time. Compare attribution
-   and interval bytes as well as point values. A missing receipt on an
-   activated plan blocks serving. A store without a plan uses no loose scores.
+   `decision --position SEQ --config FILE`. This replays the scoped election
+   from the retained dataset, score receipts, station cohorts, and approval
+   prefix (without reading persisted `seq_mcs` checkpoints; see
+   [ADR 0009](adr/0009-option-b-rehearsal-stores-and-scoped-elections.md)) and
+   prints `{"verified": SEQ, "approval": SEQ | null}`. Render the same event
+   twice with `report --lab-journal` and inspect the Lab's separate checkpoint
+   stream via `audit`.
+6. **B7.** Use `issue_current` (single-pass managed issuance) or
+   `prepare_current` and `replay_policy` to check the activated selections and
+   calibration receipts at issue time. Compare attribution and interval bytes
+   as well as point values. A missing receipt or calibration integrity fault on
+   an activated plan fails closed and blocks serving. A store without a
+   compatible plan uses no loose scores.
 7. **B8.** Run `backtest --lab-journal LAB --runtime-journal RUNTIME` cold,
    interrupted and warm against identical inputs. Check product outcomes,
    work receipts, fit counts, ordered rows and manifest membership. Keep all
@@ -279,13 +288,25 @@ has adjudicated the identity changes. Never exclude them from the comparator.
 The separate approval exercise covered 508 release records and 117 historical
 cutoffs. These observations cover one frozen source set and one generated case.
 
-Before a production decision, require reconciliation of all supported formats,
-the remaining consumer and scheduler migrations, an independent backup of
-both stores and their artifacts, and a timed rollback to a verified previous
-installation. Proposed observation windows are seven consecutive shadow days
-including maintenance, a further maintenance cycle after handoff, representative
-30-day scientific replay including outages and clock changes, then seven days
-and two maintenance cycles after the final switch. Record exclusions, actual
-fit counts, resource use and the maintainer's decision. Keep the legacy paths
-and the current schedule until these checks pass. Defer the process split
-until the monolith has qualified.
+Before a production decision, require:
+
+* **Remaining pre-cutover scale work** (tracked under `release: hold` in
+  [ADR 0009](adr/0009-option-b-rehearsal-stores-and-scoped-elections.md)):
+  replace full-stream O(N) `project()` rebuilds and dual JSON storage in the
+  schemaless rehearsal log, replace per-activation full score Parquet copies in
+  Runtime calibration with compact residual snapshots, implement superseded
+  Lab score/partition pruning with reader leases (unbounded Lab retention is
+  currently rehearsal-only), and measure fold reuse on production-sized hourly,
+  daily, and minutely windows (hardening already eliminated double model fitting
+  in managed issuance, switched Lab checkpoint scoring to compact readers,
+  streamed fold case hashing, and added per-fold minutely content keys).
+* **Operational and scientific sign-off:** reconciliation of all supported
+  formats, the remaining consumer and scheduler migrations, an independent
+  backup of both stores and their artifacts, and a timed rollback to a verified
+  previous installation. Proposed observation windows are seven consecutive
+  shadow days including maintenance, a further maintenance cycle after handoff,
+  representative 30-day scientific replay including outages and clock changes,
+  then seven days and two maintenance cycles after the final switch. Record
+  exclusions, actual fit counts, resource use and the maintainer's decision.
+  Keep the legacy paths and the current schedule until these checks pass. Defer
+  the process split until the monolith has qualified.

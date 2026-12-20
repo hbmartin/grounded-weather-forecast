@@ -4171,7 +4171,7 @@ def test_blocked_gate_measurements_do_not_rotate_approval(
         monkeypatch.setattr(
             selection_module,
             "live_evidence",
-            lambda *_a: selection_module.LiveEvidence(
+            lambda *_a, n=n, live_mae=live_mae: selection_module.LiveEvidence(
                 pl.DataFrame(
                     {
                         "product": [key[0]],

@@ -1,5 +1,6 @@
 """Offline, portable recovery sets. Never install a public document or scheduler."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -7,6 +8,8 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Self
+
+import pyarrow.parquet as pq
 
 from grounded_weather_forecast.dataset.matrix import (
     DatasetManifest,
@@ -19,6 +22,7 @@ from grounded_weather_forecast.journal import (
     Fact,
     Journal,
     JournalError,
+    _sync_directory,
     digest,
     encode,
 )
@@ -30,11 +34,48 @@ from grounded_weather_forecast.lab_catalog import (
 )
 
 
-def _write(path: Path, fields: object) -> None:
-    with path.open("xb") as stream:
-        stream.write(encode(fields))
-        stream.flush()
-        os.fsync(stream.fileno())
+def _write_bytes_exclusive(path: Path, raw: bytes) -> None:
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(path)
+    stage: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stage = Path(stream.name)
+        os.link(stage, path)
+        _sync_directory(path.parent)
+    finally:
+        if stage is not None:
+            stage.unlink(missing_ok=True)
+
+
+def _write(path: Path, data: object) -> None:
+    _write_bytes_exclusive(path, encode(data))
+
+
+def _copy_file_durable(source: Path, target: Path) -> None:
+    shutil.copyfile(source, target)
+    with target.open("rb") as handle:
+        os.fsync(handle.fileno())
+
+
+def _read_json_object(path: Path, message: str) -> dict[str, Any]:
+    if path.is_symlink():
+        raise JournalError(message)
+    try:
+        loaded = json.loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise JournalError(message) from exc
+    if not isinstance(loaded, dict):
+        raise JournalError(message)
+    return loaded
 
 
 def _new(path: Path, source: Path | None = None) -> Path:
@@ -46,18 +87,26 @@ def _new(path: Path, source: Path | None = None) -> Path:
 
 
 def _status(db: Journal) -> dict[str, Any]:
-    through = db.verify()
+    through, lineage = db.verify_status()
     return {
         "station": db.station,
         "database_id": db.database_id,
         "generation": db.generation,
         "through": through,
-        "lineage": db.at(through).lineage if through else "",
+        "lineage": lineage,
     }
 
 
-def _calibration(runtime: Journal, destination: Path | None = None) -> None:
-    for event in runtime.scan(stream="calibration"):
+def _calibration(
+    runtime: Journal,
+    destination: Path | None = None,
+    *,
+    through: int | None = None,
+) -> None:
+    cal_root = destination / "calibration" if destination is not None else None
+    for event in runtime.scan(stream="calibration", through=through):
+        if not event.fact.token.startswith("calibration/"):
+            raise JournalError("invalid calibration key")
         key = event.fact.token.removeprefix("calibration/")
         if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
             raise JournalError("invalid calibration key")
@@ -67,11 +116,16 @@ def _calibration(runtime: Journal, destination: Path | None = None) -> None:
         members = {p.name: Artifact.read(p).sha256 for p in folder.iterdir()}
         if members != event.data():
             raise JournalError("calibration evidence changed")
-        if destination:
-            target = destination / "calibration" / key
-            target.mkdir(mode=0o700, parents=True)
+        if cal_root is not None:
+            cal_root.mkdir(mode=0o700, exist_ok=True)
+            target = cal_root / key
+            target.mkdir(mode=0o700)
             for name in members:
-                shutil.copyfile(folder / name, target / name)
+                _copy_file_durable(folder / name, target / name)
+            _sync_directory(target)
+    if cal_root is not None and cal_root.exists():
+        _sync_directory(cal_root)
+        _sync_directory(cal_root.parent)
 
 
 @dataclass(frozen=True)
@@ -96,9 +150,8 @@ class Stores:
         root = path.resolve(strict=True)
         for role in ("lab", "runtime"):
             binding = root / f"{role}.json"
-            if binding.is_symlink() or json.loads(binding.read_bytes())["path"] != str(
-                root / f"{role}.sqlite"
-            ):
+            data = _read_json_object(binding, "binding points outside installation")
+            if data.get("path") != str(root / f"{role}.sqlite"):
                 raise JournalError("binding points outside installation")
         stores = cls(
             Journal.bound(root / "lab.json", "lab", "lab"),
@@ -124,46 +177,67 @@ class Stores:
     def audit(self) -> dict[str, Any]:
         self._pair()
         lab, runtime = self.lab, self.runtime
+        lab_status = _status(lab)
+        runtime_status = _status(runtime)
+        lab_through = int(lab_status["through"])
+        runtime_through = int(runtime_status["through"])
         status = {
             "schema": 1,
-            "lab": _status(lab),
-            "runtime": _status(runtime),
-            "objects": sorted(retained(lab)),
+            "lab": lab_status,
+            "runtime": runtime_status,
+            "objects": sorted(retained(lab, through=lab_through)),
         }
-        _calibration(runtime)
-        for event in runtime.scan(stream="activations"):
+        _calibration(runtime, through=runtime_through)
+        for event in runtime.scan(stream="activations", through=runtime_through):
+            if not event.fact.token.startswith("activation/"):
+                raise JournalError("incomplete activation")
             key = event.fact.token.removeprefix("activation/")
-            if event.data()["origin"] != lab.database_id or not runtime.get(
-                "calibration/" + key
+            calibration = runtime.get("calibration/" + key)
+            if (
+                event.data()["origin"] != lab.database_id
+                or calibration is None
+                or calibration.seq > runtime_through
             ):
                 raise JournalError("incomplete activation")
-        for ack in lab.scan(stream="acks"):
+        for ack in lab.scan(stream="acks", through=lab_through):
             data = ack.data()
             if (
                 data["target"] != runtime.database_id
+                or data["activation"] > runtime_through
                 or runtime.at(data["activation"]).fact.token
                 != "activation/" + ack.fact.token.split("/")[-1]
             ):
                 raise JournalError("acknowledgement mismatch")
-        if cursor := lab.head("ingest/" + runtime.database_id):
+        if (cursor := lab.head("ingest/" + runtime.database_id)) and (
+            cursor.seq <= lab_through
+        ):
             anchor = cursor.data()
-            if runtime.at(anchor["through"]).lineage != anchor["lineage"]:
+            if (
+                anchor["through"] > runtime_through
+                or runtime.at(anchor["through"]).lineage != anchor["lineage"]
+            ):
                 raise JournalError("divergent evidence cursor")
         return status
 
     def _restore_point(self) -> int:
         runtime = self.runtime
-        restored = json.loads((runtime.path.parent / "restored.json").read_bytes())
-        through = restored["through"]
+        restored = _read_json_object(
+            runtime.path.parent / "restored.json", "invalid restore point"
+        )
+        through = restored.get("through")
+        generation = restored.get("generation")
         if (
-            runtime.verify() < through
-            or restored["generation"] != runtime.generation
-            or restored["database_id"] != runtime.database_id
-            or not through
-            or runtime.at(through).lineage != restored["lineage"]
+            type(through) is not int
+            or through < 1
+            or type(generation) is not int
+            or generation < 1
+            or generation > runtime.generation
+            or restored.get("database_id") != runtime.database_id
+            or runtime.verify() < through
+            or runtime.at(through).lineage != restored.get("lineage")
         ):
             raise JournalError("invalid restore point")
-        return int(through)
+        return through
 
     def retire_local(self, position: int, reason: str) -> int:
         """Preserve the unknown outcome while fencing an old attempt after restore."""
@@ -215,16 +289,7 @@ class Stores:
             if digest(raw) != data["sha256"] or target.is_symlink():
                 raise JournalError("invalid local head or destination")
             if not target.exists():
-                with NamedTemporaryFile(dir=root) as stage:
-                    stage.write(raw)
-                    stage.flush()
-                    os.fsync(stage.fileno())
-                    os.link(stage.name, target)
-                    directory = os.open(root, os.O_RDONLY)
-                    try:
-                        os.fsync(directory)
-                    finally:
-                        os.close(directory)
+                _write_bytes_exclusive(target, raw)
             if Artifact.read(target).sha256 != data["sha256"]:
                 raise JournalError("installed document conflicts with restored head")
             project(runtime)
@@ -233,18 +298,17 @@ class Stores:
     def _copy(self, root: Path, *, restoring: bool = False) -> Self:
         if restoring:
             # Offline snapshots may be on read-only media. Avoid creating even
-            # a writer lock in the original directory.
+            # a writer lock in the original directory, and do not copy a stale
+            # recovery.json snapshot cursor into the live restored root.
             lab = self.lab.backup(root / "lab.sqlite")
             for artifact in retained(self.lab).values():
                 artifact.retain(lab)
-            shutil.copyfile(
-                self.lab.path.parent / "recovery.json", root / "recovery.json"
-            )
         else:
             lab = backup_lab(self.lab, root / "lab.sqlite")
         runtime = self.runtime.backup(root / "runtime.sqlite")
         _calibration(self.runtime, root)
-        verify_backup(lab)
+        if not restoring:
+            verify_backup(lab)
         return type(self)(lab, runtime)
 
     def backup(self, path: Path) -> None:
@@ -258,24 +322,30 @@ class Stores:
     @classmethod
     def restore(cls, source: Path, destination: Path) -> Self:
         root = source.resolve(strict=True)
-        manifest = json.loads((root / "snapshot.json").read_bytes())
-        lab, runtime = manifest["lab"], manifest["runtime"]
-        saved = cls(
-            Journal(
-                root / "lab.sqlite",
-                "lab",
-                lab["station"],
-                lab["database_id"],
-                lab["generation"],
-            ),
-            Journal(
-                root / "runtime.sqlite",
-                "runtime",
-                runtime["station"],
-                runtime["database_id"],
-                runtime["generation"],
-            ),
-        )
+        manifest = _read_json_object(root / "snapshot.json", "invalid snapshot")
+        lab = manifest.get("lab")
+        runtime = manifest.get("runtime")
+        if not isinstance(lab, dict) or not isinstance(runtime, dict):
+            raise JournalError("invalid snapshot")
+        try:
+            saved = cls(
+                Journal(
+                    root / "lab.sqlite",
+                    "lab",
+                    str(lab["station"]),
+                    str(lab["database_id"]),
+                    int(lab["generation"]),
+                ),
+                Journal(
+                    root / "runtime.sqlite",
+                    "runtime",
+                    str(runtime["station"]),
+                    str(runtime["database_id"]),
+                    int(runtime["generation"]),
+                ),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise JournalError("invalid snapshot") from exc
         verify_backup(saved.lab)
         if saved.audit() != manifest:
             raise JournalError("snapshot mismatch")
@@ -303,29 +373,55 @@ def export_dataset(lab: Journal, fingerprint: str, destination: Path) -> None:
     if not dataset or not generation:
         raise JournalError("unknown dataset generation")
     manifest = dataset.data()
-    refs = generation.data()["objects"]
+    refs = generation.data().get("objects")
     roles = [field.name for field in fields(DatasetPaths) if field.name != "manifest"]
-    if set(roles) != set(refs) or set(roles) != set(manifest["files"]):
+    if (
+        not isinstance(refs, dict)
+        or not isinstance(manifest.get("files"), dict)
+        or set(roles) != set(refs)
+        or set(roles) != set(manifest["files"])
+    ):
         raise JournalError("incomplete dataset")
-    paths = DatasetPaths.in_dir(_new(destination))
-    files = {}
+    dest_root = _new(destination, lab.path.parent)
+    paths = DatasetPaths.in_dir(dest_root)
+    files: dict[str, FileInfo] = {}
     for role in roles:
         artifact = Artifact(**refs[role]).local(lab)
         artifact.verify()
         target = getattr(paths, role)
-        shutil.copyfile(artifact.path, target)
-        info = FileInfo(**manifest["files"][role])
+        _copy_file_durable(Path(artifact.path), target)
+        try:
+            info = FileInfo(**manifest["files"][role])
+        except (TypeError, ValueError) as exc:
+            raise JournalError("invalid dataset manifest") from exc
+        actual_rows = pq.ParquetFile(target).metadata.num_rows
         if (
             Artifact.read(target).sha256 != artifact.sha256
             or artifact.sha256[:16] != info.sha256_16
+            or actual_rows != info.rows
         ):
             raise JournalError("dataset changed during restore")
         files[role] = info
-    manifest["files"] = files
-    doc = DatasetManifest(**manifest)
+    expected_fingerprint = hashlib.sha256(
+        json.dumps(
+            {name: [info.rows, info.sha256_16] for name, info in files.items()},
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()[:16]
+    if expected_fingerprint != fingerprint:
+        raise JournalError("wrong generation")
+    try:
+        doc = DatasetManifest(
+            created_at=str(manifest["created_at"]),
+            sources=tuple(str(s) for s in manifest["sources"]),
+            snapshots=int(manifest["snapshots"]),
+            files=files,
+            fingerprint=str(manifest["fingerprint"]),
+            truth_snapshot_at=manifest.get("truth_snapshot_at"),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise JournalError("invalid dataset manifest") from exc
     if doc.fingerprint != fingerprint:
         raise JournalError("wrong generation")
-    with paths.manifest.open("x", encoding="utf-8") as stream:
-        stream.write(doc.to_json())
-        stream.flush()
-        os.fsync(stream.fileno())
+    _sync_directory(dest_root)
+    _write_bytes_exclusive(paths.manifest, doc.to_json().encode("utf-8"))

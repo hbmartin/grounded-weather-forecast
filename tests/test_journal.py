@@ -2,6 +2,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -386,3 +387,290 @@ def test_station_join_and_replay_use_the_verified_bytes(journal, tmp_path, monke
     )
     with pytest.raises(ConflictError, match="changed source"):
         read_legacy(root, journal)
+
+
+@pytest.mark.parametrize(
+    ("relative", "expected_finding"),
+    [
+        ("data/served_forecasts/bad.json", "JournalError"),
+        ("data/history_repairs/not-an-issue.json", "pending-repair"),
+    ],
+)
+def test_legacy_corrupt_non_issue_json_as_sole_finding_blocks_trust(
+    journal, tmp_path, relative, expected_finding
+):
+    root = tmp_path / "copy"
+    _fixture(root)
+    bad = root / relative
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_bytes(b"{")
+    _freeze(root)
+    report = inventory(root, journal)
+    assert report.findings == {relative: expected_finding}
+    assert report.rows == 1
+    assert report.distinct == 1
+    assert report.station == 0
+    seal = journal.get("legacy/" + report.source + "/seal")
+    assert seal is not None
+    assert seal.data()["trusted"] is False
+    views = read_legacy(root, journal)
+    assert views.local.height == 1
+    assert views.station.is_empty()
+
+
+def test_legacy_rejects_non_canonical_paths_and_symlinked_inventory(journal, tmp_path):
+    root = tmp_path / "noncanonical"
+    _fixture(root)
+    repair = root / "data/history_repairs/pending.json"
+    repair.parent.mkdir()
+    repair.write_text("{}")
+    base_files = {
+        str(p.relative_to(root)): {
+            "bytes": p.stat().st_size,
+            "sha256": digest(p.read_bytes()),
+        }
+        for p in root.rglob("*")
+        if p.is_file() and p != repair
+    }
+    repair_info = {
+        "bytes": repair.stat().st_size,
+        "sha256": digest(repair.read_bytes()),
+    }
+    for bad_name in (
+        "data/./history_repairs/pending.json",
+        "data/../data/history_repairs/pending.json",
+        "data\\history_repairs\\pending.json",
+        "/abs/history_repairs/pending.json",
+    ):
+        (root / "inventory.json").write_text(
+            json.dumps({"schema": 1, "files": base_files | {bad_name: repair_info}})
+        )
+        with pytest.raises(JournalError, match="unsafe source member"):
+            inventory(root, journal)
+
+    bad_read = tmp_path / "bad_read"
+    history_path, _ = _fixture(bad_read)
+    bad_member = {
+        "bytes": history_path.stat().st_size,
+        "sha256": digest(history_path.read_bytes()),
+    }
+    bad_manifest = json.dumps(
+        {"schema": 1, "files": {"data/./predict_history.parquet": bad_member}}
+    ).encode()
+    (bad_read / "inventory.json").write_bytes(bad_manifest)
+    stream = "legacy/" + digest(bad_manifest)
+    journal.commit(
+        [
+            Fact.json(
+                stream + "/file/data/./predict_history.parquet",
+                stream,
+                "history",
+                {"name": "data/./predict_history.parquet", "member": bad_member},
+            ),
+            Fact.json(
+                stream + "/seal",
+                stream,
+                "inventory",
+                {
+                    "issues": {},
+                    "members": 1,
+                    "findings": {},
+                    "trusted": False,
+                    "rows": 1,
+                    "distinct": 1,
+                    "station": 0,
+                },
+            ),
+        ]
+    )
+    with pytest.raises(JournalError, match="unsafe source member"):
+        read_legacy(bad_read, journal)
+
+    linked = tmp_path / "linked"
+    _fixture(linked)
+    _freeze(linked)
+    inventory(linked, journal)
+    outside = tmp_path / "real-inventory.json"
+    (linked / "inventory.json").rename(outside)
+    (linked / "inventory.json").symlink_to(outside)
+    with pytest.raises(JournalError, match="unsafe inventory file"):
+        inventory(linked, journal)
+    with pytest.raises(JournalError, match="unsafe inventory file"):
+        read_legacy(linked, journal)
+
+
+def test_legacy_missing_history_seal_reopens_cleanly(journal, tmp_path):
+    root = tmp_path / "no_history"
+    path = root / "data/predict_history.parquet"
+    doc = document()
+    archive = canonical_archive(path, doc.issued_at)
+    archive.parent.mkdir(parents=True)
+    archive.write_text(doc.to_json())
+    path.with_suffix(".surrogate-issues.json").write_text("[]")
+    _freeze(root)
+    report = inventory(root, journal)
+    assert report.rows == 0
+    assert report.distinct == 0
+    assert report.station == 0
+    assert report.findings["data/predict_history.parquet"] == "missing-or-empty-history"
+    seal = journal.get("legacy/" + report.source + "/seal")
+    assert seal is not None
+    assert seal.data()["trusted"] is False
+    assert seal.data()["rows"] == 0
+    views = read_legacy(root, journal)
+    assert views.local.is_empty()
+    assert views.station.is_empty()
+    assert views.replay(datetime.fromisoformat(doc.issued_at)) == archive.read_bytes()
+
+
+def test_verify_status_catches_body_lineage_generation_and_heads_tampering(tmp_path):
+    # Tampered event body digest.
+    body_store = Journal.create(tmp_path / "body.sqlite", "runtime", "test")
+    (first,) = body_store.commit([Fact.json("a", "s", "first", {"v": 1})])
+    assert body_store.verify_status() == (1, first.lineage)
+    with closing(sqlite3.connect(body_store.path)) as db, db:
+        db.execute("DROP TRIGGER immutable_update")
+        db.execute("UPDATE facts SET digest=? WHERE seq=1", ("0" * 64,))
+    with pytest.raises(JournalError, match="changed journal payload"):
+        body_store.verify()
+    with pytest.raises(JournalError, match="changed journal payload"):
+        body_store.verify_status()
+
+    # Tampered lineage on a subsequent event.
+    lineage_store = Journal.create(tmp_path / "lineage.sqlite", "runtime", "test")
+    lineage_store.commit(
+        [
+            Fact.json("a", "s", "first", {"v": 1}),
+            Fact.json("b", "s", "second", {"v": 2}),
+        ]
+    )
+    with closing(sqlite3.connect(lineage_store.path)) as db, db:
+        db.execute("DROP TRIGGER immutable_update")
+        db.execute("UPDATE facts SET lineage=? WHERE seq=2", ("f" * 64,))
+    with pytest.raises(JournalError, match="divergent journal history"):
+        lineage_store.verify()
+    with pytest.raises(JournalError, match="divergent journal history"):
+        lineage_store.verify_status()
+
+    # Tampered previous lineage breaks chain check.
+    prev_store = Journal.create(tmp_path / "prev.sqlite", "runtime", "test")
+    prev_store.commit(
+        [
+            Fact.json("a", "s", "first", {"v": 1}),
+            Fact.json("b", "s", "second", {"v": 2}),
+        ]
+    )
+    with closing(sqlite3.connect(prev_store.path)) as db, db:
+        db.execute("DROP TRIGGER immutable_update")
+        db.execute("UPDATE facts SET lineage=? WHERE seq=1", ("e" * 64,))
+    with pytest.raises(JournalError, match="divergent journal history"):
+        prev_store.verify_status()
+
+    # Non-monotonic generation in facts table.
+    gen_store = Journal.create(tmp_path / "gen.sqlite", "runtime", "test")
+    gen_store.commit([Fact.json("a", "s", "first", {})])
+    advanced = gen_store.advance()
+    advanced.commit(
+        [Fact.json("b", "s", "second", {}), Fact.json("c", "s", "third", {})]
+    )
+    with closing(sqlite3.connect(advanced.path)) as db, db:
+        db.execute("DROP TRIGGER immutable_update")
+        db.execute("UPDATE facts SET generation=1 WHERE seq=3")
+    with pytest.raises(JournalError, match="invalid journal sequence"):
+        advanced.verify()
+    with pytest.raises(JournalError, match="invalid journal sequence"):
+        advanced.verify_status()
+
+    # Corrupted heads table (stale pointer and missing row).
+    heads_store = Journal.create(tmp_path / "heads.sqlite", "runtime", "test")
+    heads_store.commit(
+        [Fact.json("a", "s", "first", {}), Fact.json("b", "s", "second", {})]
+    )
+    with closing(sqlite3.connect(heads_store.path)) as db, db:
+        db.execute("UPDATE heads SET seq=1 WHERE stream='s'")
+    with pytest.raises(JournalError, match="invalid journal heads"):
+        heads_store.verify()
+    with pytest.raises(JournalError, match="invalid journal heads"):
+        heads_store.verify_status()
+    with closing(sqlite3.connect(heads_store.path)) as db, db:
+        db.execute("DELETE FROM heads")
+    with pytest.raises(JournalError, match="invalid journal heads"):
+        heads_store.verify_status()
+
+
+def test_guarded_commit_rejects_non_contiguous_retry_and_duplicate_tokens(journal):
+    a = Fact.json("a", "s", "first", {})
+    b = Fact.json("b", "s", "second", {})
+    c = Fact.json("c", "s", "third", {})
+    with pytest.raises(ConflictError, match="duplicate token"):
+        journal.commit([a, a], expected={"s": 0})
+    assert journal.position() == 0
+    with pytest.raises(ConflictError, match="conflicting retry"):
+        journal.commit([a, replace(a, kind="other")])
+    assert journal.position() == 0
+    journal.commit([a])
+    journal.commit([b])
+    journal.commit([c])
+    with pytest.raises(ConflictError, match="partial or conflicting guarded retry"):
+        journal.commit([a, c], expected={"s": 0})
+    with pytest.raises(ConflictError, match="duplicate token"):
+        journal.commit([a, a], expected={"s": 0})
+    advanced = journal.advance()
+    d = Fact.json("d", "s", "fourth", {})
+    advanced.commit([d])
+    with pytest.raises(ConflictError, match="partial or conflicting guarded retry"):
+        advanced.commit([c, d], expected={"s": 2})
+
+
+def test_at_and_events_bounds_validation(journal):
+    (first,) = journal.commit([Fact.json("a", "s", "first", {})])
+    assert journal.at(1) == first
+    for invalid in (True, False, 1.0, "1", None, 0, -1, 2**63, 2):
+        with pytest.raises(JournalError, match="unknown journal position"):
+            journal.at(invalid)
+    for kwargs in ({"limit": 0}, {"after": -1}, {"through": 2**63}):
+        with pytest.raises(JournalError, match="invalid snapshot bounds"):
+            journal.events(**kwargs)
+
+
+def test_bound_validation_and_create_invalid_station_leaves_no_orphan(
+    journal, tmp_path
+):
+    real = tmp_path / "real.json"
+    real.write_text(json.dumps(journal.binding("shadow")))
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    with pytest.raises(JournalError, match="redirected database binding"):
+        Journal.bound(link, "runtime", "shadow")
+
+    with pytest.raises(JournalError, match="invalid database binding"):
+        Journal.bound(tmp_path / "missing.json", "runtime", "shadow")
+
+    bad_json = tmp_path / "bad.json"
+    for payload in (b"{", b"[]", b'"str"', b"123"):
+        bad_json.write_bytes(payload)
+        with pytest.raises(JournalError, match="invalid database binding"):
+            Journal.bound(bad_json, "runtime", "shadow")
+
+    base = journal.binding("shadow")
+    alias = tmp_path / "db_alias"
+    alias.symlink_to(journal.path.parent, target_is_directory=True)
+    for override in (
+        {"generation": True},
+        {"generation": 0},
+        {"generation": "1"},
+        {"station": "   "},
+        {"database_id": ""},
+        {"path": "relative.sqlite"},
+        {"path": 123},
+        {"path": str(alias / journal.path.name)},
+    ):
+        bad_json.write_text(json.dumps(base | override))
+        with pytest.raises(JournalError, match="invalid database binding"):
+            Journal.bound(bad_json, "runtime", "shadow")
+
+    for idx, station in enumerate(("", " ", "\t\n")):
+        target = tmp_path / f"orphan_{idx}.sqlite"
+        with pytest.raises(JournalError, match="invalid journal owner or station"):
+            Journal.create(target, "runtime", station)
+        assert not target.exists()

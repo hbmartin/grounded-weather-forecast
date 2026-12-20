@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import os
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Literal, Self
 from uuid import uuid4
 
@@ -35,10 +37,9 @@ CREATE TABLE facts(
     digest TEXT NOT NULL,
     lineage TEXT NOT NULL,
     observed TEXT NOT NULL,
-    generation INTEGER NOT NULL
+    generation INTEGER NOT NULL CHECK(generation>0)
 ) STRICT;
 CREATE INDEX by_stream ON facts(stream,seq);
-CREATE INDEX by_kind ON facts(kind,seq);
 CREATE TABLE heads(stream TEXT PRIMARY KEY,seq INTEGER UNIQUE NOT NULL REFERENCES facts(seq)) STRICT;
 CREATE TRIGGER immutable_update BEFORE UPDATE ON facts BEGIN SELECT RAISE(ABORT, 'immutable fact'); END;
 CREATE TRIGGER immutable_delete BEFORE DELETE ON facts BEGIN SELECT RAISE(ABORT, 'immutable fact'); END;
@@ -114,7 +115,24 @@ def _event(row: sqlite3.Row) -> Event:
     )
 
 
-def _lineage(previous: str, fact: Fact, at: datetime, generation: int) -> str:
+def _sync_directory(directory: Path) -> None:
+    if os.name != "posix":
+        return
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _lineage(
+    previous: str,
+    fact: Fact,
+    at: datetime,
+    generation: int,
+    *,
+    body_digest: str | None = None,
+) -> str:
     """Identify the exact prefix, including metadata, across restored copies."""
     return digest(
         encode(
@@ -123,7 +141,7 @@ def _lineage(previous: str, fact: Fact, at: datetime, generation: int) -> str:
                 fact.token,
                 fact.stream,
                 fact.kind,
-                digest(fact.body),
+                body_digest if body_digest is not None else digest(fact.body),
                 utc(at),
                 generation,
             ]
@@ -139,7 +157,10 @@ def _append(db: sqlite3.Connection, fact: Fact, at: datetime, generation: int) -
             raise ConflictError(f"conflicting retry of {fact.token}")
         return event
     last = db.execute("SELECT lineage FROM facts ORDER BY seq DESC LIMIT 1").fetchone()
-    lineage = _lineage(last[0] if last else "", fact, at, generation)
+    body_digest = digest(fact.body)
+    lineage = _lineage(
+        last[0] if last else "", fact, at, generation, body_digest=body_digest
+    )
     position = db.execute(
         "INSERT INTO facts(token,stream,kind,body,digest,lineage,observed,generation) VALUES(?,?,?,?,?,?,?,?) RETURNING seq",
         (
@@ -147,7 +168,7 @@ def _append(db: sqlite3.Connection, fact: Fact, at: datetime, generation: int) -
             fact.stream,
             fact.kind,
             fact.body,
-            digest(fact.body),
+            body_digest,
             lineage,
             utc(at),
             generation,
@@ -163,9 +184,11 @@ def _append(db: sqlite3.Connection, fact: Fact, at: datetime, generation: int) -
 def _guarded_retry(
     db: sqlite3.Connection, facts: Sequence[Fact], expected: dict[str, int]
 ) -> tuple[Event, ...] | None:
-    """Only replay a fully committed batch. Never extend a partial retry."""
+    """Only replay a fully committed contiguous batch. Never extend a partial retry."""
     if not expected or not facts:
         return None
+    if len({fact.token for fact in facts}) != len(facts):
+        raise ConflictError("duplicate token in guarded batch")
     existing = tuple(
         _event(row)
         for fact in facts
@@ -178,7 +201,12 @@ def _guarded_retry(
     )
     if not existing:
         return None
-    if tuple(event.fact for event in existing) != tuple(facts):
+    if (
+        tuple(event.fact for event in existing) != tuple(facts)
+        or [event.seq for event in existing]
+        != list(range(existing[0].seq, existing[0].seq + len(existing)))
+        or len({event.generation for event in existing}) != 1
+    ):
         raise ConflictError("partial or conflicting guarded retry")
     return existing
 
@@ -203,43 +231,64 @@ class Journal:
 
     @classmethod
     def bound(cls, path: Path, owner: Owner, purpose: str) -> Self:
-        fields = json.loads(path.read_bytes())
-        database = Path(fields["path"])
+        if path.is_symlink():
+            raise JournalError("redirected database binding")
+        try:
+            fields = json.loads(path.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise JournalError("invalid database binding") from exc
+        if not isinstance(fields, dict):
+            raise JournalError("invalid database binding")
+        raw_path = fields.get("path")
+        station = fields.get("station")
+        database_id = fields.get("database_id")
+        generation = fields.get("generation")
         if (
-            not database.is_absolute()
-            or database.resolve() != database
-            or fields["purpose"] != purpose
-            or type(fields["generation"]) is not int
-            or not fields["station"]
+            not isinstance(raw_path, str)
+            or not isinstance(station, str)
+            or not station.strip()
+            or not isinstance(database_id, str)
+            or not database_id
+            or fields.get("purpose") != purpose
+            or type(generation) is not int
+            or generation < 1
         ):
             raise JournalError("invalid database binding")
-        store = cls(
-            database,
-            owner,
-            fields["station"],
-            fields["database_id"],
-            fields["generation"],
-        )
+        database = Path(raw_path)
+        if not database.is_absolute() or database.resolve() != database:
+            raise JournalError("invalid database binding")
+        store = cls(database, owner, station, database_id, generation)
         store.position()
         return store
 
     @classmethod
     def create(cls, path: Path, owner: Owner, station: str) -> Self:
         """Explicit bootstrap only. An interrupted initialization stays unavailable."""
+        if owner not in ("runtime", "lab") or not station.strip():
+            raise JournalError("invalid journal owner or station")
         path = path.absolute()
         if path.resolve() != path:
             raise JournalError("redirected journal destination")
         path.touch(mode=0o600, exist_ok=False)
         store = cls(path, owner, station, uuid4().hex, 1)
-        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
-            db.executescript(_SCHEMA)
-            db.execute(
-                "INSERT INTO identity VALUES(1,?,?,?,1)",
-                (owner, station, store.database_id),
-            )
-            db.execute(
-                "INSERT INTO migrations VALUES(?,?)", (SCHEMA, utc(datetime.now(UTC)))
-            )
+        try:
+            with (
+                closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db,
+                db,
+            ):
+                db.executescript(_SCHEMA)
+                db.execute(
+                    "INSERT INTO identity VALUES(1,?,?,?,1)",
+                    (owner, station, store.database_id),
+                )
+                db.execute(
+                    "INSERT INTO migrations VALUES(?,?)",
+                    (SCHEMA, utc(datetime.now(UTC))),
+                )
+        except (Exception,):  # noqa: B013 -- project style requires tuple clauses
+            path.unlink(missing_ok=True)
+            raise
+        _sync_directory(path.parent)
         return store
 
     def require(self, owner: Owner) -> None:
@@ -304,7 +353,10 @@ class Journal:
             yield db
 
     def lock(self) -> FileLock:
-        return FileLock(str(self.path) + ".writer.lock", timeout=3)
+        lock_path = Path(str(self.path) + ".writer.lock")
+        if lock_path.is_symlink():
+            raise JournalError("redirected lock path")
+        return FileLock(str(lock_path), timeout=3)
 
     def advance(self) -> Self:
         """Fence existing bindings while holding the same lock as external effects."""
@@ -325,6 +377,8 @@ class Journal:
         previously committed identical facts. The latter is a read of those
         original events, even if another commit has advanced the heads.
         """
+        if at is not None:
+            utc(at)
         with self.connection(write=True) as db:
             if retry := _guarded_retry(db, facts, expected or {}):
                 return retry
@@ -358,22 +412,25 @@ class Journal:
         stream: str | None = None,
         limit: int = 1024,
     ) -> tuple[Event, ...]:
-        if limit < 1 or after < 0:
+        if limit < 1 or after < 0 or (through is not None and through > 2**63 - 1):
             raise JournalError("invalid snapshot bounds")
+        upper = through if through is not None else 2**63 - 1
         with self.connection() as db:
-            rows = db.execute(
-                "SELECT * FROM facts WHERE seq>? AND seq<=? AND (? IS NULL OR stream=?) ORDER BY seq LIMIT ?",
-                (
-                    after,
-                    through if through is not None else 2**63 - 1,
-                    stream,
-                    stream,
-                    limit,
-                ),
-            )
+            if stream is None:
+                rows = db.execute(
+                    "SELECT * FROM facts WHERE seq>? AND seq<=? ORDER BY seq LIMIT ?",
+                    (after, upper, limit),
+                )
+            else:
+                rows = db.execute(
+                    "SELECT * FROM facts WHERE stream=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?",
+                    (stream, after, upper, limit),
+                )
             return tuple(_event(row) for row in rows)
 
     def at(self, seq: int) -> Event:
+        if type(seq) is not int or seq < 1 or seq > 2**63 - 1:
+            raise JournalError("unknown journal position")
         rows = self.events(after=seq - 1, through=seq)
         if not rows:
             raise JournalError("unknown journal position")
@@ -381,13 +438,21 @@ class Journal:
 
     def heads(self, streams: Sequence[str]) -> dict[str, int]:
         """Read all optimistic concurrency guards at a single snapshot."""
+        return self.snapshot_heads(streams)[1]
+
+    def snapshot_heads(self, streams: Sequence[str]) -> tuple[int, dict[str, int]]:
+        """Read journal position and stream heads from one SQLite snapshot."""
         with self.connection() as db:
-            return {
+            position = int(
+                db.execute("SELECT coalesce(max(seq),0) FROM facts").fetchone()[0]
+            )
+            heads = {
                 stream: db.execute(
                     "SELECT coalesce(max(seq),0) FROM heads WHERE stream=?", (stream,)
                 ).fetchone()[0]
                 for stream in streams
             }
+            return position, heads
 
     def position(self) -> int:
         with self.connection() as db:
@@ -404,7 +469,8 @@ class Journal:
             yield from batch
             cursor = batch[-1].seq
 
-    def verify(self) -> int:
+    def verify_status(self) -> tuple[int, str]:
+        """Verify integrity, monotonic generations, lineage, and heads in one snapshot."""
         with self.connection() as db:
             if [r[0] for r in db.execute("PRAGMA integrity_check")] != [
                 "ok"
@@ -412,31 +478,62 @@ class Journal:
                 raise JournalError("failed integrity check")
             heads: dict[str, int] = {}
             position = 0
+            last_generation = 1
             previous = ""
             for row in db.execute("SELECT * FROM facts ORDER BY seq"):
                 event = _event(row)
-                if event.seq != position + 1 or event.generation > self.generation:
+                if (
+                    event.seq != position + 1
+                    or event.generation < last_generation
+                    or event.generation > self.generation
+                ):
                     raise JournalError("invalid journal sequence")
                 if event.lineage != _lineage(
-                    previous, event.fact, event.observed, event.generation
+                    previous,
+                    event.fact,
+                    event.observed,
+                    event.generation,
+                    body_digest=row["digest"],
                 ):
                     raise JournalError("divergent journal history")
                 previous = event.lineage
+                last_generation = event.generation
                 heads[event.fact.stream] = position = event.seq
             if heads != dict(db.execute("SELECT stream,seq FROM heads")):
                 raise JournalError("invalid journal heads")
-            return position
+            return position, previous
+
+    def verify(self) -> int:
+        return self.verify_status()[0]
 
     def backup(self, destination: Path) -> Self:
         destination = destination.absolute()
         if destination.resolve() != destination:
             raise JournalError("redirected backup destination")
-        destination.touch(mode=0o600, exist_ok=False)
-        with self.connection() as db, closing(sqlite3.connect(destination)) as target:
-            position = db.execute("SELECT coalesce(max(seq),0) FROM facts").fetchone()[
-                0
-            ]
-            db.backup(target)
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(destination)
+        stage: Path | None = None
+        try:
+            with NamedTemporaryFile(
+                dir=destination.parent,
+                prefix=f".{destination.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                stage = Path(tmp.name)
+            stage.chmod(0o600)
+            with self.connection() as db, closing(sqlite3.connect(stage)) as target:
+                position = db.execute(
+                    "SELECT coalesce(max(seq),0) FROM facts"
+                ).fetchone()[0]
+                db.backup(target)
+            with stage.open("rb") as handle:
+                os.fsync(handle.fileno())
+            os.link(stage, destination)
+            _sync_directory(destination.parent)
+        finally:
+            if stage is not None:
+                stage.unlink(missing_ok=True)
         copy = replace(self, path=destination)
         if copy.verify() != position:
             raise JournalError("incomplete backup")

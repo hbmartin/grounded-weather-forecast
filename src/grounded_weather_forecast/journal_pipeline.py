@@ -38,6 +38,7 @@ from grounded_weather_forecast.journal import (
     Fact,
     Journal,
     JournalError,
+    _sync_directory,
     digest,
     encode,
 )
@@ -64,16 +65,21 @@ class Cycle:
 
 def pin(lab: Journal, config: Config) -> LiveDatasetSnapshot:
     data = load_live_snapshot(config)
+    paths = DatasetPaths.in_dir(config.dataset.dir)
+    if data.fingerprint == "unknown" or not paths.manifest.is_file():
+        raise JournalError("no live dataset generation available")
     with dataset_lock(config.dataset.dir, timeout=3):
         require_dataset(config, data.fingerprint)
-        paths = DatasetPaths.in_dir(config.dataset.dir)
-        manifest = json.loads(paths.manifest.read_bytes())
+        try:
+            manifest = json.loads(paths.manifest.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise JournalError("unreadable dataset manifest") from exc
         members = {
             field.name: catalog.Artifact.read(getattr(paths, field.name))
             for field in fields(paths)
             if field.name != "manifest"
         }
-        catalog.generation(lab, manifest, members)
+    catalog.generation(lab, manifest, members)
     return data
 
 
@@ -97,11 +103,11 @@ def _members(lab: Journal, release: Mapping[str, Any]) -> dict[str, catalog.Arti
 
 
 def _sync(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    if path.is_dir():
+        _sync_directory(path)
+        return
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
 
 
 def _matches(dest: Path, checks: dict[str, str]) -> bool:
@@ -133,7 +139,7 @@ def _stage_calibration(
             dest.rename(dest.with_name(f"{dest.name}.damaged-{uuid4().hex}"))
             _sync(dest.parent)
         staging.rename(dest)
-        _sync(Path(temporary))
+        _sync(dest.parent)
 
 
 def install_calibration(
@@ -162,7 +168,7 @@ def install_calibration(
         if previous and previous.data() != checks:
             raise JournalError("calibration receipt differs from approved objects")
         if not _matches(dest, checks):
-            if dest.exists() and (not previous or not dest.is_dir()):
+            if dest.exists() and (dest.is_symlink() or not dest.is_dir()):
                 raise JournalError("unrecognized calibration destination")
             _stage_calibration(dest, members, checks)
         if not _matches(dest, checks):
@@ -351,23 +357,33 @@ def _finish_handoff(lab: Journal, runtime: Journal, plan: catalog.Plan) -> int:
     return catalog.transfer(lab, runtime, plan)
 
 
-def resume_handoff(lab: Journal, runtime: Journal, config: Config) -> int:
-    """Retry only a prepared handoff, or repair the exact same calibration."""
-    with (
-        FileLock(str(lab.path) + ".jobs.lock", timeout=3),
-        dataset_lock(config.dataset.dir, timeout=3),
-    ):
+def resume_handoff(lab: Journal, runtime: Journal, _config: Config) -> int:
+    """Retry only a prepared handoff, or repair the exact same calibration.
+
+    Reads only immutable Lab objects so active calibration repair works even
+    after a subsequent dataset rebuild and never nests ``dataset_lock`` with
+    ``runtime.lock()``.
+    """
+    lab.require("lab")
+    runtime.require("runtime")
+    if lab.station != runtime.station:
+        raise JournalError("wrong calibration target")
+    with FileLock(str(lab.path) + ".jobs.lock", timeout=3):
         head = lab.head("handoff/" + runtime.database_id)
         decision = lab.head("decisions")
         plan = catalog.approved_plan(lab, datetime.now(UTC))
-        if (
-            not head
-            or not decision
-            or head.data()["decision"] != decision.seq
-            or head.data()["plan"] != plan.identity
-        ):
+        prepared_match = (
+            head is not None
+            and decision is not None
+            and head.data()["decision"] == decision.seq
+            and head.data()["plan"] == plan.identity
+        )
+        # Also allow recovering a crash between promote() and handoff commit.
+        decision_match = (
+            decision is not None and decision.data().get("approval") == plan.approval
+        )
+        if not prepared_match and not decision_match:
             raise JournalError("no matching prepared handoff")
-        require_dataset(config, head.data()["dataset"])
         return _finish_handoff(lab, runtime, plan)
 
 
@@ -385,7 +401,8 @@ def _decide(
     def preflight(release: Mapping[str, Any]) -> None:
         _members(lab, release)
 
-    require_dataset(config, data.fingerprint)
+    with dataset_lock(config.dataset.dir, timeout=3):
+        require_dataset(config, data.fingerprint)
     chosen = promote(
         lab,
         config,
@@ -398,8 +415,45 @@ def _decide(
         scoped=True,
         validate_release=preflight,
     )
+    approval_id = chosen.data().get("approval")
+    visible = chosen.observed
+    if approval_id is not None:
+        approval_event = lab.get("approval/" + str(approval_id))
+        if approval_event is None:
+            raise JournalError("missing committed approval")
+        visible = max(
+            visible,
+            datetime.fromisoformat(approval_event.data()["visible_at"]).astimezone(UTC),
+        )
+    managed_records = [
+        r
+        for r in catalog.approvals(lab, visible, simulated_at=visible).records()
+        if r.approval_id is not None
+    ]
+    plan: catalog.Plan | None = None
+    if managed_records:
+        plan = catalog.approved_plan(lab, visible, simulated_at=visible)
+        if approval_id is not None and plan.approval != approval_id:
+            raise JournalError("committed approval is not visible for handoff")
+        # Commit handoff preparation immediately after promote() so any failure
+        # during checkpoint advance or calibration install stays resumable.
+        lab.commit(
+            [
+                Fact.json(
+                    parent + "/handoff",
+                    "handoff/" + runtime.database_id,
+                    "prepared",
+                    {
+                        "decision": chosen.seq,
+                        "plan": plan.identity,
+                        "dataset": data.fingerprint,
+                    },
+                )
+            ],
+            expected={"decisions": chosen.seq},
+        )
     for identifier in runs:
-        scores = catalog.evaluation_scores(lab, identifier)
+        scores = catalog.evaluation_scores(lab, identifier, compact=True)
         stream = "wealth/" + str(scores["product"][0])
         advance(
             lab,
@@ -410,25 +464,8 @@ def _decide(
             at=at,
         )
         del scores
-    visible = chosen.observed
-    if not catalog.approvals(lab, visible).records():
+    if plan is None:
         return chosen.seq, None
-    plan = catalog.approved_plan(lab, visible)
-    lab.commit(
-        [
-            Fact.json(
-                parent + "/handoff",
-                "handoff/" + runtime.database_id,
-                "prepared",
-                {
-                    "decision": chosen.seq,
-                    "plan": plan.identity,
-                    "dataset": data.fingerprint,
-                },
-            )
-        ],
-        expected={"decisions": chosen.seq},
-    )
     return chosen.seq, _finish_handoff(lab, runtime, plan)
 
 
@@ -456,8 +493,7 @@ def cycle(
             return Cycle(outcomes, (), None, None)
         at = datetime.now(UTC)
         live = evidence(lab, runtime, data, config, at)
-        with dataset_lock(config.dataset.dir, timeout=3):
-            decision, activated = _decide(
-                lab, runtime, config, parent, data, runs, semantics, live, at
-            )
+        decision, activated = _decide(
+            lab, runtime, config, parent, data, runs, semantics, live, at
+        )
         return Cycle(outcomes, runs, decision, activated)

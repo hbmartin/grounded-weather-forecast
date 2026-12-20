@@ -221,7 +221,11 @@ def protocol_rules(protocol: dict[str, Any], *, complete: bool = True) -> None:
                 )
         field = fractions[domain]
         value = rule.get(field)
-        if not finite_number(value) or not 0 < value <= 1:
+        if (
+            not isinstance(value, (int, float))
+            or not finite_number(value)
+            or not 0 < value <= 1
+        ):
             raise EvidenceError(
                 f"protocol.{domain}.{field}: expected fraction in (0,1]"
             )

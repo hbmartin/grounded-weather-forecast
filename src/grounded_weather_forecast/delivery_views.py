@@ -2,7 +2,7 @@
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -61,6 +61,8 @@ def observe(path: Path | None, candidate: Forecast, target: Path, action: str) -
         return
     try:
         store = binding(path, "shadow")
+        if any(store.heads(["local", "activations", "calibration"]).values()):
+            raise JournalError("shadow capture requires a dedicated shadow journal")
         token = uuid4().hex
         raw = target.read_bytes()
         if action == "held_last_good":
@@ -97,7 +99,8 @@ def confirm_public(
     validate_publisher_receipt(remote, branch, receipt)
     if source is not None and (
         digest(source) != receipt["source_sha256"]
-        or Forecast.from_json(source.decode()).issued_at != receipt["issued_at"]
+        or utc(datetime.fromisoformat(Forecast.from_json(source.decode()).issued_at))
+        != utc(datetime.fromisoformat(receipt["issued_at"]))
     ):
         raise JournalError("receipt does not bind to this local output")
     token = "receipt/" + digest(
@@ -129,19 +132,29 @@ class Views:
     credited: dict[str, Revision]
     pending: tuple[Event, ...]
     shadow: bool
+    history: pl.DataFrame = field(
+        default_factory=lambda: pl.DataFrame(schema=HISTORY_SCHEMA)
+    )
 
     def replay(self, issue: datetime, *, revision: int | None = None) -> bytes:
         """Replay an exact byte version, including metadata-only reissues."""
         key = utc(issue)
+        if key not in self.documents:
+            raise JournalError("unknown issue")
         if revision is None:
             return self.documents[key]
-        if not 1 <= revision <= len(self.byte_versions[key]):
+        if type(revision) is not int or not 1 <= revision <= len(
+            self.byte_versions[key]
+        ):
             raise JournalError("unknown revision")
         return self.byte_versions[key][revision - 1]
 
     def attribution(self, issue: datetime) -> Revision:
         """Return the scoring revision that first recorded the current rows."""
-        return self.credited[utc(issue)]
+        key = utc(issue)
+        if key not in self.credited:
+            raise JournalError("unknown issue")
+        return self.credited[key]
 
     def verify(
         self,
@@ -279,13 +292,20 @@ def views(
         if digest(raw) != sha:
             raise JournalError("invalid emission digest")
         doc = Forecast.from_json(raw.decode())
+        if utc(datetime.fromisoformat(doc.issued_at)) != issue:
+            raise JournalError("inconsistent emission issue time")
         protected.update(doc.release_ids)
+        rows = forecast_to_rows(doc, serving_build=record["build"])
+        if rows.is_empty():
+            if sha not in recorded:
+                versions.setdefault(issue, []).append(raw)
+            documents[issue] = raw
+            continue
         if doc.observation_source is not None:
             excluded.add(issue)
         if sha not in recorded:
             versions.setdefault(issue, []).append(raw)
             prior = revisions.setdefault(issue, [])
-            rows = forecast_to_rows(doc, serving_build=record["build"])
             match = next(
                 (r for r in prior if _same_rows(history[r.sha256], rows)), None
             )
@@ -308,10 +328,11 @@ def views(
         as_of=as_of,
         local_only=local_only,
     )
+    raw_history = _join(list(history.values()))
     return Views(
         through=end,
         documents=documents,
-        local=collapse_repeated_rows(_join(list(history.values()))),
+        local=collapse_repeated_rows(raw_history),
         station=_join(
             [frame for issue, frame in active.items() if issue not in excluded]
         ),
@@ -322,6 +343,7 @@ def views(
         credited=credited,
         pending=unresolved(store, end, shadow=shadow),
         shadow=shadow,
+        history=raw_history,
     )
 
 

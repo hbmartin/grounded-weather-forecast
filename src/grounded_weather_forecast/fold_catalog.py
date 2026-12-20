@@ -1,10 +1,14 @@
 """Optional single-worker checkpointing around the existing product score engines."""
 
 import hashlib
+import importlib.metadata
+import json
 from collections import Counter
 from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -35,6 +39,7 @@ from grounded_weather_forecast.backtest.scores import (
     COMPACT_SCORES_SCHEMA,
     SCORES_SCHEMA,
     empty_scores,
+    scan_score_file,
     write_score_batches,
 )
 from grounded_weather_forecast.backtest.splits import (
@@ -73,6 +78,8 @@ from grounded_weather_forecast.storage import dataset_lock, stage_parquet
 
 type Request = BacktestRequest | MinutelyRequest
 
+_PINNED_DATASET: ContextVar[str | None] = ContextVar("_PINNED_DATASET", default=None)
+
 
 @dataclass(frozen=True)
 class ProductRun:
@@ -98,7 +105,11 @@ class DatasetChangedError(JournalError):
 
 
 def require_dataset(config: Config, expected: str) -> None:
-    if dataset_fingerprint(config) != expected:
+    try:
+        actual = dataset_fingerprint(config)
+    except (OSError, ValueError) as exc:
+        raise DatasetChangedError("dataset manifest unreadable") from exc
+    if actual != expected:
         raise DatasetChangedError("dataset changed during evaluation")
 
 
@@ -175,29 +186,99 @@ def _fingerprint(frame: pl.DataFrame) -> str:
     return hashlib.sha256(frame.rechunk().serialize()).hexdigest()
 
 
+@cache
+def _numerical_versions() -> dict[str, str]:
+    versions = {"polars": pl.__version__}
+    for package in ("numpy", "scipy", "lightgbm", "scoringrules"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except (importlib.metadata.PackageNotFoundError,):  # noqa: B013
+            versions[package] = "missing"
+    return versions
+
+
+def _canonical_request(request: Request) -> dict[str, object]:
+    if isinstance(request, MinutelyRequest):
+        return {
+            "kind": "minutely",
+            "variables": list(request.variables),
+            "minute_step": request.minute_step,
+            "window": request.window,
+        }
+    return {
+        "kind": "daily" if request.daily else "hourly",
+        "variables": [v.name for v in request.variables],
+        "methods": list(request.methods),
+        "semantics": {
+            v.name: request.semantics_for(v).value for v in request.variables
+        },
+        "window": request.window,
+        "holdout_start": utc(request.holdout_start) if request.holdout_start else None,
+    }
+
+
+def _minutely_fold_content(
+    matrix: pl.DataFrame,
+    truth: pl.DataFrame,
+    fold: Fold,
+    *,
+    path_rows: pl.DataFrame,
+    snapshots: pl.DataFrame,
+    hourly_known: pl.Series,
+) -> list[str]:
+    train_matrix = matrix.filter(hourly_known <= fold.origin)
+    train_issues = snapshots["issue_time"][fold.train_rows]
+    test_issues = snapshots["issue_time"][fold.test_rows]
+    used_issues = pl.concat([train_issues, test_issues]).unique()
+    fold_paths = path_rows.filter(pl.col("issue_time").is_in(used_issues.implode()))
+    if used_issues.is_empty():
+        truth_slice = truth.head(0)
+    else:
+        lo = used_issues.min()
+        hi = used_issues.max()
+        if isinstance(lo, datetime) and isinstance(hi, datetime):
+            truth_slice = truth.filter(
+                pl.col("valid_time").is_between(
+                    lo - timedelta(hours=1),
+                    hi + timedelta(hours=_PATH_MAX_LEAD_HOURS + 1),
+                )
+            )
+        else:
+            truth_slice = truth
+    return [
+        _fingerprint(train_matrix),
+        _fingerprint(fold_paths),
+        _fingerprint(truth_slice),
+    ]
+
+
 def _work(
     evaluation: EvaluationRun,
     request: Request,
     matrix: pl.DataFrame,
     config: Config,
     fold: Fold,
-    minute_key: str | None,
+    minute_content: list[str] | None,
 ) -> str:
     # Absolute indexes and full ordered rows include masks, withheld truth and sibling features.
-    content = minute_key or [
-        _fingerprint(matrix[fold.train_rows]),
-        _fingerprint(matrix[fold.test_rows]),
-    ]
+    content = (
+        minute_content
+        if minute_content is not None
+        else [
+            _fingerprint(matrix[fold.train_rows]),
+            _fingerprint(matrix[fold.test_rows]),
+        ]
+    )
     identity = asdict(evaluation)
     for key in ("evaluation_id", "created_at", "dataset_fingerprint"):
         del identity[key]
     return digest(
         encode(
             [
-                1,
-                pl.__version__,
+                2,
+                _numerical_versions(),
                 identity,
-                repr(request),
+                _canonical_request(request),
                 repr(config.backtest),
                 config.station.timezone,
                 repr(config.orographic_prior_at(fold.origin)),
@@ -211,19 +292,33 @@ def _work(
 
 
 def _check(frame: pl.DataFrame, evaluation: EvaluationRun, origin: datetime) -> None:
-    if frame.schema != SCORES_SCHEMA:
+    if frame.schema not in (SCORES_SCHEMA, COMPACT_SCORES_SCHEMA):
         raise JournalError("unexpected score schema")
     if frame.is_empty():
         return
+    if frame["evaluation_id"].n_unique() != 1:
+        raise JournalError("changed fold provenance")
+    expected_sources = json.dumps(evaluation.source_set)
+    expected_features = json.dumps(evaluation.feature_set)
     if frame.select(
-        "product", "source_kind", "fold_origin", "code_version", "config_fingerprint"
+        "product",
+        "source_kind",
+        "window",
+        "fold_origin",
+        "code_version",
+        "config_fingerprint",
+        "source_set_json",
+        "feature_set_json",
     ).unique().rows() != [
         (
             evaluation.product,
             evaluation.source_kind,
+            evaluation.window,
             origin,
             evaluation.code_version,
             evaluation.config_fingerprint,
+            expected_sources,
+            expected_features,
         )
     ]:
         raise JournalError("changed fold provenance")
@@ -232,6 +327,10 @@ def _check(frame: pl.DataFrame, evaluation: EvaluationRun, origin: datetime) -> 
         or not set(frame["variable"]) <= evaluation.semantics.keys()
     ):
         raise JournalError("unexpected method or variable")
+    if "semantics" in frame.columns:
+        for variable, sem in frame.select("variable", "semantics").unique().iter_rows():
+            if evaluation.semantics.get(str(variable)) != str(sem):
+                raise JournalError("changed fold semantics")
     if (
         frame.select("method_id", "variable", "issue_time", "valid_time")
         .is_duplicated()
@@ -244,7 +343,7 @@ def _register_partition(
     lab: Journal, root: Path, key: str, frame: pl.DataFrame, origin: datetime
 ) -> None:
     cases = _cases(frame)
-    temp = stage_parquet(frame, root / "partition.parquet")
+    temp = stage_parquet(frame.cast(COMPACT_SCORES_SCHEMA), root / "partition.parquet")
     try:
         with retain_for_commit(lab, [Artifact.read(temp)]) as retained:
             artifact = retained[0].reference()
@@ -261,11 +360,11 @@ def _register_partition(
 
 
 def _cases(frame: pl.DataFrame) -> str:
-    return digest(
-        frame.select("variable", "method_id", "issue_time", "valid_time")
-        .write_json()
-        .encode()
-    )
+    subset = frame.select("variable", "method_id", "issue_time", "valid_time")
+    checksum = hashlib.sha256()
+    for chunk in subset.iter_slices(n_rows=4096):
+        checksum.update(chunk.write_csv(include_header=False).encode())
+    return checksum.hexdigest()
 
 
 def _partition(
@@ -276,21 +375,19 @@ def _partition(
     score: Callable[[], pl.DataFrame],
 ) -> tuple[pl.DataFrame, bool]:
     root = lab.path.parent / "partitions"
+    if root.is_symlink() or root.resolve() != root:
+        raise JournalError("redirected partitions directory")
     root.mkdir(mode=0o700, exist_ok=True)
     key = "partition/" + work
     with FileLock(root / (work + ".lock"), timeout=3):
         event = lab.get(key)
         if event:
             frame = _reopen(lab, event, evaluation, origin)
-            # Empty partitions carry no maturity clock. Re-observe actual tests
-            # for this snapshot before calling an empty product pending.
-            if frame.is_empty() and not score().is_empty():
-                raise JournalError("empty cached fold changed")
         else:
             frame = score()
             _check(frame, evaluation, origin)
             _register_partition(lab, root, key, frame, origin)
-        return _stamp(frame, evaluation), event is not None
+        return _stamp(frame, evaluation, compact=True), event is not None
 
 
 def _reopen(
@@ -299,20 +396,28 @@ def _reopen(
     data = event.data()
     artifact = Artifact(**data["artifact"]).local(lab)
     artifact.verify()
-    frame = pl.read_parquet(artifact.path, glob=False)
+    try:
+        frame = scan_score_file(
+            Path(artifact.path), compact=True, fill_missing_overflow=False
+        ).collect(engine="streaming")
+    except (pl.exceptions.PolarsError,) as exc:  # noqa: B013
+        raise JournalError("corrupt partition artifact") from exc
     artifact.verify()
+    _check(frame, evaluation, origin)
     if (
         data["origin"] != utc(origin)
-        or data["cases"] != _cases(frame)
         or data["rows"] != frame.height
+        or data["cases"] != _cases(frame)
         or (frame.height and set(frame["evaluation_id"]) != {data["computation"]})
     ):
         raise JournalError("changed partition count")
-    _check(frame, evaluation, origin)
     return frame
 
 
-def _stamp(frame: pl.DataFrame, evaluation: EvaluationRun) -> pl.DataFrame:
+def _stamp(
+    frame: pl.DataFrame, evaluation: EvaluationRun, *, compact: bool = False
+) -> pl.DataFrame:
+    target_schema = COMPACT_SCORES_SCHEMA if compact else SCORES_SCHEMA
     materialized = frame.with_columns(
         pl.lit(evaluation.evaluation_id).alias("evaluation_id"),
         pl.lit(datetime.fromisoformat(evaluation.created_at)).alias(
@@ -320,7 +425,7 @@ def _stamp(frame: pl.DataFrame, evaluation: EvaluationRun) -> pl.DataFrame:
         ),
         pl.lit(evaluation.dataset_fingerprint).alias("dataset_fingerprint"),
     )
-    return materialized.cast(SCORES_SCHEMA)
+    return materialized.cast(target_schema)
 
 
 def _compute(
@@ -331,6 +436,7 @@ def _compute(
     truth: pl.DataFrame | None,
     diagnostics: BacktestDiagnostics,
 ) -> pl.DataFrame:
+    pinned_dataset = _PINNED_DATASET.get()
     planned: list[pl.DataFrame] = []
 
     def expect(variable: str, method: str, keys: pl.DataFrame) -> None:
@@ -355,6 +461,7 @@ def _compute(
                 only_origin=origin,
                 planned=expect,
                 diagnostics=diagnostics,
+                pinned_dataset=pinned_dataset,
             )
         )
     else:
@@ -366,9 +473,14 @@ def _compute(
                 only_origin=origin,
                 planned=expect,
                 diagnostics=diagnostics,
+                pinned_dataset=pinned_dataset,
             )
         )
-    scores = pl.concat(batches).cast(SCORES_SCHEMA) if batches else empty_scores()
+    scores = (
+        pl.concat(batches).cast(COMPACT_SCORES_SCHEMA)
+        if batches
+        else empty_scores().cast(COMPACT_SCORES_SCHEMA)
+    )
     if (not planned and scores.height) or (
         planned and _cases(pl.concat(planned)) != _cases(scores)
     ):
@@ -389,11 +501,53 @@ def retained_partitions(lab: Journal) -> tuple[Artifact, ...]:
     for event in lab.scan(stream="manifests", through=end):
         manifest = event.data()
         keys = manifest["work"]
-        if not keys or len(set(keys)) != len(keys) or not work.keys() >= set(keys):
+        if (
+            not keys
+            or len(set(keys)) != len(keys)
+            or len(manifest.get("origins", ())) != len(keys)
+            or not work.keys() >= set(keys)
+        ):
             raise JournalError("incomplete retained fold manifest")
-        if [work[key][1] for key in keys] != manifest["rows"]:
+        if [work[key][1] for key in keys] != manifest["rows"] or [
+            work[key][0].sha256 for key in keys
+        ] != manifest.get("partitions"):
             raise JournalError("inconsistent retained fold counts")
     return tuple(dict.fromkeys(artifact for artifact, _ in work.values()))
+
+
+def _plan_work(
+    evaluation: EvaluationRun,
+    request: Request,
+    matrix: pl.DataFrame,
+    config: Config,
+    folds: list[Fold],
+    truth: pl.DataFrame | None,
+) -> list[str]:
+    if isinstance(request, MinutelyRequest) and truth is not None:
+        path_rows = matrix.filter(pl.col("lead_hours") <= _PATH_MAX_LEAD_HOURS).sort(
+            "issue_time", "lead_hours"
+        )
+        snapshots = _snapshot_clock(path_rows)
+        hourly_known = pl.Series(hourly_truth_known_at(matrix))
+        return [
+            _work(
+                evaluation,
+                request,
+                matrix,
+                config,
+                fold,
+                _minutely_fold_content(
+                    matrix,
+                    truth,
+                    fold,
+                    path_rows=path_rows,
+                    snapshots=snapshots,
+                    hourly_known=hourly_known,
+                ),
+            )
+            for fold in folds
+        ]
+    return [_work(evaluation, request, matrix, config, fold, None) for fold in folds]
 
 
 def evaluate(
@@ -410,28 +564,30 @@ def evaluate(
     lab.require("lab")
     if matrix.is_empty():
         raise JournalError("empty evaluation input")
-    pinned = dataset_fingerprint(config) if pinned_dataset is None else pinned_dataset
+    try:
+        pinned = (
+            dataset_fingerprint(config) if pinned_dataset is None else pinned_dataset
+        )
+    except (OSError, ValueError) as exc:
+        raise DatasetChangedError("dataset manifest unreadable") from exc
     with dataset_lock(config.dataset.dir, timeout=3):
         require_dataset(config, pinned)
         evaluation = _evaluation(matrix, request, config, pinned)
         minute = isinstance(request, MinutelyRequest)
-        diagnostics = BacktestDiagnostics(
-            snapshot_at=evaluation_snapshot(
+        try:
+            snapshot_at = evaluation_snapshot(
                 config.dataset.dir,
                 "hourly" if minute else evaluation.product,
                 evaluation.source_kind,
                 truth_minute=minute,
             )
-        )
+        except (OSError, ValueError) as exc:
+            raise JournalError("dataset integrity check failed") from exc
+        diagnostics = BacktestDiagnostics(snapshot_at=snapshot_at)
     folds = _timeline(matrix, request, config, truth, diagnostics)
     if not folds:
         raise EmptyProductError(evaluation.product, diagnostics)
-    minute_key = (
-        digest(encode([_fingerprint(matrix), _fingerprint(truth)]))
-        if isinstance(request, MinutelyRequest) and truth is not None
-        else None
-    )
-    plan = [_work(evaluation, request, matrix, config, f, minute_key) for f in folds]
+    plan = _plan_work(evaluation, request, matrix, config, folds, truth)
     if len(set(plan)) != len(folds):
         raise JournalError("overlapping work plan")
     lab.commit(
@@ -449,34 +605,54 @@ def evaluate(
         ]
     )
     rows = []
+    cached_empty_origins: list[datetime] = []
     excluded: list[dict[str, Any]] = []
     counts: Counter[tuple[str, str, str]] = Counter()
     reused = 0
     scope = {(v, m) for v in evaluation.semantics for m in evaluation.methods}
-    for index, (fold, key) in enumerate(zip(folds, plan, strict=True)):
+    token = _PINNED_DATASET.set(pinned)
+    try:
+        for index, (fold, key) in enumerate(zip(folds, plan, strict=True)):
 
-        def compute(origin: datetime = fold.origin) -> pl.DataFrame:
-            return _compute(matrix, request, config, origin, truth, diagnostics)
+            def compute(origin: datetime = fold.origin) -> pl.DataFrame:
+                return _compute(matrix, request, config, origin, truth, diagnostics)
 
-        frame, cached = _partition(lab, key, evaluation, fold.origin, compute)
-        rows.append(frame.height)
-        reused += int(cached)
-        groups = frame.group_by(
-            "product", "variable", "method_id", maintain_order=True
-        ).len()
-        present = set()
-        for product, variable, method, count in groups.iter_rows():
-            counts[product, variable, method] += count
-            present.add((variable, method))
-        excluded.extend(
-            {"fold": index, "variable": v, "method": m, "outcome": "no eligible batch"}
-            for v, m in sorted(scope - present)
-        )
-        del frame
-        if after_fold:
-            after_fold(index + 1)
-    if not sum(rows):
-        raise EmptyProductError(evaluation.product, diagnostics)
+            frame, cached = _partition(lab, key, evaluation, fold.origin, compute)
+            rows.append(frame.height)
+            if cached and frame.is_empty():
+                cached_empty_origins.append(fold.origin)
+            else:
+                reused += int(cached)
+            groups = frame.group_by(
+                "product", "variable", "method_id", maintain_order=True
+            ).len()
+            present = set()
+            for product, variable, method, count in groups.iter_rows():
+                counts[product, variable, method] += count
+                present.add((variable, method))
+            excluded.extend(
+                {
+                    "fold": index,
+                    "variable": v,
+                    "method": m,
+                    "outcome": "no eligible batch",
+                }
+                for v, m in sorted(scope - present)
+            )
+            del frame
+            if after_fold:
+                after_fold(index + 1)
+        if not sum(rows):
+            # Re-observe maturity on cached empty folds only when the entire product
+            # produced zero rows, so non-empty products never waste recomputation.
+            for origin in cached_empty_origins:
+                if not _compute(
+                    matrix, request, config, origin, truth, diagnostics
+                ).is_empty():
+                    raise JournalError("empty cached fold changed")
+            raise EmptyProductError(evaluation.product, diagnostics)
+    finally:
+        _PINNED_DATASET.reset(token)
     body: dict[str, Any] = {
         "evaluation": asdict(evaluation),
         "work": plan,
@@ -525,7 +701,9 @@ def _sealed(lab: Journal, product: ProductRun) -> dict[str, Any]:
     return event.data()
 
 
-def _read_product(lab: Journal, product: ProductRun) -> Iterator[pl.DataFrame]:
+def _read_product(
+    lab: Journal, product: ProductRun, *, compact: bool = False
+) -> Iterator[pl.DataFrame]:
     """Read and rebind one verified partition at a time, in plan order."""
     body = _sealed(lab, product)
     for key, origin, rows, checksum in zip(
@@ -539,7 +717,7 @@ def _read_product(lab: Journal, product: ProductRun) -> Iterator[pl.DataFrame]:
         )
         if frame.height != rows:
             raise JournalError("inconsistent fold height")
-        yield _stamp(frame, product.evaluation)
+        yield _stamp(frame, product.evaluation, compact=compact)
         del frame
 
 
@@ -555,6 +733,13 @@ def publish_product(
     """Publish a normal, token-bound long score export only for a sealed product."""
     lab.require("lab")
     evaluation = product.evaluation
+    expected_product = (
+        "minutely"
+        if isinstance(request, MinutelyRequest)
+        else ("daily" if request.daily else "hourly")
+    )
+    if expected_product != evaluation.product or request.window != evaluation.window:
+        raise JournalError("request does not match sealed product")
     key = evaluation.evaluation_id
     manifest = _sealed(lab, product)
     if evaluation.source_kind != "live":
@@ -574,10 +759,7 @@ def publish_product(
         )
     with TemporaryDirectory(dir=lab.path.parent) as folder:
         result = write_score_batches(
-            (
-                frame.cast(COMPACT_SCORES_SCHEMA)
-                for frame in _read_product(lab, product)
-            ),
+            _read_product(lab, product, compact=True),
             Path(folder),
             evaluation.product,
             evaluation.source_kind,
@@ -597,7 +779,7 @@ def publish_product(
         )
         with dataset_lock(config.dataset.dir, timeout=3):
             require_dataset(config, evaluation.dataset_fingerprint)
-            return item.register(lab)
+        return item.register(lab)
 
 
 def evaluate_product(

@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -18,7 +18,11 @@ from grounded_weather_forecast.backtest.score_receipt import (
 )
 from grounded_weather_forecast.backtest.splits import score_truth_known_at
 from grounded_weather_forecast.config import Config
-from grounded_weather_forecast.contracts import TruthSemantics, VariableSpec
+from grounded_weather_forecast.contracts import (
+    MixedProvenanceError,
+    TruthSemantics,
+    VariableSpec,
+)
 from grounded_weather_forecast.dataset.matrix import truth_column_for
 from grounded_weather_forecast.dataset.signatures import ProductSignature
 from grounded_weather_forecast.evaluation import (
@@ -36,6 +40,10 @@ _IDENTITY_COLUMNS = (
     "code_version",
 )
 _SIGNATURE_COLUMNS = ("source_set_json", "feature_set_json")
+
+
+class CalibrationIntegrityError(ValueError):
+    """Frozen or receipted calibration failed integrity or compatibility checks."""
 
 
 type PoolKey = tuple[str, str, str, frozenset[str], tuple[str, ...]]
@@ -104,19 +112,18 @@ def _frozen_pool(context: PoolContext, key: PoolKey) -> pl.DataFrame | None:
         return None
     method_ids, pool_columns = key[3:]
     frozen = context.frozen.get(key)
-    if (
-        frozen is None
-        or frozen.dataset != context.dataset
-        or frozen.available_at > context.issuance
-    ):
+    if frozen is None:
         return None
     if (
-        frozen.fingerprint() != frozen.checksum
+        frozen.dataset != context.dataset
+        or frozen.available_at > context.issuance
+        or frozen.fingerprint() != frozen.checksum
         or (frozen.signature is not None and frozen.signature != context.signature)
+        or "method_id" not in frozen.frame.columns
         or not set(frozen.frame["method_id"]) <= method_ids
         or tuple(frozen.frame.columns) != pool_columns
     ):
-        raise ValueError("changed or incompatible frozen calibration")
+        raise CalibrationIntegrityError("changed or incompatible frozen calibration")
     return frozen.frame.select(pool_columns)
 
 
@@ -160,24 +167,32 @@ def collect_live_pool(
         )
     remaining = set(method_ids)
     frames: list[pl.DataFrame] = []
+    strict_sources = context is not None and context.sources is not None
     for fragments in evaluations:
         if not remaining:
             break
         wanted = cases & pl.col("method_id").is_in(sorted(remaining))
         found = [
-            _collect_fragment(fragment, wanted, pool_columns) for fragment in fragments
+            _collect_fragment(fragment, wanted, pool_columns, strict=strict_sources)
+            for fragment in fragments
         ]
         for fragment, frame in zip(fragments, found, strict=True):
             if frame is not None and not frame.is_empty():
                 if context is not None and context.sources is not None:
                     receipt = read_receipt(fragment.path, strict_io=True)
+                    try:
+                        current_stat = _file_stat(fragment.path)
+                    except (FileNotFoundError,) as exc:  # noqa: B013
+                        raise CalibrationIntegrityError(
+                            "changed calibration receipt"
+                        ) from exc
                     if (
                         not receipt
                         or receipt.evaluation_id != fragment.evaluation_id
                         or receipt.published_at > context.issuance
-                        or _file_stat(fragment.path) != fragment.stat
+                        or current_stat != fragment.stat
                     ):
-                        raise ValueError("changed calibration receipt")
+                        raise CalibrationIntegrityError("changed calibration receipt")
                     context.sources[receipt.evaluation_id] = receipt.published_at
                 remaining.difference_update(frame["method_id"].to_list())
                 frames.append(frame.select(pool_columns))
@@ -185,10 +200,16 @@ def collect_live_pool(
 
 
 def _collect_fragment(
-    fragment: _EvaluationFile, predicate: pl.Expr, columns: tuple[str, ...]
+    fragment: _EvaluationFile,
+    predicate: pl.Expr,
+    columns: tuple[str, ...],
+    *,
+    strict: bool = False,
 ) -> pl.DataFrame | None:
     try:
         if _file_stat(fragment.path) != fragment.stat:
+            if strict:
+                raise CalibrationIntegrityError("changed calibration receipt")
             return None
         frame = (
             pl.scan_parquet(fragment.path, glob=False)
@@ -201,8 +222,14 @@ def _collect_fragment(
             .select(list(dict.fromkeys((*columns, "method_id"))))
             .collect()
         )
-        return frame if _file_stat(fragment.path) == fragment.stat else None
-    except (FileNotFoundError,):  # noqa: B013 -- project exception style
+        if _file_stat(fragment.path) != fragment.stat:
+            if strict:
+                raise CalibrationIntegrityError("changed calibration receipt")
+            return None
+        return frame
+    except (FileNotFoundError,) as exc:  # noqa: B013 -- project exception style
+        if strict:
+            raise CalibrationIntegrityError("changed calibration receipt") from exc
         return None
 
 
@@ -231,6 +258,40 @@ def _compatible_evaluations(
     ]
 
 
+def _assert_single_file_provenance(lazy: pl.LazyFrame, path: Path) -> None:
+    kinds = (
+        lazy.select(pl.col("source_kind").drop_nulls().unique())
+        .collect(engine="streaming")["source_kind"]
+        .to_list()
+    )
+    if len(kinds) > 1:
+        msg = f"score file {path.name} mixes source kinds {sorted(map(str, kinds))}"
+        raise MixedProvenanceError(msg)
+
+
+def _collect_compatible_rows(
+    rows: pl.LazyFrame,
+    path: Path,
+    stat: tuple[int, ...],
+    dataset: str,
+    context: PoolContext | None,
+    receipt: ScoreReceipt | None,
+    truth_column: str,
+) -> list[_EvaluationFile]:
+    return [
+        _EvaluationFile(path, evaluation_id, fingerprint, created, stat)
+        for row in rows.collect(engine="streaming").iter_rows(named=True)
+        if isinstance(evaluation_id := row["evaluation_id"], str)
+        and isinstance(created := row["evaluation_created_at"], datetime)
+        and isinstance(fingerprint := row["dataset_fingerprint"], str)
+        and (receipt is None or created <= receipt.published_at)
+        and (
+            fingerprint == dataset
+            or _compatible_truth(row, context, receipt, truth_column)
+        )
+    ]
+
+
 def _compatible_file(
     path: Path,
     product: str,
@@ -240,6 +301,7 @@ def _compatible_file(
     context: PoolContext | None,
     truth_column: str,
 ) -> list[_EvaluationFile]:
+    strict_io = context is not None and context.sources is not None
     try:
         stat = _file_stat(path)
         lazy = pl.scan_parquet(path, glob=False)
@@ -249,7 +311,10 @@ def _compatible_file(
             required |= {"issue_time", "valid_time"}
         if not names >= required:
             return []
-        receipt = read_receipt(path) if context is not None else None
+        _assert_single_file_provenance(lazy, path)
+        receipt = (
+            read_receipt(path, strict_io=strict_io) if context is not None else None
+        )
         if context is not None and context.historical and receipt is None:
             return []
         if receipt is not None and (
@@ -267,20 +332,17 @@ def _compatible_file(
             rows = rows.filter(pl.col("evaluation_id") == receipt.evaluation_id).head(1)
         else:
             rows = rows.filter(pl.col("dataset_fingerprint") == dataset).unique()
-        found = [
-            _EvaluationFile(path, evaluation_id, fingerprint, created, stat)
-            for row in rows.collect(engine="streaming").iter_rows(named=True)
-            if isinstance(evaluation_id := row["evaluation_id"], str)
-            and isinstance(created := row["evaluation_created_at"], datetime)
-            and isinstance(fingerprint := row["dataset_fingerprint"], str)
-            and (receipt is None or created <= receipt.published_at)
-            and (
-                fingerprint == dataset
-                or _compatible_truth(row, context, receipt, truth_column)
-            )
-        ]
-        return found if _file_stat(path) == stat else []
-    except (FileNotFoundError,):  # noqa: B013 -- project exception style
+        found = _collect_compatible_rows(
+            rows, path, stat, dataset, context, receipt, truth_column
+        )
+        if _file_stat(path) != stat:
+            if strict_io:
+                raise CalibrationIntegrityError("changed calibration receipt")
+            return []
+        return found
+    except (FileNotFoundError,) as exc:  # noqa: B013 -- project exception style
+        if strict_io:
+            raise CalibrationIntegrityError("changed calibration receipt") from exc
         return []
 
 
@@ -293,9 +355,19 @@ def _compatible_truth(
     if context is None or receipt is None or context.signature is None:
         return False
     prefix = receipt.prefixes.get(column)
+    if prefix is None:
+        return False
+    if context.historical and receipt.product != "daily":
+        try:
+            through_dt = datetime.fromisoformat(prefix.through)
+        except (ValueError,):  # noqa: B013
+            return False
+        if through_dt.utcoffset() is None or through_dt.astimezone(
+            UTC
+        ) > context.issuance.astimezone(UTC):
+            return False
     return (
-        prefix is not None
-        and _recorded_signature(row) == context.signature
+        _recorded_signature(row) == context.signature
         and context.cached_truth_prefix(
             daily=receipt.product == "daily",
             column=column,

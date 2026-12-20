@@ -2,9 +2,11 @@
 
 import base64
 import hashlib
+import inspect
 import json
 import random
 import resource
+import sqlite3
 import sys
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -16,6 +18,65 @@ from uuid import UUID
 # ruff: noqa: PLC0415
 ISSUE = datetime(2026, 2, 15, 12, 5, tzinfo=UTC)
 EVALUATED = ISSUE - timedelta(minutes=4)
+_STATION_DB_COLUMNS = (
+    "outTemp",
+    "outHumi",
+    "windir",
+    "avgwind",
+    "gustspeed",
+    "eventrain",
+    "AbsPress",
+)
+_FORECAST_DB_SCHEMA = """
+CREATE TABLE forecast_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    latitude REAL NOT NULL, longitude REAL NOT NULL,
+    granularity TEXT NOT NULL DEFAULT '["hourly", "daily"]',
+    language TEXT NOT NULL DEFAULT 'en',
+    completed_at TEXT NOT NULL,
+    total_latency_ms REAL NOT NULL DEFAULT 0,
+    total_results INTEGER NOT NULL DEFAULT 0,
+    succeeded INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE provider_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    status TEXT NOT NULL,
+    fetched_at TEXT,
+    fetched_at_unix INTEGER,
+    run_cycle TEXT,
+    latency_ms REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE source_forecasts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider_result_id INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL
+);
+CREATE TABLE hourly_points (
+    source_forecast_id INTEGER NOT NULL,
+    timestamp TEXT NOT NULL DEFAULT '',
+    timestamp_unix INTEGER NOT NULL,
+    horizon_hours REAL,
+    temperature REAL, humidity REAL, dew_point REAL,
+    wind_speed REAL, wind_gust REAL, pressure_sea REAL,
+    precipitation REAL, precipitation_probability REAL
+);
+CREATE TABLE daily_points (
+    source_forecast_id INTEGER NOT NULL,
+    forecast_date TEXT NOT NULL,
+    temperature_max REAL, temperature_min REAL,
+    precipitation_sum REAL, precipitation_probability_max REAL
+);
+CREATE TABLE minutely_points (
+    source_forecast_id INTEGER NOT NULL,
+    timestamp TEXT NOT NULL DEFAULT '',
+    timestamp_unix INTEGER NOT NULL,
+    precipitation_intensity REAL, precipitation_probability REAL
+);
+"""
 
 
 class Clock(datetime):
@@ -30,18 +91,143 @@ def offline(event: str, _args: tuple[object, ...]) -> None:
     if event in {
         "socket.connect",
         "socket.getaddrinfo",
+        "socket.sendto",
+        "socket.sendmsg",
         "subprocess.Popen",
         "os.system",
+        "os.posix_spawn",
+        "os.exec",
+        "os.fork",
     }:
         raise RuntimeError(f"offline qualification blocked {event}")
 
 
-def fixtures() -> None:
-    from conftest import make_forecast_db, make_station_db, write_config
+def _make_station_db(path: Path, rows: list[tuple[str, dict[str, float]]]) -> Path:
+    connection = sqlite3.connect(path)
+    try:
+        columns_sql = ", ".join(f'"{c}" REAL' for c in _STATION_DB_COLUMNS)
+        connection.execute(
+            "CREATE TABLE observations (ts TIMESTAMP DEFAULT "
+            f"(STRFTIME('%Y-%m-%d %H:%M:%f', 'now')), {columns_sql})"
+        )
+        connection.execute(
+            "CREATE UNIQUE INDEX idx_observations_ts ON observations(ts)"
+        )
+        for ts, values in rows:
+            cols = ["ts", *values.keys()]
+            placeholders = ", ".join("?" for _ in cols)
+            connection.execute(
+                f"INSERT INTO observations ({', '.join(cols)}) VALUES ({placeholders})",
+                [ts, *values.values()],
+            )
+        connection.commit()
+    finally:
+        connection.close()
+    return path
 
+
+def _make_forecast_db(path: Path, runs: list[dict[str, Any]]) -> Path:
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(_FORECAST_DB_SCHEMA)
+        for run_row in runs:
+            run_cursor = connection.execute(
+                "INSERT INTO forecast_runs (latitude, longitude, completed_at)"
+                " VALUES (?, ?, ?)",
+                (
+                    run_row.get("latitude", 34.2768),
+                    run_row.get("longitude", -117.1692),
+                    run_row["completed_at"],
+                ),
+            )
+            run_id = run_cursor.lastrowid
+            for result in run_row.get("results", []):
+                pr_cursor = connection.execute(
+                    "INSERT INTO provider_results (run_id, provider, status,"
+                    " fetched_at, fetched_at_unix, latency_ms)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        run_id,
+                        result["provider"],
+                        result.get("status", "success"),
+                        result.get("fetched_at"),
+                        result.get("fetched_at_unix"),
+                        result.get("latency_ms", 0),
+                    ),
+                )
+                sf_cursor = connection.execute(
+                    "INSERT INTO source_forecasts (provider_result_id, provider,"
+                    " model) VALUES (?, ?, ?)",
+                    (
+                        pr_cursor.lastrowid,
+                        result["provider"],
+                        result.get("model", result["provider"]),
+                    ),
+                )
+                sf_id = sf_cursor.lastrowid
+                for valid_dt, fields in result.get("hourly", []):
+                    columns = ["source_forecast_id", "timestamp_unix"]
+                    values: list[object] = [sf_id, int(valid_dt.timestamp())]
+                    for field, value in fields.items():
+                        columns.append(field)
+                        values.append(value)
+                    connection.execute(
+                        f"INSERT INTO hourly_points ({', '.join(columns)})"
+                        f" VALUES ({', '.join('?' for _ in values)})",
+                        values,
+                    )
+                for date_str, fields in result.get("daily", []):
+                    columns = ["source_forecast_id", "forecast_date"]
+                    values = [sf_id, date_str]
+                    for field, value in fields.items():
+                        columns.append(field)
+                        values.append(value)
+                    connection.execute(
+                        f"INSERT INTO daily_points ({', '.join(columns)})"
+                        f" VALUES ({', '.join('?' for _ in values)})",
+                        values,
+                    )
+        connection.commit()
+    finally:
+        connection.close()
+    return path
+
+
+def _write_fixture_config(folder: Path) -> None:
+    text = f"""
+[station]
+db_path = "{folder / "station.db"}"
+timezone = "America/Los_Angeles"
+latitude = 34.2768
+longitude = -117.1692
+elevation_m = 1400.0
+immutable = true
+
+[forecasts]
+db_path = "{folder / "fx.sqlite"}"
+sources = []
+
+[dataset]
+dir = "{folder / "data"}"
+min_hour_coverage = 0.05
+min_day_coverage = 0.05
+
+[reports]
+dir = "{folder / "reports"}"
+
+[artifacts]
+dir = "{folder / "artifacts"}"
+[backtest]
+initial_train_days = 5
+step_days = 3
+"""
+    (folder / "config.toml").write_text(text, encoding="utf-8")
+
+
+def fixtures() -> None:
     start = datetime(2026, 2, 1, tzinfo=UTC)
     hours = [start + timedelta(hours=i) for i in range(15 * 24)]
-    make_station_db(
+    _make_station_db(
         Path("station.db"),
         [
             (
@@ -74,13 +260,8 @@ def fixtures() -> None:
             for provider, bias in (("nws", 0.0), ("open_meteo", 4.0))
         ]
         runs.append({"completed_at": issued.isoformat(), "results": results})
-    make_forecast_db(Path("fx.sqlite"), runs)
-    write_config(
-        Path(),
-        min_hour_coverage=0.05,
-        min_day_coverage=0.05,
-        extra_toml="[backtest]\ninitial_train_days = 5\nstep_days = 3\n",
-    )
+    _make_forecast_db(Path("fx.sqlite"), runs)
+    _write_fixture_config(Path())
 
 
 def build() -> dict[str, int]:
@@ -286,11 +467,14 @@ def prediction_modes(path: Path) -> dict[str, Any]:
             raise ValueError(f"prediction mode affected evidence: {mode}")
         raw = out.read_bytes()
         document = json.loads(raw)
+        hourly_signature = inspect.signature(predict.hourly_product)
         outputs[mode] = {
             "sha256": hashlib.sha256(raw).hexdigest(),
             "issued_at": document["issued_at"],
             "calls": [
-                call.args[5] if len(call.args) > 5 else call.kwargs.get("force_method")
+                hourly_signature.bind(*call.args, **call.kwargs).arguments.get(
+                    "force_method"
+                )
                 for call in hourly.call_args_list
             ],
             "methods": sorted(
@@ -424,11 +608,12 @@ def verify_origins(source: Path) -> None:
         if name.split(".")[0] in {
             "grounded_weather_forecast",
             "omni_weather_forecast_apis",
-        } and (
-            not getattr(module, "__file__", None)
-            or not Path(module.__file__).resolve().is_relative_to(source)
-        ):
-            raise RuntimeError(f"unexpected module origin: {name}")
+        }:
+            module_file = getattr(module, "__file__", None)
+            if not isinstance(module_file, str) or not Path(
+                module_file
+            ).resolve().is_relative_to(source):
+                raise RuntimeError(f"unexpected module origin: {name}")
 
 
 def run() -> None:
@@ -447,7 +632,6 @@ def run() -> None:
         raise SystemExit("Expected an isolated qualification workspace")
     source = Path("src").resolve(strict=True)
     sys.path.insert(0, str(source))
-    sys.path.append(str(Path(__file__).resolve().parents[1] / "tests"))
     sys.addaudithook(offline)
     random.seed(0)
     if sys.argv[1] == "fixtures":
@@ -455,7 +639,10 @@ def run() -> None:
         verify_origins(source)
         return
     import numpy as np
+    import pyarrow as pa
 
+    pa.set_cpu_count(1)
+    pa.set_io_thread_count(1)
     np.random.seed(0)  # noqa: NPY002 -- pin legacy numerical dependencies too
     facts = replay()
     verify_origins(source)
@@ -465,7 +652,8 @@ def run() -> None:
     )
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     Path("peak_rss_bytes").write_text(
-        str(peak if sys.platform == "darwin" else peak * 1024)
+        str(peak if sys.platform == "darwin" else peak * 1024),
+        encoding="utf-8",
     )
 
 

@@ -20,6 +20,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 
 def prepare(directory: Path, evaluations: int, cases: int) -> None:
@@ -102,9 +103,10 @@ def worker(source: Path, directory: Path, scenario: str) -> None:
     config = load_config(directory / "config.toml")
     with tempfile.TemporaryDirectory(prefix="selection-run-") as run:
         config = replace(config, artifacts_dir=Path(run))
-        selection.dataset_fingerprint = lambda _: "dataset-fixed"
-        selection.config_fingerprint = lambda _: "config-fixed"
-        selection.code_identity = lambda: "code-fixed"
+        selection_module = cast(Any, selection)
+        selection_module.dataset_fingerprint = lambda _: "dataset-fixed"
+        selection_module.config_fingerprint = lambda _: "config-fixed"
+        selection_module.code_identity = lambda: "code-fixed"
         started = time.perf_counter()
         result = selection.select_methods(config, directory / scenario)
         elapsed = time.perf_counter() - started

@@ -75,15 +75,6 @@ That works on day one. Everything else needs an archive with some history — se
 
 | Command | What it does | Flags |
 |---|---|---|
-| `backtest` | run an isolated Lab evaluation, or retry its prepared Runtime handoff without advancing statistics | `--lab-journal BINDING` `--runtime-journal BINDING` `--resume-handoff` |
-| `report` | print the last committed Lab election without changing the evidence | `--lab-journal BINDING` |
-| `predict`, `publish` | observe file outcomes after writer bookkeeping in an isolated shadow store without changing run identity | `--shadow-journal` |
-| `predict`, `publish` | rehearse activated policies with online fit state, a shared ready-forecast hold and frozen retries | `--managed-journal` `--request-id` |
-| `uv run --frozen python scripts/qualify_reuse.py` | compare three fold reuse trials against independent fits | `--pair` `--output` |
-| `uv run --frozen python scripts/qualify_score_memory.py` | compare peak memory and ordered scores for streamed and materialized publication on generated data | `--folds` |
-| `uv run --frozen python scripts/option_b.py` | compare shadow capture with frozen evidence | `--root` `shadow-init --station` `shadow-receipt --receipt` `shadow-compare --history --public --through` `--remote` `--branch` |
-| `uv run --frozen python scripts/option_b.py` | initialize, inspect, back up, restore and replay isolated journals | `--root` `init --station` `inventory --source` `audit` `pending` `resolve-local --position --reason` `retire-local --position --reason` `refuse-dispatch --position --evidence` `resume-local` `backup --output` `restore --output` `dataset --fingerprint --output` `rebuild` `decision --position --config` `replay --issue --revision --source` `reconcile --request-id --receipt` |
-| `uv run --frozen python scripts/qualify_recovery.py` | verify a local two-store restore, policy replay and fold reuse with generated inputs | `--pair` `--output` |
 | `qc` | summarize station truth quality control | — |
 | `read-daily-report` | read schema-1 daily JSON with write-free SQLite snapshots, fail-closed WAL fallback, deterministic attributed quality using scored-issue recency (unresolved ties stay unknown), and independent component retries; missing realized recency is explicitly null; see [caller contract](https://hbmartin.github.io/grounded-weather-forecast/reference/cli/#read-daily-report) | `--start` `--as-of` `--hours` `--forecast` `--published-station` |
 | `build-dataset` | materialize truth tables and supervised matrices as parquet, after reclaiming abandoned score stages | — |
@@ -119,6 +110,18 @@ That works on day one. Everything else needs an archive with some history — se
 | `uv run --frozen python -I -B scripts/qualification_restore.py` | verify a disposable restore with the original private config on standard input | `--snapshot` `--config-stdin` `--report` |
 | `uv run --frozen python scripts/qualify_baseline.py` | compare stored Parquet schemas, typed evidence, and archived and fresh predictions offline on identical generated inputs | `--reference` `--candidate` `--output` |
 | `uv run python scripts/benchmark_score_readers.py` | compare selection, dashboard, and report score readers; journal completed samples, use unique ignored outputs, and rescue failed runs | `--baseline` `--runs` `--evaluations` `--cases` `--output` |
+
+#### Isolated Option B rehearsal & qualification tools (`release: hold`)
+
+| Command | What it does | Flags |
+|---|---|---|
+| `backtest` (isolated rehearsal) | run an isolated Lab evaluation, or retry its prepared Runtime handoff without advancing statistics | `--lab-journal BINDING` `--runtime-journal BINDING` `--resume-handoff` |
+| `report` (isolated rehearsal) | print the last committed Lab election without changing the evidence | `--lab-journal BINDING` |
+| `predict`, `publish` (isolated rehearsal) | observe file outcomes in an isolated shadow store (`--shadow-journal`), or rehearse activated policies with single-pass calibration freezing and frozen retries (`--managed-journal`) | `--shadow-journal` `--managed-journal` `--request-id` |
+| `uv run --frozen python scripts/option_b.py` | initialize, inspect, back up, restore, replay, reconcile, and shadow-compare isolated Option B Runtime/Lab journals | `--root` `init --station` `shadow-init --station` `shadow-receipt --receipt --remote --branch` `shadow-compare --history --public --remote --branch --through --allow-empty-public` `inventory --source` `audit` `pending` `resolve-local --position --reason` `retire-local --position --reason` `refuse-dispatch --position --evidence` `resume-local` `backup --output` `restore --output` `dataset --fingerprint --output` `rebuild` `decision --position --config` `replay --issue --revision --source` `reconcile --request-id --receipt --remote --branch` |
+| `uv run --frozen python scripts/qualify_recovery.py` | verify a local two-store restore, policy replay and fold reuse with generated inputs | `--pair` `--output` |
+| `uv run --frozen python scripts/qualify_reuse.py` | compare three fold reuse trials against independent fits | `--pair` `--output` |
+| `uv run --frozen python scripts/qualify_score_memory.py` | compare peak memory, Arrow schema, and ordered scores for streamed and materialized publication on generated data | `--folds` `--max-streamed-ratio` |
 
 Global: `--config PATH` (default `config.toml`), `--version`. Exit codes: `0` ok,
 `1` command failure, `2` config error, `3` evaluation pending because history is

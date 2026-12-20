@@ -1,19 +1,36 @@
 import json
-from pathlib import Path
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from conftest import write_config
+from conftest import make_forecast_db, make_station_db, minute_series, write_config
+from filelock import FileLock, Timeout
 from test_journal import document, journal
 
-from grounded_weather_forecast import delivery
+from grounded_weather_forecast import delivery, policy_inputs, storage
 from grounded_weather_forecast.cli import main
-from grounded_weather_forecast.delivery_views import views
-from grounded_weather_forecast.journal import ConflictError
+from grounded_weather_forecast.dataset.matrix import write_dataset
+from grounded_weather_forecast.delivery_views import (
+    confirm_public,
+    views,
+)
+from grounded_weather_forecast.delivery_views import (
+    delivery as delivery_fact,
+)
+from grounded_weather_forecast.journal import (
+    BusyError,
+    ConflictError,
+    Fact,
+    Journal,
+    JournalError,
+)
+from grounded_weather_forecast.serve import dataset_snapshot
+from grounded_weather_forecast.serve.schema import Forecast
 
 
 def test_managed_cli_retry_and_rejected_modes(tmp_path, journal, monkeypatch):
@@ -391,3 +408,458 @@ def test_activation_guard_and_selected_event_are_distinct(journal, monkeypatch):
     assert not journal.head("local")
     with pytest.raises(ConflictError, match="stale head"):
         delivery.deliver(journal, "new", document(), policy=policy)
+
+
+def _build_live_root(root: Path) -> None:
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    samples = minute_series(now - timedelta(hours=6), 6 * 12, 300)
+    station_rows = [
+        (
+            ts.strftime("%Y-%m-%d %H:%M:%S"),
+            {
+                "outTemp": 68.0 + 0.1 * (index % 5),
+                "outHumi": 40.0 + 0.1 * (index % 3),
+            },
+        )
+        for index, ts in enumerate(samples)
+    ]
+    make_station_db(root / "station.db", station_rows)
+    fetch = (now - timedelta(minutes=30)).isoformat()
+    results = []
+    for provider, offset in (("nws", 0.0), ("open_meteo", 2.0)):
+        hourly = [
+            (
+                now + timedelta(hours=lead),
+                {
+                    "temperature": 15.0 + offset,
+                    "humidity": 55.0,
+                    "wind_speed": 3.0,
+                    "precipitation": 0.0,
+                    "precipitation_probability": 0.1,
+                },
+            )
+            for lead in range(25)
+        ]
+        daily = [
+            (
+                (now + timedelta(days=day)).strftime("%Y-%m-%d"),
+                {
+                    "temperature_max": 22.0 + offset,
+                    "temperature_min": 8.0 + offset,
+                    "precipitation_sum": 0.0,
+                    "precipitation_probability_max": 0.1,
+                },
+            )
+            for day in range(4)
+        ]
+        results.append(
+            {
+                "provider": provider,
+                "fetched_at": fetch,
+                "hourly": hourly,
+                "daily": daily,
+                "minutely": [
+                    (now + timedelta(minutes=minute), 0.2, 0.1)
+                    for minute in range(1, 31)
+                ],
+            }
+        )
+    make_forecast_db(
+        root / "fx.sqlite",
+        [{"completed_at": fetch, "results": results}],
+    )
+    config = write_config(
+        root,
+        min_hour_coverage=0.05,
+        min_day_coverage=0.02,
+    )
+    write_dataset(config)
+
+
+def test_managed_unmocked_lock_order_and_single_pass(tmp_path, monkeypatch):
+    _build_live_root(tmp_path)
+    store = Journal.create(tmp_path / "runtime.sqlite", "runtime", "test")
+    binding = tmp_path / "binding.json"
+    binding.write_text(json.dumps(store.binding("managed")))
+
+    events: list[tuple[str, str]] = []
+    held: set[str] = set()
+    orig_dataset_lock = dataset_snapshot.dataset_lock
+    orig_journal_lock = Journal.lock
+    orig_issue_current = delivery.issue_current
+    orig_run_with_locks = policy_inputs._run_with_calibration_locks
+
+    @contextmanager
+    def tracked_dataset_lock(dataset_dir: Path, timeout: float | None = None):
+        assert "runtime" not in held, "dataset_lock acquired while runtime.lock() held"
+        events.append(("enter", "dataset"))
+        held.add("dataset")
+        try:
+            with orig_dataset_lock(dataset_dir, timeout=timeout):
+                yield
+        finally:
+            held.remove("dataset")
+            events.append(("exit", "dataset"))
+
+    def tracked_journal_lock(self: Journal):
+        lock = orig_journal_lock(self)
+
+        @contextmanager
+        def guard():
+            events.append(("enter", "runtime"))
+            held.add("runtime")
+            try:
+                with lock:
+                    yield
+            finally:
+                held.remove("runtime")
+                events.append(("exit", "runtime"))
+
+        return guard()
+
+    issue_calls: list[bool] = []
+
+    def spy_issue_current(*args, **kwargs):
+        issue_calls.append(kwargs.get("dataset") is not None)
+        return orig_issue_current(*args, **kwargs)
+
+    run_detached: list[bool] = []
+
+    def spy_run_with_locks(*args, **kwargs):
+        run_detached.append(bool(kwargs.get("detached")))
+        return orig_run_with_locks(*args, **kwargs)
+
+    monkeypatch.setattr(dataset_snapshot, "dataset_lock", tracked_dataset_lock)
+    monkeypatch.setattr(storage, "dataset_lock", tracked_dataset_lock)
+    monkeypatch.setattr(Journal, "lock", tracked_journal_lock)
+    monkeypatch.setattr(delivery, "issue_current", spy_issue_current)
+    monkeypatch.setattr(
+        policy_inputs, "_run_with_calibration_locks", spy_run_with_locks
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert delivery.prepare_current is delivery._DEFAULT_PREPARE_CURRENT
+    assert delivery.issue_policy is delivery._DEFAULT_ISSUE_POLICY
+
+    args = [
+        "--config",
+        "config.toml",
+        "predict",
+        "--out",
+        "forecast.json",
+        "--managed-journal",
+        str(binding),
+        "--request-id",
+        "single-pass-1",
+    ]
+    assert main(args) == 0
+    assert issue_calls == [True]
+    assert run_detached == [False]
+    assert events[:3] == [
+        ("enter", "dataset"),
+        ("exit", "dataset"),
+        ("enter", "runtime"),
+    ]
+    assert ("enter", "dataset") not in events[2:]
+    served = Forecast.from_json((tmp_path / "forecast.json").read_text())
+    assert served.hourly
+    assert delivery.check_projection(store) == store.position()
+
+    before_retry = len(events)
+    assert main(args) == 0
+    assert issue_calls == [True]
+    assert ("enter", "dataset") not in events[before_retry:]
+
+
+def test_activation_guard_head_only_and_validation(journal):
+    assert delivery._activation_guard({"activation_head": 0}) == 0
+    assert delivery._activation_guard({"activation_head": 7}) == 7
+    assert delivery._activation_guard({"activation": 3}) == 3
+    assert delivery._activation_guard({"activation": 1, "activation_head": 5}) == 5
+    for bad in (
+        {},
+        {"activation_head": True},
+        {"activation_head": False},
+        {"activation_head": "1"},
+        {"activation_head": None},
+        {"activation_head": 1.0},
+        {"activation_head": -1},
+    ):
+        with pytest.raises(JournalError, match="invalid activation guard"):
+            delivery._activation_guard(bad)
+
+    head = journal.commit([Fact.json("act-1", "activations", "activated", {})])[0]
+    assert (
+        delivery.deliver(
+            journal,
+            "head-only",
+            document(),
+            policy={"activation_head": head.seq},
+        )
+        == "confirmed"
+    )
+
+
+def test_unresolved_local_blocks_prepare_before_side_effects(journal, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "_install", Mock(side_effect=OSError("interrupted")))
+        with pytest.raises(OSError, match="interrupted"):
+            delivery.deliver(journal, "stuck", document())
+
+    prepare_spy = Mock(return_value=(document(12.0), {"activation_head": 0}))
+    with pytest.raises(ConflictError, match="unresolved local delivery"):
+        delivery.deliver(journal, "next", None, prepare=prepare_spy)
+    prepare_spy.assert_not_called()
+
+    with pytest.raises(ConflictError, match="unresolved local delivery"):
+        delivery.deliver(journal, "direct", document(12.0))
+
+
+def test_install_rejects_uncertain_and_started_supersession(
+    journal, tmp_path, monkeypatch
+):
+    doc = document()
+    delivery.deliver(journal, "first", doc)
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "_confirm", Mock(side_effect=OSError("lost")))
+        with pytest.raises(OSError, match="lost"):
+            delivery.deliver(journal, "again", doc)
+    with pytest.raises(ConflictError, match="uncertain"):
+        delivery.deliver(journal, "again", doc)
+    pos = journal.position()
+    with pytest.raises(ConflictError, match="uncertain local outcome"):
+        delivery._install(journal, delivery._key("again"))
+    with pytest.raises(ConflictError, match="uncertain local outcome"):
+        delivery.deliver(journal, "again", doc)
+    assert journal.position() == pos
+
+    started_dir = tmp_path / "started_local"
+    started_dir.mkdir()
+    started_store = Journal.create(started_dir / "runtime.sqlite", "runtime", "test")
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "atomic_write_text", Mock(side_effect=OSError("disk")))
+        with pytest.raises(OSError, match="disk"):
+            delivery.deliver(started_store, "started-req", document(10.0))
+    started_store.commit(
+        [delivery_fact("external", document(11.0).to_json().encode(), "b2")]
+    )
+    started_key = delivery._key("started-req")
+    with pytest.raises(ConflictError, match="later head supersedes"):
+        delivery._install(started_store, started_key)
+    assert started_store.get(started_key + "/result") is None
+
+    unstarted_dir = tmp_path / "unstarted_local"
+    unstarted_dir.mkdir()
+    unstarted_store = Journal.create(
+        unstarted_dir / "runtime.sqlite", "runtime", "test"
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "_install", Mock(side_effect=OSError("paused")))
+        with pytest.raises(OSError, match="paused"):
+            delivery.deliver(unstarted_store, "prep-req", document(10.0))
+    unstarted_store.commit(
+        [delivery_fact("external", document(11.0).to_json().encode(), "b2")]
+    )
+    prep_key = delivery._key("prep-req")
+    with pytest.raises(ConflictError, match="later head supersedes"):
+        delivery._install(unstarted_store, prep_key)
+    assert unstarted_store.get(prep_key + "/result").fact.kind == "superseded"
+    assert delivery.deliver(unstarted_store, "prep-req", None) == "superseded"
+
+    act_dir = tmp_path / "started_activation"
+    act_dir.mkdir()
+    act_store = Journal.create(act_dir / "runtime.sqlite", "runtime", "test")
+    head1 = act_store.commit([Fact.json("a1", "activations", "activated", {})])[0]
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "atomic_write_text", Mock(side_effect=OSError("disk")))
+        with pytest.raises(OSError, match="disk"):
+            delivery.deliver(
+                act_store,
+                "act-req",
+                document(10.0),
+                policy={"activation_head": head1.seq},
+            )
+    act_store.commit([Fact.json("a2", "activations", "activated", {})])
+    act_key = delivery._key("act-req")
+    with pytest.raises(ConflictError, match="another policy was activated"):
+        delivery._install(act_store, act_key)
+    assert act_store.get(act_key + "/result") is None
+
+
+def test_project_normalizes_utc_offset_archive_spellings(journal, tmp_path):
+    doc_z = replace(document(10.0), issued_at="2026-08-01T12:00:00Z")
+    doc_plus = replace(document(11.0), issued_at="2026-08-01T12:00:00+00:00")
+    doc_offset = replace(document(12.0), issued_at="2026-08-01T14:00:00+02:00")
+    archives_dir = tmp_path / "data/served_forecasts"
+
+    assert delivery.deliver(journal, "z-req", doc_z) == "confirmed"
+    archives = sorted(archives_dir.glob("*.json"))
+    assert [p.name for p in archives] == ["2026-08-01T12-00-00_00-00.json"]
+
+    # A stale non-canonical alias spelling must be pruned by project().
+    stale_alias = archives_dir / "2026-08-01T12-00-00Z.json"
+    stale_alias.write_text(doc_z.to_json())
+
+    assert delivery.deliver(journal, "plus-req", doc_plus) == "confirmed"
+    archives = sorted(archives_dir.glob("*.json"))
+    assert [p.name for p in archives] == ["2026-08-01T12-00-00_00-00.json"]
+    assert archives[0].read_text() == doc_plus.to_json()
+    assert not stale_alias.exists()
+    assert delivery.check_projection(journal) == journal.position()
+
+    assert delivery.deliver(journal, "offset-req", doc_offset) == "confirmed"
+    archives = sorted(archives_dir.glob("*.json"))
+    assert [p.name for p in archives] == ["2026-08-01T12-00-00_00-00.json"]
+    assert archives[0].read_text() == doc_offset.to_json()
+    assert delivery.check_projection(journal) == journal.position()
+
+
+def test_ack_and_reconcile_reject_pre_dispatch_stale_receipt(journal):
+    from reports.test_publications import REMOTE
+
+    doc = document()
+    raw = doc.to_json().encode()
+    delivery.deliver(journal, "first", doc)
+
+    stale_data = _receipt(doc, "data")
+    stale_seq = confirm_public(journal, REMOTE, "data", stale_data, source=raw)
+    with pytest.raises(TimeoutError):
+        delivery.dispatch(
+            journal, "first", REMOTE, "data", Mock(side_effect=TimeoutError)
+        )
+    (attempt,) = views(journal).pending
+    assert stale_seq < attempt.seq
+
+    with pytest.raises(ConflictError, match="predates dispatch"):
+        delivery.reconcile(journal, "first", REMOTE, "data", stale_data)
+    assert views(journal).pending == (attempt,)
+
+    stale_next = _receipt(doc, "next")
+    confirm_public(journal, REMOTE, "next", stale_next, source=raw)
+    with pytest.raises(ConflictError, match="predates dispatch"):
+        delivery.dispatch(
+            journal, "first", REMOTE, "next", Mock(return_value=stale_next)
+        )
+
+
+def test_check_projection_rejects_traversal_symlinks_missing_active_and_empty_members(
+    tmp_path,
+):
+    root = tmp_path / "managed_root"
+    root.mkdir()
+    store = Journal.create(root / "runtime.sqlite", "runtime", "test")
+    delivery.deliver(store, "first", document())
+    assert delivery.check_projection(store) == store.position()
+
+    cursor = root / "projection.json"
+    valid_manifest = json.loads(cursor.read_bytes())
+
+    for bad_path in (
+        "",
+        ".",
+        "../escape.json",
+        "/etc/passwd",
+        "data\\file.json",
+        "data/../data/predict_history.surrogate-issues.json",
+    ):
+        assert not delivery._canonical_relative(bad_path)
+    assert delivery._canonical_relative("data/served_forecasts/a.json")
+
+    # Empty members in projection.json.
+    cursor.write_text(json.dumps(valid_manifest | {"members": {}}))
+    with pytest.raises(ConflictError, match="stale or incomplete"):
+        delivery.check_projection(store)
+
+    # Path traversal member in projection.json (even when target exists).
+    outside = tmp_path / "escape.json"
+    outside.write_text("{}")
+    cursor.write_text(
+        json.dumps(
+            valid_manifest
+            | {
+                "members": valid_manifest["members"]
+                | {"../escape.json": delivery.digest(outside.read_bytes())}
+            }
+        )
+    )
+    with pytest.raises(ConflictError, match="stale or incomplete"):
+        delivery.check_projection(store)
+
+    # Missing active_release.json when forecast.json is present.
+    cursor.write_text(json.dumps(valid_manifest))
+    active = root / "artifacts/active_release.json"
+    active.unlink()
+    with pytest.raises(ConflictError, match="stale or incomplete"):
+        delivery.check_projection(store)
+    delivery.rebuild(store)
+    assert delivery.check_projection(store) == store.position()
+
+    # Symlinked member file under served_forecasts/.
+    archive = next((root / "data/served_forecasts").glob("*.json"))
+    archive_copy = tmp_path / "archive_copy.json"
+    archive_copy.write_bytes(archive.read_bytes())
+    archive.unlink()
+    archive.symlink_to(archive_copy)
+    with pytest.raises(ConflictError, match="stale or incomplete"):
+        delivery.check_projection(store)
+    archive.unlink()
+    delivery.rebuild(store)
+    assert delivery.check_projection(store) == store.position()
+
+    # Symlinked active_release.json.
+    active_copy = tmp_path / "active_copy.json"
+    active_copy.write_bytes(active.read_bytes())
+    active.unlink()
+    active.symlink_to(active_copy)
+    with pytest.raises(ConflictError, match="redirected projection path"):
+        delivery.check_projection(store)
+
+
+def test_dispatch_releases_store_lock_during_external_push(journal):
+    from reports.test_publications import REMOTE
+
+    doc = document()
+    delivery.deliver(journal, "first", doc)
+    lock_file = str(journal.path) + ".writer.lock"
+    with journal.lock(), pytest.raises(Timeout):
+        FileLock(lock_file, timeout=0).acquire()
+
+    observed_unlocked = False
+
+    def push(raw: bytes, request: str) -> dict[str, object]:
+        nonlocal observed_unlocked
+        assert raw == doc.to_json().encode()
+        assert request == "first"
+        with FileLock(lock_file, timeout=0):
+            observed_unlocked = True
+        return _receipt(doc, "data")
+
+    seq = delivery.dispatch(journal, "first", REMOTE, "data", push)
+    assert observed_unlocked
+    assert seq > 0
+    assert len(views(journal).public) == 1
+
+
+@pytest.mark.parametrize("error", [BusyError("locked"), Timeout("writer.lock")])
+def test_managed_returns_75_on_contention(
+    journal, tmp_path, monkeypatch, capsys, error
+):
+    monkeypatch.chdir(tmp_path)
+    write_config(tmp_path)
+    binding = tmp_path / "binding.json"
+    binding.write_text(json.dumps(journal.binding("managed")))
+    monkeypatch.setattr(delivery, "load_live_snapshot", Mock(return_value=None))
+    monkeypatch.setattr(delivery, "deliver", Mock(side_effect=error))
+    args = [
+        "--config",
+        "config.toml",
+        "predict",
+        "--out",
+        "forecast.json",
+        "--managed-journal",
+        str(binding),
+        "--request-id",
+        "busy-1",
+    ]
+    assert main(args) == 75
+    assert "Cannot complete managed delivery" in capsys.readouterr().err

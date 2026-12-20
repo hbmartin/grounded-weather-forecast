@@ -100,14 +100,18 @@ def _fixture(folds: int) -> tuple[pl.DataFrame, pl.DataFrame]:
 
 
 def _verify(path: Path, expected: int) -> dict[str, Any]:
-    """Check the ordered cases and all score columns except the two per-run stamps."""
+    """Check schema, ordered cases, and all score columns except per-run stamps."""
     import polars as pl  # noqa: PLC0415
     import pyarrow.parquet as pq  # noqa: PLC0415
 
+    parquet = pq.ParquetFile(path)
+    schema_digest = hashlib.sha256(
+        str(parquet.schema_arrow.remove_metadata()).encode()
+    ).hexdigest()
     cases = hashlib.sha256()
     scores = hashlib.sha256()
     count = 0
-    for batch in pq.ParquetFile(path).iter_batches(batch_size=8192, use_threads=False):
+    for batch in parquet.iter_batches(batch_size=8192, use_threads=False):
         frame = pl.DataFrame(batch)
         count += frame.height
         cases.update(
@@ -124,6 +128,7 @@ def _verify(path: Path, expected: int) -> dict[str, Any]:
         raise ValueError(f"published {count} of {expected} cases")
     return {
         "rows": count,
+        "schema_sha256": schema_digest,
         "case_sha256": cases.hexdigest(),
         "score_sha256": scores.hexdigest(),
     }
@@ -160,7 +165,7 @@ def _worker(
     else:
         root.mkdir()
         lab = Journal.create(root / "lab.sqlite", "lab", "generated")
-        binding.write_text(json.dumps(lab.binding("lab")))
+        binding.write_text(json.dumps(lab.binding("lab")), encoding="utf-8")
         lab_catalog.dataset(
             lab, {"fingerprint": "unknown", "files": {"hourly_matrix": "generated"}}
         )
@@ -171,7 +176,7 @@ def _worker(
     read = fold_catalog._read_product
     publish = fold_catalog.publish_product
     register = lab_catalog.Evaluation.register
-    peaks = {}
+    peaks: dict[str, int] = {}
 
     def measure_publication(*args: Any, **kwargs: Any) -> Any:
         peaks["pre_publication_peak_rss_bytes"] = _peak_bytes()
@@ -181,8 +186,10 @@ def _worker(
         peaks["pre_registration_peak_rss_bytes"] = _peak_bytes()
         return register(*args, **kwargs)
 
-    def full(store: Journal, product: ProductRun) -> Iterator[pl.DataFrame]:
-        yield pl.concat(list(read(store, product)))
+    def full(
+        store: Journal, product: ProductRun, *, compact: bool = False
+    ) -> Iterator[pl.DataFrame]:
+        yield pl.concat(list(read(store, product, compact=compact)))
 
     control = (
         patch.object(fold_catalog, "_read_product", full)
@@ -221,22 +228,26 @@ def _worker(
     }
 
 
-def qualify(folds: int) -> dict[str, Any]:
+def qualify(folds: int, *, max_streamed_ratio: float | None = None) -> dict[str, Any]:
     """Use distinct generated catalogs and processes, with the same relative config."""
-    threads = dict.fromkeys(
-        (
-            "POLARS_MAX_THREADS",
-            "RAYON_NUM_THREADS",
-            "OMP_NUM_THREADS",
-            "OPENBLAS_NUM_THREADS",
-            "VECLIB_MAXIMUM_THREADS",
-            "MKL_NUM_THREADS",
+    threads = {
+        **dict.fromkeys(
+            (
+                "POLARS_MAX_THREADS",
+                "RAYON_NUM_THREADS",
+                "OMP_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "VECLIB_MAXIMUM_THREADS",
+                "MKL_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS",
+            ),
+            "1",
         ),
-        "1",
-    )
-    trials = []
+        "TZ": "UTC",
+    }
+    trials: list[dict[str, Any]] = []
     with TemporaryDirectory() as tmp, chdir(tmp), patch.dict(os.environ, threads):
-        Path("config.toml").write_text(_CONFIG)
+        Path("config.toml").write_text(_CONFIG, encoding="utf-8")
         for full in (False, True):
             root = Path(tmp).resolve() / ("control" if full else "managed")
             for reuse in (False, True):
@@ -249,15 +260,25 @@ def qualify(folds: int) -> dict[str, Any]:
                 trials.append(trial)
                 if any(
                     trial[field] != trials[0][field]
-                    for field in ("case_sha256", "score_sha256")
+                    for field in ("schema_sha256", "case_sha256", "score_sha256")
                 ):
                     raise ValueError("managed and materialized publications disagree")
+    streamed_reuse = next(t for t in trials if t["mode"] == "streamed" and t["reused"])
+    control_reuse = next(
+        t for t in trials if t["mode"] == "materialized" and t["reused"]
+    )
+    ratio = streamed_reuse["peak_rss_bytes"] / control_reuse["peak_rss_bytes"]
+    if max_streamed_ratio is not None and ratio > max_streamed_ratio:
+        raise ValueError(
+            f"streamed reuse peak RSS ratio {ratio:.3f} exceeded limit {max_streamed_ratio:.3f}"
+        )
     return {
         "folds": folds,
         "step_days": _STEP_DAYS,
         "leads": _LEADS,
         "variables": _VARIABLES,
         "methods": _METHODS,
+        "streamed_to_materialized_reuse_ratio": round(ratio, 4),
         "trials": trials,
     }
 
@@ -265,10 +286,23 @@ def qualify(folds: int) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--folds", type=int, default=30)
+    parser.add_argument("--max-streamed-ratio", type=float)
     args = parser.parse_args()
     if args.folds < 1:
         parser.error("--folds must be positive")
-    print(json.dumps(qualify(args.folds), indent=2))
+    try:
+        print(
+            json.dumps(
+                qualify(args.folds, max_streamed_ratio=args.max_streamed_ratio),
+                indent=2,
+            )
+        )
+    except (Exception,) as exc:  # noqa: B013 -- emit clean failure diagnostic
+        print(
+            f"Score memory experiment failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

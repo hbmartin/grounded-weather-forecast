@@ -30,6 +30,7 @@ from grounded_weather_forecast.blenders.protocol import finalize_quantiles
 from grounded_weather_forecast.config import Config
 from grounded_weather_forecast.contracts import (
     FloatArray,
+    MixedProvenanceError,
     TruthSemantics,
     VariableSpec,
 )
@@ -46,7 +47,11 @@ from grounded_weather_forecast.reports.score_quantiles import (
     decode_score_levels,
 )
 from grounded_weather_forecast.serve.row_mask import normalize_eligible_rows
-from grounded_weather_forecast.serve.score_pool import PoolContext, collect_live_pool
+from grounded_weather_forecast.serve.score_pool import (
+    CalibrationIntegrityError,
+    PoolContext,
+    collect_live_pool,
+)
 from grounded_weather_forecast.serve.selection import Selection
 
 MODES = ("none", "pit", "cqr")
@@ -240,6 +245,8 @@ class QuantileRecalibrator:
             self._methods.clear()
             try:
                 self._pool = self._collect(variable, semantics, method_ids)
+            except (MixedProvenanceError, CalibrationIntegrityError):
+                raise
             except (OSError, ValueError, pl.exceptions.PolarsError):
                 self._disabled = True
                 return None

@@ -58,6 +58,7 @@ from grounded_weather_forecast.status import (
 if TYPE_CHECKING:
     from grounded_weather_forecast.backtest.score_storage import ScoreTempCleanup
     from grounded_weather_forecast.backtest.skip import SkipRecord, UndecidedEntry
+    from grounded_weather_forecast.journal_pipeline import Scope
     from grounded_weather_forecast.reports.approval_report import ApprovalReport
     from grounded_weather_forecast.reports.eprocess import EProcessStore
     from grounded_weather_forecast.reports.served_comparison import (
@@ -3539,12 +3540,72 @@ def _record_start(
         _warn_ledger(None, f"{type(error).__name__}: {error}")
 
 
+def _lab_report_command(args: argparse.Namespace) -> int:
+    import sqlite3  # noqa: PLC0415
+
+    from filelock import Timeout  # noqa: PLC0415
+
+    from grounded_weather_forecast.journal import BusyError  # noqa: PLC0415
+    from grounded_weather_forecast.lab_decisions import (  # noqa: PLC0415
+        report as lab_report,
+    )
+
+    if getattr(args, "semantics", "auto") != "auto":
+        print(
+            "Lab decision reports do not accept --semantics overrides",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        print(lab_report(args.lab_journal))
+    except (Timeout, BusyError):
+        return EXIT_CONTENTION
+    except (ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
+        print(
+            f"Cannot read committed decision: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _journal_backtest_scopes(
+    config: Config, args: argparse.Namespace
+) -> tuple[dict[str, "Scope"], dict[str, TruthSemantics]]:
+    from grounded_weather_forecast.journal_pipeline import Scope  # noqa: PLC0415
+
+    methods, products = _backtest_targets(config, args)
+    semantics = _semantics_by_variable(config, args.semantics, HOURLY_VARIABLES)
+    scopes: dict[str, Scope] = {
+        product: Scope(
+            ()
+            if product == "minutely"
+            else _applicable_variables(args, product, methods),
+            methods,
+            args.window,
+        )
+        for product in products
+    }
+    if (
+        len(scopes) != len(products)
+        or len(set(methods)) != len(methods)
+        or any(
+            len({v.name for v in scope.variables}) != len(scope.variables)
+            for scope in scopes.values()
+        )
+        or not any(
+            name == "minutely" or scope.variables for name, scope in scopes.items()
+        )
+    ):
+        raise ValueError("duplicate or entirely inapplicable backtest scope")
+    return scopes, semantics
+
+
 def _journal_backtest(config: Config, args: argparse.Namespace) -> int:
     from filelock import Timeout  # noqa: PLC0415
 
     from grounded_weather_forecast.journal import BusyError, Journal  # noqa: PLC0415
     from grounded_weather_forecast.journal_pipeline import (  # noqa: PLC0415
-        Scope,
         cycle,
         resume_handoff,
     )
@@ -3561,50 +3622,52 @@ def _journal_backtest(config: Config, args: argparse.Namespace) -> int:
         )
         return 2
     try:
-        methods, products = _backtest_targets(config, args)
-        semantics = _semantics_by_variable(config, args.semantics, HOURLY_VARIABLES)
-        scopes = {
-            product: Scope(
-                ()
-                if product == "minutely"
-                else _applicable_variables(args, product, methods),
-                methods,
-                args.window,
+        lab = Journal.bound(args.lab_journal, "lab", "lab")
+        runtime = Journal.bound(args.runtime_journal, "runtime", "managed")
+    except (Timeout, BusyError):
+        return EXIT_CONTENTION
+    except (Exception,) as exc:  # noqa: B013
+        print(
+            f"Journal evaluation incomplete: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    if (
+        config.dataset.dir.resolve() != runtime.path.parent / "data"
+        or config.artifacts_dir.resolve() != runtime.path.parent / "artifacts"
+    ):
+        print(
+            "Invalid journal backtest: use an isolated generation under the Runtime root",
+            file=sys.stderr,
+        )
+        return 2
+    if args.resume_handoff:
+        try:
+            activation = resume_handoff(lab, runtime, config)
+        except (Timeout, BusyError):
+            return EXIT_CONTENTION
+        except (Exception,) as exc:  # noqa: B013 -- never fall through to the legacy writer
+            print(
+                f"Journal evaluation incomplete: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
             )
-            for product in products
-        }
-        if (
-            len(scopes) != len(products)
-            or len(set(methods)) != len(methods)
-            or any(
-                len({v.name for v in scope.variables}) != len(scope.variables)
-                for scope in scopes.values()
-            )
-            or not any(
-                name == "minutely" or scope.variables for name, scope in scopes.items()
-            )
-        ):
-            raise ValueError("duplicate or entirely inapplicable backtest scope")
+            return 1
+        print(json.dumps({"activation": activation}))
+        return 0
+    try:
+        scopes, semantics = _journal_backtest_scopes(config, args)
     except (ValueError,) as exc:  # noqa: B013
         print("Invalid journal backtest", exc, file=sys.stderr)
         return 2
     try:
-        lab = Journal.bound(args.lab_journal, "lab", "lab")
-        runtime = Journal.bound(args.runtime_journal, "runtime", "managed")
-        if (
-            config.dataset.dir.resolve() != runtime.path.parent / "data"
-            or config.artifacts_dir.resolve() != runtime.path.parent / "artifacts"
-        ):
-            raise ValueError("use an isolated generation under the Runtime root")
-        if args.resume_handoff:
-            activation = resume_handoff(lab, runtime, config)
-            print(json.dumps({"activation": activation}))
-            return 0
         result = cycle(lab, runtime, config, scopes, semantics)
     except (Timeout, BusyError):
         return EXIT_CONTENTION
     except (Exception,) as exc:  # noqa: B013 -- never fall through to the legacy writer
-        print("Journal evaluation incomplete", exc, file=sys.stderr)
+        print(
+            f"Journal evaluation incomplete: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
         return 1
     print(
         json.dumps(
@@ -3618,7 +3681,9 @@ def _journal_backtest(config: Config, args: argparse.Namespace) -> int:
     )
     if "failed" in result.outcomes.values():
         return 1
-    return 0 if result.evaluations else EXIT_NO_FOLDS
+    if "pending" in result.outcomes.values() or not result.evaluations:
+        return EXIT_NO_FOLDS
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3626,16 +3691,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "report" and getattr(args, "lab_journal", None):
-        from grounded_weather_forecast.lab_decisions import (  # noqa: PLC0415
-            report as lab_report,
-        )
-
-        try:
-            print(lab_report(args.lab_journal))
-        except (ValueError, KeyError, TypeError, OSError) as exc:
-            print("Cannot read committed decision", exc, file=sys.stderr)
-            return 1
-        return 0
+        return _lab_report_command(args)
     if args.command == "read-daily-report":
         # This boundary must precede the invocation recorder's try/finally.
         return _read_daily(args)

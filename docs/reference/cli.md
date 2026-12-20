@@ -71,15 +71,16 @@ with `config.toml` and a regular local `forecast.json`. Relative settings
 resolve against that checkout. `--runtime` identifies the runtime root
 containing `publish/`. `--output` must be new, with an existing parent
 outside the installation, runtime, configured stores and database directories.
-The tool requires free space for twice its estimated input bytes. Budget
-additional space for WAL and concurrent growth.
+The tool requires free space for twice its estimated input bytes (including any
+active SQLite `-wal` sidecars). Budget additional space for WAL and concurrent
+growth.
 
 The tool reads both configured databases through SQLite's read-only online
 backup interface and checks each copy. It pins a WAL read transaction for
 the copy, which can delay checkpoint cleanup. Each backup has a 120-second
 deadline. If it expires, use a fresh output directory during a quieter
 window. Capture requires the Git checkout root, tracked CLI and lock files
-and a clean source tree. It records the checkout revision,
+(including required `project/uv.lock`) and a clean source tree. It records the checkout revision,
 config digest, file sizes, original file times where applicable, SHA-256
 digests, missing optional paths and capture times. It copies the following
 members when present.
@@ -120,13 +121,18 @@ outside the snapshot with an existing private parent. The recorded commit
 must be available locally with the same dependency lock as the checkout
 running this tool.
 
-The tool copies the listed members to a temporary sibling, verifies each
-digest and size, checks both SQLite databases, extracts the recorded sources
-and redirects the application paths to the copy. It disables public archive
-access, checks the current multi-release pointer and release references,
-replays the archived issue, matches seven days of history and evaluates
-hourly temperature with equal weights. An empty match or empty score frame
-fails. Exit 0 writes a JSON report with counts, inventory hash, revision,
+The tool copies only allowlisted manifest members (`station.sqlite`,
+`forecasts.sqlite`, and paths under `data/`, `artifacts/`, `publish/`,
+`project/`, and `public/`) to a temporary sibling, verifies each digest and
+size, runs `PRAGMA integrity_check` on both SQLite databases, extracts the
+recorded sources into a separate sibling tree, and redirects the application
+paths to the copy. It disables public archive access, checks the current
+multi-release pointer and release references, directly reads restored
+`station.sqlite` observations and `forecasts.sqlite` forecasts and builds an
+as-of snapshot at the archived issue time, replays the archived issue, matches
+seven days of history and evaluates hourly temperature with equal weights. An
+empty observation/forecast table, failed snapshot build, empty match or empty
+score frame fails. Exit 0 writes a JSON report with counts, inventory hash, revision,
 issue time and elapsed seconds. A handled failure returns 3. Inspect other
 nonzero exits as incomplete. The temporary copy is removed on normal exit.
 After interruption check the private parent for leftover rehearsal data.
@@ -169,7 +175,7 @@ is applied.
 |---|---|
 | 0 | Both runs completed with required evidence and matching compared fields |
 | 1 | A difference was measured. Inspect both sides, including identities. |
-| 2 | Invalid command arguments. Applies to all three scripts. |
+| 2 | Invalid command arguments. Applies to all four qualification scripts. |
 | 3 | Incomplete, unsafe destination, missing evidence, changed input or worker failure. An early setup error can prevent a report. |
 | 4 | The requested lock differs or a revision predates the attribution interface. Use a compatible environment or a dedicated historical drill. |
 
@@ -233,10 +239,12 @@ Usage errors return 2 and incomplete trials return 1.
 ## Measure score publication memory
 
 ```text
-nice -n 15 uv run --frozen python scripts/qualify_score_memory.py --folds 30
+nice -n 15 uv run --frozen python scripts/qualify_score_memory.py --folds 30 [--max-streamed-ratio RATIO]
 ```
 
-`--folds` is a positive integer, default 30. Each three-day test fold has
+`--folds` is a positive integer, default 30. Optional `--max-streamed-ratio`
+sets a positive ceiling on `streamed_to_materialized_reuse_ratio`; exceeding
+it exits 1. Each three-day test fold has
 72 hourly issues, 48 leads, two variables and five methods. The default
 produces 1,036,800 long score rows. Start with `--folds 2` for a small
 check. The script creates generated inputs and disposable Lab stores in
@@ -249,10 +257,11 @@ Each runs once with cold folds and again with all folds reused. The JSON
 on stdout includes cumulative process peak resident memory in bytes before
 publication, before registration and after registration. This includes imports
 and input creation. Elapsed seconds cover evaluation and
-publication. After recording the peak, the script verifies row counts and
-ordered case and score digests, excluding the allocated evaluation ID and
-creation time. A mismatch fails the run. Exit 0 indicates matching trials,
-2 an argument error and 1 an incomplete experiment.
+publication. After recording the peak, the script verifies row counts, the
+metadata-stripped Arrow schema digest, and ordered case and score digests,
+excluding the allocated evaluation ID and creation time. A mismatch fails the
+run. Exit 0 indicates matching trials, 2 an argument error and 1 an incomplete
+experiment or ratio breach.
 
 The measurements cover this generated workload only. They exclude selection,
 statistical updates and the later digest verification. A reused fold can
@@ -282,11 +291,12 @@ uv run --frozen python scripts/option_b.py --root .qualification/saved restore -
 * `shadow-receipt --receipt FILE --remote REMOTE --branch BRANCH` validates
   a previously captured push receipt for that destination. It imports
   only the evidence into the shadow store. No push runs.
-* `shadow-compare --history FILE --public DIR --remote REMOTE --branch BRANCH`
+* `shadow-compare --history FILE --public DIR --remote REMOTE --branch BRANCH [--through SEQ] [--allow-empty-public]`
   compares the local and station views with a frozen history and its
   adjacent issue archive. Supply one independently obtained exact public
-  payload per issue as JSON files in DIR. Use an empty directory when no
-  pushes are expected. The histories and payloads must cover the same
+  payload per issue as JSON files in DIR. An empty DIR fails unless
+  `--allow-empty-public` is explicitly passed to confirm no pushes are
+  expected. The histories and payloads must cover the same
   observation period. Optional `--through SEQ` bounds the journal position.
   A missing observation, unconfirmed event or differing view fails the
   comparison. Success reports the position and counts for each view.
@@ -334,19 +344,24 @@ uv run --frozen python scripts/option_b.py --root .qualification/saved restore -
   generation in a fresh directory with its manifest written last.
   Use the dataset ID recorded in the decision. Output directories must
   be absent and have existing parents.
-* `decision --position SEQ --config FILE` reruns an isolated backtest
+* `decision --position SEQ --config FILE` reruns the scoped isolated backtest
   election from the retained input generation, score receipts, original
-  station cohorts, approval prefix and statistical checkpoints. Use the
-  original configuration and software. A changed policy, missing dataset
-  or differing decision fails. No approvals or checkpoints are written.
+  station cohorts and approval prefix (using fresh in-memory state when
+  `seq_mcs` is configured rather than reading persisted checkpoints; see
+  [ADR 0009](../adr/0009-option-b-rehearsal-stores-and-scoped-elections.md)).
+  Use the original configuration and software. A changed policy, missing dataset
+  or differing decision fails. On success it prints
+  `{"verified": SEQ, "approval": SEQ | null}` and writes no approvals or
+  checkpoints.
 * `replay --issue ISO_TIME` writes the exact confirmed document bytes to
   stdout for a timezone-aware issue. Optional `--revision N` selects a
   one-based revision. Use `--source DIR` instead of a revision to read an
   unambiguous archived issue from an already sealed B0 inventory.
-* `reconcile --request-id ID --receipt FILE` records a verified JSON receipt
-  for an existing uncertain dispatch to the receipt's remote and branch.
-  Obtain independent evidence of the remote outcome first. The command
-  cannot determine that outcome or retry a push.
+* `reconcile --request-id ID --receipt FILE [--remote REMOTE] [--branch BRANCH]`
+  records a verified JSON receipt for an existing uncertain dispatch to the
+  explicitly supplied `--remote`/`--branch` (or the receipt's destination when
+  omitted). Obtain independent evidence of the remote outcome first. The
+  command cannot determine that outcome or retry a push.
 * `refuse-dispatch --position SEQ --evidence FILE` closes a dispatch only
   when an independent authority confirms that nothing was sent. Use a JSON
   object with `outcome` set to `not_sent`, the exact `database_id`, integer
@@ -360,8 +375,9 @@ uv run --frozen python scripts/option_b.py --root .qualification/saved restore -
   attempt. Use a fresh request ID for a later emission.
 
 Successful actions return 0 and print JSON except for raw document replay.
-Usage errors return 2. Operation failures return 1. Retain partial output
-for investigation and use fresh destinations on the next attempt.
+Usage errors return 2, lock or SQLite contention returns 75, and other
+operation failures return 1. Retain partial output for investigation and use
+fresh destinations on the next attempt.
 
 ## Stage a launch bundle
 
@@ -968,6 +984,9 @@ neither claims restoration completed.
 | `--source` | `live` \| `synthetic` | `live` | which provenance the matrices must carry |
 | `--semantics` | `auto` \| `inst` \| `mean` | `auto` | hourly truth semantics |
 | `--skip-if-truth-unchanged` | flag | off | skip a live backtest with unchanged scoring inputs, verified scores and required receipts, and compatible approvals |
+| `--lab-journal` | path | off | isolated Lab binding JSON for Option B rehearsal; requires `--runtime-journal` ([rehearsal semantics](#rehearsing-managed-local-output)) |
+| `--runtime-journal` | path | off | isolated Runtime binding JSON for Option B rehearsal; requires `--lab-journal` ([rehearsal semantics](#rehearsing-managed-local-output)) |
+| `--resume-handoff` | flag | off | retry only the latest prepared Lab-to-Runtime handoff without rescoring or advancing statistics ([rehearsal semantics](#rehearsing-managed-local-output)) |
 
 Notes that matter:
 
@@ -1660,11 +1679,19 @@ for the study rules.
 Use `report --lab-journal BINDING` for a read-only decision report on
 an isolated Lab. BINDING is a private JSON file from `lab.binding("lab")`
 with absolute path, station, database ID and writer generation. This mode
-prints the last committed decision and its evidence position to stdout.
+prints the last committed decision summary (position, cutoff, approval, and
+per-slice choices) to stdout.
 It bypasses configuration loading, re-election, the invocation ledger,
 statistical updates and the legacy report files. The recorded truth semantics
-apply. An absent decision, stale binding or unreadable file returns 1.
+apply; passing an explicit `--semantics` other than `auto` returns 2. An absent
+decision, stale binding, SQLite error or unreadable file returns 1; lock
+contention returns 75.
 Without the flag the existing report command is unchanged.
+
+| Flag | Type | Default | Meaning |
+|---|---|---|---|
+| `--semantics` | `auto` \| `inst` \| `mean` | `auto` | hourly truth semantics for approval lookup (must remain `auto` with `--lab-journal`) |
+| `--lab-journal` | path | off | print the last committed decision from an isolated Lab binding without mutating state |
 
 The Lab records the evidence cutoff separately from the approval time.
 `lab_decisions.promote` rejects a future cutoff. Operational approvals
@@ -2089,11 +2116,13 @@ independent outcomes, verifies station evidence and elects from completed
 products. It advances statistical state and transfers the approved plan and
 calibration files locally. It prints JSON with product and journal positions.
 It writes no legacy ledger, public output or scheduled job. Usage errors
-return 2, including unknown methods or variables and a wholly inapplicable
-scope. File and SQLite contention return 75. An estimator failure is recorded
-per product so independent products can finish. Shared integrity or storage
-failures abort the cycle. Failures return 1. Exit 3 requires no completed
-product and evidence of short history or tests still awaiting truth.
+return 2, including non-isolated roots, unknown methods or variables, and a
+wholly inapplicable scope. File and SQLite contention return 75. An estimator
+failure is recorded per product so independent products can finish. Shared
+integrity or storage failures abort the cycle. Failures return 1. Exit 3 is
+returned whenever any requested applicable product remains pending (short
+history or test targets awaiting truth at the dataset cutoff) and no product
+failed.
 
 Each product uses the pinned generation. A manifest change stops publication
 or election. Fold receipts bind the ordered partitions and the long score
@@ -2120,7 +2149,9 @@ For a disposable installation only, pass both `--managed-journal BINDING`
 and `--request-id ID` to `predict` or `publish`. Use the shadow binding
 format above with purpose `managed` and a new, separate Runtime database.
 Configure `data/`, `artifacts/`, `data/predict_history.parquet` and
-`--out forecast.json` under its parent. Keep the first output absent.
+`--out forecast.json` as regular, non-symlinked paths that resolve inside
+the Runtime parent directory (avoid unresolved symlinks such as `/tmp/...`
+on macOS; pass resolved paths). Keep the first output absent.
 An existing file without a confirmed journal head blocks the first write.
 Start with no history, surrogate index, served archives or active release
 pointer. You can copy the dataset matrices, manifests and truth files into
@@ -2197,6 +2228,9 @@ rejection. See `report` for winner metadata.
 | `--recovery-methods` | comma-separated methods or `all` | `all` | methods passed to detached recovery backtest |
 | `--recovery-window` | `expanding` \| `rolling` | `expanding` | window passed to detached recovery backtest |
 | `--now` | ISO datetime (UTC) | now | issue as of this instant instead of now |
+| `--shadow-journal` | path | off | observe automatic file output in an isolated shadow Runtime journal ([shadow semantics](#runtime-shadow-observations)) |
+| `--managed-journal` | path | off | rehearse managed issuance against an isolated Runtime journal; requires `--request-id` ([rehearsal semantics](#rehearsing-managed-local-output)) |
+| `--request-id` | string | off | unique idempotency key for `--managed-journal` ([rehearsal semantics](#rehearsing-managed-local-output)) |
 
 Emits a schema v6 `Forecast` document — see
 [Forecast JSON](forecast-json.md) for the field-by-field reference.
@@ -2871,6 +2905,11 @@ file. See the [rollout review](../shadow-rollout.md) before activation.
 |---|---|---|---|
 | `--out` | path | *required* | published forecast JSON document |
 | `--semantics` | `auto` \| `inst` \| `mean` | `auto` | hourly truth semantics used when fitting |
+| `--recovery-methods` | comma-separated methods or `all` | `all` | methods passed to detached recovery backtest (rejected with `--managed-journal`) |
+| `--recovery-window` | `expanding` \| `rolling` | `expanding` | window passed to detached recovery backtest (rejected with `--managed-journal`) |
+| `--shadow-journal` | path | off | observe published file output in an isolated shadow Runtime journal ([shadow semantics](#runtime-shadow-observations)) |
+| `--managed-journal` | path | off | rehearse managed publication against an isolated Runtime journal; requires `--request-id` ([rehearsal semantics](#rehearsing-managed-local-output)) |
+| `--request-id` | string | off | unique idempotency key for `--managed-journal` ([rehearsal semantics](#rehearsing-managed-local-output)) |
 
 The command always uses automatic method selection. A ready candidate atomically
 replaces `--out` and that exact forecast is appended to serving history. If a

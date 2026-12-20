@@ -1100,7 +1100,20 @@ def _elect_slices(
     boards = _promotion_boards(slices, union_references(config.promotion))
     stores: dict[str, EProcessStore] = {}
     if checkpoints is not None and not scoped and config.promotion.rule == "seq_mcs":
-        stores = {product: checkpoints[product].detached() for product, _, _ in slices}
+        expected_cfg = config_fingerprint(config)
+        expected_code = code_identity("grounded_weather_forecast.reports.eprocess")
+        for product in {product for product, _, _ in slices}:
+            if product not in checkpoints:
+                msg = f"missing e-process checkpoint for {product}"
+                raise ValueError(msg)
+            store = checkpoints[product]
+            if (
+                store.config_fingerprint != expected_cfg
+                or store.code_version != expected_code
+            ):
+                msg = f"incompatible e-process checkpoint for {product}"
+                raise ValueError(msg)
+            stores[product] = store.detached()
     for key, frame in slices.items():
         board = boards[key]
         # A carried choice must still have scored replacements available when

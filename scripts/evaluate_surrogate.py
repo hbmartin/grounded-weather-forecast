@@ -137,12 +137,17 @@ def _paired(
     )
 
 
+def _coverage_mean(series: pl.Series) -> float | None:
+    mean = series.is_finite().fill_null(value=False).mean()
+    return float(mean) if isinstance(mean, (int, float)) else None
+
+
 def _fill_coverage(surrogate: pl.DataFrame, start: datetime) -> dict[str, float | None]:
     issues = surrogate.filter(
         pl.col("issue_time") >= start, pl.col("lead_hours") < SHORT_LEAD_HOURS
     ).unique(subset="issue_time")
     return {
-        name: issues[obs_col(name)].is_finite().fill_null(False).mean()
+        name: _coverage_mean(issues[obs_col(name)])
         if obs_col(name) in issues.columns
         else (0.0 if issues.height else None)
         for name in SURROGATE_VARIABLES

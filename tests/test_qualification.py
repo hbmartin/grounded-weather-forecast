@@ -1,21 +1,31 @@
 """Offline B0 inventory and B1 differential qualification gates."""
 
+import contextlib
 import hashlib
+import importlib
 import importlib.util
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
 import sys
 from contextlib import closing
 from copy import deepcopy
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import polars as pl
 import pytest
 
-from grounded_weather_forecast.serve.history import load_history
+from grounded_weather_forecast.serve import predict as predict_module
+from grounded_weather_forecast.serve.history import append_history, load_history
+from grounded_weather_forecast.serve.schema import (
+    SCHEMA_VERSION,
+    Forecast,
+    HourlyPoint,
+)
 
 
 def load_script(name):
@@ -294,6 +304,7 @@ def installation(tmp_path, monkeypatch):
         "data/predict_history.parquet",
         "artifacts/active_release.json",
         "forecast.json",
+        "uv.lock",
     ):
         (project / name).write_bytes(b"fixture")
     (runtime / "publish/last-published").write_text("floor")
@@ -472,3 +483,225 @@ def test_worker_refuses_unrelated_working_directory(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="isolated"):
         worker.run()
     assert (tmp_path / "config.toml").read_bytes() == b"existing"
+
+
+def test_restore_exercise_verifies_real_sqlite_reads_and_rejects_empty_station_db(
+    replay, tmp_path, monkeypatch
+):
+    source = replay / "reference"
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    (runtime / "publish").mkdir(parents=True)
+    for name in ("station.db", "fx.sqlite", "config.toml", "forecast.json"):
+        shutil.copy2(source / name, project / name)
+    for folder in ("data", "artifacts"):
+        shutil.copytree(source / folder, project / folder)
+    shutil.copy2(snapshot.ROOT / "uv.lock", project / "uv.lock")
+    (runtime / "publish/last-published").write_text("floor")
+
+    # Add an earlier served prediction that overlaps truth_hourly within the 7-day window.
+    truth = pl.read_parquet(project / "data/truth_hourly.parquet")
+    forecast_doc = json.loads((project / "forecast.json").read_bytes())
+    issue = datetime.fromisoformat(forecast_doc["issued_at"])
+    start = issue - timedelta(days=7)
+    valid_hours = (
+        truth.filter(
+            pl.col("t__temp_c__inst").is_not_null()
+            & (pl.col("valid_hour") > start + timedelta(hours=2))
+            & (pl.col("valid_hour") < issue - timedelta(hours=2))
+        )
+        .sort("valid_hour")["valid_hour"]
+        .to_list()
+    )
+    assert valid_hours
+    target_valid = valid_hours[-1]
+    earlier = Forecast(
+        schema_version=SCHEMA_VERSION,
+        issued_at=(target_valid - timedelta(hours=1)).isoformat(),
+        latitude=forecast_doc["latitude"],
+        longitude=forecast_doc["longitude"],
+        dataset_fingerprint=forecast_doc["dataset_fingerprint"],
+        sources=list(forecast_doc["sources"]),
+        observation_at=None,
+        hourly=[
+            HourlyPoint(
+                valid_time=target_valid.isoformat(),
+                lead_hours=1.0,
+                lead_bucket="1-3h",
+                values={"temp_c": 12.0},
+                methods={"temp_c": "equal_weight"},
+            )
+        ],
+        daily=[],
+        minutely=[],
+    )
+    append_history(earlier, project / "data/predict_history.parquet")
+
+    def git_output(root, cmd, *args):
+        if "--show-toplevel" in args:
+            return str(root)
+        if cmd == "ls-files":
+            return "\n".join(args[1:])
+        return "" if cmd == "status" else "ab" * 20
+
+    monkeypatch.setattr(snapshot, "git_output", git_output)
+    snap = tmp_path / "snapshot"
+    manifest = snapshot.capture(project, runtime, snap)
+
+    restored = tmp_path / "restored"
+    restore.restore_members(snap, restored, manifest["files"])
+    shutil.copy2(project / "config.toml", restored / "config.toml")
+    with (
+        patch.object(
+            predict_module, "build_snapshot", wraps=predict_module.build_snapshot
+        ) as wrapped_build,
+        contextlib.chdir(restored),
+    ):
+        result = restore.exercise(restored)
+    assert wrapped_build.call_count == 1
+    assert result["station_observations"] > 0
+    assert result["forecast_hourly_rows"] > 0
+    assert result["forecast_daily_rows"] > 0
+    assert result["exact_replay"] is True
+    assert result["matched"] > 0
+    assert result["holdout_temp_equal_weight"] > 0
+    assert result["issue"] == issue.isoformat()
+
+    # Negative check: an empty 0-table station.sqlite passes PRAGMA integrity_check
+    # during restore_members() but must fail exercise().
+    empty_snap = tmp_path / "empty_snapshot"
+    shutil.copytree(snap, empty_snap)
+    empty_station = empty_snap / "station.sqlite"
+    empty_station.unlink()
+    with closing(sqlite3.connect(empty_station)) as db:
+        db.execute("VACUUM")
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert (
+            db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            == []
+        )
+    empty_files = deepcopy(manifest["files"])
+    empty_files["station.sqlite"] = {
+        "bytes": empty_station.stat().st_size,
+        "sha256": hashlib.sha256(empty_station.read_bytes()).hexdigest(),
+    }
+    empty_restored = tmp_path / "empty_restored"
+    restore.restore_members(empty_snap, empty_restored, empty_files)
+    shutil.copy2(project / "config.toml", empty_restored / "config.toml")
+    with (
+        contextlib.chdir(empty_restored),
+        pytest.raises(ValueError, match="no usable data"),
+    ):
+        restore.exercise(empty_restored)
+
+
+def test_restore_members_rejects_unexpected_top_level_prefix(installation, tmp_path):
+    _, _, dest = installation
+    manifest = snapshot.capture(*installation)
+    evil = dest / "src/evil.py"
+    evil.parent.mkdir(parents=True)
+    evil.write_bytes(b"raise RuntimeError('should not be restored')\n")
+    evil_entry = {
+        "bytes": evil.stat().st_size,
+        "sha256": hashlib.sha256(evil.read_bytes()).hexdigest(),
+    }
+    for idx, bad_name in enumerate(
+        (
+            "src/evil.py",
+            "scripts/evil.py",
+            "config.toml",
+            "data/./manifest.json",
+            "data\\manifest.json",
+        )
+    ):
+        out = tmp_path / f"bad_{idx}"
+        with pytest.raises(ValueError, match="invalid snapshot member"):
+            restore.restore_members(
+                dest, out, manifest["files"] | {bad_name: evil_entry}
+            )
+        assert not (out / "src/evil.py").exists()
+
+
+def test_capture_requires_uv_lock_and_ignores_live_lock_files(installation):
+    project, runtime, dest = installation
+    (project / "data/scores").mkdir()
+    (project / "artifacts/state").mkdir()
+    (project / "data/dataset.lock").write_bytes(b"")
+    (project / "data/scores/writer.lock").write_bytes(b"")
+    (project / "data/scores/ok.parquet").write_bytes(b"ok")
+    (project / "artifacts/artifacts.lock").write_bytes(b"")
+    (project / "artifacts/state/state.lock").write_bytes(b"")
+    (project / "artifacts/state/ok.json").write_bytes(b"{}")
+
+    result = snapshot.capture(project, runtime, dest)
+    assert [name for name in result["files"] if name.endswith(".lock")] == [
+        "project/uv.lock"
+    ]
+    assert "data/scores/ok.parquet" in result["files"]
+    assert "artifacts/state/ok.json" in result["files"]
+    assert not (dest / "data/scores/writer.lock").exists()
+    assert not (dest / "artifacts/state/state.lock").exists()
+
+    (project / "uv.lock").unlink()
+    missing_dest = dest.parent / "missing_lock_snapshot"
+    with pytest.raises(
+        ValueError, match=r"missing required baseline member: project/uv\.lock"
+    ):
+        snapshot.capture(project, runtime, missing_dest)
+    assert not missing_dest.exists()
+
+
+def test_qualify_score_memory_smoke_and_tight_ratio_failure(monkeypatch):
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts_dir))
+    existing = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        f"{scripts_dir}{os.pathsep}{existing}" if existing else str(scripts_dir),
+    )
+    score_memory = importlib.import_module("qualify_score_memory")
+
+    report = score_memory.qualify(folds=1)
+    assert report["folds"] == 1
+    assert len(report["trials"]) == 4
+    assert {trial["mode"] for trial in report["trials"]} == {
+        "streamed",
+        "materialized",
+    }
+    for field in ("schema_sha256", "case_sha256", "score_sha256"):
+        assert len({trial[field] for trial in report["trials"]}) == 1
+    assert report["streamed_to_materialized_reuse_ratio"] > 0
+
+    proc = subprocess.run(  # noqa: S603 -- local qualification CLI smoke test
+        [
+            sys.executable,
+            str(scripts_dir / "qualify_score_memory.py"),
+            "--folds",
+            "1",
+            "--max-streamed-ratio",
+            "0.01",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=90,
+    )
+    assert proc.returncode == 1
+    assert "exceeded limit" in proc.stderr
+    assert proc.stdout == ""
+
+
+@pytest.mark.parametrize("script_name", ["qualify_recovery.py", "qualify_reuse.py"])
+def test_qualification_scripts_help_succeeds_under_isolated_mode(script_name):
+    script = Path(__file__).resolve().parents[1] / "scripts" / script_name
+    result = subprocess.run(  # noqa: S603 -- isolated qualification script check
+        [sys.executable, "-I", "-B", str(script), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--pair" in result.stdout
+    assert "--output" in result.stdout
