@@ -158,13 +158,25 @@ class Evaluation:
             or receipt.get("product") != self.product
         ):
             raise JournalError("wrong evaluation receipt")
-        cases = (
+        # Only retain two scalar reductions, even for long minutely products.
+        rows, consistent = (
             pl.scan_parquet(self.scores.path, glob=False)
-            .select("product", "source_kind", "dataset_fingerprint", "evaluation_id")
-            .unique()
-            .collect()
+            .select(
+                pl.len(),
+                pl.all_horizontal(
+                    pl.col("product") == self.product,
+                    pl.col("source_kind") == self.source_kind,
+                    pl.col("dataset_fingerprint") == self.dataset,
+                    pl.col("evaluation_id") == self.run,
+                )
+                .fill_null(value=False)
+                .all()
+                .alias("consistent"),
+            )
+            .collect(engine="streaming")
+            .row(0)
         )
-        if cases.rows() != [(self.product, self.source_kind, self.dataset, self.run)]:
+        if not rows or not consistent:
             raise JournalError("inconsistent evaluation provenance")
         with retain_for_commit(lab, [self.scores, self.receipt]) as (
             scores,
