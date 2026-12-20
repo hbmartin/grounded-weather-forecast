@@ -170,6 +170,25 @@ Two operational properties make this safe to run nightly:
   obsolete evidence, and its cursor would then skip those times when current
   scores arrive.
 
+### Lab checkpoints and scoped elections
+
+Implemented in: `lab_decisions.py::checkpoint`, `advance`, `promote`, and
+`serve/selection.py::_eprocess_store_for`.
+
+The Lab maintains a separate checkpoint stream for each product. On a
+configuration or bettor code change the next compatible live board starts
+from empty entries, increments the reset count by one and records the
+previous checkpoint sequence. Prior entries remain available for audit.
+An election limited to explicit evaluation IDs uses an empty in-memory
+store for `seq_mcs`. The election never reads or advances persisted bets.
+The betting constants above apply unchanged.
+
+The decision binds the hourly and daily matrices to their retained Parquet
+SHA-256 digests and stores the served cohorts as Arrow IPC (`arrow-ipc-v1`).
+Checkpoints hash an ordered, typed score board in chunks of 4,096 rows
+(`csv-v1`). Both records pin the Polars version for replay. An identical
+release ID already at the head of the approval history retains its sequence.
+
 ---
 
 ## 3. False discovery rate
