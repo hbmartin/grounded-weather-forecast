@@ -75,7 +75,11 @@ The tool requires free space for twice its estimated input bytes. Budget
 additional space for WAL and concurrent growth.
 
 The tool reads both configured databases through SQLite's read-only online
-backup interface and checks each copy. It records the checkout revision,
+backup interface and checks each copy. It pins a WAL read transaction for
+the copy, which can delay checkpoint cleanup. Each backup has a 120-second
+deadline. If it expires, use a fresh output directory during a quieter
+window. Capture requires the Git checkout root, tracked CLI and lock files
+and a clean source tree. It records the checkout revision,
 config digest, file sizes, original file times where applicable, SHA-256
 digests, missing optional paths and capture times. It copies the following
 members when present.
@@ -148,7 +152,14 @@ The reference creates the inputs once. Both sides must leave the same SQLite
 and config hashes behind. The worker fixes visible clocks, seeds, the score
 token, numerical thread counts and publisher response. Each step has a
 180-second timeout. Workers retain the raw inputs, archived source, logs,
-outputs and ordered `facts.json` records. `comparison.json` records versions,
+outputs and ordered `facts.json` records. Each frame includes its ordered
+column names and types. The `physical_schemas` field also records each
+history file and score partition's ordered Parquet schema before the
+reader normalizes types or combines files. The archived control uses the published issue.
+Automatic and forced `--no-history` predictions use a fresh minute, record
+actual hourly calls and methods, and must leave history and archives alone.
+A complete changed sequence or an extra score receipt reports a mismatch.
+Missing steps and missing receipt identities are incomplete. `comparison.json` records versions,
 resource measurements, provenance, counts, result and the first differing
 path in each affected section. Timing, peak RSS, run ledger, diagnostics
 and temporary roots are outside the equality check. No numerical tolerance
@@ -1009,6 +1020,23 @@ Explicit reader `as_of`/report `now` queries use historical visibility; operatio
 retention always protects current approval state. First versus repeated approval
 is determined from committed history, independently of historical eligibility.
 `active_release.json` still records the locally served document.
+
+For isolated journal rehearsals, `lab_catalog.generation` retains one object
+set per dataset fingerprint. A repeated build with identical files keeps the
+first restorable manifest and records the new metadata in `dataset-captures`.
+Lab registration requires a live score file and its matching publication
+receipt. Keep synthetic scores in the separate synthetic workflow.
+When a run unwinds on cancellation it records a terminal outcome. After a
+process death, fence the former writer with `Journal.advance()` before
+calling `lab_catalog.reconcile_interrupted_runs` on the new binding.
+
+Use `lab_catalog.transfer` to validate the selected Lab approval and record
+its arrival on Runtime. A historical Runtime snapshot cannot choose it until
+both the approval's visibility time and the local receipt time have passed.
+Future cutoffs are clamped to the current clock. Pass `simulated_at` only
+for isolated offline rehearsals with a controlled clock. Simulated arrivals
+are marked in the activation record.
+
 Dashboard lineage and retention fallback use this same approval order. Active or
 recently served legacy references can separately protect scores even when their
 clock cannot authorize serving; unreadable referenced artifacts suspend pruning
@@ -1448,6 +1476,14 @@ statistical updates and the legacy report files. The recorded truth semantics
 apply. An absent decision, stale binding or unreadable file returns 1.
 Without the flag the existing report command is unchanged.
 
+The Lab records the evidence cutoff separately from the approval time.
+`lab_decisions.promote` rejects a future cutoff. Operational approvals
+take their time from the clock at commit. Offline rehearsals can explicitly
+pass `simulated_at` to record a simulated time. To recompute an election
+with `lab_decisions.replay_decision`, restore the original dependency lock,
+including the recorded Polars version, along with the retained dataset
+and score objects. See [Lab checkpoints and scoped elections](../methods/model-selection.md#lab-checkpoints-and-scoped-elections).
+
 > render leaderboards and correlation reports from scores
 
 `--semantics {auto,inst,mean}` selects the hourly truth semantics for the current
@@ -1828,10 +1864,24 @@ Never reuse this store for a production writer.
 After a normal automatic prediction to a file, or after publication, the
 observer reads the installed bytes. Holds and mismatches remain distinct.
 Stdout, forced forecasts, as-of prediction and `--no-history` skip capture.
-Observation errors log a warning and leave the underlying outcome unchanged.
-The flag makes no external calls and confers no production evidence credit.
+Capture runs after the writer records activation and history. Publication
+also records the attempt first. Import and observation failures warn and
+leave the underlying outcome unchanged. A later successful run of the
+same job supersedes a prior interrupted run even when the binding changes
+or is omitted. The flag makes no external calls and confers no production
+evidence credit.
 Use `delivery_views.views(store, shadow=True)` to compare the local and
 station histories and independently imported public receipts.
+
+Exact byte versions remain available for replay after metadata-only
+changes. Identical forecast rows keep their original scoring revision and
+build. Comparisons ignore row order and equivalent UTC timestamp spellings
+while checking duplicate counts. Public evidence uses the earliest valid
+publication per issue, breaking ties by commit. Select a `destination` pair
+of remote and branch for a journal with multiple destinations, or request
+`local_only=True` to omit public scoring. All valid receipts through the
+selected journal position protect referenced releases, including receipts
+outside the selected destination or publication time window.
 
 ## Rehearsing managed local output
 
@@ -1859,20 +1909,59 @@ format above with purpose `managed` and a new, separate Runtime database.
 Configure `data/`, `artifacts/`, `data/predict_history.parquet` and
 `--out forecast.json` under its parent. Keep the first output absent.
 An existing file without a confirmed journal head blocks the first write.
+Start with no history, surrogate index, served archives or active release
+pointer. You can copy the dataset matrices, manifests and truth files into
+the isolated root. Copying a complete legacy data directory can bring in
+unowned projections and block delivery. A private projection cursor records
+the owning database before the first derived file is written. Rebuilding
+uses the local stream regardless of the number of public destinations.
 Exclude all other writers from this root. The flags cannot fence old
 binaries that ignore the journal. No operational switch is authorized.
+
+Managed issuance uses a minute-rounded cutoff. An approval must be visible
+in Lab and received in Runtime by that cutoff. Each policy record distinguishes
+the selected activation, the activations supplying its per-release choices and
+the latest journal head used to fence an installation. An activation that
+arrives later in the same minute can guard the write without supplying the
+forecast. A changed head supersedes an uninstalled candidate. Use a new request
+ID for the next calculation.
+
+Calibration discovery and offline policy replay are detached. A fresh managed
+issuance updates the same online expert state and fitted-model observability
+as ordinary serving, under the Runtime writer lock. Retrying a prepared request
+reuses its saved document and skips this work. A failed fit or unavailable
+training input for an approved choice is reported separately from missing
+approvals and nonfinite predictions.
 
 Use one unique ID per intended emission. Reuse it only to recover that
 request. Retries use its frozen candidate, so never recycle an ID for new
 inputs. Only automatic current file output is supported. Forced, historical,
-stdout, shadow and no-history modes are excluded. Publication can hold a
-ready forecast. The rehearsal path schedules no recovery and invokes no
+stdout, shadow and no-history modes are excluded. Both commands own the
+same target and apply the same hold. A degraded candidate leaves a compatible,
+fresh ready forecast in place, including when predict precedes publish. The rehearsal path schedules no recovery and invokes no
 external publisher. It exits 0 for confirmed or held output, 75 for a
 file-lock timeout and 1 for errors including uncertain delivery.
 Projection failures log a warning after confirmation. Retry with
 `delivery.rebuild(store)` under the same generation. Never resend a push
 after a timeout. Supply confirmed evidence to `delivery.reconcile`.
-Fencing via `Journal.advance()` invalidates previous bindings.
+Use `delivery.refuse_dispatch(store, position, evidence)` only with an
+independent record that the exact attempt never sent a push. The record
+must identify the database, dispatch position, request, remote, branch
+and source digest and name the authority and its evidence. A refusal closes
+the request for that destination. A later push requires a new request.
+
+After a staging failure, retry the original ID. A retry can reinstall the
+exact frozen bytes while the generation, prior output and journal head
+still agree. If distinct candidate bytes already arrived, it records the
+confirmation without installing again. Identical prior and candidate bytes
+leave an uncertain result. Fencing via `Journal.advance()` invalidates previous
+bindings. After stopping the old writer, use the current binding in the
+original root and inspect the pending position. Calling
+`delivery.resolve_local(store, position, reason)` adopts a started install
+only if distinct candidate bytes and the expected head agree. Where the
+confirmed head is still visible it retires the attempt with outcome unknown.
+Unexpected bytes keep the attempt unresolved. Rebuild after resolution.
+This operation cannot dispatch an emission from a fenced request.
 
 ## `predict`
 
