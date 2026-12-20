@@ -79,6 +79,11 @@ That works on day one. Everything else needs an archive with some history — se
 | `report` | print the last committed Lab election without changing the evidence | `--lab-journal BINDING` |
 | `predict`, `publish` | observe file outcomes after writer bookkeeping in an isolated shadow store without changing run identity | `--shadow-journal` |
 | `predict`, `publish` | rehearse activated policies with online fit state, a shared ready-forecast hold and frozen retries | `--managed-journal` `--request-id` |
+| `uv run --frozen python scripts/qualify_reuse.py` | compare three fold reuse trials against independent fits | `--pair` `--output` |
+| `uv run --frozen python scripts/qualify_score_memory.py` | compare peak memory and ordered scores for streamed and materialized publication on generated data | `--folds` |
+| `uv run --frozen python scripts/option_b.py` | compare shadow capture with frozen evidence | `--root` `shadow-init --station` `shadow-receipt --receipt` `shadow-compare --history --public --through` `--remote` `--branch` |
+| `uv run --frozen python scripts/option_b.py` | initialize, inspect, back up, restore and replay isolated journals | `--root` `init --station` `inventory --source` `audit` `pending` `resolve-local --position --reason` `retire-local --position --reason` `refuse-dispatch --position --evidence` `resume-local` `backup --output` `restore --output` `dataset --fingerprint --output` `rebuild` `decision --position --config` `replay --issue --revision --source` `reconcile --request-id --receipt` |
+| `uv run --frozen python scripts/qualify_recovery.py` | verify a local two-store restore, policy replay and fold reuse with generated inputs | `--pair` `--output` |
 | `qc` | summarize station truth quality control | — |
 | `read-daily-report` | read schema-1 daily JSON with write-free SQLite snapshots, fail-closed WAL fallback, deterministic attributed quality using scored-issue recency (unresolved ties stay unknown), and independent component retries; missing realized recency is explicitly null; see [caller contract](https://hbmartin.github.io/grounded-weather-forecast/reference/cli/#read-daily-report) | `--start` `--as-of` `--hours` `--forecast` `--published-station` |
 | `build-dataset` | materialize truth tables and supervised matrices as parquet, after reclaiming abandoned score stages | — |
