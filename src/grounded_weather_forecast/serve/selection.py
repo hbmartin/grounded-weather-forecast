@@ -1082,6 +1082,7 @@ def _elect_slices(
     carried: Mapping[SliceKey, Selection],
     *,
     scoped: bool = False,
+    checkpoints: Mapping[str, EProcessStore] | None = None,
 ) -> tuple[
     dict[SliceKey, Selection], dict[SliceKey, tuple[Selection, ...]], list[SliceKey]
 ]:
@@ -1098,6 +1099,8 @@ def _elect_slices(
     candidates: dict[SliceKey, tuple[Selection, ...]] = {}
     boards = _promotion_boards(slices, union_references(config.promotion))
     stores: dict[str, EProcessStore] = {}
+    if checkpoints is not None and not scoped and config.promotion.rule == "seq_mcs":
+        stores = {product: checkpoints[product].detached() for product, _, _ in slices}
     for key, frame in slices.items():
         board = boards[key]
         # A carried choice must still have scored replacements available when
@@ -1344,6 +1347,8 @@ def _gate_completed(
     products: frozenset[str] | None,
     scanned: ScoreScanResult,
     snapshot: ApprovalSnapshot,
+    *,
+    live: "LiveEvidence | None" = None,
 ) -> tuple[GateVerdict, ...]:
     pinned = _pins(config)
     # A pinned slice serves its pin, so no approval under it is gated, nor
@@ -1376,7 +1381,8 @@ def _gate_completed(
                 for c in refs
             }
         )
-        live = live_evidence(config, snapshot.cutoff)
+        if live is None:
+            live = live_evidence(config, snapshot.cutoff)
         gated = apply_live_gate(
             in_scope,
             live.pooled,
@@ -1403,6 +1409,85 @@ def _gate_completed(
     return tuple(diagnostics)
 
 
+class Proposal(NamedTuple):
+    selections: SelectionMap
+    carried: SelectionMap
+    verdicts: tuple[GateVerdict, ...]
+    undecided: tuple[UndecidedSlice, ...]
+    evidence: EvidenceSummary
+
+
+def propose(
+    config: Config,
+    scanned: ScoreScanResult,
+    dataset: str,
+    snapshot: ApprovalSnapshot,
+    semantics: Mapping[str, TruthSemantics] | None,
+    products: frozenset[str] | None,
+    *,
+    scoped: bool,
+    checkpoints: Mapping[str, EProcessStore] | None = None,
+    matrices: Mapping[str, pl.DataFrame] | None = None,
+    live: "LiveEvidence | None" = None,
+    telemetry: _PromotionTelemetry | None = None,
+) -> Proposal:
+    """Apply the same scope, carry, pins and gate for both approval repositories."""
+    slices = {
+        key: frame
+        for key, frame in scanned.slices.items()
+        if products is None or key[0] in products
+    }
+    approved = _approved_choices(
+        config, semantics, dataset, matrices, snapshot=snapshot
+    )
+    carried = {key: value.selection for key, value in approved.items()}
+    elected, candidates, undecided = _elect_slices(
+        config,
+        slices,
+        dataset,
+        scanned.cutoffs,
+        snapshot,
+        carried,
+        scoped=scoped,
+        checkpoints=checkpoints,
+    )
+    selections = carried | elected
+    labels = _undecided_slices(dataset, undecided, scanned.unelectable, products)
+    contexts: dict[SliceKey, Mapping[str, object] | None] = {
+        key: choice.context for key, choice in approved.items()
+    }
+
+    contexts.update(
+        {
+            key: _evaluated_context(scanned.contexts, choice, key)
+            for key, choice in elected.items()
+        }
+    )
+    diagnostics = _gate_completed(
+        config, selections, contexts, candidates, products, scanned, snapshot, live=live
+    )
+    if telemetry is not None:
+        # The file writer records these in its finally block even if building
+        # or validating the release evidence fails after the gate.
+        telemetry.verdicts = diagnostics
+    final_contexts = ValidatedContexts(
+        tuple(
+            _project_context(contexts[key], key)
+            for key in selections
+            if contexts.get(key) is not None
+        )
+    )
+    evidence = EvidenceSummary.from_validated_contexts(
+        final_contexts,
+        {key: choice.training_cutoff for key, choice in selections.items()},
+        {key: choice.evaluation_id for key, choice in selections.items()},
+        legacy_missing=frozenset(
+            key for key, choice in selections.items() if choice.legacy_context_missing
+        ),
+    )
+    return Proposal(selections, carried, diagnostics, labels, evidence)
+
+
 def _promote_methods(
     config: Config,
     scores_dir: Path,
@@ -1423,52 +1508,15 @@ def _promote_methods(
     scanned = _load_evidence(
         config, scores_dir, None, semantics, dataset, evaluations, files
     )
-    slices = {
-        key: frame
-        for key, frame in scanned.slices.items()
-        if products is None or key[0] in products
-    }
-    approved = _approved_choices(config, semantics, dataset, snapshot=snapshot)
-    carried = {key: value.selection for key, value in approved.items()}
-    elected, candidates, undecided = _elect_slices(
+    selections, carried, diagnostics, labels, evidence = propose(
         config,
-        slices,
+        scanned,
         dataset,
-        scanned.cutoffs,
         snapshot,
-        carried,
+        semantics,
+        products,
         scoped=evaluations is not None or files is not None,
-    )
-    selections = carried | elected
-    labels = _undecided_slices(dataset, undecided, scanned.unelectable, products)
-    contexts: dict[SliceKey, Mapping[str, object] | None] = {
-        key: choice.context for key, choice in approved.items()
-    }
-
-    contexts.update(
-        {
-            key: _evaluated_context(scanned.contexts, choice, key)
-            for key, choice in elected.items()
-        }
-    )
-    diagnostics = _gate_completed(
-        config, selections, contexts, candidates, products, scanned, snapshot
-    )
-    telemetry.verdicts = diagnostics
-    final_contexts = ValidatedContexts(
-        tuple(
-            _project_context(contexts[key], key)
-            for key in selections
-            if contexts.get(key) is not None
-        )
-    )
-    evidence = EvidenceSummary.from_validated_contexts(
-        final_contexts,
-        {key: choice.training_cutoff for key, choice in selections.items()},
-        {key: choice.evaluation_id for key, choice in selections.items()},
-        legacy_missing=frozenset(
-            key for key, choice in selections.items() if choice.legacy_context_missing
-        ),
+        telemetry=telemetry,
     )
     records = _approved_records(config, snapshot=snapshot)
     current = records[0] if records else None

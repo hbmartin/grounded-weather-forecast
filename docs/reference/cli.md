@@ -1467,6 +1467,23 @@ for the study rules.
 
 ## `report`
 
+Use `report --lab-journal BINDING` for a read-only decision report on
+an isolated Lab. BINDING is a private JSON file from `lab.binding("lab")`
+with absolute path, station, database ID and writer generation. This mode
+prints the last committed decision and its evidence position to stdout.
+It bypasses configuration loading, re-election, the invocation ledger,
+statistical updates and the legacy report files. The recorded truth semantics
+apply. An absent decision, stale binding or unreadable file returns 1.
+Without the flag the existing report command is unchanged.
+
+The Lab records the evidence cutoff separately from the approval time.
+`lab_decisions.promote` rejects a future cutoff. Operational approvals
+take their time from the clock at commit. Offline rehearsals can explicitly
+pass `simulated_at` to record a simulated time. To recompute an election
+with `lab_decisions.replay_decision`, restore the original dependency lock,
+including the recorded Polars version, along with the retained dataset
+and score objects. See [Lab checkpoints and scoped elections](../methods/model-selection.md#lab-checkpoints-and-scoped-elections).
+
 > render leaderboards and correlation reports from scores
 
 `--semantics {auto,inst,mean}` selects the hourly truth semantics for the current

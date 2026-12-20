@@ -75,6 +75,7 @@ That works on day one. Everything else needs an archive with some history — se
 
 | Command | What it does | Flags |
 |---|---|---|
+| `report` | print the last committed Lab election without changing the evidence | `--lab-journal BINDING` |
 | `predict`, `publish` | observe file outcomes after writer bookkeeping in an isolated shadow store without changing run identity | `--shadow-journal` |
 | `predict`, `publish` | rehearse managed delivery with a shared ready-forecast hold and recover a frozen request | `--managed-journal` `--request-id` |
 | `qc` | summarize station truth quality control | — |
