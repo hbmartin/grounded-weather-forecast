@@ -182,6 +182,23 @@ def build_parser() -> argparse.ArgumentParser:
         "backtest", help="rolling-origin backtest over the supervised matrices"
     )
     _add_backtest_arguments(backtest, include_source=True)
+    backtest.add_argument(
+        "--lab-journal",
+        type=Path,
+        help="evaluate a frozen generation in an isolated Lab",
+    )
+    backtest.add_argument(
+        "--runtime-journal",
+        type=Path,
+        help="consume and activate local Runtime evidence",
+    )
+    backtest.add_argument(
+        "--resume-handoff",
+        action="store_true",
+        # Omit the absent opt-in from legacy summaries and maintenance work keys.
+        default=None,
+        help="retry a prepared journal handoff without scoring or advancing statistics",
+    )
     maintain = subparsers.add_parser(
         "maintain",
         help="run build, live backtest, truth QC, and report under one lock",
@@ -3522,6 +3539,88 @@ def _record_start(
         _warn_ledger(None, f"{type(error).__name__}: {error}")
 
 
+def _journal_backtest(config: Config, args: argparse.Namespace) -> int:
+    from filelock import Timeout  # noqa: PLC0415
+
+    from grounded_weather_forecast.journal import BusyError, Journal  # noqa: PLC0415
+    from grounded_weather_forecast.journal_pipeline import (  # noqa: PLC0415
+        Scope,
+        cycle,
+        resume_handoff,
+    )
+
+    if (
+        not args.lab_journal
+        or not args.runtime_journal
+        or args.source != "live"
+        or args.skip_if_truth_unchanged
+    ):
+        print(
+            "Journal backtests require both bindings, live source and no skip hint",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        methods, products = _backtest_targets(config, args)
+        semantics = _semantics_by_variable(config, args.semantics, HOURLY_VARIABLES)
+        scopes = {
+            product: Scope(
+                ()
+                if product == "minutely"
+                else _applicable_variables(args, product, methods),
+                methods,
+                args.window,
+            )
+            for product in products
+        }
+        if (
+            len(scopes) != len(products)
+            or len(set(methods)) != len(methods)
+            or any(
+                len({v.name for v in scope.variables}) != len(scope.variables)
+                for scope in scopes.values()
+            )
+            or not any(
+                name == "minutely" or scope.variables for name, scope in scopes.items()
+            )
+        ):
+            raise ValueError("duplicate or entirely inapplicable backtest scope")
+    except (ValueError,) as exc:  # noqa: B013
+        print("Invalid journal backtest", exc, file=sys.stderr)
+        return 2
+    try:
+        lab = Journal.bound(args.lab_journal, "lab", "lab")
+        runtime = Journal.bound(args.runtime_journal, "runtime", "managed")
+        if (
+            config.dataset.dir.resolve() != runtime.path.parent / "data"
+            or config.artifacts_dir.resolve() != runtime.path.parent / "artifacts"
+        ):
+            raise ValueError("use an isolated generation under the Runtime root")
+        if args.resume_handoff:
+            activation = resume_handoff(lab, runtime, config)
+            print(json.dumps({"activation": activation}))
+            return 0
+        result = cycle(lab, runtime, config, scopes, semantics)
+    except (Timeout, BusyError):
+        return EXIT_CONTENTION
+    except (Exception,) as exc:  # noqa: B013 -- never fall through to the legacy writer
+        print("Journal evaluation incomplete", exc, file=sys.stderr)
+        return 1
+    print(
+        json.dumps(
+            {
+                "products": result.outcomes,
+                "evaluations": result.evaluations,
+                "decision": result.decision,
+                "activation": result.activation,
+            }
+        )
+    )
+    if "failed" in result.outcomes.values():
+        return 1
+    return 0 if result.evaluations else EXIT_NO_FOLDS
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     started_at = datetime.now(tz=UTC)
     parser = build_parser()
@@ -3546,6 +3645,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"config error: {exc}")
         return 2
+    if args.command == "backtest" and (
+        args.lab_journal or args.runtime_journal or args.resume_handoff
+    ):
+        return _journal_backtest(config, args)
     if args.command == "import-public-forecasts":
         return _cmd_import_public_forecasts(config, args)
     if args.command == "verify-attribution":

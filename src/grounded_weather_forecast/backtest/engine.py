@@ -6,7 +6,7 @@ rows whose truth was knowable at the fold origin, and evaluated on the
 snapshots issued in the following step. Output is the scores frame.
 """
 
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -27,6 +27,7 @@ from grounded_weather_forecast.backtest.splits import (
     fold_plans,
     holdout_fold,
     hourly_truth_known_at,
+    select_origin,
 )
 from grounded_weather_forecast.blenders.orographic import (
     OROGRAPHIC_METHOD_ID,
@@ -101,6 +102,10 @@ def _lead_and_valid(
     return frame.select("issue_time", "valid_time", "lead_hours", "lead_bucket")
 
 
+def _ignore_plan(_variable: str, _method: str, _keys: pl.DataFrame) -> None:
+    """The standard streaming path requires no retained coverage index."""
+
+
 def iter_backtest_scores(
     matrix: pl.DataFrame,
     request: BacktestRequest,
@@ -108,6 +113,8 @@ def iter_backtest_scores(
     *,
     factories: dict[str, BlenderFactory] | None = None,
     diagnostics: BacktestDiagnostics | None = None,
+    only_origin: datetime | None = None,
+    planned: Callable[[str, str, pl.DataFrame], None] = _ignore_plan,
 ) -> Generator[pl.DataFrame, None, None]:
     """Yield bounded categorical scores in fold/variable/method order.
 
@@ -148,6 +155,7 @@ def iter_backtest_scores(
     else:
         fold = holdout_fold(matrix["issue_time"], truth_known, request.holdout_start)
         folds = [fold] if fold is not None else []
+    folds = select_origin(folds, only_origin)
     progress = diagnostics.progress if diagnostics is not None else None
     if progress is not None:
         progress.planned(len(folds))
@@ -206,6 +214,7 @@ def iter_backtest_scores(
                     blender = get_factory(method_id)()
                 blender = blender.fit(train_slice)
                 prediction = blender.predict(test_slice.x)
+                planned(variable.name, method_id, keys)
                 yield from stamped_score_batches(
                     keys,
                     evaluation,

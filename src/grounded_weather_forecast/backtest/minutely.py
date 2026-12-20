@@ -27,7 +27,7 @@ promotion, selection keys, self-verification joins) absorbs the new product
 by construction.
 """
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -47,6 +47,7 @@ from grounded_weather_forecast.backtest.splits import (
     fold_plans,
     hourly_truth_known_at,
     minutely_truth_known_at,
+    select_origin,
 )
 from grounded_weather_forecast.blenders.combine import GroundedEqualWeight
 from grounded_weather_forecast.config import Config
@@ -386,6 +387,10 @@ def _snapshot_clock(path_rows: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def _ignore_plan(_variable: str, _method: str, _keys: pl.DataFrame) -> None:
+    """The standard streaming path requires no retained coverage index."""
+
+
 def iter_minutely_scores(
     matrix: pl.DataFrame,
     truth_grid: pl.DataFrame,
@@ -393,6 +398,8 @@ def iter_minutely_scores(
     config: Config,
     *,
     diagnostics: BacktestDiagnostics | None = None,
+    only_origin: datetime | None = None,
+    planned: Callable[[str, str, pl.DataFrame], None] = _ignore_plan,
 ) -> Generator[pl.DataFrame, None, None]:
     """Yield bounded categorical scores for the minutely path constructions."""
     if matrix.is_empty() or truth_grid.is_empty():
@@ -423,6 +430,7 @@ def iter_minutely_scores(
         diagnostics=diagnostics,
     )
     hourly_known = hourly_truth_known_at(matrix)
+    folds = select_origin(folds, only_origin)
     progress = diagnostics.progress if diagnostics is not None else None
     if progress is not None:
         progress.planned(len(folds))
@@ -512,6 +520,7 @@ def iter_minutely_scores(
                     progress.start_method(variable_name, method.method_id)
                 fitted = method.fit(train_frame)
                 prediction = fitted.predict(test_frame)
+                planned(variable_name, method.method_id, keys)
                 yield from stamped_score_batches(
                     keys,
                     evaluation,

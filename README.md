@@ -75,6 +75,7 @@ That works on day one. Everything else needs an archive with some history — se
 
 | Command | What it does | Flags |
 |---|---|---|
+| `backtest` | run an isolated Lab evaluation, or retry its prepared Runtime handoff without advancing statistics | `--lab-journal BINDING` `--runtime-journal BINDING` `--resume-handoff` |
 | `report` | print the last committed Lab election without changing the evidence | `--lab-journal BINDING` |
 | `predict`, `publish` | observe file outcomes after writer bookkeeping in an isolated shadow store without changing run identity | `--shadow-journal` |
 | `predict`, `publish` | rehearse activated policies with online fit state, a shared ready-forecast hold and frozen retries | `--managed-journal` `--request-id` |

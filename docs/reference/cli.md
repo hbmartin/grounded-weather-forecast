@@ -1885,6 +1885,46 @@ outside the selected destination or publication time window.
 
 ## Rehearsing managed local output
 
+For an isolated evaluation use `backtest --lab-journal LAB --runtime-journal RUNTIME`.
+Supply both binding files. Use purpose `lab` for Lab and `managed` for Runtime.
+The Runtime parent must own the configured `data/` and `artifacts/`. Use an
+already published, frozen live dataset and a separate empty Lab. Never point
+these bindings at a running installation. The standard product, method,
+variable, window and semantics arguments apply. Synthetic inputs and
+`--skip-if-truth-unchanged` are rejected. Reuse requires verified partitions.
+
+The command retains the dataset, scores each requested product, records
+independent outcomes, verifies station evidence and elects from completed
+products. It advances statistical state and transfers the approved plan and
+calibration files locally. It prints JSON with product and journal positions.
+It writes no legacy ledger, public output or scheduled job. Usage errors
+return 2, including unknown methods or variables and a wholly inapplicable
+scope. File and SQLite contention return 75. An estimator failure is recorded
+per product so independent products can finish. Shared integrity or storage
+failures abort the cycle. Failures return 1. Exit 3 requires no completed
+product and evidence of short history or tests still awaiting truth.
+
+Each product uses the pinned generation. A manifest change stops publication
+or election. Fold receipts bind the ordered partitions and the long score
+writer consumes them incrementally. Statistical comparisons still load the
+scores for one product. All required calibration pairs, including carried
+choices, must be registered and verified before the election commits.
+
+If installation or acknowledgement failed after the handoff was prepared,
+run `backtest --lab-journal LAB --runtime-journal RUNTIME --resume-handoff`.
+This retries only the latest prepared plan for this Runtime, with the same
+decision and dataset. It skips scoring, election and statistical updates.
+The command also repairs missing or damaged installed files from verified
+Lab objects when the receipt matches, retaining the old directory with a
+`.damaged-` suffix. A differing receipt, redirected directory or unknown
+conflicting installation requires inspection. Files and directories are
+synced before the Runtime records installation. Success prints the activation
+position and returns 0.
+
+Use `report --lab-journal LAB`
+for a read-only decision. A managed prediction uses activated choices and
+checks calibration member digests before delivery.
+
 For a disposable installation only, pass both `--managed-journal BINDING`
 and `--request-id ID` to `predict` or `publish`. Use the shadow binding
 format above with purpose `managed` and a new, separate Runtime database.

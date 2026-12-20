@@ -12,7 +12,7 @@ from grounded_weather_forecast.contracts import (
     hourly_variable,
 )
 from grounded_weather_forecast.journal import Journal, JournalError, utc
-from grounded_weather_forecast.lab_catalog import active_snapshot
+from grounded_weather_forecast.lab_catalog import Artifact, active_snapshot
 from grounded_weather_forecast.serve.assemble import serving_semantics
 from grounded_weather_forecast.serve.dataset_snapshot import load_live_snapshot
 from grounded_weather_forecast.serve.dressing import ResidualDresser
@@ -184,6 +184,21 @@ def prepare_current(
             by_release[release] = event.seq
             activation = event
     available = max((r.visible_at or r.approved_at for r in records), default=issue)
+    scores = None
+    if activation:
+        identity = activation.fact.token.removeprefix("activation/")
+        receipt = store.get("calibration/" + identity)
+        scores = store.path.parent / "calibration" / identity
+        if (
+            not receipt
+            or receipt.seq >= activation.seq
+            or receipt.observed > issue
+            or scores.resolve() != scores
+            or {p.name: Artifact.read(p).sha256 for p in scores.iterdir()}
+            != receipt.data()
+        ):
+            raise JournalError("activation calibration changed or unavailable at issue")
+        available = max(available, receipt.observed)
     inputs = ReplayInputs(
         build_snapshot(config, issue),
         dataset,
@@ -197,7 +212,7 @@ def prepare_current(
     return freeze_calibration(
         config,
         inputs,
-        scores=config.dataset.dir / "scores",
+        scores=scores,
         activation=activation.seq if activation else 0,
         activation_head=head,
         release_activations=tuple(

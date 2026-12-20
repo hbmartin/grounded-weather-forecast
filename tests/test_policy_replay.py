@@ -74,6 +74,7 @@ def test_managed_inputs_ignore_unactivated_releases(tmp_path, monkeypatch):
 
     forbidden = Mock(side_effect=AssertionError("legacy approval read"))
     monkeypatch.setattr(selection, "read_approval_snapshot", forbidden)
+    monkeypatch.setattr("grounded_weather_forecast.policy_inputs._freeze", forbidden)
     prepared = prepare_current(config, runtime, NOW, "auto")
     assert prepared.activation == 0 and not prepared.inputs.selections
     assert prepared.evidence()["dataset"] == prepared.inputs.training.fingerprint
@@ -170,7 +171,17 @@ def test_degraded_policy_reports_actual_fit_outcome_without_a_score_scan(
     forbidden.assert_not_called()
 
 
-def _activation(runtime, config, sequence, at, visible, *, compatible=True):
+def _activation(
+    runtime,
+    config,
+    sequence,
+    at,
+    visible,
+    *,
+    compatible=True,
+    receipt_time=None,
+    delayed=False,
+):
     import json
     from grounded_weather_forecast.journal import Fact
     from grounded_weather_forecast.evaluation import (
@@ -197,9 +208,9 @@ def _activation(runtime, config, sequence, at, visible, *, compatible=True):
         },
     }
     (runtime.path.parent / "calibration" / identity).mkdir(parents=True)
-    runtime.commit(
-        [Fact.json("calibration/" + identity, "calibration", "installed", {})], at=at
-    )
+    receipt = Fact.json("calibration/" + identity, "calibration", "installed", {})
+    if not delayed:
+        runtime.commit([receipt], at=receipt_time or at)
     data = {
         "origin": "lab",
         "sequence": sequence,
@@ -208,9 +219,12 @@ def _activation(runtime, config, sequence, at, visible, *, compatible=True):
         "visible_at": visible.isoformat(),
         "release": json.dumps(release),
     }
-    return runtime.commit(
+    event = runtime.commit(
         [Fact.json("activation/" + identity, "activations", "activated", data)], at=at
     )[0]
+    if delayed:
+        runtime.commit([receipt], at=receipt_time or at)
+    return event
 
 
 @pytest.mark.parametrize("newer", ["later", "incompatible"])
@@ -238,3 +252,22 @@ def test_lab_visibility_does_not_backdate_runtime_receipt(tmp_path):
     after = prepare_current(config, runtime, received, "inst")
     assert after.activation == activation.seq and after.inputs.selections
     assert after.inputs.policy_available == received
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_activation_cannot_borrow_future_calibration(tmp_path, delayed):
+    from grounded_weather_forecast.journal import JournalError
+
+    config = build_fixture(tmp_path)
+    runtime = Journal.create(tmp_path / "runtime.sqlite", "runtime", "test")
+    _activation(
+        runtime,
+        config,
+        1,
+        NOW,
+        NOW,
+        receipt_time=NOW if delayed else NOW + timedelta(seconds=1),
+        delayed=delayed,
+    )
+    with pytest.raises(JournalError, match="unavailable at issue"):
+        prepare_current(config, runtime, NOW, "inst")

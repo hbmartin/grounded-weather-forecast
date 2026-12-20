@@ -306,6 +306,10 @@ def test_each_maintain_stage_shares_its_standalone_work_key(tmp_path, monkeypatc
         "truth-qc": ["truth-qc", "--days", "17"],
         "report": ["report"],
     }
+    summary = cli_module._args_summary(
+        parser.parse_args([*argv, *standalone["backtest"]])
+    )
+    assert '"resume_handoff"' not in summary
     assert stages == {
         command: work_key(cli_module._args_summary(parser.parse_args([*argv, *rest])))
         for command, rest in standalone.items()
