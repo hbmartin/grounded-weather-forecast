@@ -1020,6 +1020,23 @@ Explicit reader `as_of`/report `now` queries use historical visibility; operatio
 retention always protects current approval state. First versus repeated approval
 is determined from committed history, independently of historical eligibility.
 `active_release.json` still records the locally served document.
+
+For isolated journal rehearsals, `lab_catalog.generation` retains one object
+set per dataset fingerprint. A repeated build with identical files keeps the
+first restorable manifest and records the new metadata in `dataset-captures`.
+Lab registration requires a live score file and its matching publication
+receipt. Keep synthetic scores in the separate synthetic workflow.
+When a run unwinds on cancellation it records a terminal outcome. After a
+process death, fence the former writer with `Journal.advance()` before
+calling `lab_catalog.reconcile_interrupted_runs` on the new binding.
+
+Use `lab_catalog.transfer` to validate the selected Lab approval and record
+its arrival on Runtime. A historical Runtime snapshot cannot choose it until
+both the approval's visibility time and the local receipt time have passed.
+Future cutoffs are clamped to the current clock. Pass `simulated_at` only
+for isolated offline rehearsals with a controlled clock. Simulated arrivals
+are marked in the activation record.
+
 Dashboard lineage and retention fallback use this same approval order. Active or
 recently served legacy references can separately protect scores even when their
 clock cannot authorize serving; unreadable referenced artifacts suspend pruning
