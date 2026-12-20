@@ -208,7 +208,9 @@ still reports `release` as `hold`.
 7. **B8.** Run `backtest --lab-journal LAB --runtime-journal RUNTIME` cold,
    interrupted and warm against identical inputs. Check product outcomes,
    work receipts, fit counts, ordered rows and manifest membership. Keep all
-   partitions reachable from retained manifests. Do not enable deletion
+   partitions reachable from retained manifests. Interrupt installation after
+   the prepared handoff, run the same command with `--resume-handoff` and
+   check that decision and checkpoint positions stay fixed. Do not enable deletion
    based on a partial scan.
 8. **B9.** Keep the complete self-comparison beside the recovery output.
    Inspect `result.json` for the restored stores and the simulated Runtime
@@ -231,17 +233,38 @@ after the first durable fold and its fit count includes both attempts.
 
 | Workload | Fits | Reused folds | Median elapsed seconds | Median uncached seconds | Bytes hashed for artifacts per trial |
 |---|---:|---:|---:|---:|---:|
-| First 14 days | 15 | 0 | 0.217 | 0.082 | 161,405 |
-| Identical inputs | 0 | 3 | 0.077 | 0.090 | 96,843 |
-| Append final day | 5 | 2 | 0.125 | 0.133 | 118,083 |
-| Correct early truth | 15 | 0 | 0.502 | 0.180 | 164,930 |
-| Interrupt and resume | 15 | 1 | 0.303 | 0.076 | 183,035 |
+| First 14 days | 15 | 0 | 0.059 | 0.022 | 225,967 |
+| Identical inputs | 0 | 3 | 0.021 | 0.024 | 161,405 |
+| Append final day | 5 | 2 | 0.043 | 0.021 | 182,645 |
+| Correct early truth | 15 | 0 | 0.058 | 0.019 | 230,902 |
+| Interrupt and resume | 15 | 1 | 0.068 | 0.021 | 247,597 |
 
-The process reached 186,318,848 bytes of peak RSS. Timings varied
-substantially under concurrent load. On these inputs the median append
-runtime saved about 6%, below the proposed twofold speedup. Measure
-production-sized windows and daily and minute workloads before enabling
-reuse by default. The verified savings here are the fit counts.
+The process reached 203,046,912 bytes of peak RSS. The timed work on
+`d85f89b` includes reopening the partitions to produce the ordered table.
+The coverage suite was running concurrently. Appending one day saved ten
+fits but took about twice as long as the independent fit on this small
+case. The twofold speedup target remains open. Measure production-sized
+windows and daily and minute workloads before enabling reuse by default.
+
+### Publication memory
+
+The [generated score experiment](reference/cli.md#measure-score-publication-memory)
+used 30 three-day rolling folds, 111,792 input rows and 1,036,800 hourly
+score rows. Each trial ran in a separate process with one numerical thread.
+Case and score digests matched across all four exports after excluding the
+evaluation ID and creation time. Peak resident memory on this machine was
+measured from process start through registration.
+
+| Work | Streamed partitions | Full table control |
+|---|---:|---:|
+| Fit 30 folds | 475.5 MiB | 693.9 MiB |
+| Reuse 30 folds | 248.3 MiB | 566.0 MiB |
+
+The control concatenates all verified folds before conversion and uses the
+same writer. These readings include input construction. They exclude the
+subsequent verification pass, election and checkpoint advance. Downstream
+statistics can still load an entire product. The hourly trial does not
+establish a memory bound for station workloads or minutely scoring.
 
 ### Evidence and outstanding decisions
 
@@ -249,7 +272,9 @@ The generated hourly case reproduced 1,380 scores, reused three complete
 folds and reproduced the local document byte for byte on the candidate.
 Against main at `564354e`, the same case changed code and evaluation
 identities, release IDs, serving build and document digests. Point values
-and score measurements agreed. Keep the comparison failing until a reviewer
+and score measurements agreed. Physical schemas agreed when paired by
+product. The recorded score filenames contain evaluation identifiers and
+therefore differ. Keep the comparison failing until a reviewer
 has adjudicated the identity changes. Never exclude them from the comparator.
 The separate approval exercise covered 508 release records and 117 historical
 cutoffs. These observations cover one frozen source set and one generated case.
