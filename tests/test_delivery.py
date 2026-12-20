@@ -19,6 +19,10 @@ from grounded_weather_forecast.delivery_views import (
     confirm_public,
     views,
 )
+from grounded_weather_forecast.evaluation import (
+    managed_serving_identity,
+    serving_identity,
+)
 from grounded_weather_forecast.delivery_views import (
     delivery as delivery_fact,
 )
@@ -72,6 +76,55 @@ def test_managed_cli_retry_and_rejected_modes(tmp_path, journal, monkeypatch):
     prepare.assert_called_once()
     assert (tmp_path / "forecast.json").read_bytes() == document().to_json().encode()
     assert views(journal).local.height == 1
+
+
+def test_managed_publish_accepts_omitted_recovery_flags(tmp_path, journal, monkeypatch):
+    """publish's recovery flags default to None, so managed publish runs.
+
+    Their old parser defaults ("all", "expanding") tripped the managed guard
+    on every invocation (2026-12-20 review of #263).
+    """
+    monkeypatch.chdir(tmp_path)
+    write_config(tmp_path)
+    binding = tmp_path / "binding.json"
+    binding.write_text(json.dumps(journal.binding("managed")))
+    candidate = Mock(return_value=document())
+    prepare = Mock()
+    prepare.return_value.evidence.return_value = {"activation": 0}
+    monkeypatch.setattr(delivery, "prepare_current", prepare)
+    monkeypatch.setattr(delivery, "issue_policy", candidate)
+    args = [
+        "--config",
+        "config.toml",
+        "publish",
+        "--out",
+        "forecast.json",
+        "--managed-journal",
+        str(binding),
+        "--request-id",
+        "one",
+    ]
+    for explicit in (
+        ["--recovery-methods", "all"],
+        ["--recovery-window", "expanding"],
+    ):
+        assert main([*args, *explicit]) == 1
+    candidate.assert_not_called()
+    assert main(args) == 0
+    candidate.assert_called_once()
+    assert (tmp_path / "forecast.json").read_bytes() == document().to_json().encode()
+    local = views(journal).local
+    assert local.height == 1
+    # Managed issuance records its own build, never the production one.
+    assert set(local["serving_build"]) == {managed_serving_identity()}
+
+
+def test_supplied_document_records_the_production_build(journal):
+    """A document production serving made keeps its build through delivery."""
+    assert delivery.deliver(journal, "a", document()) == "confirmed"
+    assert set(views(journal).local["serving_build"]) == {serving_identity()}
+    assert delivery.deliver(journal, "b", document(11.0), build="b2") == "confirmed"
+    assert views(journal).local["serving_build"].to_list()[-1] == "b2"
 
 
 def test_hold_retry_floor_and_rebuild(journal, tmp_path, monkeypatch):
@@ -600,11 +653,14 @@ def test_activation_guard_head_only_and_validation(journal):
     )
 
 
-def test_unresolved_local_blocks_prepare_before_side_effects(journal, monkeypatch):
+def test_started_local_blocks_prepare_before_side_effects(journal, monkeypatch):
     with monkeypatch.context() as patch:
-        patch.setattr(delivery, "_install", Mock(side_effect=OSError("interrupted")))
+        patch.setattr(
+            delivery, "atomic_write_text", Mock(side_effect=OSError("interrupted"))
+        )
         with pytest.raises(OSError, match="interrupted"):
             delivery.deliver(journal, "stuck", document())
+    assert [event.fact.kind for event in views(journal).pending] == ["started"]
 
     prepare_spy = Mock(return_value=(document(12.0), {"activation_head": 0}))
     with pytest.raises(ConflictError, match="unresolved local delivery"):
@@ -613,6 +669,52 @@ def test_unresolved_local_blocks_prepare_before_side_effects(journal, monkeypatc
 
     with pytest.raises(ConflictError, match="unresolved local delivery"):
         delivery.deliver(journal, "direct", document(12.0))
+
+
+def test_later_request_supersedes_an_unstarted_intent(journal, monkeypatch):
+    """An intent without a start fact never wrote bytes, so it cannot wedge.
+
+    The next hourly run uses a fresh request ID; it used to be refused until
+    an operator ran resolve-local (2026-12-20 review of #263).
+    """
+    assert delivery.deliver(journal, "a", document()) == "confirmed"
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "_install", Mock(side_effect=OSError("killed")))
+        with pytest.raises(OSError, match="killed"):
+            delivery.deliver(journal, "b", document(11.0))
+    assert [event.fact.kind for event in views(journal).pending] == ["prepared"]
+
+    prepare_spy = Mock(return_value=(document(12.0), {"activation_head": 0}))
+    assert delivery.deliver(journal, "c", None, prepare=prepare_spy) == "confirmed"
+    prepare_spy.assert_called_once()
+    assert not views(journal).pending
+    assert delivery.deliver(journal, "b", None) == "superseded"
+    assert journal.get(delivery._key("b") + "/start") is None
+    assert views(journal).local.height == 2
+
+
+def test_started_candidate_absent_is_superseded_by_activation(journal, monkeypatch):
+    """A start fact with the prior bytes still visible proves nothing installed.
+
+    A Lab activation after such a crash used to leave the request unresolved,
+    which then blocked every later request (2026-12-20 review of #263).
+    """
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "atomic_write_text", Mock(side_effect=OSError("crash")))
+        with pytest.raises(OSError, match="crash"):
+            delivery.deliver(journal, "a", document(), policy={"activation_head": 0})
+    assert journal.get(delivery._key("a") + "/start") is not None
+    head = journal.commit([Fact.json("act-1", "activations", "activated", {})])[0]
+    with pytest.raises(ConflictError, match="another policy was activated"):
+        delivery.deliver(journal, "a", None)
+    assert delivery.deliver(journal, "a", None) == "superseded"
+    assert not views(journal).pending
+    assert (
+        delivery.deliver(
+            journal, "b", document(12.0), policy={"activation_head": head.seq}
+        )
+        == "confirmed"
+    )
 
 
 def test_install_rejects_uncertain_and_started_supersession(
@@ -683,7 +785,9 @@ def test_install_rejects_uncertain_and_started_supersession(
     act_key = delivery._key("act-req")
     with pytest.raises(ConflictError, match="another policy was activated"):
         delivery._install(act_store, act_key)
-    assert act_store.get(act_key + "/result") is None
+    # Prior bytes still visible, candidate absent: provably never installed.
+    assert act_store.get(act_key + "/result").fact.kind == "superseded"
+    assert not views(act_store).pending
 
 
 def test_project_normalizes_utc_offset_archive_spellings(journal, tmp_path):

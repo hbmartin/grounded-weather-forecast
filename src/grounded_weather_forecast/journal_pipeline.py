@@ -27,7 +27,7 @@ from grounded_weather_forecast.config import Config
 from grounded_weather_forecast.contracts import TruthSemantics, VariableSpec
 from grounded_weather_forecast.dataset.matrix import DatasetPaths
 from grounded_weather_forecast.delivery_views import views
-from grounded_weather_forecast.evaluation import serving_identity
+from grounded_weather_forecast.evaluation import managed_serving_identity
 from grounded_weather_forecast.fold_catalog import (
     EmptyProductError,
     Request,
@@ -35,6 +35,7 @@ from grounded_weather_forecast.fold_catalog import (
     require_dataset,
 )
 from grounded_weather_forecast.journal import (
+    Event,
     Fact,
     Journal,
     JournalError,
@@ -209,13 +210,14 @@ def evidence(
     )
     pooled = cohort_quality(station, min_rows=1)
     current = cohort_quality(
-        station.filter(pl.col("serving_build") == serving_identity()), min_rows=1
+        station.filter(pl.col("serving_build") == managed_serving_identity()),
+        min_rows=1,
     )
     sample = {
         "dataset": data.fingerprint,
         "producer": runtime.database_id,
         "through": through,
-        "build": serving_identity(),
+        "build": managed_serving_identity(),
         "station": pooled.write_json(),
         "current": current.write_json(),
     }
@@ -379,12 +381,42 @@ def resume_handoff(lab: Journal, runtime: Journal, _config: Config) -> int:
             and head.data()["plan"] == plan.identity
         )
         # Also allow recovering a crash between promote() and handoff commit.
-        decision_match = (
-            decision is not None and decision.data().get("approval") == plan.approval
+        decision_match = decision is not None and _unprepared_cycle_decision(
+            lab, runtime, decision, plan.approval
         )
         if not prepared_match and not decision_match:
             raise JournalError("no matching prepared handoff")
         return _finish_handoff(lab, runtime, plan)
+
+
+def _unprepared_cycle_decision(
+    lab: Journal, runtime: Journal, decision: Event, approval: str
+) -> bool:
+    """Whether ``decision`` is this Runtime's cycle, stopped before its handoff.
+
+    ``promote()`` and the handoff fact are separate commits, so a crash
+    between them leaves a decision with no handoff. Only that decision may be
+    resumed without one: its cycle prepared no handoff for any Runtime, and
+    the evidence it read was this Runtime's. Matching the approval alone let a
+    decision handed off to one Runtime be transferred to another (2026-12-20
+    review of #263). When the cycle's evidence cannot be told apart (an
+    identical earlier sample), this refuses, and the next cycle recovers.
+    """
+    parent = decision.fact.token.removeprefix("decision/")
+    start = lab.get(parent + "/start")
+    if (
+        decision.data().get("approval") != approval
+        or parent == decision.fact.token
+        or start is None
+        or lab.get(parent + "/handoff") is not None
+    ):
+        return False
+    producers = [
+        event.data()["producer"]
+        for event in lab.scan(stream="quality", through=decision.seq)
+        if event.seq > start.seq
+    ]
+    return producers[-1:] == [runtime.database_id]
 
 
 def _decide(

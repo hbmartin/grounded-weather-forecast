@@ -568,6 +568,18 @@ def test_restore_exercise_verifies_real_sqlite_reads_and_rejects_empty_station_d
     assert result["holdout_temp_equal_weight"] > 0
     assert result["issue"] == issue.isoformat()
 
+    # A missing archive for the recorded issue fails instead of passing with
+    # exact_replay false (2026-12-20 review of #263).
+    archives = restored / "data/served_forecasts"
+    assert any(archives.glob("*.json"))
+    shutil.move(archives, tmp_path / "set-aside-archives")
+    with (
+        contextlib.chdir(restored),
+        pytest.raises(ValueError, match="no archived prediction"),
+    ):
+        restore.exercise(restored)
+    shutil.move(tmp_path / "set-aside-archives", archives)
+
     # Negative check: an empty 0-table station.sqlite passes PRAGMA integrity_check
     # during restore_members() but must fail exercise().
     empty_snap = tmp_path / "empty_snapshot"

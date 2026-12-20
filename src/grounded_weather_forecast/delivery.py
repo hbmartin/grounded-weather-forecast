@@ -23,6 +23,7 @@ from grounded_weather_forecast.delivery_views import (
 from grounded_weather_forecast.evaluation import (
     activate_served_document,
     active_release_path,
+    managed_serving_identity,
     serving_identity,
 )
 from grounded_weather_forecast.journal import (
@@ -158,12 +159,35 @@ def _activation_guard(policy: dict[str, object]) -> int:
     return raw
 
 
+def _supersede_unstarted(store: Journal) -> None:
+    """Close this generation's intents that never started: no bytes were written.
+
+    The start fact is committed before every write, so a prepared intent
+    without one never reached the destination. A later request supersedes it,
+    as a moved head already does, instead of blocking every later request ID
+    until an operator resolves it (2026-12-20 review of #263). Started,
+    uncertain and older-generation attempts still require inspection.
+    """
+    for event in unresolved(store, store.position()):
+        if event.fact.kind != "prepared" or event.generation != store.generation:
+            continue
+        key = event.fact.stream
+        result = Fact.json(
+            key + "/result",
+            key,
+            "superseded",
+            {"prior": event.data()["expected"], "reason": "a later request"},
+        )
+        store.commit([result], expected={key: event.seq})
+
+
 def _preflight_local(store: Journal) -> None:
     _projection_owner(store)
     head = store.head("local")
     prior = _visible(_target(store))
     if prior != (head.data()["sha256"] if head else None):
         raise ConflictError("output differs from the confirmed head")
+    _supersede_unstarted(store)
     if _has_unresolved_local(store):
         raise ConflictError("unresolved local delivery requires inspection")
 
@@ -176,6 +200,8 @@ def _prepare(
     mode: str,
     now: datetime,
     policy: dict[str, object] | None = None,
+    *,
+    build: str,
 ) -> None:
     _preflight_local(store)
     target = _target(store)
@@ -184,12 +210,12 @@ def _prepare(
     issue = utc(datetime.fromisoformat(doc.issued_at))
     if head and issue < head.data()["issue"]:
         raise ConflictError("older than local publishing floor")
-    delivery(key + "/emission", doc.to_json().encode(), serving_identity())
+    delivery(key + "/emission", doc.to_json().encode(), build)
     intent = {
         "request": request,
         "policy": policy,
         "mode": mode,
-        "build": serving_identity(),
+        "build": build,
         "expected": head.seq if head else 0,
         "prior": prior,
         "document": doc.to_json(),
@@ -237,25 +263,29 @@ def _install(store: Journal, key: str) -> str:
         prior = _activation_guard(policy)
         current = store.heads(["activations"])["activations"]
         if current != prior:
-            if started is None:
-                store.commit(
-                    [
-                        Fact.json(
-                            key + "/result",
-                            key,
-                            "superseded",
-                            {
-                                "prior_activation_head": prior,
-                                "activation_head": current,
-                            },
-                        )
-                    ],
-                    expected={
-                        "local": data["expected"],
-                        "activations": current,
-                        key: intent.seq,
-                    },
-                )
+            # Reaching here with a start fact means the prior bytes are still
+            # visible and the candidate's are not, which is exactly when a
+            # retry would reinstall it: the candidate provably never became
+            # visible, so it is superseded too. Leaving it unresolved would
+            # block every later request (2026-12-20 review of #263).
+            store.commit(
+                [
+                    Fact.json(
+                        key + "/result",
+                        key,
+                        "superseded",
+                        {
+                            "prior_activation_head": prior,
+                            "activation_head": current,
+                        },
+                    )
+                ],
+                expected={
+                    "local": data["expected"],
+                    "activations": current,
+                    key: (started or intent).seq,
+                },
+            )
             raise ConflictError("another policy was activated before installation")
     if observed != data["prior"]:
         raise ConflictError("destination changed after preparation")
@@ -444,7 +474,14 @@ def deliver(
     project_now: bool = True,
     policy: dict[str, object] | None = None,
     prepare: Callable[[], tuple[Forecast, dict[str, object]]] | None = None,
+    build: str | None = None,
 ) -> str:
+    """Install one request's frozen document, recording the build that made it.
+
+    ``build`` defaults to the production ``serving_identity()``, for a document
+    production serving produced. Managed issuance passes
+    ``managed_serving_identity()``, which also covers the policy inputs.
+    """
     if mode not in {"predict", "publish"}:
         raise JournalError("invalid delivery mode")
     target = _target(store)
@@ -471,7 +508,16 @@ def deliver(
                 doc, policy = prepare()
             if doc is None:
                 raise ConflictError("no prepared request to resume")
-            _prepare(store, key, request, doc, mode, now or datetime.now(UTC), policy)
+            _prepare(
+                store,
+                key,
+                request,
+                doc,
+                mode,
+                now or datetime.now(UTC),
+                policy,
+                build=serving_identity() if build is None else build,
+            )
             if store.get(key + "/result"):
                 return "held"
         outcome = _install(store, key)
@@ -753,7 +799,8 @@ def managed(config: Config, args: argparse.Namespace) -> int:
             or getattr(args, "method", "auto") != "auto"
             or getattr(args, "no_history", False)
             or getattr(args, "shadow_capture", None)
-            or getattr(args, "recovery_methods", None)
+            # publish's parser defaults these to None: any value was passed.
+            or getattr(args, "recovery_methods", None) is not None
             or getattr(args, "recovery_window", None) is not None
         ):
             raise JournalError(
@@ -802,7 +849,12 @@ def managed(config: Config, args: argparse.Namespace) -> int:
             return issue_policy(config, policy.inputs), policy.evidence()
 
         result = deliver(
-            store, args.request_id, None, mode=args.command, prepare=prepare
+            store,
+            args.request_id,
+            None,
+            mode=args.command,
+            prepare=prepare,
+            build=managed_serving_identity(),
         )
         print(result)
         if result not in {"confirmed", "held"}:

@@ -339,6 +339,31 @@ def test_resume_handoff_succeeds_after_subsequent_build_dataset(
     assert (runtime.position(), lab.position()) == positions_before
 
 
+def _other_runtime(root: Path) -> Journal:
+    """A second Runtime for the same station, in the same isolated root."""
+    other = Journal.create(root / "other-runtime.sqlite", "runtime", "fixture")
+    (root / "other.json").write_text(json.dumps(other.binding("managed")))
+    return other
+
+
+def test_resume_handoff_refuses_a_runtime_never_prepared(
+    replay, tmp_path, monkeypatch, capsys
+):
+    """A decision handed off to one Runtime is never transferred to another
+    through the crash-window fallback (2026-12-20 review of #263)."""
+    monkeypatch.chdir(tmp_path)
+    lab, runtime, args = _setup_isolated_replay(replay, tmp_path)
+    assert main(args) == 0
+    capsys.readouterr()
+    assert lab.head("handoff/" + runtime.database_id) is not None
+    other = _other_runtime(tmp_path)
+    assert args[-1] == "runtime.json"
+    assert main([*args[:-1], "other.json", "--resume-handoff"]) != 0
+    assert "no matching prepared handoff" in capsys.readouterr().err
+    assert other.head("activations") is None
+    assert other.head("calibration") is None
+
+
 @pytest.mark.parametrize("recovery", ["resume_handoff", "next_cycle"])
 def test_crash_between_promote_and_handoff_commit_recovers_cleanly(
     replay, tmp_path, monkeypatch, capsys, recovery
@@ -365,6 +390,12 @@ def test_crash_between_promote_and_handoff_commit_recovers_cleanly(
     assert runtime.head("calibration") is None
 
     if recovery == "resume_handoff":
+        # The crashed cycle read this Runtime's evidence: no other may take it.
+        other = _other_runtime(tmp_path)
+        assert main([*args[:-1], "other.json", "--resume-handoff"]) != 0
+        assert "no matching prepared handoff" in capsys.readouterr().err
+        assert other.head("activations") is None
+        assert other.head("calibration") is None
         assert main([*args, "--resume-handoff"]) == 0
         resumed = json.loads(capsys.readouterr().out)
         activation = resumed["activation"]

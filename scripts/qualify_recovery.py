@@ -53,6 +53,7 @@ from grounded_weather_forecast.recovery_drill import rehearse  # noqa: E402
 from grounded_weather_forecast.serve.predict import replay_policy  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+FAILED_NAME = "qualification.failed.json"
 _AUDIT_INSTALLED = False
 
 
@@ -157,6 +158,8 @@ def qualify(pair: Path, output: Path) -> dict[str, Any]:
             _recalculate(facts, issue, stores)
             counts = _evaluation(facts, issue, stores)
     except (Exception,) as exc:  # noqa: B013 -- mark incomplete rehearsal on disk
+        # Only a completed exercise writes qualification.json, so a check for
+        # that file can never pass a failed replay (2026-12-20 review of #263).
         failed = output / "qualification.partial"
         failed.write_text(
             json.dumps(
@@ -165,7 +168,7 @@ def qualify(pair: Path, output: Path) -> dict[str, Any]:
             + "\n",
             encoding="utf-8",
         )
-        failed.replace(output / "qualification.json")
+        failed.replace(output / FAILED_NAME)
         raise
     complete = result | counts | {"policy_replay": "identical"}
     staged = output / "qualification.partial"

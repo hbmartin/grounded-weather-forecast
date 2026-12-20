@@ -171,7 +171,11 @@ def exercise(restored: Path) -> dict[str, Any]:
     archived = load_archived_forecast(
         config.predict.history_path, document["issued_at"]
     )
-    if archived is not None and archived.to_json().encode() != local:
+    # A passing rehearsal must prove exact replay, so a missing archive fails
+    # like a mismatched one (2026-12-20 review of #263).
+    if archived is None:
+        raise ValueError("no archived prediction for the recorded issue")
+    if archived.to_json().encode() != local:
         raise ValueError("archived prediction does not reproduce the local output")
     start = issue - timedelta(days=7)
     matched = scored_history(
@@ -192,7 +196,7 @@ def exercise(restored: Path) -> dict[str, Any]:
     if not matched.height or not scores.height:
         raise ValueError("empty history verification or evaluation")
     return {
-        "exact_replay": archived is not None,
+        "exact_replay": True,
         "station_observations": observations.height,
         "forecast_hourly_rows": forecasts.hourly.height,
         "forecast_daily_rows": forecasts.daily.height,
