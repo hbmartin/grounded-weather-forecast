@@ -1,29 +1,39 @@
 """Run an opt-in Lab cycle over a frozen live generation."""
 
 import json
+import os
 import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
+from uuid import uuid4
 
 import polars as pl
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from grounded_weather_forecast import lab_catalog as catalog
+from grounded_weather_forecast.backtest.access import BacktestStorageError
 from grounded_weather_forecast.backtest.inputs import (
     UnusableInputs,
     matrix_inputs,
     minutely_inputs,
 )
+from grounded_weather_forecast.backtest.outcomes import ProductBacktestOutcome
 from grounded_weather_forecast.backtest.splits import WindowMode
 from grounded_weather_forecast.config import Config
 from grounded_weather_forecast.contracts import TruthSemantics, VariableSpec
 from grounded_weather_forecast.dataset.matrix import DatasetPaths
 from grounded_weather_forecast.delivery_views import views
 from grounded_weather_forecast.evaluation import serving_identity
-from grounded_weather_forecast.fold_catalog import Request, evaluate_product
+from grounded_weather_forecast.fold_catalog import (
+    EmptyProductError,
+    Request,
+    evaluate_product,
+    require_dataset,
+)
 from grounded_weather_forecast.journal import (
     Fact,
     Journal,
@@ -41,6 +51,7 @@ from grounded_weather_forecast.serve.selection import (
     _LIVE_EVIDENCE_WINDOW,
     LiveEvidence,
 )
+from grounded_weather_forecast.storage import dataset_lock
 
 
 @dataclass(frozen=True)
@@ -53,22 +64,22 @@ class Cycle:
 
 def pin(lab: Journal, config: Config) -> LiveDatasetSnapshot:
     data = load_live_snapshot(config)
-    paths = DatasetPaths.in_dir(config.dataset.dir)
-    manifest = json.loads(paths.manifest.read_bytes())
-    if data.fingerprint != manifest["fingerprint"]:
-        raise JournalError("dataset changed while acquiring input")
-    members = {
-        field.name: catalog.Artifact.read(getattr(paths, field.name))
-        for field in fields(paths)
-        if field.name != "manifest"
-    }
-    catalog.generation(lab, manifest, members)
+    with dataset_lock(config.dataset.dir, timeout=3):
+        require_dataset(config, data.fingerprint)
+        paths = DatasetPaths.in_dir(config.dataset.dir)
+        manifest = json.loads(paths.manifest.read_bytes())
+        members = {
+            field.name: catalog.Artifact.read(getattr(paths, field.name))
+            for field in fields(paths)
+            if field.name != "manifest"
+        }
+        catalog.generation(lab, manifest, members)
     return data
 
 
-def _members(lab: Journal, plan: catalog.Plan) -> dict[str, catalog.Artifact]:
+def _members(lab: Journal, release: Mapping[str, Any]) -> dict[str, catalog.Artifact]:
     members = {}
-    for identifier in json.loads(plan.payload)["evaluation_ids"]:
+    for identifier in release["evaluation_ids"]:
         event = lab.get("evaluation/" + identifier)
         if not event or event.data()["source_kind"] != "live":
             raise JournalError("missing calibration evaluation")
@@ -79,12 +90,60 @@ def _members(lab: Journal, plan: catalog.Plan) -> dict[str, catalog.Artifact]:
             raise JournalError("unsupported calibration product")
         stem = f"scores_{data['product']}_live_{digest(identifier.encode())}"
         for role, extension in (("scores", ".parquet"), ("receipt", ".receipt.json")):
-            members[stem + extension] = catalog.Artifact(**data[role]).local(lab)
+            obj = catalog.Artifact(**data[role]).local(lab)
+            obj.verify()
+            members[stem + extension] = obj
     return members
 
 
-def install_calibration(lab: Journal, runtime: Journal, plan: catalog.Plan) -> Path:
-    """Materialize the approved immutable score and receipt pairs before activation."""
+def _sync(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _matches(dest: Path, checks: dict[str, str]) -> bool:
+    if dest.resolve() != dest or dest.is_symlink():
+        raise JournalError("redirected calibration directory")
+    if not dest.is_dir():
+        return False
+    paths = list(dest.iterdir())
+    if any(p.is_symlink() or not p.is_file() for p in paths):
+        raise JournalError("unexpected calibration member")
+    return {p.name: catalog.Artifact.read(p).sha256 for p in paths} == checks
+
+
+def _stage_calibration(
+    dest: Path, members: dict[str, catalog.Artifact], checks: dict[str, str]
+) -> None:
+    with TemporaryDirectory(dir=dest.parent) as temporary:
+        staging = Path(temporary) / "payload"
+        staging.mkdir(mode=0o700)
+        for name, obj in members.items():
+            target = staging / name
+            shutil.copyfile(obj.path, target)
+            _sync(target)
+        if not _matches(staging, checks):
+            raise JournalError("calibration changed during staging")
+        _sync(staging)
+        if dest.exists():
+            # A failed repair must leave damaged bytes available for inspection.
+            dest.rename(dest.with_name(f"{dest.name}.damaged-{uuid4().hex}"))
+            _sync(dest.parent)
+        staging.rename(dest)
+        _sync(Path(temporary))
+
+
+def install_calibration(
+    lab: Journal,
+    runtime: Journal,
+    plan: catalog.Plan,
+    *,
+    simulated_at: datetime | None = None,
+) -> Path:
+    """Only receipt a durable, verified set. An identical retry repairs missing bytes."""
     if runtime.station != lab.station or plan.origin != lab.database_id:
         raise JournalError("wrong calibration target")
     runtime.require("runtime")
@@ -93,33 +152,31 @@ def install_calibration(lab: Journal, runtime: Journal, plan: catalog.Plan) -> P
     if root.resolve() != root:
         raise JournalError("redirected calibration root")
     root.mkdir(mode=0o700, exist_ok=True)
+    _sync(root.parent)
     dest = root / plan.identity
-    members = _members(lab, plan)
+    members = _members(lab, json.loads(plan.payload))
+    checks = {name: obj.sha256 for name, obj in members.items()}
+    token = "calibration/" + plan.identity
     with FileLock(str(dest) + ".lock", timeout=3):
-        if not dest.exists():
-            with TemporaryDirectory(dir=root) as temporary:
-                staging = Path(temporary) / "payload"
-                staging.mkdir(mode=0o700)
-                for name, obj in members.items():
-                    obj.verify()
-                    shutil.copyfile(obj.path, staging / name)
-                    if catalog.Artifact.read(staging / name).sha256 != obj.sha256:
-                        raise JournalError("calibration changed")
-                staging.rename(dest)
-        checks = {name: obj.sha256 for name, obj in members.items()}
-        if (
-            dest.resolve() != dest
-            or {p.name: catalog.Artifact.read(p).sha256 for p in dest.iterdir()}
-            != checks
-        ):
+        previous = runtime.get(token)
+        if previous and previous.data() != checks:
+            raise JournalError("calibration receipt differs from approved objects")
+        if not _matches(dest, checks):
+            if dest.exists() and (not previous or not dest.is_dir()):
+                raise JournalError("unrecognized calibration destination")
+            _stage_calibration(dest, members, checks)
+        if not _matches(dest, checks):
             raise JournalError("incomplete calibration")
-        runtime.commit(
-            [
-                Fact.json(
-                    "calibration/" + plan.identity, "calibration", "installed", checks
-                )
-            ]
-        )
+        # Re-sync an unreceipted directory recovered after a failed publish.
+        if not previous:
+            for name in checks:
+                _sync(dest / name)
+        _sync(dest)
+        _sync(root)
+        if not previous:
+            runtime.commit(
+                [Fact.json(token, "calibration", "installed", checks)], at=simulated_at
+            )
     return dest
 
 
@@ -133,7 +190,7 @@ def evidence(
     through = runtime.position()
     while catalog.ingest_evidence(lab, runtime) < through:
         pass
-    view = views(runtime, through=through)
+    view = views(runtime, through=through, local_only=True)
     station = view.verify(
         "station",
         data.truth_hourly,
@@ -170,6 +227,10 @@ class Scope:
     window: WindowMode
 
 
+class ProductInputError(JournalError):
+    """This product's inputs alone are unusable."""
+
+
 def _inputs(
     data: LiveDatasetSnapshot,
     name: str,
@@ -180,7 +241,7 @@ def _inputs(
     if name == "minutely":
         minute = minutely_inputs(data.hourly, data.truth_minute, window=scope.window)
         if isinstance(minute, UnusableInputs):
-            raise JournalError(minute.reason)
+            raise ProductInputError(minute.reason)
         return minute.matrix, minute.request, minute.grid
     daily = name == "daily"
     matrix = data.daily if daily else data.hourly
@@ -194,8 +255,50 @@ def _inputs(
         daily=daily,
     )
     if isinstance(request, UnusableInputs):
-        raise JournalError(request.reason)
+        raise ProductInputError(request.reason)
     return matrix, request, data.truth_daily if daily else data.truth_hourly
+
+
+def _one_product(
+    lab: Journal,
+    parent: str,
+    config: Config,
+    data: LiveDatasetSnapshot,
+    name: str,
+    scope: Scope,
+    semantics: Mapping[str, TruthSemantics],
+) -> tuple[str, str | None, str | None]:
+    if name != "minutely" and not scope.variables:
+        return "inapplicable", None, None
+    try:
+        matrix, request, truth = _inputs(data, name, scope, semantics)
+        product = evaluate_product(
+            lab,
+            matrix,
+            request,
+            config,
+            truth=truth,
+            parent=parent,
+            pinned_dataset=data.fingerprint,
+        )
+    except (EmptyProductError,) as exc:  # noqa: B013
+        outcome: ProductBacktestOutcome = exc.outcome
+        return outcome.status, None, str(exc)
+    except (ProductInputError,) as exc:  # noqa: B013
+        return "failed", None, str(exc)
+    except (Timeout, JournalError, BacktestStorageError, OSError, MemoryError):
+        # Never downgrade shared storage, integrity or retryable errors.
+        raise
+    except (
+        ValueError,
+        RuntimeError,
+        ArithmeticError,
+        TypeError,
+        LookupError,
+        pl.exceptions.PolarsError,
+    ) as exc:
+        return "failed", None, f"{type(exc).__name__}: {exc}"
+    return "completed", product.evaluation.evaluation_id, None
 
 
 def _evaluate(
@@ -209,55 +312,124 @@ def _evaluate(
     outcomes = dict.fromkeys(("hourly", "daily", "minutely"), "unrequested")
     completed = []
     for name, scope in scopes.items():
-        if name != "minutely" and not scope.variables:
-            outcomes[name] = "inapplicable"
-        else:
-            try:
-                matrix, request, truth = _inputs(data, name, scope, semantics)
-                product = evaluate_product(
-                    lab, matrix, request, config, truth=truth, parent=parent
-                )
-                completed.append(product.evaluation.evaluation_id)
-                outcomes[name] = "completed"
-            except (ValueError, OSError, pl.exceptions.PolarsError) as exc:
-                outcomes[name] = (
-                    "pending"
-                    if str(exc)
-                    in {
-                        "no eligible folds",
-                        "empty evaluation input",
-                        "empty evaluation cannot be published",
-                    }
-                    else "failed"
-                )
-                lab.commit(
-                    [
-                        Fact.json(
-                            parent + "/" + name + "/error",
-                            "product-errors",
-                            "error",
-                            {"product": name, "reason": str(exc)},
-                        )
-                    ]
-                )
-        lab.commit(
-            [
-                Fact.json(
-                    parent + "/" + name,
-                    "products",
-                    outcomes[name],
-                    {
-                        "product": name,
-                        "parent": parent,
-                        "generation": data.fingerprint,
-                        "evaluation": completed[-1]
-                        if outcomes[name] == "completed"
-                        else None,
-                    },
-                )
-            ]
+        require_dataset(config, data.fingerprint)
+        status, identifier, reason = _one_product(
+            lab, parent, config, data, name, scope, semantics
         )
+        outcomes[name] = status
+        if identifier is not None:
+            completed.append(identifier)
+        facts = [
+            Fact.json(
+                parent + "/" + name,
+                "products",
+                status,
+                {
+                    "product": name,
+                    "parent": parent,
+                    "generation": data.fingerprint,
+                    "evaluation": identifier,
+                    "reason": reason,
+                },
+            )
+        ]
+        if reason:
+            facts.append(
+                Fact.json(
+                    parent + "/" + name + "/error",
+                    "product-errors",
+                    "error",
+                    {"product": name, "reason": reason},
+                )
+            )
+        lab.commit(facts)
     return outcomes, tuple(completed)
+
+
+def _finish_handoff(lab: Journal, runtime: Journal, plan: catalog.Plan) -> int:
+    install_calibration(lab, runtime, plan)
+    return catalog.transfer(lab, runtime, plan)
+
+
+def resume_handoff(lab: Journal, runtime: Journal, config: Config) -> int:
+    """Retry only a prepared handoff, or repair the exact same calibration."""
+    with (
+        FileLock(str(lab.path) + ".jobs.lock", timeout=3),
+        dataset_lock(config.dataset.dir, timeout=3),
+    ):
+        head = lab.head("handoff/" + runtime.database_id)
+        decision = lab.head("decisions")
+        plan = catalog.approved_plan(lab, datetime.now(UTC))
+        if (
+            not head
+            or not decision
+            or head.data()["decision"] != decision.seq
+            or head.data()["plan"] != plan.identity
+        ):
+            raise JournalError("no matching prepared handoff")
+        require_dataset(config, head.data()["dataset"])
+        return _finish_handoff(lab, runtime, plan)
+
+
+def _decide(
+    lab: Journal,
+    runtime: Journal,
+    config: Config,
+    parent: str,
+    data: LiveDatasetSnapshot,
+    runs: tuple[str, ...],
+    semantics: Mapping[str, TruthSemantics],
+    live: LiveEvidence,
+    at: datetime,
+) -> tuple[int, int | None]:
+    def preflight(release: Mapping[str, Any]) -> None:
+        _members(lab, release)
+
+    require_dataset(config, data.fingerprint)
+    chosen = promote(
+        lab,
+        config,
+        runs,
+        batch=parent,
+        cutoff=at,
+        matrices={"hourly": data.hourly, "daily": data.daily},
+        live=live,
+        semantics=semantics,
+        scoped=True,
+        validate_release=preflight,
+    )
+    for identifier in runs:
+        scores = catalog.evaluation_scores(lab, identifier)
+        stream = "wealth/" + str(scores["product"][0])
+        advance(
+            lab,
+            config,
+            scores,
+            batch=identifier,
+            expected=lab.heads([stream])[stream],
+            at=at,
+        )
+        del scores
+    visible = chosen.observed
+    if not catalog.approvals(lab, visible).records():
+        return chosen.seq, None
+    plan = catalog.approved_plan(lab, visible)
+    lab.commit(
+        [
+            Fact.json(
+                parent + "/handoff",
+                "handoff/" + runtime.database_id,
+                "prepared",
+                {
+                    "decision": chosen.seq,
+                    "plan": plan.identity,
+                    "dataset": data.fingerprint,
+                },
+            )
+        ],
+        expected={"decisions": chosen.seq},
+    )
+    return chosen.seq, _finish_handoff(lab, runtime, plan)
 
 
 def cycle(
@@ -284,30 +456,8 @@ def cycle(
             return Cycle(outcomes, (), None, None)
         at = datetime.now(UTC)
         live = evidence(lab, runtime, data, config, at)
-        chosen = promote(
-            lab,
-            config,
-            runs,
-            batch=parent,
-            cutoff=at,
-            matrices={"hourly": data.hourly, "daily": data.daily},
-            live=live,
-            semantics=semantics,
-        )
-        for identifier in runs:
-            scores = catalog.evaluation_scores(lab, identifier)
-            stream = "wealth/" + str(scores["product"][0])
-            advance(
-                lab,
-                config,
-                scores,
-                batch=identifier,
-                expected=lab.heads([stream])[stream],
-                at=at,
+        with dataset_lock(config.dataset.dir, timeout=3):
+            decision, activated = _decide(
+                lab, runtime, config, parent, data, runs, semantics, live, at
             )
-        activated = None
-        if catalog.approvals(lab, at).records():
-            plan = catalog.approved_plan(lab, at)
-            install_calibration(lab, runtime, plan)
-            activated = catalog.transfer(lab, runtime, plan)
-        return Cycle(outcomes, runs, chosen.seq, activated)
+        return Cycle(outcomes, runs, decision, activated)

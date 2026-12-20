@@ -197,9 +197,12 @@ class EvaluationRun:
         window: str,
         semantics: dict[str, TruthSemantics],
         methods: tuple[str, ...],
+        pinned_dataset: str | None = None,
     ) -> "EvaluationRun":
         stable = {
-            "dataset_fingerprint": dataset_fingerprint(config),
+            "dataset_fingerprint": dataset_fingerprint(config)
+            if pinned_dataset is None
+            else pinned_dataset,
             "source_kind": source_kind,
             "source_set": list(source_set),
             "feature_set": list(feature_set),

@@ -1898,8 +1898,30 @@ independent outcomes, verifies station evidence and elects from completed
 products. It advances statistical state and transfers the approved plan and
 calibration files locally. It prints JSON with product and journal positions.
 It writes no legacy ledger, public output or scheduled job. Usage errors
-return 2, contention returns 75 and failed work returns 1. With no completed
-product the existing no-fold exit applies. Use `report --lab-journal LAB`
+return 2, including unknown methods or variables and a wholly inapplicable
+scope. File and SQLite contention return 75. An estimator failure is recorded
+per product so independent products can finish. Shared integrity or storage
+failures abort the cycle. Failures return 1. Exit 3 requires no completed
+product and evidence of short history or tests still awaiting truth.
+
+Each product uses the pinned generation. A manifest change stops publication
+or election. Fold receipts bind the ordered partitions and the long score
+writer consumes them incrementally. Statistical comparisons still load the
+scores for one product. All required calibration pairs, including carried
+choices, must be registered and verified before the election commits.
+
+If installation or acknowledgement failed after the handoff was prepared,
+run `backtest --lab-journal LAB --runtime-journal RUNTIME --resume-handoff`.
+This retries only the latest prepared plan for this Runtime, with the same
+decision and dataset. It skips scoring, election and statistical updates.
+The command also repairs missing or damaged installed files from verified
+Lab objects when the receipt matches, retaining the old directory with a
+`.damaged-` suffix. A differing receipt, redirected directory or unknown
+conflicting installation requires inspection. Files and directories are
+synced before the Runtime records installation. Success prints the activation
+position and returns 0.
+
+Use `report --lab-journal LAB`
 for a read-only decision. A managed prediction uses activated choices and
 checks calibration member digests before delivery.
 
