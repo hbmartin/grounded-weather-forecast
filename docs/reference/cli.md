@@ -1900,6 +1900,21 @@ uses the local stream regardless of the number of public destinations.
 Exclude all other writers from this root. The flags cannot fence old
 binaries that ignore the journal. No operational switch is authorized.
 
+Managed issuance uses a minute-rounded cutoff. An approval must be visible
+in Lab and received in Runtime by that cutoff. Each policy record distinguishes
+the selected activation, the activations supplying its per-release choices and
+the latest journal head used to fence an installation. An activation that
+arrives later in the same minute can guard the write without supplying the
+forecast. A changed head supersedes an uninstalled candidate. Use a new request
+ID for the next calculation.
+
+Calibration discovery and offline policy replay are detached. A fresh managed
+issuance updates the same online expert state and fitted-model observability
+as ordinary serving, under the Runtime writer lock. Retrying a prepared request
+reuses its saved document and skips this work. A failed fit or unavailable
+training input for an approved choice is reported separately from missing
+approvals and nonfinite predictions.
+
 Use one unique ID per intended emission. Reuse it only to recover that
 request. Retries use its frozen candidate, so never recycle an ID for new
 inputs. Only automatic current file output is supported. Forced, historical,

@@ -35,7 +35,7 @@ def test_managed_cli_retry_and_rejected_modes(tmp_path, journal, monkeypatch):
     prepare = Mock()
     prepare.return_value.evidence.return_value = {"activation": 0}
     monkeypatch.setattr(delivery, "prepare_current", prepare)
-    monkeypatch.setattr(delivery, "replay_policy", candidate)
+    monkeypatch.setattr(delivery, "issue_policy", candidate)
     args = [
         "--config",
         "config.toml",
@@ -52,6 +52,7 @@ def test_managed_cli_retry_and_rejected_modes(tmp_path, journal, monkeypatch):
     assert main(args) == 0
     assert main(args) == 0
     candidate.assert_called_once()
+    prepare.assert_called_once()
     assert (tmp_path / "forecast.json").read_bytes() == document().to_json().encode()
     assert views(journal).local.height == 1
 
@@ -365,3 +366,28 @@ def test_proven_refusal_releases_destination_without_repeating_attempt(journal):
         journal, "second", REMOTE, "data", Mock(return_value=_receipt(doc, "data"))
     )
     assert len(views(journal).public) == 1
+
+
+def test_activation_guard_and_selected_event_are_distinct(journal, monkeypatch):
+    from grounded_weather_forecast.journal import Fact
+
+    head = journal.commit([Fact.json("a", "activations", "activated", {})])[0]
+    policy = {"activation": 0, "activation_head": head.seq}
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "_install", Mock(side_effect=OSError("interrupted")))
+        with pytest.raises(OSError):
+            delivery.deliver(journal, "frozen", document(), policy=policy)
+    (attempt,) = views(journal).pending
+    assert attempt.data()["policy"] == policy
+    next_head = journal.commit([Fact.json("b", "activations", "activated", {})])[0]
+    with pytest.raises(ConflictError, match="another policy"):
+        delivery.deliver(journal, "frozen", None)
+    assert delivery.deliver(journal, "frozen", None) == "superseded"
+    assert not views(journal).pending
+    assert journal.head(attempt.fact.stream).data() == {
+        "prior_activation_head": head.seq,
+        "activation_head": next_head.seq,
+    }
+    assert not journal.head("local")
+    with pytest.raises(ConflictError, match="stale head"):
+        delivery.deliver(journal, "new", document(), policy=policy)

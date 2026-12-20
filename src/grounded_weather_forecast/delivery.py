@@ -35,7 +35,7 @@ from grounded_weather_forecast.journal import (
 )
 from grounded_weather_forecast.policy_inputs import prepare_current
 from grounded_weather_forecast.serve.history import canonical_archive
-from grounded_weather_forecast.serve.predict import replay_policy
+from grounded_weather_forecast.serve.predict import issue_policy
 from grounded_weather_forecast.serve.publish import _ready_document
 from grounded_weather_forecast.serve.schema import Forecast
 from grounded_weather_forecast.storage import atomic_write_parquet, atomic_write_text
@@ -99,6 +99,11 @@ def _projection_owner(store: Journal, *, claim: bool = False) -> None:
         atomic_write_text(encode(owner).decode(), cursor, durable=True)
 
 
+def _activation_guard(policy: dict[str, object]) -> int:
+    # Older intents used "activation" as their concurrency guard.
+    return int(str(policy.get("activation_head", policy["activation"])))
+
+
 def _prepare(
     store: Journal,
     key: str,
@@ -135,7 +140,7 @@ def _prepare(
         facts.append(Fact.json(key + "/result", key, "held", {"prior": prior}))
     expected = {"local": intent["expected"], key: 0}
     if policy is not None:
-        expected["activations"] = int(str(policy["activation"]))
+        expected["activations"] = _activation_guard(policy)
     store.commit(facts, expected=expected, at=now)
 
 
@@ -155,11 +160,22 @@ def _install(store: Journal, key: str) -> str:
     observed = _visible(_target(store))
     if started and (observed != data["prior"] or observed == started.data()["sha256"]):
         return _confirm(store, key, recovering=True)
-    if (
-        data.get("policy") is not None
-        and store.heads(["activations"])["activations"] != data["policy"]["activation"]
-    ):
-        raise ConflictError("another policy was activated before installation")
+    if (policy := data.get("policy")) is not None:
+        prior = _activation_guard(policy)
+        current = store.heads(["activations"])["activations"]
+        if current != prior:
+            store.commit(
+                [
+                    Fact.json(
+                        key + "/result",
+                        key,
+                        "superseded",
+                        {"prior_activation_head": prior, "activation_head": current},
+                    )
+                ],
+                expected={"local": data["expected"], "activations": current},
+            )
+            raise ConflictError("another policy was activated before installation")
     if observed != data["prior"]:
         raise ConflictError("destination changed after preparation")
     if not started:
@@ -330,6 +346,7 @@ def deliver(
     now: datetime | None = None,
     project_now: bool = True,
     policy: dict[str, object] | None = None,
+    prepare: Callable[[], tuple[Forecast, dict[str, object]]] | None = None,
 ) -> str:
     if mode not in {"predict", "publish"}:
         raise JournalError("invalid delivery mode")
@@ -349,6 +366,11 @@ def deliver(
             if result:
                 return result.fact.kind
         else:
+            if prepare is not None:
+                # One writer owns online expert state and fitting telemetry. No
+                # retry of a committed intent repeats these effects.
+                _projection_owner(store)
+                doc, policy = prepare()
             if doc is None:
                 raise ConflictError("no prepared request to resume")
             _prepare(store, key, request, doc, mode, now or datetime.now(UTC), policy)
@@ -562,18 +584,14 @@ def managed(config: Config, args: argparse.Namespace) -> int:
             raise JournalError(
                 "managed output, history and artifacts require the dedicated root"
             )
-        prior = store.get(_key(args.request_id) + "/intent")
-        issue = datetime.now(UTC).replace(second=0, microsecond=0)
-        policy = (
-            None if prior else prepare_current(config, store, issue, args.semantics)
-        )
-        doc = None if policy is None else replay_policy(config, policy.inputs)
+
+        def prepare() -> tuple[Forecast, dict[str, object]]:
+            issue = datetime.now(UTC).replace(second=0, microsecond=0)
+            policy = prepare_current(config, store, issue, args.semantics)
+            return issue_policy(config, policy.inputs), policy.evidence()
+
         result = deliver(
-            store,
-            args.request_id,
-            doc,
-            mode=args.command,
-            policy=policy.evidence() if policy else None,
+            store, args.request_id, None, mode=args.command, prepare=prepare
         )
         print(result)
         if result not in {"confirmed", "held"}:

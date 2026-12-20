@@ -1943,6 +1943,17 @@ def replay_policy(
     config: Config, inputs: ReplayInputs, *, force_method: str | None = None
 ) -> Forecast:
     """Recalculate a policy without archive replay, online state, score scans or observability writes."""
+    return _run_policy(config, inputs, force_method=force_method, detached=True)
+
+
+def issue_policy(config: Config, inputs: ReplayInputs) -> Forecast:
+    """Use the frozen policy for a new issuance, maintaining online state and telemetry."""
+    return _run_policy(config, inputs, force_method=None, detached=False)
+
+
+def _run_policy(
+    config: Config, inputs: ReplayInputs, *, force_method: str | None, detached: bool
+) -> Forecast:
     snapshot = inputs.snapshot
     issue = snapshot.issue_time
     if issue.utcoffset() is None or any(
@@ -1995,6 +2006,7 @@ def replay_policy(
         historical=True,
         shadow_capture=None,
         replay=inputs,
+        detached=detached,
     )
 
 
@@ -2010,6 +2022,7 @@ def _calculate(
     historical: bool,
     shadow_capture: Path | None,
     replay: ReplayInputs | None = None,
+    detached: bool = False,
 ) -> Forecast:
     issue_time = snapshot.issue_time
     fit_diagnostics = FitDiagnostics()
@@ -2037,7 +2050,7 @@ def _calculate(
         force_method,
         effects=rainfall_effects,
         fit_diagnostics=fit_diagnostics,
-        detached=replay is not None,
+        detached=detached,
         calibration=_calibration_context(
             fingerprint,
             raw_hourly,
@@ -2068,7 +2081,7 @@ def _calculate(
             force_method,
             effects=rainfall_effects,
             fit_diagnostics=fit_diagnostics,
-            detached=replay is not None,
+            detached=detached,
             calibration=_calibration_context(
                 fingerprint,
                 raw_daily,
@@ -2119,7 +2132,8 @@ def _calculate(
         rainfall_status_reason(rainfall_effects)
         or (
             replay.unavailable_reason
-            if replay
+            if replay and not approved_release_loaded
+            # With approvals the diagnostic depends only on local fit outcomes.
             else no_evidence_reason(
                 config,
                 config.dataset.dir / "scores",

@@ -49,6 +49,8 @@ class PreparedPolicy:
     inputs: ReplayInputs
     missing: tuple[PoolKey, ...]
     activation: int
+    activation_head: int
+    release_activations: tuple[tuple[str, int], ...] = ()
 
     def evidence(self) -> dict[str, object]:
         def label(key: PoolKey) -> list[object]:
@@ -57,6 +59,8 @@ class PreparedPolicy:
 
         return {
             "activation": self.activation,
+            "activation_head": self.activation_head,
+            "release_activations": dict(self.release_activations),
             "policy_available": utc(self.inputs.policy_available),
             "inputs_available": utc(self.inputs.inputs_available),
             "dataset": self.inputs.training.fingerprint,
@@ -119,19 +123,31 @@ def _freeze(
 
 
 def freeze_calibration(
-    config: Config, inputs: ReplayInputs, *, scores: Path, activation: int = 0
+    config: Config,
+    inputs: ReplayInputs,
+    *,
+    scores: Path | None,
+    activation: int = 0,
+    activation_head: int | None = None,
+    release_activations: tuple[tuple[str, int], ...] = (),
 ) -> PreparedPolicy:
     queries = _Queries()
     replay_policy(config, replace(inputs, pools=queries))
     pools = {}
     missing = []
     for key in queries.requested:
-        pool = _freeze(config, inputs, key, scores)
+        pool = _freeze(config, inputs, key, scores) if scores else None
         if pool is None:
             missing.append(key)
         else:
             pools[key] = pool
-    return PreparedPolicy(replace(inputs, pools=pools), tuple(missing), activation)
+    return PreparedPolicy(
+        replace(inputs, pools=pools),
+        tuple(missing),
+        activation,
+        activation if activation_head is None else activation_head,
+        release_activations,
+    )
 
 
 def prepare_current(
@@ -139,8 +155,8 @@ def prepare_current(
 ) -> PreparedPolicy:
     """Use only transferred approvals and local inputs. Never scan Lab releases."""
     store.require("runtime")
-    activation = store.head("activations")
-    ledger = active_snapshot(store, issue)
+    through = store.position()
+    ledger = active_snapshot(store, issue, through=through)
     semantics = serving_semantics(config, semantics_flag)
     dataset = load_live_snapshot(config)
     choices = load_approved_selections(
@@ -150,7 +166,23 @@ def prepare_current(
         matrices={"hourly": dataset.hourly, "daily": dataset.daily},
         snapshot=ledger,
     )
-    records = ledger.records()
+    selected = {s.release_id for s in choices.values() if s.release_id is not None}
+    # Use the same cutoff and visibility floors as the actual selection. The
+    # latest event can be newer than this minute's issue and only fences writes.
+    records = [
+        r
+        for r in ledger.records()
+        if not selected or r.release["release_id"] in selected
+    ]
+    visible = {r.approval_id: str(r.release["release_id"]) for r in records}
+    by_release: dict[str, int] = {}
+    head = 0
+    activation = None
+    for event in store.scan(stream="activations", through=through):
+        head = event.seq
+        if release := visible.get(event.data()["approval"]):
+            by_release[release] = event.seq
+            activation = event
     available = max((r.visible_at or r.approved_at for r in records), default=issue)
     inputs = ReplayInputs(
         build_snapshot(config, issue),
@@ -167,4 +199,8 @@ def prepare_current(
         inputs,
         scores=config.dataset.dir / "scores",
         activation=activation.seq if activation else 0,
+        activation_head=head,
+        release_activations=tuple(
+            (release, by_release[release]) for release in sorted(selected)
+        ),
     )
