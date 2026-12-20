@@ -76,8 +76,8 @@ That works on day one. Everything else needs an archive with some history — se
 | Command | What it does | Flags |
 |---|---|---|
 | `report` | print the last committed Lab election without changing the evidence | `--lab-journal BINDING` |
-| `predict`, `publish` | observe file outcomes in an isolated shadow store | `--shadow-journal` |
-| `predict`, `publish` | rehearse exclusive local delivery in a dedicated installation | `--managed-journal` `--request-id` |
+| `predict`, `publish` | observe file outcomes after writer bookkeeping in an isolated shadow store without changing run identity | `--shadow-journal` |
+| `predict`, `publish` | rehearse managed delivery with a shared ready-forecast hold and recover a frozen request | `--managed-journal` `--request-id` |
 | `qc` | summarize station truth quality control | — |
 | `read-daily-report` | read schema-1 daily JSON with write-free SQLite snapshots, fail-closed WAL fallback, deterministic attributed quality using scored-issue recency (unresolved ties stay unknown), and independent component retries; missing realized recency is explicitly null; see [caller contract](https://hbmartin.github.io/grounded-weather-forecast/reference/cli/#read-daily-report) | `--start` `--as-of` `--hours` `--forecast` `--published-station` |
 | `build-dataset` | materialize truth tables and supervised matrices as parquet, after reclaiming abandoned score stages | — |
@@ -109,9 +109,9 @@ That works on day one. Everything else needs an archive with some history — se
 | `uv run python scripts/benchmark_selection_memory.py` | compare full selection runs against a Git baseline in fresh processes | `--baseline` `--runs` `--evaluations` `--cases` |
 | `uv run python scripts/benchmark_backtest_memory.py` | compare streamed score generation and writing against an immutable Git baseline | `--baseline` `--runs` `--rows` `--output` |
 | `uv run python scripts/benchmark_fit_diagnostics.py` | compare diagnostic collection and real fitting with verified source imports; journal completed samples, refuse overwrites, and rescue failed runs | `--baseline` `--runs` `--output` |
-| `uv run --frozen python scripts/qualification_snapshot.py` | capture a private station baseline and two SQLite backups | `--project` `--runtime` `--output` |
+| `uv run --frozen python scripts/qualification_snapshot.py` | capture a clean Git checkout’s private station baseline and bounded SQLite backups | `--project` `--runtime` `--output` |
 | `uv run --frozen python -I -B scripts/qualification_restore.py` | verify a disposable restore with the original private config on standard input | `--snapshot` `--config-stdin` `--report` |
-| `uv run --frozen python scripts/qualify_baseline.py` | compare two trusted Git revisions offline with identical generated inputs | `--reference` `--candidate` `--output` |
+| `uv run --frozen python scripts/qualify_baseline.py` | compare stored Parquet schemas, typed evidence, and archived and fresh predictions offline on identical generated inputs | `--reference` `--candidate` `--output` |
 | `uv run python scripts/benchmark_score_readers.py` | compare selection, dashboard, and report score readers; journal completed samples, use unique ignored outputs, and rescue failed runs | `--baseline` `--runs` `--evaluations` `--cases` `--output` |
 
 Global: `--config PATH` (default `config.toml`), `--version`. Exit codes: `0` ok,

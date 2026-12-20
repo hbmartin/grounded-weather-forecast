@@ -617,6 +617,17 @@ class TestOpenRuns:
         )
         assert open_runs(cleared, TEST_NOW).is_empty()
 
+    def test_shadow_observation_preserves_the_underlying_work(self):
+        plain = '{"out":"forecast.json"}'
+        observed = '{"out":"forecast.json", "shadow_journal":"trial"}'
+        for command in ("predict", "publish"):
+            for first, later in ((plain, observed), (observed, plain)):
+                frame = self.work_frame(
+                    (command, 12, "started", None, first, None),
+                    (command, 4, "invocation", 3, later, 0),
+                )
+                assert open_runs(frame, TEST_NOW).is_empty()
+
     def test_a_contention_exit_supersedes_nothing(self):
         live = '{"source": "live"}'
         frame = self.work_frame(

@@ -118,7 +118,30 @@ def difference(left: Any, right: Any, path: str = "$") -> dict[str, Any] | None:
     return {"path": path, "reference": left, "candidate": right}
 
 
-def check_complete(facts: dict[str, Any]) -> None:
+def check_behavior(facts: dict[str, Any]) -> None:
+    modes = facts["modes"]
+    if (
+        modes["archived"]["sha256"] != facts["local_sha256"]
+        or modes["archived"]["calls"]
+        or modes["forced"]["calls"] != ["equal_weight"]
+        or modes["forced"]["methods"] != ["equal_weight"]
+        or modes["no-history"]["calls"] != [None]
+        or modes["forced"]["issued_at"] != modes["no-history"]["issued_at"]
+        or modes["forced"]["issued_at"] == modes["archived"]["issued_at"]
+    ):
+        raise ValueError("prediction controls did not exercise the expected paths")
+    if [step["rows"] for step in facts["corrections"]] != [1, 2, 2, 3]:
+        raise ValueError("unexpected revision sequence")
+    if facts["actions"][-1] != ["held_last_good", 0]:
+        raise ValueError("unexpected delivery sequence")
+    if len(facts["score_receipts"]) != 1 or (
+        {row["evaluation_id"] for row in facts["scores"]}
+        != {facts["score_receipts"][0]["evaluation_id"]}
+    ):
+        raise ValueError("wrong score receipt")
+
+
+def check_complete(facts: dict[str, Any], *, expected: bool = True) -> None:
     for name in (
         "commands",
         "actions",
@@ -145,15 +168,48 @@ def check_complete(facts: dict[str, Any]) -> None:
         raise ValueError("fixture did not serve approved values")
     if any(row["source_kind"] != "live" for row in facts["scores"]):
         raise ValueError("fixture used the wrong source kind")
-    if set(facts.get("modes", {})) != {"archived", "no-history", "forced"} or any(
-        facts["modes"][mode] != facts["local_sha256"]
-        for mode in ("archived", "no-history")
+    if any(
+        not facts.get("schemas", {}).get(key) for key in ("scores", "station", "local")
+    ):
+        raise ValueError("incomplete frame schema")
+    stored = facts.get("physical_schemas", {})
+    if (
+        not stored.get("local")
+        or not stored.get("scores")
+        or not all(stored["scores"].values())
+    ):
+        raise ValueError("incomplete physical schema")
+    modes = facts.get("modes", {})
+    if set(modes) != {"archived", "no-history", "forced"} or any(
+        not (
+            mode.get("sha256")
+            and mode.get("methods")
+            and mode.get("issued_at")
+            and isinstance(mode.get("calls"), list)
+        )
+        for mode in modes.values()
     ):
         raise ValueError("incomplete prediction mode replay")
-    if [step["rows"] for step in facts["corrections"]] != [1, 2, 2, 3]:
-        raise ValueError("unexpected revision sequence")
-    if len(facts["actions"]) != 3 or facts["actions"][-1] != ["held_last_good", 0]:
+    if len(facts["corrections"]) != 4 or any(
+        type(step.get("rows")) is not int
+        or not step.get("station")
+        or not step.get("schemas")
+        or not step.get("physical_schemas", {}).get("local")
+        for step in facts["corrections"]
+    ):
+        raise ValueError("incomplete revision sequence")
+    if len(facts["actions"]) != 3 or any(
+        not isinstance(pair, list)
+        or len(pair) != 2
+        or not isinstance(pair[0], str)
+        or type(pair[1]) is not int
+        for pair in facts["actions"]
+    ):
         raise ValueError("incomplete delivery sequence")
+    if any(not receipt.get("evaluation_id") for receipt in facts["score_receipts"]):
+        raise ValueError("incomplete score receipt")
+    if expected:
+        check_behavior(facts)
     keys = (
         "product",
         "method_id",
@@ -166,11 +222,6 @@ def check_complete(facts: dict[str, Any]) -> None:
         facts["scores"]
     ):
         raise ValueError("duplicate scored case")
-    if len(facts["score_receipts"]) != 1 or (
-        {row["evaluation_id"] for row in facts["scores"]}
-        != {facts["score_receipts"][0]["evaluation_id"]}
-    ):
-        raise ValueError("wrong score receipt")
 
 
 def validate_fixture(folder: Path) -> None:
@@ -221,7 +272,7 @@ def execute(
         ):
             raise ValueError(f"{label} modified a frozen input")
         facts = json.loads((folder / "facts.json").read_bytes())
-        check_complete(facts)
+        check_complete(facts, expected=False)
         metadata["facts_sha256"] = digest(folder / "facts.json")
         metadata["counts"] = {
             key: len(facts[key])
@@ -239,7 +290,10 @@ def execute(
             )
         )
     }
-    return MISMATCH if summary["differences"] else 0
+    if summary["differences"]:
+        return MISMATCH
+    check_behavior(frames[0])
+    return 0
 
 
 def qualify(output: Path, reference: str, candidate: str) -> int:

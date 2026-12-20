@@ -1,9 +1,7 @@
 """Project confirmed observations independently of attempts and public receipts."""
 
-import base64
 import json
 import logging
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -12,7 +10,6 @@ from uuid import uuid4
 
 import polars as pl
 
-from grounded_weather_forecast.config import PublicationArchiveConfig
 from grounded_weather_forecast.evaluation import serving_identity
 from grounded_weather_forecast.journal import (
     Event,
@@ -25,12 +22,14 @@ from grounded_weather_forecast.journal import (
 from grounded_weather_forecast.reports.verification import scored_history
 from grounded_weather_forecast.serve.history import (
     HISTORY_SCHEMA,
+    _same_rows,
     collapse_repeated_rows,
     forecast_to_rows,
     validate_forecast_values,
 )
-from grounded_weather_forecast.serve.publications import archive_publisher_receipt
+from grounded_weather_forecast.serve.publications import validate_publisher_receipt
 from grounded_weather_forecast.serve.schema import Forecast
+from grounded_weather_forecast.shadow_artifacts import required_string
 
 _LOG = logging.getLogger(__name__)
 
@@ -95,10 +94,7 @@ def confirm_public(
 ) -> int:
     """Use the existing exact-push validator without writing the actual public archive."""
     store.require("runtime")
-    with tempfile.TemporaryDirectory() as root:
-        archive_publisher_receipt(
-            PublicationArchiveConfig(Path(root), remote, branch), receipt
-        )
+    validate_publisher_receipt(remote, branch, receipt)
     if source is not None and (
         digest(source) != receipt["source_sha256"]
         or Forecast.from_json(source.decode()).issued_at != receipt["issued_at"]
@@ -129,20 +125,23 @@ class Views:
     protected: frozenset[str]
 
     revisions: dict[str, tuple[Revision, ...]]
+    byte_versions: dict[str, tuple[bytes, ...]]
+    credited: dict[str, Revision]
     pending: tuple[Event, ...]
     shadow: bool
 
     def replay(self, issue: datetime, *, revision: int | None = None) -> bytes:
+        """Replay an exact byte version, including metadata-only reissues."""
         key = utc(issue)
         if revision is None:
             return self.documents[key]
-        if not 1 <= revision <= len(self.revisions[key]):
+        if not 1 <= revision <= len(self.byte_versions[key]):
             raise JournalError("unknown revision")
-        return self.revisions[key][revision - 1].document
+        return self.byte_versions[key][revision - 1]
 
     def attribution(self, issue: datetime) -> Revision:
-        key = utc(issue)
-        return next(r for r in self.revisions[key] if r.document == self.documents[key])
+        """Return the scoring revision that first recorded the current rows."""
+        return self.credited[utc(issue)]
 
     def verify(
         self,
@@ -171,23 +170,80 @@ class Views:
         return tuple(
             name
             for name, match in (
-                ("local", self.local.equals(local)),
-                ("station", self.station.equals(station)),
-                ("public", self.public == public),
+                ("local", _same_history(self.local, local)),
+                ("station", _same_history(self.station, station)),
+                ("public", _same_public(self.public, public)),
             )
             if not match
         )
 
 
-def _rows(doc: Forecast, build: str, revision: int, sha: str) -> pl.DataFrame:
-    return forecast_to_rows(doc, serving_build=build).with_columns(
-        pl.lit(revision, dtype=pl.Int64).alias("revision"),
-        pl.lit(sha).alias("document_sha256"),
+def _same_history(left: pl.DataFrame, right: pl.DataFrame) -> bool:
+    """Ignore grouping order, preserving types, recording metadata and multiplicity."""
+    return (
+        left.schema == right.schema
+        and left.height == right.height
+        and (
+            left.equals(right)
+            or left.sort(left.columns).equals(right.sort(right.columns))
+        )
     )
+
+
+def _same_public(expected: dict[str, bytes], received: dict[str, bytes]) -> bool:
+    try:
+        canonical = {
+            utc(datetime.fromisoformat(key)): raw for key, raw in received.items()
+        }
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return len(canonical) == len(received) and expected == canonical
 
 
 def _join(frames: list[pl.DataFrame]) -> pl.DataFrame:
     return pl.concat(frames) if frames else pl.DataFrame(schema=HISTORY_SCHEMA)
+
+
+def _public(
+    store: Journal,
+    end: int,
+    protected: set[str],
+    *,
+    destination: tuple[str, str] | None,
+    as_of: datetime | None,
+    local_only: bool,
+) -> dict[str, bytes]:
+    """Protect every validated reference, scoring the first eligible push per issue."""
+    public: dict[str, bytes] = {}
+    order: dict[str, tuple[str, str]] = {}
+    destinations = set()
+    cutoff = utc(as_of) if as_of is not None else None
+    for event in store.scan(through=end, stream="public"):
+        try:
+            receipt = event.data()
+            scope = (
+                required_string(receipt.get("remote"), "public remote"),
+                required_string(receipt.get("branch"), "public branch"),
+            )
+            publication = validate_publisher_receipt(*scope, receipt)
+        except (ValueError,) as exc:  # noqa: B013 -- try the next valid publication
+            _LOG.warning("Rejected public receipt at position %s: %s", event.seq, exc)
+            continue
+        protected.update(publication.document["release_ids"])
+        if local_only or (destination is not None and scope != destination):
+            continue
+        published = utc(publication.published_at)
+        if cutoff is not None and published > cutoff:
+            continue
+        destinations.add(scope)
+        if len(destinations) > 1:
+            raise JournalError("select one public destination")
+        issue = utc(publication.issued_at)
+        key = (published, publication.commit)
+        if issue not in order or key < order[issue]:
+            order[issue] = key
+            public[issue] = publication.payload
+    return public
 
 
 def views(
@@ -197,6 +253,7 @@ def views(
     shadow: bool = False,
     destination: tuple[str, str] | None = None,
     as_of: datetime | None = None,
+    local_only: bool = False,
 ) -> Views:
     store.require("runtime")
     last = store.position()
@@ -207,6 +264,9 @@ def views(
     history: dict[str, pl.DataFrame] = {}
     active: dict[str, pl.DataFrame] = {}
     revisions: dict[str, list[Revision]] = {}
+    versions: dict[str, list[bytes]] = {}
+    recorded: dict[str, Revision] = {}
+    credited: dict[str, Revision] = {}
     excluded: set[str] = set()
     protected: set[str] = set()
     for event in store.scan(through=end, stream="shadow" if shadow else "local"):
@@ -222,45 +282,46 @@ def views(
         protected.update(doc.release_ids)
         if doc.observation_source is not None:
             excluded.add(issue)
-        if sha not in history:
-            versions = revisions.setdefault(issue, [])
-            version = Revision(len(versions) + 1, record["build"], sha, raw, event.seq)
-            versions.append(version)
-            history[sha] = _rows(doc, version.build, version.number, sha)
-        active[issue] = history[sha]
+        if sha not in recorded:
+            versions.setdefault(issue, []).append(raw)
+            prior = revisions.setdefault(issue, [])
+            rows = forecast_to_rows(doc, serving_build=record["build"])
+            match = next(
+                (r for r in prior if _same_rows(history[r.sha256], rows)), None
+            )
+            if match is None:
+                match = Revision(len(prior) + 1, record["build"], sha, raw, event.seq)
+                prior.append(match)
+                history[sha] = rows.with_columns(
+                    pl.lit(match.number, dtype=pl.Int64).alias("revision"),
+                    pl.lit(sha).alias("document_sha256"),
+                )
+            recorded[sha] = match
+        credited[issue] = recorded[sha]
+        active[issue] = history[recorded[sha].sha256]
         documents[issue] = raw
-    public: dict[str, bytes] = {}
-    order: dict[str, tuple[str, str]] = {}
-    destinations = set()
-    for event in store.scan(through=end, stream="public"):
-        receipt = event.data()
-        scope = receipt["remote"], receipt["branch"]
-        if destination is not None and scope != destination:
-            continue
-        if as_of is not None and utc(
-            datetime.fromisoformat(receipt["published_at"])
-        ) > utc(as_of):
-            continue
-        destinations.add(scope)
-        if len(destinations) > 1:
-            raise JournalError("select one public destination")
-        issue = utc(datetime.fromisoformat(receipt["issued_at"]))
-        key = (utc(datetime.fromisoformat(receipt["published_at"])), receipt["commit"])
-        raw = base64.b64decode(receipt["forecast_base64"], validate=True)
-        protected.update(json.loads(raw)["release_ids"])
-        if issue not in order or order[issue] < key:
-            order[issue] = key
-            public[issue] = raw
-    return Views(
+    public = _public(
+        store,
         end,
-        documents,
-        collapse_repeated_rows(_join(list(history.values()))),
-        _join([frame for issue, frame in active.items() if issue not in excluded]),
-        public,
-        frozenset(protected),
-        {key: tuple(values) for key, values in revisions.items()},
-        unresolved(store, end, shadow=shadow),
-        shadow,
+        protected,
+        destination=destination,
+        as_of=as_of,
+        local_only=local_only,
+    )
+    return Views(
+        through=end,
+        documents=documents,
+        local=collapse_repeated_rows(_join(list(history.values()))),
+        station=_join(
+            [frame for issue, frame in active.items() if issue not in excluded]
+        ),
+        public=public,
+        protected=frozenset(protected),
+        revisions={key: tuple(values) for key, values in revisions.items()},
+        byte_versions={key: tuple(values) for key, values in versions.items()},
+        credited=credited,
+        pending=unresolved(store, end, shadow=shadow),
+        shadow=shadow,
     )
 
 
@@ -283,6 +344,7 @@ def unresolved(
                 "acknowledged",
                 "superseded",
                 "abandoned",
+                "refused",
             }:
                 pending.pop(stream, None)
     return tuple(pending.values())
