@@ -75,7 +75,11 @@ The tool requires free space for twice its estimated input bytes. Budget
 additional space for WAL and concurrent growth.
 
 The tool reads both configured databases through SQLite's read-only online
-backup interface and checks each copy. It records the checkout revision,
+backup interface and checks each copy. It pins a WAL read transaction for
+the copy, which can delay checkpoint cleanup. Each backup has a 120-second
+deadline. If it expires, use a fresh output directory during a quieter
+window. Capture requires the Git checkout root, tracked CLI and lock files
+and a clean source tree. It records the checkout revision,
 config digest, file sizes, original file times where applicable, SHA-256
 digests, missing optional paths and capture times. It copies the following
 members when present.
@@ -148,7 +152,11 @@ The reference creates the inputs once. Both sides must leave the same SQLite
 and config hashes behind. The worker fixes visible clocks, seeds, the score
 token, numerical thread counts and publisher response. Each step has a
 180-second timeout. Workers retain the raw inputs, archived source, logs,
-outputs and ordered `facts.json` records. `comparison.json` records versions,
+outputs and ordered `facts.json` records. Each frame includes its ordered
+column names and types. The archived control uses the published issue.
+Automatic and forced `--no-history` predictions use a fresh minute, record
+actual hourly calls and methods, and must leave history and archives alone.
+A complete changed sequence reports a mismatch. Missing steps are incomplete. `comparison.json` records versions,
 resource measurements, provenance, counts, result and the first differing
 path in each affected section. Timing, peak RSS, run ledger, diagnostics
 and temporary roots are outside the equality check. No numerical tolerance

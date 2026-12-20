@@ -179,6 +179,11 @@ def mock_delivery(document: Any, local: bytes) -> dict[str, Any]:
     return receipt
 
 
+def frame_schema(frame: Any) -> list[list[str]]:
+    """Preserve column order and types before JSON coerces temporal values."""
+    return [[name, repr(dtype)] for name, dtype in frame.schema.items()]
+
+
 def reissues() -> list[dict[str, Any]]:
     """Deliberate corrections and repeated content at the same issue instant."""
     from grounded_weather_forecast.serve.history import (
@@ -216,43 +221,77 @@ def reissues() -> list[dict[str, Any]]:
             minutely=[],
         )
         added = append_history(doc, path, serving_build=f"build-{build}")
+        station = read_station_history(path)
+        local = load_history(path)
         trace.append(
             {
                 "added": added,
-                "station": read_station_history(path).to_dicts(),
-                "rows": load_history(path).height,
+                "station": station.to_dicts(),
+                "schemas": {
+                    "local": frame_schema(local),
+                    "station": frame_schema(station),
+                },
+                "rows": local.height,
             }
         )
     return trace
 
 
-def prediction_modes(path: Path) -> dict[str, str]:
-    """Run real archived, forced and no-history CLI paths in the private fixture."""
+def prediction_modes(path: Path) -> dict[str, Any]:
+    """Prove the two fresh calls actually reach the predictor."""
     from grounded_weather_forecast.cli import main
+    from grounded_weather_forecast.serve import predict
+    from grounded_weather_forecast.serve.history import load_archived_forecast
 
+    fresh = ISSUE + timedelta(minutes=1)
+    if load_archived_forecast(path, fresh.isoformat()) is not None:
+        raise ValueError("fresh issue already archived")
     before = path.read_bytes()
     outputs = {}
-    for mode, flags in (
-        ("archived", []),
-        ("no-history", ["--no-history"]),
-        ("forced", ["--method", "equal_weight", "--no-history"]),
+    for mode, issue, flags in (
+        ("archived", ISSUE, []),
+        ("no-history", fresh, ["--no-history"]),
+        ("forced", fresh, ["--method", "equal_weight", "--no-history"]),
     ):
         out = Path(mode + ".json")
-        result = main(
-            [
-                "--config",
-                "config.toml",
-                "predict",
-                "--now",
-                ISSUE.isoformat(),
-                "--out",
-                str(out),
-                *flags,
-            ]
-        )
-        if result or before != path.read_bytes():
+        with patch.object(
+            predict, "hourly_product", wraps=predict.hourly_product
+        ) as hourly:
+            result = main(
+                [
+                    "--config",
+                    "config.toml",
+                    "predict",
+                    "--now",
+                    issue.isoformat(),
+                    "--out",
+                    str(out),
+                    *flags,
+                ]
+            )
+        if (
+            result
+            or before != path.read_bytes()
+            or load_archived_forecast(path, fresh.isoformat()) is not None
+        ):
             raise ValueError(f"prediction mode affected evidence: {mode}")
-        outputs[mode] = hashlib.sha256(out.read_bytes()).hexdigest()
+        raw = out.read_bytes()
+        document = json.loads(raw)
+        outputs[mode] = {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "issued_at": document["issued_at"],
+            "calls": [
+                call.args[5] if len(call.args) > 5 else call.kwargs.get("force_method")
+                for call in hourly.call_args_list
+            ],
+            "methods": sorted(
+                {
+                    row["methods"]["temp_c"]
+                    for row in document["hourly"]
+                    if "temp_c" in row["methods"]
+                }
+            ),
+        }
     return outputs
 
 
@@ -330,7 +369,14 @@ def replay() -> dict[str, Any]:
         json.loads(p.read_bytes())
         for p in sorted(Path("data/scores").glob("*.receipt.json"))
     ]
+    local = load_history(path)
+    station = read_station_history(path)
     return {
+        "schemas": {
+            "local": frame_schema(local),
+            "station": frame_schema(station),
+            "scores": frame_schema(scores),
+        },
         "commands": codes,
         "modes": modes,
         "actions": outcomes,
@@ -355,8 +401,8 @@ def replay() -> dict[str, Any]:
         "attribution": asdict(report),
         "score_receipts": score_receipts,
         "corrections": reissues(),
-        "local": load_history(path).to_dicts(),
-        "station": read_station_history(path).to_dicts(),
+        "local": local.to_dicts(),
+        "station": station.to_dicts(),
     }
 
 
