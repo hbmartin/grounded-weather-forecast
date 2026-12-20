@@ -195,6 +195,8 @@ def build_parser() -> argparse.ArgumentParser:
     backtest.add_argument(
         "--resume-handoff",
         action="store_true",
+        # Omit the absent opt-in from legacy summaries and maintenance work keys.
+        default=None,
         help="retry a prepared journal handoff without scoring or advancing statistics",
     )
     maintain = subparsers.add_parser(
