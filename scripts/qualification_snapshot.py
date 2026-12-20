@@ -96,7 +96,9 @@ def backup(source: Path, destination: Path) -> None:
 
     def check_deadline(_status: int, _remaining: int, _total: int) -> None:
         if time.monotonic() - start > 120:
-            raise TimeoutError("SQLite snapshot timed out")
+            raise TimeoutError(
+                f"SQLite snapshot timed out with {_remaining}/{_total} pages left. Retry during a quieter window."
+            )
 
     with (
         closing(
@@ -106,33 +108,50 @@ def backup(source: Path, destination: Path) -> None:
         ) as original,
         closing(sqlite3.connect(destination)) as snapshot,
     ):
-        original.backup(snapshot, pages=512, progress=check_deadline, sleep=0.05)
+        # Pin one WAL end mark across steps. In rollback mode, avoid holding
+        # a shared lock across the entire copy and blocking the next writer.
+        if original.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+            original.execute("BEGIN")
+            original.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        try:
+            original.backup(snapshot, pages=512, progress=check_deadline, sleep=0.05)
+        finally:
+            original.rollback()
         if snapshot.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
             raise ValueError(f"SQLite check failed: {destination.name}")
 
 
-def checkout_revision(project: Path) -> str:
-    if (project / ".git").exists() and subprocess.check_output(  # noqa: S603
-        [  # noqa: S607
-            "git",
-            "-C",
-            str(project),
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--",
-            "src",
-            "scripts",
-            "uv.lock",
-            "pyproject.toml",
-        ],
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-    ).strip():
-        raise ValueError("capture requires a clean implementation and dependency lock")
+def git_output(project: Path, *args: str) -> str:
     return subprocess.check_output(  # noqa: S603
-        ["git", "-C", str(project), "rev-parse", "--verify", "HEAD"],  # noqa: S607
+        ["git", "-C", str(project), *args],  # noqa: S607
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         text=True,
     ).strip()
+
+
+def checkout_revision(project: Path) -> str:
+    if (
+        Path(git_output(project, "rev-parse", "--show-toplevel")).resolve()
+        != project.resolve()
+    ):
+        raise ValueError("capture requires the checkout root")
+    required = ("src/grounded_weather_forecast/cli.py", "pyproject.toml", "uv.lock")
+    tracked = git_output(project, "ls-files", "--", *required)
+    if set(tracked.splitlines()) != set(required):
+        raise ValueError("capture requires the tracked implementation and lock")
+    if git_output(
+        project,
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--",
+        "src",
+        "scripts",
+        "uv.lock",
+        "pyproject.toml",
+    ):
+        raise ValueError("capture requires a clean implementation and dependency lock")
+    return git_output(project, "rev-parse", "--verify", "HEAD")
 
 
 def capture(project: Path, runtime: Path, output: Path) -> dict[str, Any]:

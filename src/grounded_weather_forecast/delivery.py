@@ -21,6 +21,7 @@ from grounded_weather_forecast.delivery_views import (
 )
 from grounded_weather_forecast.evaluation import (
     activate_served_document,
+    active_release_path,
     serving_identity,
 )
 from grounded_weather_forecast.journal import (
@@ -61,9 +62,46 @@ def _target(store: Journal) -> Path:
     return store.path.parent / "forecast.json"
 
 
+def _projection_owner(store: Journal, *, claim: bool = False) -> None:
+    """Check an exclusive root before delivery and before touching derived files."""
+    root = _target(store).parent
+    cursor = root / "projection.json"
+    history = root / "data/predict_history.parquet"
+    archives = history.parent / "served_forecasts"
+    files = (
+        history,
+        history.with_suffix(".surrogate-issues.json"),
+        active_release_path(root / "artifacts"),
+    )
+    if any(p.resolve() != p for p in (*files, archives, cursor)):
+        raise ConflictError("redirected projection path")
+    if cursor.exists():
+        manifest = json.loads(cursor.read_bytes())
+        if (
+            manifest.get("database") != store.database_id
+            or manifest.get("schema") not in (0, 1)
+            or not 1 <= manifest["generation"] <= store.generation
+        ):
+            raise ConflictError("projection belongs to another installation")
+        return
+    if any(p.exists() for p in files) or (
+        archives.exists() and any(archives.iterdir())
+    ):
+        raise ConflictError("existing projection without a managed owner")
+    if claim:
+        # A crash before the first complete cursor must still be repairable.
+        owner = {
+            "schema": 0,
+            "database": store.database_id,
+            "generation": store.generation,
+        }
+        atomic_write_text(encode(owner).decode(), cursor, durable=True)
+
+
 def _prepare(
     store: Journal, key: str, request: str, doc: Forecast, mode: str, now: datetime
 ) -> None:
+    _projection_owner(store)
     target = _target(store)
     head = store.head("local")
     prior = _visible(target)
@@ -82,11 +120,8 @@ def _prepare(
         "document": doc.to_json(),
         "target": str(target),
     }
-    hold = (
-        mode == "publish"
-        and doc.status == "degraded"
-        and _ready_document(target, doc, now) is not None
-    )
+    # Both managed commands share the same output and the same hold policy.
+    hold = doc.status == "degraded" and _ready_document(target, doc, now) is not None
     facts = [Fact.json(key + "/intent", key, "prepared", intent)]
     if hold:
         facts.append(Fact.json(key + "/result", key, "held", {"prior": prior}))
@@ -104,14 +139,23 @@ def _install(store: Journal, key: str) -> str:
             [Fact.json(key + "/result", key, "superseded", {"prior": data["expected"]})]
         )
         raise ConflictError("later head supersedes this request")
-    if store.get(key + "/start"):
+    _projection_owner(store)
+    started = store.get(key + "/start")
+    observed = _visible(_target(store))
+    if started and (observed != data["prior"] or observed == started.data()["sha256"]):
         return _confirm(store, key, recovering=True)
-    if _visible(_target(store)) != data["prior"]:
+    if observed != data["prior"]:
         raise ConflictError("destination changed after preparation")
-    started = Fact.json(
-        key + "/start", key, "started", {"sha256": digest(data["document"].encode())}
-    )
-    store.commit([started], expected={"local": data["expected"], key: intent.seq})
+    if not started:
+        start = Fact.json(
+            key + "/start",
+            key,
+            "started",
+            {"sha256": digest(data["document"].encode())},
+        )
+        store.commit([start], expected={"local": data["expected"], key: intent.seq})
+    # Same generation and prior head, distinct candidate bytes still absent.
+    # Reinstall the exact frozen document, never repeat a public dispatch.
     atomic_write_text(data["document"], _target(store), durable=True)
     return _confirm(store, key, recovering=False)
 
@@ -148,14 +192,69 @@ def _confirm(store: Journal, key: str, *, recovering: bool) -> str:
     return "confirmed"
 
 
+def resolve_local(store: Journal, position: int, reason: str) -> int:
+    """Resolve an interrupted install in its original root without rewriting output."""
+    target = _target(store)
+    with store.lock():
+        attempt = store.at(position)
+        key = attempt.fact.stream
+        intent = store.get(key + "/intent")
+        if (
+            not reason.strip()
+            or not intent
+            or attempt.fact.kind not in {"prepared", "started", "uncertain"}
+            or key != _key(intent.data()["request"])
+            or intent.data()["target"] != str(target)
+        ):
+            raise JournalError("expected an original local attempt and a reason")
+        if previous := store.get(key + "/result"):
+            if (
+                previous.data().get("position") != position
+                or previous.data().get("reason") != reason
+            ):
+                raise ConflictError("conflicting local resolution")
+            return previous.seq
+        head = store.head("local")
+        expected = head.seq if head else 0
+        observed = _visible(target)
+        data = intent.data()
+        raw = data["document"].encode()
+        evidence = {"position": position, "reason": reason, "visible": observed}
+        facts: list[Fact] = []
+        if observed == (head.data()["sha256"] if head else None):
+            # Same bytes cannot establish whether an earlier rename succeeded.
+            result = Fact.json(
+                key + "/result", key, "abandoned", evidence | {"outcome": "unknown"}
+            )
+        elif (
+            data["expected"] == expected
+            and store.get(key + "/start")
+            and observed == digest(raw)
+            and observed != data["prior"]
+        ):
+            facts.append(delivery(key + "/emission", raw, data["build"]))
+            result = Fact.json(
+                key + "/result",
+                key,
+                "confirmed",
+                evidence | {"recovered": True, "sha256": observed},
+            )
+        else:
+            raise ConflictError("unexpected local bytes, keep the attempt unresolved")
+        return store.commit(
+            [*facts, result], expected={"local": expected, key: position}
+        )[-1].seq
+
+
 def project(store: Journal) -> int:
     """Install derived files under the delivery lock. Publish the cursor last."""
     root = _target(store).parent
-    snapshot = views(store)
+    snapshot = views(store, local_only=True)
     head = store.head("local")
     visible = _visible(_target(store))
     if visible is not None and (not head or visible != head.data()["sha256"]):
         raise ConflictError("installed document differs from the confirmed head")
+    _projection_owner(store, claim=True)
     history = root / "data/predict_history.parquet"
     excluded = sorted(
         {
@@ -261,6 +360,10 @@ def dispatch(
         store.require("runtime")
         previous = store.get(stream + "/result")
         if previous:
+            if previous.fact.kind != "acknowledged":
+                raise ConflictError(
+                    "dispatch closed without delivery, use a new request"
+                )
             return int(previous.data()["receipt"])
         if any(
             e.fact.kind == "dispatch"
@@ -271,8 +374,11 @@ def dispatch(
         if store.head(stream):
             raise ConflictError("unknown public outcome, reconcile the receipt")
         event = store.get(key + "/emission")
+        intent = store.get(key + "/intent")
         if (
-            not event
+            not intent
+            or intent.generation != store.generation
+            or not event
             or event != store.head("local")
             or event.generation != store.generation
         ):
@@ -309,6 +415,8 @@ def _ack(
     receipt: dict[str, Any],
 ) -> int:
     if prior := store.get(stream + "/result"):
+        if prior.fact.kind != "acknowledged":
+            raise ConflictError("conflicting evidence for a refused dispatch")
         accepted = store.at(prior.data()["receipt"])
         if accepted.fact.body != encode(receipt):
             raise ConflictError("conflicting receipt for acknowledged dispatch")
@@ -332,6 +440,54 @@ def reconcile(
         return _ack(
             store, stream, event.data()["document"].encode(), remote, branch, receipt
         )
+
+
+def refuse_dispatch(store: Journal, position: int, evidence: dict[str, Any]) -> int:
+    """Close only the specified attempt with independently verified non-delivery."""
+    store.require("runtime")
+    with store.lock():
+        start = store.at(position)
+        stream = start.fact.stream
+        if start.fact.kind != "dispatch" or not stream.startswith("delivery/"):
+            raise JournalError("expected a public dispatch")
+        data = start.data()
+        source = store.at(data["source"]).data()["sha256"]
+        required = {
+            "outcome": "not_sent",
+            "request": data["request"],
+            "remote": data["remote"],
+            "branch": data["branch"],
+            "source_sha256": source,
+            "database_id": store.database_id,
+            "dispatch": position,
+        }
+        if (
+            any(evidence.get(k) != v for k, v in required.items())
+            or type(evidence["dispatch"]) is not int
+            or any(
+                not isinstance(evidence.get(k), str) or not evidence[k].strip()
+                for k in ("authority", "evidence")
+            )
+        ):
+            raise JournalError(
+                "authoritative non-delivery evidence required for this dispatch"
+            )
+        result = Fact.json(stream + "/result", stream, "refused", evidence)
+        if previous := store.get(result.token):
+            if previous.fact != result:
+                raise ConflictError("conflicting dispatch resolution")
+            return previous.seq
+        # A crash between receipt validation and acknowledgement can leave a
+        # matching public receipt that the operator must reconcile instead.
+        for receipt in store.scan(stream="public"):
+            item = receipt.data()
+            if receipt.seq > position and (
+                item["remote"],
+                item["branch"],
+                item["source_sha256"],
+            ) == (data["remote"], data["branch"], source):
+                raise ConflictError("matching public receipt, reconcile the dispatch")
+        return store.commit([result], expected={stream: position})[0].seq
 
 
 def check_projection(store: Journal) -> int:
