@@ -134,6 +134,11 @@ def check_behavior(facts: dict[str, Any]) -> None:
         raise ValueError("unexpected revision sequence")
     if facts["actions"][-1] != ["held_last_good", 0]:
         raise ValueError("unexpected delivery sequence")
+    if len(facts["score_receipts"]) != 1 or (
+        {row["evaluation_id"] for row in facts["scores"]}
+        != {facts["score_receipts"][0]["evaluation_id"]}
+    ):
+        raise ValueError("wrong score receipt")
 
 
 def check_complete(facts: dict[str, Any], *, expected: bool = True) -> None:
@@ -167,6 +172,13 @@ def check_complete(facts: dict[str, Any], *, expected: bool = True) -> None:
         not facts.get("schemas", {}).get(key) for key in ("scores", "station", "local")
     ):
         raise ValueError("incomplete frame schema")
+    stored = facts.get("physical_schemas", {})
+    if (
+        not stored.get("local")
+        or not stored.get("scores")
+        or not all(stored["scores"].values())
+    ):
+        raise ValueError("incomplete physical schema")
     modes = facts.get("modes", {})
     if set(modes) != {"archived", "no-history", "forced"} or any(
         not (
@@ -182,6 +194,7 @@ def check_complete(facts: dict[str, Any], *, expected: bool = True) -> None:
         type(step.get("rows")) is not int
         or not step.get("station")
         or not step.get("schemas")
+        or not step.get("physical_schemas", {}).get("local")
         for step in facts["corrections"]
     ):
         raise ValueError("incomplete revision sequence")
@@ -193,6 +206,8 @@ def check_complete(facts: dict[str, Any], *, expected: bool = True) -> None:
         for pair in facts["actions"]
     ):
         raise ValueError("incomplete delivery sequence")
+    if any(not receipt.get("evaluation_id") for receipt in facts["score_receipts"]):
+        raise ValueError("incomplete score receipt")
     if expected:
         check_behavior(facts)
     keys = (
@@ -207,11 +222,6 @@ def check_complete(facts: dict[str, Any], *, expected: bool = True) -> None:
         facts["scores"]
     ):
         raise ValueError("duplicate scored case")
-    if len(facts["score_receipts"]) != 1 or (
-        {row["evaluation_id"] for row in facts["scores"]}
-        != {facts["score_receipts"][0]["evaluation_id"]}
-    ):
-        raise ValueError("wrong score receipt")
 
 
 def validate_fixture(folder: Path) -> None:

@@ -15,6 +15,8 @@ from unittest.mock import patch
 import polars as pl
 import pytest
 
+from grounded_weather_forecast.serve.history import load_history
+
 
 def load_script(name):
     path = Path(__file__).resolve().parents[1] / "scripts" / f"{name}.py"
@@ -62,6 +64,16 @@ def test_fresh_processes_match_and_keep_evidence(replay):
         assert facts["modes"]["forced"]["calls"] == ["equal_weight"]
         assert facts["modes"]["no-history"]["calls"] == [None]
         assert facts["schemas"]["station"] == facts["schemas"]["local"]
+        assert facts["physical_schemas"]["local"] == worker.physical_schema(
+            folder / "data/predict_history.parquet"
+        )
+        assert facts["physical_schemas"]["scores"] == {
+            p.name: worker.physical_schema(p)
+            for p in (folder / "data/scores").glob("*_????????????????.parquet")
+        }
+        assert facts["corrections"][-1]["physical_schemas"][
+            "local"
+        ] == worker.physical_schema(folder / "corrections/history.parquet")
         assert facts["station"] == facts["local"]
         assert (
             facts["attribution"]["history"]["recorded_digest"] == facts["local_sha256"]
@@ -134,6 +146,9 @@ def test_both_sides_cannot_pass_with_the_same_omission(replay):
         {"modes": {}},
         {"scores": [*facts["scores"], facts["scores"][0]]},
         {"score_receipts": [{"evaluation_id": "other"}]},
+        {"score_receipts": [{}]},
+        {"score_receipts": facts["score_receipts"] * 2},
+        {"physical_schemas": {}},
     ):
         with pytest.raises(
             ValueError, match=r"incomplete|unexpected|duplicate|wrong score"
@@ -180,6 +195,16 @@ def test_schema_catches_equal_serialized_values():
         )["path"]
         == "$[0][1]"
     )
+
+
+def test_physical_history_schema_precedes_reader_casts(replay, tmp_path):
+    original = replay / "reference/data/predict_history.parquet"
+    changed = tmp_path / "history.parquet"
+    pl.read_parquet(original).with_columns(
+        pl.col("issued_at").dt.cast_time_unit("ns")
+    ).write_parquet(changed)
+    assert load_history(original).equals(load_history(changed))
+    assert worker.physical_schema(original) != worker.physical_schema(changed)
 
 
 def test_backup_pins_a_single_generation_while_writers_commit(tmp_path, monkeypatch):
@@ -229,6 +254,8 @@ def test_mismatch_result_has_first_differing_path(tmp_path, replay, monkeypatch)
                 facts["actions"][2][0] = "published_ready"
                 facts["corrections"][1]["rows"] = 77
                 facts["schemas"]["scores"][0][1] = "StringChanged"
+                facts["physical_schemas"]["local"][0][1] = "StringChanged"
+                facts["score_receipts"].append(facts["score_receipts"][0])
                 facts["local"][0]["serving_build"] = "incorrect"
                 facts["receipt"]["forecast_sha256"] = "incorrect"
             (folder / "facts.json").write_text(json.dumps(facts))
@@ -241,6 +268,11 @@ def test_mismatch_result_has_first_differing_path(tmp_path, replay, monkeypatch)
     assert report["differences"]["actions"]["path"] == "$.actions[2][0]"
     assert report["differences"]["corrections"]["path"] == "$.corrections[1].rows"
     assert report["differences"]["schemas"]["path"] == "$.schemas.scores[0][1]"
+    assert (
+        report["differences"]["physical_schemas"]["path"]
+        == "$.physical_schemas.local[0][1]"
+    )
+    assert report["differences"]["score_receipts"]["path"] == "$.score_receipts.length"
     assert report["differences"]["local"]["path"] == "$.local[0].serving_build"
     assert report["differences"]["receipt"]["path"] == "$.receipt.forecast_sha256"
 

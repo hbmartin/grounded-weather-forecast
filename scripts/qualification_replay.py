@@ -184,6 +184,13 @@ def frame_schema(frame: Any) -> list[list[str]]:
     return [[name, repr(dtype)] for name, dtype in frame.schema.items()]
 
 
+def physical_schema(path: Path) -> list[list[str]]:
+    """Retain file types before a reader casts history or combines partitions."""
+    import polars as pl
+
+    return [[name, repr(dtype)] for name, dtype in pl.read_parquet_schema(path).items()]
+
+
 def reissues() -> list[dict[str, Any]]:
     """Deliberate corrections and repeated content at the same issue instant."""
     from grounded_weather_forecast.serve.history import (
@@ -221,12 +228,14 @@ def reissues() -> list[dict[str, Any]]:
             minutely=[],
         )
         added = append_history(doc, path, serving_build=f"build-{build}")
+        stored = physical_schema(path)
         station = read_station_history(path)
         local = load_history(path)
         trace.append(
             {
                 "added": added,
                 "station": station.to_dicts(),
+                "physical_schemas": {"local": stored},
                 "schemas": {
                     "local": frame_schema(local),
                     "station": frame_schema(station),
@@ -348,9 +357,12 @@ def replay() -> dict[str, Any]:
     public = mock_delivery(document, raw)
     modes = prediction_modes(path)
     activate_served_document(config.artifacts_dir, document.release_ids, output)
-    scores = pl.read_parquet(
-        sorted(Path("data/scores").glob("*_????????????????.parquet"))
-    )
+    score_paths = sorted(Path("data/scores").glob("*_????????????????.parquet"))
+    stored = {
+        "local": physical_schema(path),
+        "scores": {p.name: physical_schema(p) for p in score_paths},
+    }
+    scores = pl.read_parquet(score_paths)
     records = {
         str(p): json.loads(p.read_bytes())
         for p in sorted(Path("artifacts/releases").rglob("*.json"))
@@ -372,6 +384,7 @@ def replay() -> dict[str, Any]:
     local = load_history(path)
     station = read_station_history(path)
     return {
+        "physical_schemas": stored,
         "schemas": {
             "local": frame_schema(local),
             "station": frame_schema(station),
