@@ -404,16 +404,18 @@ def build_parser() -> argparse.ArgumentParser:
             type=Path,
             help="observe file outcomes in an isolated Runtime journal",
         )
+    # Defaults are None so managed delivery can tell an explicit flag (which it
+    # rejects) from an omitted one; _recovery_options resolves them.
     publish.add_argument(
         "--recovery-methods",
-        default="all",
+        default=None,
         help="methods to retrain during automatic recovery (default: all)",
     )
     publish.add_argument(
         "--recovery-window",
         choices=("expanding", "rolling"),
-        default="expanding",
-        help="backtest window used during automatic recovery",
+        default=None,
+        help="backtest window used during automatic recovery (default: expanding)",
     )
     recover = subparsers.choices["recover"]
     recover.add_argument(
@@ -1108,6 +1110,11 @@ def _record_served_history(
     print(f"appended {added} rows to {path}", file=stream)
 
 
+def _recovery_options(args: argparse.Namespace) -> tuple[str, str]:
+    """Resolve publish's recovery flags, whose parser defaults are None."""
+    return args.recovery_methods or "all", args.recovery_window or "expanding"
+
+
 def _cmd_publish(config: Config, args: argparse.Namespace) -> int | CommandOutcome:
     import polars as pl  # noqa: PLC0415
     from filelock import Timeout  # noqa: PLC0415
@@ -1129,6 +1136,7 @@ def _cmd_publish(config: Config, args: argparse.Namespace) -> int | CommandOutco
     )
     from grounded_weather_forecast.storage import output_target  # noqa: PLC0415
 
+    recovery_methods, recovery_window = _recovery_options(args)
     try:
         document = _forecast_document(
             config,
@@ -1153,8 +1161,8 @@ def _cmd_publish(config: Config, args: argparse.Namespace) -> int | CommandOutco
                 None,
                 reason="live dataset unreadable",
                 semantics=args.semantics,
-                methods=args.recovery_methods,
-                window=args.recovery_window,
+                methods=recovery_methods,
+                window=recovery_window,
             )
         except (OSError, ValueError) as recovery_exc:
             print(f"could not schedule recovery: {recovery_exc}", file=sys.stderr)
@@ -1194,8 +1202,8 @@ def _cmd_publish(config: Config, args: argparse.Namespace) -> int | CommandOutco
             Path(args.config),
             document,
             semantics=args.semantics,
-            methods=args.recovery_methods,
-            window=args.recovery_window,
+            methods=recovery_methods,
+            window=recovery_window,
         )
     except (OSError, ValueError) as exc:
         problems.append(f"document published but recovery scheduling failed: {exc}")

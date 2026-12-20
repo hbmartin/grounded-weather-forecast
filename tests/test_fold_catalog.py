@@ -238,6 +238,51 @@ def test_empty_fold_outcomes_require_maturity_evidence(lab, tmp_path, monkeypatc
     assert lab.head("manifests") is None
 
 
+def test_fold_scores_do_not_depend_on_the_maturity_clock(tmp_path):
+    """Partitions are keyed by fold content, not by the evaluation snapshot.
+
+    Reusing a cached empty fold is safe only because the snapshot clock feeds
+    the diagnostics (awaiting versus overdue truth), never the scored rows: a
+    fold that is empty for lack of truth stays empty until the matrix itself
+    changes, which changes its work key (2026-12-20 review of #263). If this
+    fails, the clock must join the key.
+    """
+    from grounded_weather_forecast.backtest.outcomes import (  # noqa: PLC0415
+        BacktestDiagnostics,
+    )
+
+    config = write_config(
+        tmp_path, extra_toml="[backtest]\ninitial_train_days=4\nstep_days=3\n"
+    )
+    matrix = synthetic_hourly_matrix(days=13)
+    cutoff = matrix["valid_time"].max() - timedelta(days=4)
+    withheld = matrix.with_columns(
+        pl.when(pl.col("valid_time") > cutoff)
+        .then(None)
+        .otherwise(pl.col("t__temp_c__inst"))
+        .alias("t__temp_c__inst")
+    )
+    request = BacktestRequest((hourly_variable("temp_c"),), ("equal_weight",))
+    folds = fold_catalog._timeline(
+        withheld, request, config, None, BacktestDiagnostics()
+    )
+    identity = ("evaluation_id", "evaluation_created_at")
+    heights = []
+    for fold in folds:
+        early, late = (
+            BacktestDiagnostics(snapshot_at=fold.origin + offset)
+            for offset in (timedelta(0), timedelta(days=365))
+        )
+        first, second = (
+            fold_catalog._compute(withheld, request, config, fold.origin, None, d)
+            for d in (early, late)
+        )
+        assert_frame_equal(first.drop(identity), second.drop(identity))
+        assert (early.awaiting_tests, late.overdue_tests) != (0, 0)
+        heights.append(first.height)
+    assert 0 in heights and any(heights)
+
+
 def test_corrupt_manifest_and_polars_error_raise_integrity_errors_not_product_failure(
     lab, tmp_path, monkeypatch
 ):

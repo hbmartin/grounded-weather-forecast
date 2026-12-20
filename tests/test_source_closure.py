@@ -294,6 +294,32 @@ def test_serving_and_election_identities_cover_their_own_code():
     assert f"{prefix}cli" not in serving
 
 
+def test_rehearsal_modules_stay_out_of_the_production_serving_identity():
+    """Managed issuance has its own identity. Rooting ``policy_inputs`` in
+    SERVING_ROOTS pulled the journal and Lab catalog into the production
+    ``serving_build`` that the live gate's current-build cohort filters on
+    (2026-12-20 review of #263)."""
+    from grounded_weather_forecast.evaluation import (  # noqa: PLC0415
+        MANAGED_SERVING_ROOTS,
+        SERVING_ROOTS,
+        managed_serving_identity,
+        serving_identity,
+    )
+
+    package = Path(evaluation.__file__).parent
+    modules = module_files(package)
+    serving = set(import_closure(modules, SERVING_ROOTS, EVIDENCE_BOUNDARY))
+    managed = set(import_closure(modules, MANAGED_SERVING_ROOTS, EVIDENCE_BOUNDARY))
+    prefix = "grounded_weather_forecast."
+    rehearsal = {
+        f"{prefix}{name}" for name in ("policy_inputs", "journal", "lab_catalog")
+    }
+    assert not rehearsal & serving
+    assert rehearsal <= managed
+    assert serving < managed
+    assert managed_serving_identity() != serving_identity()
+
+
 def test_a_promotion_edit_rotates_only_the_election_identity(tmp_path):
     from dataclasses import replace  # noqa: PLC0415
 

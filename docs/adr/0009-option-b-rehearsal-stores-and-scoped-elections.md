@@ -87,7 +87,17 @@ both Runtime and Lab:
   with `available_at >= installed_at`, and freezes queried calibration pools in
   the same fit pass that produces the candidate forecast, avoiding duplicate
   model fitting. Calibration integrity and mixed-provenance faults fail closed
-  rather than silently disabling calibration.
+  rather than silently disabling calibration. Only this managed and replayed
+  calibration (frozen pools, or a context collecting receipts) fails closed
+  and scans each score file's `source_kind`. Ordinary `predict` and `publish`
+  keep falling back to bare points and skip that scan.
+* **Managed build identity:** Managed emissions record
+  `managed_serving_identity()`, the closure of the production serving roots
+  plus `policy_inputs`. Production `serving_identity()` excludes
+  `policy_inputs`, the journal and the Lab catalog. Rehearsal edits therefore
+  never rotate the production `serving_build` that the live gate's
+  current-build cohort filters on. A document that production serving made
+  keeps its production build when it is delivered through a Runtime.
 
 ## Consequences
 

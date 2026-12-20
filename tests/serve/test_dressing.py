@@ -3,12 +3,15 @@ the same provenance rules the promotion path enforces."""
 
 import json
 from dataclasses import replace
+from unittest.mock import Mock
 
 import numpy as np
 import polars as pl
 import pytest
 from conftest import write_config
 
+import grounded_weather_forecast.serve.dressing as dressing_module
+import grounded_weather_forecast.serve.recalibration as recalibration_module
 import grounded_weather_forecast.serve.score_pool as score_pool_module
 from grounded_weather_forecast.backtest import score_receipt
 from grounded_weather_forecast.backtest.score_receipt import receipt_path, truth_prefix
@@ -18,7 +21,11 @@ from grounded_weather_forecast.backtest.scores import (
     write_score_batches,
     write_scores,
 )
-from grounded_weather_forecast.contracts import TruthSemantics, hourly_variable
+from grounded_weather_forecast.contracts import (
+    MixedProvenanceError,
+    TruthSemantics,
+    hourly_variable,
+)
 from grounded_weather_forecast.dataset.matrix import matrix_path
 from grounded_weather_forecast.dataset.signatures import product_signatures
 from grounded_weather_forecast.serve.dressing import (
@@ -29,7 +36,11 @@ from grounded_weather_forecast.serve.dressing import (
 )
 from grounded_weather_forecast.serve.recalibration import QuantileRecalibrator
 from grounded_weather_forecast.serve.schema import Forecast, HourlyPoint
-from grounded_weather_forecast.serve.score_pool import PoolContext
+from grounded_weather_forecast.serve.score_pool import (
+    CalibrationIntegrityError,
+    PoolContext,
+    fails_closed,
+)
 from grounded_weather_forecast.serve.selection import Selection
 from grounded_weather_forecast.timeutil import utc
 
@@ -589,3 +600,50 @@ class TestSchemaRoundTrip:
     def test_schema_v4_documents_still_load(self):
         legacy = {"valid_time": "2026-08-04T00:00:00+00:00", "lead_hours": 3.0}
         assert HourlyPoint(**legacy).quantiles_source == {}
+
+
+def test_ordinary_serving_skips_provenance_scan_and_falls_back(env, monkeypatch):
+    """Ordinary predict and publish neither scan source_kind across every live
+    score file nor fail on a provenance fault: they fall back to bare points.
+    Only managed and replayed calibration fail closed (2026-12-20 review)."""
+    config, scores_dir = env
+    mixed = pl.concat([make_scores(), make_scores(n=1, source_kind="synthetic")])
+    write_scores(mixed, scores_dir / "scores_hourly_live_expanding_eval.parquet")
+    scan = Mock(side_effect=AssertionError("scanned source_kind"))
+    monkeypatch.setattr(score_pool_module, "_assert_single_file_provenance", scan)
+    _, label = dress_one(config, scores_dir)
+    assert label == "dressed_bucket"
+    scan.assert_not_called()
+
+    fault = Mock(side_effect=MixedProvenanceError("mixed"))
+    monkeypatch.setattr(dressing_module, "collect_live_pool", fault)
+    monkeypatch.setattr(recalibration_module, "collect_live_pool", fault)
+    quantiles, label = dress_one(config, scores_dir)
+    assert (quantiles, label) == ({}, None)
+    methods = frozenset({"equal_weight"})
+    recalibrator = QuantileRecalibrator(scores_dir, "hourly", config, "cqr")
+    key = (HUMIDITY.name, "inst", methods)
+    args = (key, HUMIDITY, TruthSemantics.INSTANTANEOUS, methods, "equal_weight")
+    assert recalibrator._method_scores(*args) is None
+    assert recalibrator._disabled
+
+    strict = PoolContext("ds1", None, pl.DataFrame(), utc(2026, 8, 3), False)
+    strict = replace(strict, sources={})
+    with pytest.raises(MixedProvenanceError):
+        dress_one(config, scores_dir, context=strict)
+    strict_recalibrator = QuantileRecalibrator(
+        scores_dir, "hourly", config, "cqr", strict
+    )
+    with pytest.raises(MixedProvenanceError):
+        strict_recalibrator._method_scores(*args)
+
+
+def test_fails_closed_only_for_managed_or_replayed_contexts():
+    base = PoolContext("ds1", None, pl.DataFrame(), utc(2026, 8, 3), False)
+    faults = (MixedProvenanceError("m"), CalibrationIntegrityError("c"))
+    for fault in faults:
+        assert not fails_closed(None, fault)
+        assert not fails_closed(base, fault)
+        assert fails_closed(replace(base, sources={}), fault)
+        assert fails_closed(replace(base, frozen={}), fault)
+    assert not fails_closed(replace(base, sources={}), ValueError("ordinary"))

@@ -131,8 +131,9 @@ multi-release pointer and release references, directly reads restored
 `station.sqlite` observations and `forecasts.sqlite` forecasts and builds an
 as-of snapshot at the archived issue time, replays the archived issue, matches
 seven days of history and evaluates hourly temperature with equal weights. An
-empty observation/forecast table, failed snapshot build, empty match or empty
-score frame fails. Exit 0 writes a JSON report with counts, inventory hash, revision,
+empty observation/forecast table, failed snapshot build, missing or differing
+archive for the recorded issue, empty match or empty score frame fails, so a
+passing report always records `"exact_replay": true`. Exit 0 writes a JSON report with counts, inventory hash, revision,
 issue time and elapsed seconds. A handled failure returns 3. Inspect other
 nonzero exits as incomplete. The temporary copy is removed on normal exit.
 After interruption check the private parent for leftover rehearsal data.
@@ -206,7 +207,9 @@ only for the fixed upstream databases, configuration and expected results.
 It then recalculates the issue in a separate copy, compares exact output,
 applies the statistical update twice and checks fresh and cached folds.
 The initial restore result is in `result.json`. Only `qualification.json`
-records completion of the full exercise.
+records completion of the full exercise. A failed scientific replay writes
+`qualification.failed.json` instead, with `"policy_replay": "failed"` and
+the error.
 
 Exit 0 means the exercise passed. Exit 2 indicates invalid arguments.
 Handled failures exit 3 and leave partial evidence for inspection.
@@ -2133,7 +2136,10 @@ choices, must be registered and verified before the election commits.
 If installation or acknowledgement failed after the handoff was prepared,
 run `backtest --lab-journal LAB --runtime-journal RUNTIME --resume-handoff`.
 This retries only the latest prepared plan for this Runtime, with the same
-decision and dataset. It skips scoring, election and statistical updates.
+decision and dataset. A cycle stopped between its election and the handoff
+record can also be resumed, but only for the Runtime whose evidence that
+cycle read and only while no handoff exists for it. Otherwise run the next
+cycle. It skips scoring, election and statistical updates.
 The command also repairs missing or damaged installed files from verified
 Lab objects when the receipt matches, retaining the old directory with a
 `.damaged-` suffix. A differing receipt, redirected directory or unknown
@@ -2167,8 +2173,15 @@ in Lab and received in Runtime by that cutoff. Each policy record distinguishes
 the selected activation, the activations supplying its per-release choices and
 the latest journal head used to fence an installation. An activation that
 arrives later in the same minute can guard the write without supplying the
-forecast. A changed head supersedes an uninstalled candidate. Use a new request
-ID for the next calculation.
+forecast. A changed head supersedes an uninstalled candidate. A new request
+also supersedes an earlier intent of this generation that never started
+installing, because no bytes were written. A changed activation supersedes a
+started attempt whose prior bytes are still visible and whose candidate is
+absent. Any other started or uncertain attempt blocks new requests until
+`resolve-local` settles it. Use a new request ID for the next calculation.
+Managed documents record `evaluation.managed_serving_identity()` as their
+`serving_build`. That identity is the production serving closure plus the
+policy inputs, so rehearsal code never rotates the production serving build.
 
 Calibration discovery and offline policy replay are detached. A fresh managed
 issuance updates the same online expert state and fitted-model observability

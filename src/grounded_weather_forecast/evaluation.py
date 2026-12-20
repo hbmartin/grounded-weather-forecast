@@ -83,10 +83,18 @@ SELECTION_ROOTS: Final = (
 # a superset of the selection roots.
 SERVING_ROOTS: Final = (
     *SELECTION_ROOTS,
-    "grounded_weather_forecast.policy_inputs",
     "grounded_weather_forecast.serve.assemble",
     "grounded_weather_forecast.serve.predict",
     "grounded_weather_forecast.serve.publish",
+)
+# Managed (rehearsal) issuance adds the policy-input owner, which reads
+# journal activations and Lab calibration. Production predict and publish
+# never import it, so it has its own identity: rooting it in SERVING_ROOTS
+# pulled the journal and Lab catalog into the production ``serving_build``
+# that the live gate's current-build cohort filters on (2026-12-20 review).
+MANAGED_SERVING_ROOTS: Final = (
+    *SERVING_ROOTS,
+    "grounded_weather_forecast.policy_inputs",
 )
 
 
@@ -134,6 +142,11 @@ def serving_identity() -> str:
     Covers the evidence and selection code as well as serving itself.
     """
     return closure_identity(SERVING_ROOTS)
+
+
+def managed_serving_identity() -> str:
+    """The build of a managed (rehearsal) document: serving plus policy inputs."""
+    return closure_identity(MANAGED_SERVING_ROOTS)
 
 
 def active_release_path(artifacts_dir: Path) -> Path:

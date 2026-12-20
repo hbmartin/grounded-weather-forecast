@@ -46,6 +46,21 @@ class CalibrationIntegrityError(ValueError):
     """Frozen or receipted calibration failed integrity or compatibility checks."""
 
 
+def fails_closed(context: "PoolContext | None", exc: BaseException) -> bool:
+    """Whether a calibration fault must propagate instead of disabling calibration.
+
+    Managed and replayed calibration (frozen pools, or a context collecting
+    receipts) fail closed on integrity and provenance faults. Ordinary
+    serving has neither, and keeps falling back to bare points rather than
+    failing the hourly predict or publish (2026-12-20 review of #263).
+    """
+    return (
+        context is not None
+        and (context.frozen is not None or context.sources is not None)
+        and isinstance(exc, (MixedProvenanceError, CalibrationIntegrityError))
+    )
+
+
 type PoolKey = tuple[str, str, str, frozenset[str], tuple[str, ...]]
 
 
@@ -311,7 +326,11 @@ def _compatible_file(
             required |= {"issue_time", "valid_time"}
         if not names >= required:
             return []
-        _assert_single_file_provenance(lazy, path)
+        if strict_io:
+            # Managed calibration fails closed on a file that mixes source
+            # kinds. Ordinary serving keeps the filename provenance and skips
+            # this full source_kind scan of every live score file.
+            _assert_single_file_provenance(lazy, path)
         receipt = (
             read_receipt(path, strict_io=strict_io) if context is not None else None
         )

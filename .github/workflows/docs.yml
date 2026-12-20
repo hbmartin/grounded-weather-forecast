@@ -20,9 +20,11 @@ on:
 permissions:
   contents: read
 
+# Pull request builds get their own group: sharing "pages" let a newer PR run
+# cancel a pending deploy from main. Only the deploy group never cancels.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('docs-pr-{0}', github.ref) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
