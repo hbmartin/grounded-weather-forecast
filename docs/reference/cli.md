@@ -48,6 +48,131 @@ outcome path alone is set.
 
 ---
 
+## Offline qualification tools
+
+These source-checkout scripts use the locked development environment.
+Run them from an isolated development worktree. Only the capture and restore
+tools need private inputs. Keep all destinations private and outside live
+output paths. Use a private directory such as `.qualification/` in the
+development worktree. The scripts refuse output under that checkout's
+`docs/`, `site/` and `.cache/`. A clean Zensical build clears the last
+two directories. The examples use shell variables for operator-supplied paths.
+See the [qualification record](../qualification.md) for the tested formats,
+evidence and limits.
+
+### Capture a station baseline
+
+```sh
+uv run --frozen python scripts/qualification_snapshot.py --project "$STATION_PROJECT" --runtime "$RUNTIME_ROOT" --output "$PRIVATE_DIR/snapshot"
+```
+
+All three flags are required. `--project` identifies a station Git checkout
+with `config.toml` and a regular local `forecast.json`. Relative settings
+resolve against that checkout. `--runtime` identifies the runtime root
+containing `publish/`. `--output` must be new, with an existing parent
+outside the installation, runtime, configured stores and database directories.
+The tool requires free space for twice its estimated input bytes. Budget
+additional space for WAL and concurrent growth.
+
+The tool reads both configured databases through SQLite's read-only online
+backup interface and checks each copy. It pins a WAL read transaction for
+the copy, which can delay checkpoint cleanup. Each backup has a 120-second
+deadline. If it expires, use a fresh output directory during a quieter
+window. Capture requires the Git checkout root, tracked CLI and lock files
+and a clean source tree. It records the checkout revision,
+config digest, file sizes, original file times where applicable, SHA-256
+digests, missing optional paths and capture times. It copies the following
+members when present.
+
+* Top-level JSON and Parquet files from the data and artifact roots, including
+  the required manifest, standard history and active pointer. A custom history
+  location requires separate review.
+* Scores, served forecasts, history repairs, releases, artifact history,
+  per-serve observability records, e-process and state directories,
+  plus the configured public archive.
+* Local forecast, project metadata, lock, publisher floor, per-target states,
+  held forecast and staged station files.
+
+Links within the selected tree and non-regular file members are rejected.
+Lock files, logs, reports, configuration contents, other directories and
+external job definitions are outside this copy. Preserve settings, sidecars,
+launchers and any additional non-reproducible inputs separately. Verify the
+source revision and clean application code before capture. SQLite backups
+are individually consistent. Checkout revision, file membership and metadata are checked
+around copying, with no global lock on writers. Exit 0 publishes
+`inventory.json` last. On a detected change, missing required input or
+capture failure, exit 3 leaves any partial directory for inspection.
+Retry in a new directory.
+
+### Verify a disposable restore
+
+```sh
+uv run --frozen python -I -B scripts/qualification_restore.py --snapshot "$PRIVATE_DIR/snapshot" --config-stdin --report "$PRIVATE_DIR/rehearsal.json" < "$PRIVATE_CONFIG"
+```
+
+All flags are required. Run an isolated interpreter with bytecode writes
+disabled. `--snapshot` must contain a trusted completed inventory.
+With `--config-stdin`, redirect the original private configuration into
+standard input. Its exact bytes must match the captured digest. An empty
+stream or interactive terminal fails before any members are copied.
+`--report` must be a new file
+outside the snapshot with an existing private parent. The recorded commit
+must be available locally with the same dependency lock as the checkout
+running this tool.
+
+The tool copies the listed members to a temporary sibling, verifies each
+digest and size, checks both SQLite databases, extracts the recorded sources
+and redirects the application paths to the copy. It disables public archive
+access, checks the current multi-release pointer and release references,
+replays the archived issue, matches seven days of history and evaluates
+hourly temperature with equal weights. An empty match or empty score frame
+fails. Exit 0 writes a JSON report with counts, inventory hash, revision,
+issue time and elapsed seconds. A handled failure returns 3. Inspect other
+nonzero exits as incomplete. The temporary copy is removed on normal exit.
+After interruption check the private parent for leftover rehearsal data.
+There is no production restore or launcher activation command here.
+
+### Compare two revisions
+
+```sh
+uv run --frozen python scripts/qualify_baseline.py --reference 564354e --candidate HEAD --output "$PRIVATE_DIR/comparison"
+```
+
+`--reference` is a required local Git commit or ref. `--candidate` defaults
+to `HEAD`. Both resolve to committed source trees. Commit any proposed
+application changes before comparing. The invoking checkout supplies the
+comparison worker and fixture helpers. `--output` is a required new directory
+with an existing parent. Use only trusted revisions. The worker uses
+separate source trees, home and temporary directories, isolated Python
+processes and one shared locked interpreter environment. An audit hook
+blocks ordinary Python connection, DNS, subprocess and shell calls.
+This is an offline test harness for trusted code, without OS-level isolation.
+
+The reference creates the inputs once. Both sides must leave the same SQLite
+and config hashes behind. The worker fixes visible clocks, seeds, the score
+token, numerical thread counts and publisher response. Each step has a
+180-second timeout. Workers retain the raw inputs, archived source, logs,
+outputs and ordered `facts.json` records. Each frame includes its ordered
+column names and types. The `physical_schemas` field also records each
+history file and score partition's ordered Parquet schema before the
+reader normalizes types or combines files. The archived control uses the published issue.
+Automatic and forced `--no-history` predictions use a fresh minute, record
+actual hourly calls and methods, and must leave history and archives alone.
+A complete changed sequence or an extra score receipt reports a mismatch.
+Missing steps and missing receipt identities are incomplete. `comparison.json` records versions,
+resource measurements, provenance, counts, result and the first differing
+path in each affected section. Timing, peak RSS, run ledger, diagnostics
+and temporary roots are outside the equality check. No numerical tolerance
+is applied.
+
+| Exit | Interpretation |
+|---|---|
+| 0 | Both runs completed with required evidence and matching compared fields |
+| 1 | A difference was measured. Inspect both sides, including identities. |
+| 2 | Invalid command arguments. Applies to all three scripts. |
+| 3 | Incomplete, unsafe destination, missing evidence, changed input or worker failure. An early setup error can prevent a report. |
+| 4 | The requested lock differs or a revision predates the attribution interface. Use a compatible environment or a dedicated historical drill. |
+
 ## Stage a launch bundle
 
 ```text

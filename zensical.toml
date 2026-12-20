@@ -64,6 +64,7 @@ nav = [
   ] },
   { "Project" = [
     { "Architecture" = "architecture.md" },
+    { "Option B baseline and comparison" = "qualification.md" },
     { "Limitations" = "limitations.md" },
     { "Future Work" = "future-work.md" },
     { "Research notes" = [
@@ -87,6 +88,7 @@ nav = [
       { "Promoted releases are the serving boundary" = "adr/0005-promoted-model-releases-are-the-serving-boundary.md" },
       { "Neighbour observations are features, not truth" = "adr/0006-neighbour-observations-are-features-not-truth.md" },
       { "Evidence identity is the evaluation import closure" = "adr/0007-evidence-identity-is-the-evaluation-import-closure.md" },
+      { "Qualify the existing writers before replacing them" = "adr/0008-qualify-before-replacing-writers.md" },
     ] },
   ] },
 ]

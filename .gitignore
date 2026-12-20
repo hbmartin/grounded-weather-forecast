@@ -46,6 +46,8 @@ htmlcov/
 .coverage
 .coverage.*
 .cache
+# Private station baselines and offline comparisons. Keep outside Zensical's cache.
+/.qualification/
 nosetests.xml
 coverage.xml
 *.cover
