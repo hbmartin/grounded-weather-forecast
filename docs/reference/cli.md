@@ -153,10 +153,13 @@ and config hashes behind. The worker fixes visible clocks, seeds, the score
 token, numerical thread counts and publisher response. Each step has a
 180-second timeout. Workers retain the raw inputs, archived source, logs,
 outputs and ordered `facts.json` records. Each frame includes its ordered
-column names and types. The archived control uses the published issue.
+column names and types. The `physical_schemas` field also records each
+history file and score partition's ordered Parquet schema before the
+reader normalizes types or combines files. The archived control uses the published issue.
 Automatic and forced `--no-history` predictions use a fresh minute, record
 actual hourly calls and methods, and must leave history and archives alone.
-A complete changed sequence reports a mismatch. Missing steps are incomplete. `comparison.json` records versions,
+A complete changed sequence or an extra score receipt reports a mismatch.
+Missing steps and missing receipt identities are incomplete. `comparison.json` records versions,
 resource measurements, provenance, counts, result and the first differing
 path in each affected section. Timing, peak RSS, run ledger, diagnostics
 and temporary roots are outside the equality check. No numerical tolerance
