@@ -107,7 +107,7 @@ from grounded_weather_forecast.serve.schema import (
     HourlyPoint,
     MinutelyPoint,
 )
-from grounded_weather_forecast.serve.score_pool import PoolContext
+from grounded_weather_forecast.serve.score_pool import FrozenPool, PoolContext, PoolKey
 from grounded_weather_forecast.serve.selection import (
     DEGRADED_METHODS,
     FALLBACK_METHOD,
@@ -355,6 +355,7 @@ def _fit_methods(
     config: Config | None = None,
     issue_time: datetime | None = None,
     fit_diagnostics: FitDiagnostics | None = None,
+    detached: bool = False,
 ) -> tuple[dict[str, BlendResult], ForecastMatrix] | None:
     """Fit each needed method on history and predict the snapshot's rows."""
     product = "daily" if daily else "hourly"
@@ -383,7 +384,7 @@ def _fit_methods(
     x = to_forecast_matrix(predict_frame, variable, daily=daily, sources=truth_sources)
     results: dict[str, BlendResult] = {}
     for method_id in sorted(method_ids):
-        if config is not None and method_id in _STATEFUL_METHODS:
+        if not detached and config is not None and method_id in _STATEFUL_METHODS:
             blender = _stateful_blender(
                 method_id, slice_, config, product, variable.name
             )
@@ -400,7 +401,7 @@ def _fit_methods(
             ).fit(slice_)
         else:
             blender = get_factory(method_id)().fit(slice_)
-        if config is not None and issue_time is not None:
+        if not detached and config is not None and issue_time is not None:
             snapshot_observability(
                 blender,
                 method_id=method_id,
@@ -644,6 +645,7 @@ def _fit_fallback(
     semantics: TruthSemantics,
     config: Config,
     issue_time: datetime | None,
+    detached: bool = False,
 ) -> dict[str, BlendResult]:
     """Fit one fallback method; an unavailable or failing fit offers nothing.
 
@@ -657,6 +659,7 @@ def _fit_fallback(
             variable,
             {method_id},
             daily=daily,
+            detached=detached,
             semantics=semantics,
             config=config,
             issue_time=issue_time,
@@ -729,6 +732,7 @@ def _blend_variable(
     dresser: ResidualDresser | None = None,
     recalibrator: QuantileRecalibrator | None = None,
     fit_diagnostics: FitDiagnostics | None = None,
+    detached: bool = False,
 ) -> VariableBlend | None:
     """Per row: the prediction of the method selected for that row's bucket."""
     rain_prior_available = config.orographic_prior_at(issue_time) is not None
@@ -768,6 +772,7 @@ def _blend_variable(
         variable,
         {c.method_id for c in chosen},
         daily=daily,
+        detached=detached,
         semantics=semantics,
         config=config,
         issue_time=issue_time,
@@ -802,6 +807,7 @@ def _blend_variable(
                 variable,
                 method_id,
                 daily=daily,
+                detached=detached,
                 semantics=semantics,
                 config=config,
                 issue_time=issue_time,
@@ -1213,6 +1219,7 @@ def hourly_product(
     effects: RainfallEffects | None = None,
     fit_diagnostics: FitDiagnostics | None = None,
     calibration: PoolContext | None = None,
+    detached: bool = False,
 ) -> tuple[list[HourlyPoint], dict[str, VariableBlend]]:
     """Blended hourly path, plus the per-variable blends for the minutely product."""
     frame = snapshot.hourly.sort("valid_time")
@@ -1239,6 +1246,7 @@ def hourly_product(
             issue_time=snapshot.issue_time,
             dresser=dresser,
             recalibrator=recalibrator,
+            detached=detached,
             fit_diagnostics=fit_diagnostics,
         )
         if result is None:
@@ -1269,6 +1277,7 @@ def daily_product(
     effects: RainfallEffects | None = None,
     fit_diagnostics: FitDiagnostics | None = None,
     calibration: PoolContext | None = None,
+    detached: bool = False,
 ) -> list[DailyPoint]:
     """Daily hi/lo and PoP as their own supervised targets (decision 8).
 
@@ -1297,6 +1306,7 @@ def daily_product(
             issue_time=snapshot.issue_time,
             dresser=dresser,
             recalibrator=recalibrator,
+            detached=detached,
             fit_diagnostics=fit_diagnostics,
         )
         if result is None:
@@ -1870,9 +1880,10 @@ def _calibration_context(
     issue_time: datetime,
     *,
     historical: bool,
+    pools: Mapping[PoolKey, FrozenPool] | None = None,
 ) -> PoolContext:
     signature = (frozenset(matrix_sources(matrix)), matrix_feature_columns(matrix))
-    return PoolContext(fingerprint, signature, truth, issue_time, historical)
+    return PoolContext(fingerprint, signature, truth, issue_time, historical, pools)
 
 
 def predict(
@@ -1901,6 +1912,119 @@ def predict(
                 )
             return archived
     snapshot = build_snapshot(config, issue_time, capture=shadow_capture is not None)
+    return _calculate(
+        config,
+        selections,
+        snapshot,
+        dataset_snapshot,
+        semantics,
+        force_method,
+        approved_release_loaded=approved_release_loaded,
+        historical=now is not None,
+        shadow_capture=shadow_capture,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayInputs:
+    """As-of policy inputs. The caller supplies the actual availability bounds."""
+
+    snapshot: Snapshot
+    training: LiveDatasetSnapshot
+    selections: SelectionMap
+    semantics: TruthSemantics | Mapping[str, TruthSemantics]
+    policy_available: datetime
+    inputs_available: datetime
+    pools: Mapping[PoolKey, FrozenPool]
+    unavailable_reason: str
+
+
+def replay_policy(
+    config: Config, inputs: ReplayInputs, *, force_method: str | None = None
+) -> Forecast:
+    """Recalculate a policy without archive replay, online state, score scans or observability writes."""
+    return _run_policy(config, inputs, force_method=force_method, detached=True)
+
+
+def issue_policy(config: Config, inputs: ReplayInputs) -> Forecast:
+    """Use the frozen policy for a new issuance, maintaining online state and telemetry."""
+    return _run_policy(config, inputs, force_method=None, detached=False)
+
+
+def _run_policy(
+    config: Config, inputs: ReplayInputs, *, force_method: str | None, detached: bool
+) -> Forecast:
+    snapshot = inputs.snapshot
+    issue = snapshot.issue_time
+    if issue.utcoffset() is None or any(
+        instant is not None and (instant.utcoffset() is None or instant > issue)
+        for instant in (
+            inputs.policy_available,
+            inputs.inputs_available,
+            snapshot.observation_at,
+        )
+    ):
+        raise ValueError("future or naive policy inputs")
+    for key, pool in inputs.pools.items():
+        if (
+            pool.available_at > issue
+            or pool.dataset != inputs.training.fingerprint
+            or pool.fingerprint() != pool.checksum
+            or tuple(pool.frame.columns) != key[4]
+            or not set(pool.frame["method_id"]) <= key[3]
+        ):
+            raise ValueError("future or inconsistent calibration inputs")
+    for frame in (inputs.training.hourly, inputs.training.daily):
+        if (
+            not frame.is_empty()
+            and "source_kind" in frame.columns
+            and set(frame["source_kind"]) != {"live"}
+        ):
+            raise ValueError("policy replay requires live training inputs")
+    for frame in (snapshot.hourly, snapshot.daily, snapshot.minutely):
+        for clock in ("issue_time", "fetched_at", "completed_at"):
+            if (
+                clock in frame.columns
+                and frame.filter(
+                    pl.col(clock).is_null() | (pl.col(clock) > issue)
+                ).height
+            ):
+                raise ValueError("unavailable provider data at issue")
+    if any(
+        s.training_cutoff is not None and s.training_cutoff > issue
+        for s in inputs.selections.values()
+    ):
+        raise ValueError("training cutoff follows issuance")
+    return _calculate(
+        config,
+        inputs.selections,
+        snapshot,
+        inputs.training,
+        inputs.semantics,
+        force_method,
+        approved_release_loaded=bool(inputs.selections),
+        historical=True,
+        shadow_capture=None,
+        replay=inputs,
+        detached=detached,
+    )
+
+
+def _calculate(
+    config: Config,
+    selections: SelectionMap,
+    snapshot: Snapshot,
+    dataset_snapshot: LiveDatasetSnapshot | None,
+    semantics: TruthSemantics | Mapping[str, TruthSemantics],
+    force_method: str | None,
+    *,
+    approved_release_loaded: bool,
+    historical: bool,
+    shadow_capture: Path | None,
+    replay: ReplayInputs | None = None,
+    detached: bool = False,
+) -> Forecast:
+    issue_time = snapshot.issue_time
     fit_diagnostics = FitDiagnostics()
     rainfall_effects = RainfallEffects()
     fingerprint = (
@@ -1926,6 +2050,7 @@ def predict(
         force_method,
         effects=rainfall_effects,
         fit_diagnostics=fit_diagnostics,
+        detached=detached,
         calibration=_calibration_context(
             fingerprint,
             raw_hourly,
@@ -1933,7 +2058,8 @@ def predict(
             if dataset_snapshot is not None
             else pl.DataFrame(),
             issue_time,
-            historical=now is not None,
+            historical=historical,
+            pools=replay.pools if replay else None,
         ),
     )
     fit_diagnostics.resolve_training("hourly", raw_hourly, issue_time)
@@ -1955,6 +2081,7 @@ def predict(
             force_method,
             effects=rainfall_effects,
             fit_diagnostics=fit_diagnostics,
+            detached=detached,
             calibration=_calibration_context(
                 fingerprint,
                 raw_daily,
@@ -1962,7 +2089,8 @@ def predict(
                 if dataset_snapshot is not None
                 else pl.DataFrame(),
                 issue_time,
-                historical=now is not None,
+                historical=historical,
+                pools=replay.pools if replay else None,
             ),
         )
         if not snapshot.daily.is_empty()
@@ -2002,14 +2130,19 @@ def predict(
     has_product_approvals = any(key[0] in ("hourly", "daily") for key in selections)
     status_reason = (
         rainfall_status_reason(rainfall_effects)
-        or no_evidence_reason(
-            config,
-            config.dataset.dir / "scores",
-            dataset_id=fingerprint,
-            fit_failures=fit_diagnostics.failures,
-            approved_selections=approved_release_loaded and has_product_approvals,
-            missing_product_approvals=approved_release_loaded
-            and not has_product_approvals,
+        or (
+            replay.unavailable_reason
+            if replay and not approved_release_loaded
+            # With approvals the diagnostic depends only on local fit outcomes.
+            else no_evidence_reason(
+                config,
+                config.dataset.dir / "scores",
+                dataset_id=fingerprint,
+                fit_failures=fit_diagnostics.failures,
+                approved_selections=approved_release_loaded and has_product_approvals,
+                missing_product_approvals=approved_release_loaded
+                and not has_product_approvals,
+            )
         )
         if degraded
         else None
@@ -2044,7 +2177,7 @@ def predict(
                 training=hourly_train,
                 truth=snapshot.truth_hourly,
                 completions=snapshot.completions,
-                historical=now is not None,
+                historical=historical,
             )
         except (OSError, ValueError, pl.exceptions.PolarsError) as error:
             logging.getLogger(__name__).warning(

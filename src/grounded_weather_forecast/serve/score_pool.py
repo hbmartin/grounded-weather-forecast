@@ -1,6 +1,8 @@
 """Select one provenance-compatible live evaluation per calibration method."""
 
+import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -36,6 +38,29 @@ _IDENTITY_COLUMNS = (
 _SIGNATURE_COLUMNS = ("source_set_json", "feature_set_json")
 
 
+type PoolKey = tuple[str, str, str, frozenset[str], tuple[str, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenPool:
+    """A previously qualified query result with its actual receipt time."""
+
+    dataset: str
+    available_at: datetime
+    frame: pl.DataFrame
+    evaluations: tuple[str, ...] = ()
+    signature: ProductSignature | None = None
+    checksum: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        if self.available_at.utcoffset() is None:
+            raise ValueError("calibration time must be aware")
+        object.__setattr__(self, "checksum", self.fingerprint())
+
+    def fingerprint(self) -> str:
+        return hashlib.sha256(self.frame.rechunk().serialize()).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class PoolContext:
     dataset: str
@@ -43,6 +68,8 @@ class PoolContext:
     truth: pl.DataFrame
     issuance: datetime
     historical: bool
+    frozen: Mapping[PoolKey, FrozenPool] | None = None
+    sources: dict[str, datetime] | None = field(default=None, compare=False, repr=False)
     _prefixes: dict[tuple[str, str, bool], TruthPrefix | None] = field(
         default_factory=dict, init=False, compare=False, repr=False
     )
@@ -72,6 +99,27 @@ def _file_stat(path: Path) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+def _frozen_pool(context: PoolContext, key: PoolKey) -> pl.DataFrame | None:
+    if context.frozen is None:
+        return None
+    method_ids, pool_columns = key[3:]
+    frozen = context.frozen.get(key)
+    if (
+        frozen is None
+        or frozen.dataset != context.dataset
+        or frozen.available_at > context.issuance
+    ):
+        return None
+    if (
+        frozen.fingerprint() != frozen.checksum
+        or (frozen.signature is not None and frozen.signature != context.signature)
+        or not set(frozen.frame["method_id"]) <= method_ids
+        or tuple(frozen.frame.columns) != pool_columns
+    ):
+        raise ValueError("changed or incompatible frozen calibration")
+    return frozen.frame.select(pool_columns)
+
+
 def collect_live_pool(
     scores_dir: Path,
     product: str,
@@ -86,6 +134,10 @@ def collect_live_pool(
     context: PoolContext | None = None,
 ) -> pl.DataFrame | None:
     """Collect the newest usable evaluation for each method, across all buckets."""
+    if context is not None and context.frozen is not None:
+        return _frozen_pool(
+            context, (product, variable.name, semantics.value, method_ids, pool_columns)
+        )
     dataset = context.dataset if context is not None else dataset_fingerprint(config)
     predicates = (
         (pl.col("source_kind") == "live")
@@ -115,8 +167,18 @@ def collect_live_pool(
         found = [
             _collect_fragment(fragment, wanted, pool_columns) for fragment in fragments
         ]
-        for frame in found:
+        for fragment, frame in zip(fragments, found, strict=True):
             if frame is not None and not frame.is_empty():
+                if context is not None and context.sources is not None:
+                    receipt = read_receipt(fragment.path, strict_io=True)
+                    if (
+                        not receipt
+                        or receipt.evaluation_id != fragment.evaluation_id
+                        or receipt.published_at > context.issuance
+                        or _file_stat(fragment.path) != fragment.stat
+                    ):
+                        raise ValueError("changed calibration receipt")
+                    context.sources[receipt.evaluation_id] = receipt.published_at
                 remaining.difference_update(frame["method_id"].to_list())
                 frames.append(frame.select(pool_columns))
     return pl.concat(frames) if frames else None
