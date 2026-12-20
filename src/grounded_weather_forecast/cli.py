@@ -369,6 +369,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for command in (predict, publish):
         command.add_argument(
+            "--managed-journal",
+            type=Path,
+            help="route file output through a dedicated rehearsal journal",
+        )
+        command.add_argument(
+            "--request-id", help="stable ID for one managed request, including retries"
+        )
+        command.add_argument(
             "--shadow-journal",
             type=Path,
             help="observe file outcomes in an isolated Runtime journal",
@@ -3528,6 +3536,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Read-only: checking a candidate wrote its run ledger (2026-12-17
         # review), so it bypasses the recorder like the importer above.
         return _cmd_verify_attribution(config, args.forecast)
+    # Managed commands own their run boundary. Never write a legacy ledger
+    # (including when a binding is rejected).
+    if args.command in {"predict", "publish"} and (
+        getattr(args, "managed_journal", None)
+        or getattr(args, "request_id", None) is not None
+    ):
+        from grounded_weather_forecast.delivery import managed  # noqa: PLC0415
+
+        return managed(config, args)
     _record_start(config, args, started_at=started_at)
     with diagnostic_progress() as progress:
         outcome: CommandOutcome | None = None
