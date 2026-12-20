@@ -4,7 +4,7 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Iterator, Sequence
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,6 +15,7 @@ from filelock import FileLock
 
 type Owner = Literal["runtime", "lab"]
 SCHEMA = 1
+_BUSY_TIMEOUT = 2.0
 _SCHEMA = """
 BEGIN EXCLUSIVE;
 CREATE TABLE identity(
@@ -155,6 +156,29 @@ def _append(db: sqlite3.Connection, fact: Fact, at: datetime, generation: int) -
     return Event(position, fact, at.astimezone(UTC), generation, lineage)
 
 
+def _guarded_retry(
+    db: sqlite3.Connection, facts: Sequence[Fact], expected: dict[str, int]
+) -> tuple[Event, ...] | None:
+    """Only replay a fully committed batch. Never extend a partial retry."""
+    if not expected or not facts:
+        return None
+    existing = tuple(
+        _event(row)
+        for fact in facts
+        if (
+            row := db.execute(
+                "SELECT * FROM facts WHERE token=?", (fact.token,)
+            ).fetchone()
+        )
+        is not None
+    )
+    if not existing:
+        return None
+    if tuple(event.fact for event in existing) != tuple(facts):
+        raise ConflictError("partial or conflicting guarded retry")
+    return existing
+
+
 @dataclass(frozen=True)
 class Journal:
     path: Path
@@ -199,6 +223,8 @@ class Journal:
     def create(cls, path: Path, owner: Owner, station: str) -> Self:
         """Explicit bootstrap only. An interrupted initialization stays unavailable."""
         path = path.absolute()
+        if path.resolve() != path:
+            raise JournalError("redirected journal destination")
         path.touch(mode=0o600, exist_ok=False)
         store = cls(path, owner, station, uuid4().hex, 1)
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
@@ -218,10 +244,38 @@ class Journal:
 
     @contextmanager
     def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        """Retry only the initial read open when SQLite needs crash recovery."""
+        try:
+            with ExitStack() as stack:
+                try:
+                    db = stack.enter_context(self._transaction(write=write))
+                except (sqlite3.OperationalError,) as error:  # noqa: B013
+                    if (
+                        write
+                        or getattr(error, "sqlite_errorcode", None)
+                        != sqlite3.SQLITE_READONLY_ROLLBACK
+                    ):
+                        raise
+                    # SQLite must undo a hot journal before the identity can be
+                    # read. Validate the recovered store and reopen read-only.
+                    with self._transaction(write=True):
+                        pass
+                    db = stack.enter_context(self._transaction(write=False))
+                yield db
+        except (sqlite3.OperationalError,) as error:  # noqa: B013
+            if getattr(error, "sqlite_errorcode", 0) & 0xFF in (
+                sqlite3.SQLITE_BUSY,
+                sqlite3.SQLITE_LOCKED,
+            ):
+                raise ConflictError("journal busy, retry the transaction") from error
+            raise
+
+    @contextmanager
+    def _transaction(self, *, write: bool) -> Iterator[sqlite3.Connection]:
         if self.path.resolve() != self.path or not self.path.is_file():
             raise JournalError("missing or redirected store")
         uri = self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db, db:
+        with closing(sqlite3.connect(uri, uri=True, timeout=_BUSY_TIMEOUT)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA synchronous=FULL")
@@ -261,7 +315,15 @@ class Journal:
         expected: dict[str, int] | None = None,
         at: datetime | None = None,
     ) -> tuple[Event, ...]:
+        """Fence new writes by expected heads, and replay an exact token retry.
+
+        A guarded request must consist entirely of new facts or entirely of
+        previously committed identical facts. The latter is a read of those
+        original events, even if another commit has advanced the heads.
+        """
         with self.connection(write=True) as db:
+            if retry := _guarded_retry(db, facts, expected or {}):
+                return retry
             for stream, seq in (expected or {}).items():
                 row = db.execute(
                     "SELECT seq FROM heads WHERE stream=?", (stream,)

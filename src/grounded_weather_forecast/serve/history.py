@@ -815,6 +815,19 @@ def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
         archives = _archive_paths(path)
     except (OSError, ValueError):
         return history.clear()
+
+    return station_rows(
+        history, excluded, lambda issue: _archived_forecast(archives, issue)
+    )
+
+
+def station_rows(
+    history: pl.DataFrame,
+    excluded: set[str],
+    lookup: Callable[[str], ArchivedDocument | None],
+) -> pl.DataFrame:
+    """Apply one eligibility rule to both live files and verified frozen bytes."""
+    excluded = excluded.copy()
     excluded.update(
         issue.isoformat()
         for issue in history.filter(pl.col("observation_source").is_not_null())[
@@ -829,7 +842,7 @@ def station_history(history: pl.DataFrame, path: Path) -> pl.DataFrame:
         if issue in excluded:
             continue
         try:
-            matched = _archived_forecast(archives, issue)
+            matched = lookup(issue)
             if matched is None:
                 continue
             archive = matched.forecast
@@ -2140,7 +2153,7 @@ def _legacy_holds(legacy: pl.DataFrame, document: pl.DataFrame) -> bool:
     )
 
 
-def load_history(path: Path) -> pl.DataFrame:
+def load_history(path: Path | bytes) -> pl.DataFrame:
     """The served history, empty when there is none.
 
     Only a missing file is empty: one behind a directory that denies access
