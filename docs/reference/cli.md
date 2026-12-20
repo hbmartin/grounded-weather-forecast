@@ -1827,10 +1827,24 @@ Never reuse this store for a production writer.
 After a normal automatic prediction to a file, or after publication, the
 observer reads the installed bytes. Holds and mismatches remain distinct.
 Stdout, forced forecasts, as-of prediction and `--no-history` skip capture.
-Observation errors log a warning and leave the underlying outcome unchanged.
-The flag makes no external calls and confers no production evidence credit.
+Capture runs after the writer records activation and history. Publication
+also records the attempt first. Import and observation failures warn and
+leave the underlying outcome unchanged. A later successful run of the
+same job supersedes a prior interrupted run even when the binding changes
+or is omitted. The flag makes no external calls and confers no production
+evidence credit.
 Use `delivery_views.views(store, shadow=True)` to compare the local and
 station histories and independently imported public receipts.
+
+Exact byte versions remain available for replay after metadata-only
+changes. Identical forecast rows keep their original scoring revision and
+build. Comparisons ignore row order and equivalent UTC timestamp spellings
+while checking duplicate counts. Public evidence uses the earliest valid
+publication per issue, breaking ties by commit. Select a `destination` pair
+of remote and branch for a journal with multiple destinations, or request
+`local_only=True` to omit public scoring. All valid receipts through the
+selected journal position protect referenced releases, including receipts
+outside the selected destination or publication time window.
 
 ## `predict`
 
