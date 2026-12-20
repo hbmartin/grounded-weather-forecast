@@ -88,13 +88,15 @@ def _measure(
             else:
                 raise JournalError("interruption failed")
         result = evaluate(lab, frame, request, config)
+        # Time the same complete ordered table as the independent fit.
+        materialized = result.scores
     elapsed = time.perf_counter() - started
     reference = Counters(Counter())
     started = time.perf_counter()
     with patch.object(engine, "get_factory", reference.factory):
         expected = engine.run_backtest(frame, request, config)
     reference_seconds = time.perf_counter() - started
-    _equivalent(result.scores, expected)
+    _equivalent(materialized, expected)
     if not reference.fits:
         raise JournalError("no reference fits")
     if scenario == "unchanged" and (counts.fits or not result.reused):
@@ -116,7 +118,7 @@ def _measure(
         "reference_seconds": reference_seconds,
         "hashed_bytes": counts.hashed,
         "matrix_bytes": frame.estimated_size(),
-        "rows": result.scores.height,
+        "rows": materialized.height,
         "process_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         * (1 if sys.platform == "darwin" else 1024),
     }
