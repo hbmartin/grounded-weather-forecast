@@ -75,7 +75,11 @@ The tool requires free space for twice its estimated input bytes. Budget
 additional space for WAL and concurrent growth.
 
 The tool reads both configured databases through SQLite's read-only online
-backup interface and checks each copy. It records the checkout revision,
+backup interface and checks each copy. It pins a WAL read transaction for
+the copy, which can delay checkpoint cleanup. Each backup has a 120-second
+deadline. If it expires, use a fresh output directory during a quieter
+window. Capture requires the Git checkout root, tracked CLI and lock files
+and a clean source tree. It records the checkout revision,
 config digest, file sizes, original file times where applicable, SHA-256
 digests, missing optional paths and capture times. It copies the following
 members when present.
@@ -148,7 +152,11 @@ The reference creates the inputs once. Both sides must leave the same SQLite
 and config hashes behind. The worker fixes visible clocks, seeds, the score
 token, numerical thread counts and publisher response. Each step has a
 180-second timeout. Workers retain the raw inputs, archived source, logs,
-outputs and ordered `facts.json` records. `comparison.json` records versions,
+outputs and ordered `facts.json` records. Each frame includes its ordered
+column names and types. The archived control uses the published issue.
+Automatic and forced `--no-history` predictions use a fresh minute, record
+actual hourly calls and methods, and must leave history and archives alone.
+A complete changed sequence reports a mismatch. Missing steps are incomplete. `comparison.json` records versions,
 resource measurements, provenance, counts, result and the first differing
 path in each affected section. Timing, peak RSS, run ledger, diagnostics
 and temporary roots are outside the equality check. No numerical tolerance
@@ -1819,10 +1827,24 @@ Never reuse this store for a production writer.
 After a normal automatic prediction to a file, or after publication, the
 observer reads the installed bytes. Holds and mismatches remain distinct.
 Stdout, forced forecasts, as-of prediction and `--no-history` skip capture.
-Observation errors log a warning and leave the underlying outcome unchanged.
-The flag makes no external calls and confers no production evidence credit.
+Capture runs after the writer records activation and history. Publication
+also records the attempt first. Import and observation failures warn and
+leave the underlying outcome unchanged. A later successful run of the
+same job supersedes a prior interrupted run even when the binding changes
+or is omitted. The flag makes no external calls and confers no production
+evidence credit.
 Use `delivery_views.views(store, shadow=True)` to compare the local and
 station histories and independently imported public receipts.
+
+Exact byte versions remain available for replay after metadata-only
+changes. Identical forecast rows keep their original scoring revision and
+build. Comparisons ignore row order and equivalent UTC timestamp spellings
+while checking duplicate counts. Public evidence uses the earliest valid
+publication per issue, breaking ties by commit. Select a `destination` pair
+of remote and branch for a journal with multiple destinations, or request
+`local_only=True` to omit public scoring. All valid receipts through the
+selected journal position protect referenced releases, including receipts
+outside the selected destination or publication time window.
 
 ## Rehearsing managed local output
 
