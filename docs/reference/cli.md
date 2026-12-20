@@ -1817,6 +1817,38 @@ The script is evaluation-only. Exit `2` when overlap cannot support a fill.
 
 ---
 
+## Runtime shadow observations
+
+`predict` and `publish` accept an optional `--shadow-journal BINDING`.
+Use only a separate test store. Create an empty Runtime journal explicitly
+with `Journal.create(path, "runtime", station)` from
+`grounded_weather_forecast.journal`. Write a private JSON object containing
+`purpose` set to `shadow`, the absolute database `path`, `station`,
+`database_id` and integer writer `generation` from the returned object.
+Never reuse this store for a production writer.
+
+After a normal automatic prediction to a file, or after publication, the
+observer reads the installed bytes. Holds and mismatches remain distinct.
+Stdout, forced forecasts, as-of prediction and `--no-history` skip capture.
+Capture runs after the writer records activation and history. Publication
+also records the attempt first. Import and observation failures warn and
+leave the underlying outcome unchanged. A later successful run of the
+same job supersedes a prior interrupted run even when the binding changes
+or is omitted. The flag makes no external calls and confers no production
+evidence credit.
+Use `delivery_views.views(store, shadow=True)` to compare the local and
+station histories and independently imported public receipts.
+
+Exact byte versions remain available for replay after metadata-only
+changes. Identical forecast rows keep their original scoring revision and
+build. Comparisons ignore row order and equivalent UTC timestamp spellings
+while checking duplicate counts. Public evidence uses the earliest valid
+publication per issue, breaking ties by commit. Select a `destination` pair
+of remote and branch for a journal with multiple destinations, or request
+`local_only=True` to omit public scoring. All valid receipts through the
+selected journal position protect referenced releases, including receipts
+outside the selected destination or publication time window.
+
 ## `predict`
 
 > emit the current blended forecast as JSON

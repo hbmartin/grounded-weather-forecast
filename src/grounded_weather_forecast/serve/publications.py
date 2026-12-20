@@ -232,8 +232,8 @@ def _decode(value: object) -> tuple[dict[str, Any], Publication]:
     return record, evidence
 
 
-def _destination(record: dict[str, Any], config: PublicationArchiveConfig) -> None:
-    if record.get("remote") != config.remote or record.get("branch") != config.branch:
+def _destination(record: dict[str, Any], remote: str, branch: str) -> None:
+    if record.get("remote") != remote or record.get("branch") != branch:
         raise EvidenceError(
             "publication destination differs from configured remote and branch"
         )
@@ -274,9 +274,10 @@ def _save(
     return False
 
 
-def archive_publisher_receipt(config: PublicationArchiveConfig, value: object) -> bool:
+def validate_publisher_receipt(remote: str, branch: str, value: object) -> Publication:
+    """Validate an exact-push receipt independently of its storage destination."""
     record, publication = _decode(value)
-    _destination(record, config)
+    _destination(record, remote, branch)
     if (
         type(record.get("schema_version")) is not int
         or record["schema_version"] != 1
@@ -289,6 +290,11 @@ def archive_publisher_receipt(config: PublicationArchiveConfig, value: object) -
     ):
         raise EvidenceError("an exact-push publisher receipt is required")
     hex_identity(record.get("source_sha256"), "publisher source SHA-256", 64)
+    return publication
+
+
+def archive_publisher_receipt(config: PublicationArchiveConfig, value: object) -> bool:
+    publication = validate_publisher_receipt(config.remote, config.branch, value)
     return _save(config, publication, "publisher-receipt", dry_run=False)
 
 
@@ -296,7 +302,7 @@ def _read_record(path: Path, config: PublicationArchiveConfig) -> Publication:
     record, publication = _decode(
         json_object(required_artifact(path), "publication archive")
     )
-    _destination(record, config)
+    _destination(record, config.remote, config.branch)
     if (
         type(record.get("schema_version")) is not int
         or record["schema_version"] != 1

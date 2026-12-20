@@ -367,6 +367,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="hourly truth semantics used when fitting (see backtest)",
     )
+    for command in (predict, publish):
+        command.add_argument(
+            "--shadow-journal",
+            type=Path,
+            help="observe file outcomes in an isolated Runtime journal",
+        )
     publish.add_argument(
         "--recovery-methods",
         default="all",
@@ -952,6 +958,20 @@ def _forecast_document(
     )
 
 
+def _observe_output(
+    binding: Path | None, document: Forecast, target: Path, action: str
+) -> None:
+    """Optional observation cannot interrupt activation or alter the CLI outcome."""
+    if binding is None:
+        return
+    try:
+        from grounded_weather_forecast.delivery_views import observe  # noqa: PLC0415
+
+        observe(binding, document, target, action)
+    except (Exception,) as exc:  # noqa: B013 -- isolate import and observer failures
+        print(f"warning: shadow capture failed for {target}: {exc}", file=sys.stderr)
+
+
 def _cmd_predict(config: Config, args: argparse.Namespace) -> int | CommandOutcome:
     from filelock import Timeout  # noqa: PLC0415
 
@@ -991,6 +1011,7 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int | CommandOutco
     if document.status == "degraded" and document.status_reason:
         print(f"degraded: {document.status_reason}", file=sys.stderr)
     payload = document.to_json()
+    target = None
     if args.out == "-":
         print(payload)
     else:
@@ -999,6 +1020,7 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int | CommandOutco
         atomic_write_text(payload, target)
         activate_served_document(config.artifacts_dir, document.release_ids, target)
         print(f"wrote {out}")
+    result: int | CommandOutcome = 0
     if not args.no_history:
         try:
             _record_served_history(config, document, now=args.now, out=args.out)
@@ -1014,8 +1036,12 @@ def _cmd_predict(config: Config, args: argparse.Namespace) -> int | CommandOutco
             # publication as a decoder error did (2026-12-18 review).
             detail = f"history deferred: {history_failure(exc)}"
             print(f"warning: {detail}", file=sys.stderr)
-            return CommandOutcome(0, error_detail=detail)
-    return 0
+            result = CommandOutcome(0, error_detail=detail)
+        if target is not None and args.now is None and args.method == "auto":
+            _observe_output(
+                getattr(args, "shadow_journal", None), document, target, "predict"
+            )
+    return result
 
 
 def _record_served_history(
@@ -1153,6 +1179,9 @@ def _cmd_publish(config: Config, args: argparse.Namespace) -> int | CommandOutco
         print("scheduled detached recovery", file=sys.stderr)
     for problem in problems:
         print(problem, file=sys.stderr)
+    _observe_output(
+        getattr(args, "shadow_journal", None), document, destination, outcome.action
+    )
     return _publish_result(problems, outcome.history_error)
 
 
