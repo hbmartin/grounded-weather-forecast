@@ -1,3 +1,5 @@
+import math
+from dataclasses import replace
 from datetime import timedelta
 
 import polars as pl
@@ -10,6 +12,7 @@ from grounded_weather_forecast.dataset.truth import (
     truth_hourly,
     truth_minute,
 )
+from grounded_weather_forecast.units import sea_level_pressure_hpa
 
 NOON = utc(2026, 7, 13, 12, 0)
 
@@ -54,9 +57,73 @@ class TestTruthMinute:
         assert minute["dew_point_c"][0] == pytest.approx(20.0, abs=1e-6)
         assert minute["dew_point_c"][2] is None  # temp flagged -> derived null
         assert minute["pressure_sea_hpa"][0] == pytest.approx(994.2, abs=1.0)
-        assert minute["pressure_sea_hpa"][2] is None  # depends on flagged temp
+        # a flagged temperature drops out of the 24 h mean, not the pressure
+        assert minute["pressure_sea_hpa"][2] == pytest.approx(
+            sea_level_pressure_hpa(845.0, 1400.0, 22.5)
+        )
         assert minute["wind_speed_ms"][1] is None
         assert minute["rain_counter_mm"].to_list() == [0.0, 1.0, 1.5]
+
+
+def pressure_minutes(config, ts, temperatures, pressures=None):
+    raw = pl.DataFrame(
+        {
+            "ts": ts,
+            **{
+                channel: [None] * len(ts)
+                for channel in ("humidity", "wind_speed", "wind_gust", "rain_counter")
+            },
+            "temp": temperatures,
+            "pressure_station": pressures or [840.0] * len(ts),
+        },
+        schema_overrides={
+            "ts": pl.Datetime("us", "UTC"),
+            **dict.fromkeys(
+                ("humidity", "wind_speed", "wind_gust", "rain_counter"), pl.Float64
+            ),
+        },
+    )
+    # Only bounds matter here; a constant test pressure would read as flat.
+    channels = sorted(set(config.station.columns.values()))
+    flagged = apply_qc(raw, replace(config.qc, flatline_minutes={}), channels)
+    return truth_minute(flagged, config)["pressure_sea_hpa"]
+
+
+class TestPressureReductionTemperature:
+    def test_a_diurnal_cycle_leaves_a_constant_pressure_flat(self, config):
+        """The thermometer's 20 degC day is not a pressure tide."""
+        ts = minute_series(NOON - timedelta(days=3), 3 * 24 * 6, step_seconds=600)
+        hours = [(t - ts[0]).total_seconds() / 3600.0 for t in ts]
+        temperatures = [15.0 + 10.0 * math.sin(math.tau * h / 24.0) for h in hours]
+        reduced = pressure_minutes(config, ts, temperatures).to_list()
+        settled = reduced[24 * 6 :]
+        instant = [sea_level_pressure_hpa(840.0, 1400.0, t) for t in temperatures]
+        assert max(instant) - min(instant) > 10.0
+        assert max(settled) - min(settled) < 0.01
+
+    def test_the_window_is_the_trailing_day(self, config):
+        ts = [NOON - timedelta(hours=h) for h in (24, 23, 0)] + [
+            NOON + timedelta(minutes=1)
+        ]
+        got = pressure_minutes(config, ts, [40.0, 10.0, 20.0, 40.0])
+        # 24 h ago is outside the window, and the next minute is not known yet.
+        assert got[2] == pytest.approx(sea_level_pressure_hpa(840.0, 1400.0, 15.0))
+
+    def test_later_observations_never_change_an_earlier_reduction(self, config):
+        ts = minute_series(NOON, 200, step_seconds=600)
+        temperatures = [10.0 + 0.1 * i for i in range(200)]
+        whole = pressure_minutes(config, ts, temperatures).to_list()
+        known = pressure_minutes(config, ts[:160], temperatures[:160]).to_list()
+        assert whole[:160] == pytest.approx(known, abs=1e-9)
+
+    def test_after_an_outage_the_current_reading_stands_alone(self, config):
+        ts = [NOON - timedelta(hours=30), NOON]
+        got = pressure_minutes(config, ts, [-5.0, 12.0])
+        assert got[1] == pytest.approx(sea_level_pressure_hpa(840.0, 1400.0, 12.0))
+
+    def test_no_temperature_in_the_window_leaves_no_pressure(self, config):
+        ts = [NOON - timedelta(hours=30), NOON]
+        assert pressure_minutes(config, ts, [10.0, None])[1] is None
 
 
 def hourly_config(tmp_path, **kw):

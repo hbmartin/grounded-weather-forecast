@@ -262,8 +262,9 @@ non-blocking:
 ## 8. Known assumptions worth challenging
 
 - **Sea-level pressure** is *derived* from station pressure + elevation +
-  temperature, because the station's `RelPress` is not actually sea-level reduced
-  (it reads ≈ `AbsPress` at 1,400 m). If your station *does* reduce properly, this
+  24-hour mean temperature, because the station's `RelPress` is not actually
+  sea-level reduced (it is `AbsPress` plus a console offset). An `elevation_m`
+  100 m too low makes it read about 11 hPa low. If your station *does* reduce properly, this
   is wrong for you and the mapping should change.
 - **The precipitation counter reset rule** — a decrease below
   `precip_reset_fraction` (0.5) of the prior value opens a new reset epoch, and

@@ -81,8 +81,10 @@ def sea_level_pressure_hpa(
 ) -> float:
     """Reduce absolute station pressure to sea level (international formula).
 
-    The station's ``RelPress`` cannot be trusted for this: at Crestline it is
-    nearly identical to ``AbsPress`` (~25 inHg at ~1,400 m), i.e. not reduced.
+    ``temp_c`` stands for the air column below the station, so callers pass a
+    24-hour mean rather than the instantaneous reading, whose diurnal cycle
+    would appear in the result. The station's ``RelPress`` cannot replace this:
+    it is ``AbsPress`` plus a console offset, not a reduction.
     """
     lapse_term = _LAPSE_RATE_K_PER_M * elevation_m
     denominator = temp_c + lapse_term + _KELVIN_OFFSET

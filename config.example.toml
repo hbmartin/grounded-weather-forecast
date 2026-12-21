@@ -5,7 +5,7 @@ db_path = "aw2sqlite.db"
 timezone = "America/Los_Angeles"
 latitude = 34.2768
 longitude = -117.1692
-elevation_m = 1400.0
+elevation_m = 1646.0
 # Set true only for a static snapshot file; the live WAL database must use false.
 immutable = true
 
@@ -164,6 +164,13 @@ min_live_n = 24
 # Relative served-vs-board-minimum MAE gap above which the leaderboard report
 # lists a slice under "Blocked promotions".
 report_gap_threshold = 0.15
+
+# References a candidate must beat, and the pool a failed gate serves from. For
+# these variables the raw provider average carries a site bias.
+[promotion.references]
+humidity_pct = ["grounded_equal_weight"]
+temp_c = ["grounded_equal_weight"]
+temp_min_c = ["grounded_equal_weight"]
 
 [maintenance]
 # Standalone daily wrapper only; auto skips Sunday synthetic evaluation when

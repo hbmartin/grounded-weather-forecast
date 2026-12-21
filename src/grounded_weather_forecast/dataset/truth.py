@@ -33,6 +33,10 @@ STATE_VARIABLES: tuple[str, ...] = (
     "pressure_sea_hpa",
 )
 
+# Pressure reduction describes the air column below the station, which does
+# not follow the surface thermometer through the day. Only a whole day of
+# temperature cancels that cycle: a trailing 12 h mean keeps 2/pi of it.
+_PRESSURE_TEMPERATURE_WINDOW = "24h"
 _INST_WINDOW_MINUTES = 5
 _INST_FALLBACK_MINUTES = 10
 _GAP_ATTRIBUTION_LIMIT_MINUTES = 10.0
@@ -46,8 +50,24 @@ class TruthTables:
     daily: pl.DataFrame
 
 
+def _reduction_temperature(temp: pl.Expr) -> pl.Expr:
+    """Mean of the clean temperatures in the trailing window, ending now.
+
+    The window looks back only, so an issue-time observation reduces exactly
+    as the same minute does in truth. After an outage it holds what there is,
+    down to the current reading alone.
+    """
+    return temp.rolling_mean_by(
+        "ts", window_size=_PRESSURE_TEMPERATURE_WINDOW, closed="right"
+    )
+
+
 def truth_minute(minute_qc: pl.DataFrame, config: Config) -> pl.DataFrame:
-    """Map QC'd channels to canonical variables; flagged samples become null."""
+    """Map QC'd channels to canonical variables; flagged samples become null.
+
+    ``minute_qc`` must hold the 24 hours before any minute whose pressure is
+    read, because sea-level reduction uses the mean temperature over them.
+    """
     elevation = config.station.elevation_m
     temp = masked("temp")
     humidity = masked("humidity")
@@ -58,9 +78,9 @@ def truth_minute(minute_qc: pl.DataFrame, config: Config) -> pl.DataFrame:
         dew_point_expr(temp, humidity).alias("dew_point_c"),
         masked("wind_speed").alias("wind_speed_ms"),
         masked("wind_gust").alias("wind_gust_ms"),
-        sea_level_pressure_expr(masked("pressure_station"), elevation, temp).alias(
-            "pressure_sea_hpa"
-        ),
+        sea_level_pressure_expr(
+            masked("pressure_station"), elevation, _reduction_temperature(temp)
+        ).alias("pressure_sea_hpa"),
         masked("rain_counter").alias("rain_counter_mm"),
         *(
             pl.col(qc_col(channel))

@@ -97,6 +97,8 @@ AbsPress against provider sea-level pressure implies a station elevation of 1,62
 
 Reducing with instantaneous temperature adds a diurnal artifact. A 12 h mean temperature cuts the station-minus-provider diurnal range from 4.3 to 1.5 hPa, close to the real tide of 1.48 hPa.
 
+  - _Erratum (2026-12-21):_ that figure does not hold for a *trailing* 12 h mean, the only kind available at issue time. Over 59 days against five providers it leaves 3.6–4.3 hPa, and a trailing 24 h mean leaves 1.0–1.3. The code uses 24 h ([truth and QC](../methods/truth-qc.md)).
+
 ## Corrections to the review's other claims
 
 | Review claim | Finding |

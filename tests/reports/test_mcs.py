@@ -21,6 +21,7 @@ from grounded_weather_forecast.reports.mcs import (
     block_length_for,
     collapsed_loss_matrix,
     model_confidence_set,
+    separated_from_references,
 )
 from grounded_weather_forecast.serve.selection import Selection, apply_live_gate
 from grounded_weather_forecast.timeutil import utc
@@ -242,6 +243,47 @@ class TestMcsPromotionGate:
         winners = slice_winners(leaderboard(scores), scores=scores, rule="mcs")
         assert winners["method_id"][0] == "equal_weight"
         assert winners["gate"][0] == "mcs_thin_matrix"
+
+    def test_references_that_disagree_do_not_mask_a_clear_winner(self):
+        """Each day a different reference fails: the joint set kept them all."""
+        day = (pl.col("valid_time") - pl.col("valid_time").min()).dt.total_days() % 3
+        method = pl.col("method_id")
+        bad_day = (
+            ((method == "best_provider") & (day == 0))
+            | ((method == "equal_weight") & (day == 1))
+            | ((method == "damped_grounded_equal_weight") & (day == 2))
+        )
+        scores = scores_frame(gap=0.5, n_times=504).with_columns(
+            pl.when(method == "challenger")
+            .then(pl.col("y_true") + 1.0)
+            .when(bad_day)
+            .then(pl.col("y_true") + 4.2)
+            .otherwise(pl.col("y_true") + 1.2)
+            .alias("y_pred")
+        )
+        matrix, methods = collapsed_loss_matrix(scores)
+        joint = model_confidence_set(matrix, methods, alpha=0.1, product="hourly")
+        assert set(joint.survivors) == set(methods)  # the masking this repairs
+
+        winners = slice_winners(leaderboard(scores), scores=scores, rule="mcs")
+        assert winners["method_id"][0] == "challenger"
+        assert winners["decision_gate"][0] is None
+
+    def test_one_unbeaten_reference_blocks_promotion(self):
+        """Beating two of three references is not enough."""
+        method = pl.col("method_id")
+        hour = (pl.col("valid_time") - pl.col("valid_time").min()).dt.total_hours()
+        scores = scores_frame(gap=0.5).with_columns(
+            pl.when(method == "challenger")
+            .then(pl.col("y_true") + 1.0 + 0.5 * (hour % 2))
+            .when(method == "damped_grounded_equal_weight")
+            .then(pl.col("y_true") + 1.05 + 0.5 * ((hour // 24) % 2))
+            .otherwise(pl.col("y_true") + 5.0)
+            .alias("y_pred")
+        )
+        winners = slice_winners(leaderboard(scores), scores=scores, rule="mcs")
+        assert winners["method_id"][0] == "damped_grounded_equal_weight"
+        assert winners["gate"][0] == "mcs_not_separated"
 
     def test_near_tie_keeps_the_reference(self):
         # seed 2: the challenger leads on sample MAE (the winner's-curse
@@ -923,3 +965,56 @@ def test_the_block_floor_removes_the_worst_false_separation():
     assert sum(admitted) / len(admitted) <= 0.2
     assert min(refused) > sum(admitted) / len(admitted)
     assert sum(refused) / len(refused) >= 0.28
+
+
+def _built(losses, methods=("candidate", "near", "far", "farther")):
+    start = np.datetime64("2026-03-01T00:00:00", "us")
+    return CollapsedLosses(
+        losses=losses,
+        method_ids=methods,
+        valid_times=start + np.arange(losses.shape[0]) * np.timedelta64(1, "h"),
+    )
+
+
+class TestSeparatedFromReferences:
+    REFERENCES = ("near", "far", "farther")
+
+    def test_no_references_separate_nothing(self):
+        built = _built(losses_matrix(n=400, n_methods=4, best=0))
+        assert not separated_from_references(built, "candidate", ())
+
+    def test_a_worse_candidate_is_never_separated(self):
+        built = _built(losses_matrix(n=400, n_methods=4, best=1))
+        assert not separated_from_references(
+            built, "candidate", self.REFERENCES, product="hourly"
+        )
+
+    def test_columns_are_read_by_method_not_by_position(self):
+        losses = losses_matrix(n=400, n_methods=4, best=3)
+        methods = ("far", "farther", "near", "candidate")
+        assert separated_from_references(
+            _built(losses, methods), "candidate", self.REFERENCES, product="hourly"
+        )
+
+    @pytest.mark.parametrize("phi", [0.0, 0.6])
+    def test_beating_bad_references_does_not_excuse_an_equal_one(self, phi):
+        """No multiplicity correction: the equal pair alone bounds the error.
+
+        The bound is the pair test's own size, which the block floor test
+        above pins at up to 0.25 for these lengths.
+        """
+        rng = np.random.default_rng(41 + int(10 * phi))
+        reps = 100
+        false = 0
+        for _ in range(reps):
+            equal = _equal_skill(rng, MIN_BLOCKS * 24, phi)
+            worse = equal.mean(axis=1, keepdims=True) + 5.0
+            built = _built(np.hstack((equal, worse, worse + 1.0)))
+            false += separated_from_references(
+                built,
+                "candidate",
+                self.REFERENCES,
+                n_bootstrap=200,
+                product="hourly",
+            )
+        assert false / reps <= 0.2

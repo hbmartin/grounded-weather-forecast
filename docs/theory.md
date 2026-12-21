@@ -170,12 +170,16 @@ Derived quantities (units are normalized to metric on the way in):
   Td    = b*gamma / (a - gamma)
   ```
 - **Sea-level pressure** — the station's `RelPress` is *not* sea-level reduced
-  (it reads ~25 inHg at 1,400 m, essentially equal to `AbsPress`). We therefore
-  reduce it ourselves with the international barometric formula,
+  (it is `AbsPress` plus a console offset). We therefore reduce `AbsPress`
+  ourselves with the international barometric formula,
   ```
   SLP = p_station * (1 - L*h / (T + L*h + 273.15)) ^ (-5.257),   L = 0.0065 K/m
   ```
-  so that it is comparable with what providers publish as `pressure_sea`.
+  so that it is comparable with what providers publish as `pressure_sea`. The
+  formula needs the temperature of the air column the station stands above. That
+  column barely notices the afternoon, so `T` is a 24-hour mean: the
+  thermometer's own daily cycle would otherwise reappear as a pressure wave
+  that no barometer recorded.
 
 ---
 
@@ -595,11 +599,13 @@ overlapping data, and re-reads them daily. Taking the argmin of that and calling
 it the winner is three distinct statistical errors — multiplicity, optional
 stopping, and the winner's curse — stacked on top of each other.
 
-So the promotion decision is made by a *set*, not an argmin, under one of three
+So the promotion decision is made by a gate, not an argmin, under one of three
 rules:
 
-- **`mcs`** — the Model Confidence Set (Hansen–Lunde–Nason). A candidate is
-  promoted only if it is *inside* the set and every reference is *outside* it.
+- **`mcs`** — the Model Confidence Set (Hansen–Lunde–Nason), asked once per
+  reference. A candidate is promoted only if it rules out *each* reference in a
+  set of two. One joint set would let the references' disagreement with each
+  other hide a candidate that beats all of them.
 - **`seq_mcs`** — a betting e-process per candidate/reference pair; the gate
   fires when accumulated wealth passes $1/\alpha$. Ville's inequality makes
   that anytime-valid only for the *conditional* null that each new loss

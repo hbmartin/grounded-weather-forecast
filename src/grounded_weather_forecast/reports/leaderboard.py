@@ -52,8 +52,9 @@ from grounded_weather_forecast.reports.score_quantiles import (
     decode_score_quantiles,
 )
 
-# The safety class: a candidate serves only by excluding every reference
-# from the confidence set, and gate failures fall back to the best reference.
+# The safety class: a candidate serves only by excluding each reference from
+# their two-method confidence set, and gate failures fall back to the best
+# reference.
 # damped_grounded_equal_weight joined 2026-08-04 after one clean promoted
 # cycle — it contains equal_weight as its alpha -> 1 boundary and stays safe
 # at long leads where the raw mean provably is not (the week-2 bias episode,
@@ -669,14 +670,14 @@ def _mcs_gate(
     *,
     availability: _ReferenceAvailability = _NO_OVERFLOW_EVIDENCE,
 ) -> tuple[dict[str, object] | None, str | None]:
-    """Promote only when every reference is excluded from the MCS.
+    """Promote only when the candidate excludes each reference in its own pair.
 
     Thin common-case evidence defers the challenger. An overflowing reference
     can supply comparisons. Only healthy references are serving fallbacks.
     """
     from grounded_weather_forecast.reports.mcs import (  # noqa: PLC0415
         collapsed_losses,
-        model_confidence_set,
+        separated_from_references,
     )
 
     fallback = _reference_fallback(references)
@@ -696,18 +697,14 @@ def _mcs_gate(
             product=product,
             block_length=block_length,
         )
-    result = model_confidence_set(
-        built.losses,
-        built.method_ids,
+    if separated_from_references(
+        built,
+        str(candidate["method_id"]),
+        tuple(str(reference["method_id"]) for reference in references),
         alpha=alpha,
         n_bootstrap=n_bootstrap,
         block_length=block_length,
         product=product,
-    )
-    candidate_id = str(candidate["method_id"])
-    reference_ids = tuple(str(reference["method_id"]) for reference in references)
-    if result.contains(candidate_id) and all(
-        not result.contains(reference_id) for reference_id in reference_ids
     ):
         if availability.short_references:
             return fallback, REFERENCE_OVERFLOW
