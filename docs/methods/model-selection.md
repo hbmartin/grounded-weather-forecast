@@ -128,6 +128,9 @@ Requiring every pair is an **intersection-union test** (Berger 1982): a false
 promotion needs a false rejection in the pair of the reference that is not
 worse, so each pair is tested at $\alpha$ with no multiplicity correction. The
 pairs share one common-case matrix, so all of them are judged on the same cases.
+That bound is for a candidate named in advance. The gate's candidate is the board
+minimum, so some winner's curse remains, as it did under the joint set; §4
+corrects the reported loss for it, not the verdict.
 
 | Simulated advantage (AR(0.9), references that disagree) | Joint set | Pairs |
 |---|---:|---:|
