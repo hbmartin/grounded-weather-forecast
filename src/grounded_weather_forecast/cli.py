@@ -1112,7 +1112,9 @@ def _record_served_history(
 
 def _recovery_options(args: argparse.Namespace) -> tuple[str, str]:
     """Resolve publish's recovery flags, whose parser defaults are None."""
-    return args.recovery_methods or "all", args.recovery_window or "expanding"
+    methods = "all" if args.recovery_methods is None else args.recovery_methods
+    window = "expanding" if args.recovery_window is None else args.recovery_window
+    return methods, window
 
 
 def _cmd_publish(config: Config, args: argparse.Namespace) -> int | CommandOutcome:

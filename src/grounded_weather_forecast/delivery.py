@@ -29,6 +29,7 @@ from grounded_weather_forecast.evaluation import (
 from grounded_weather_forecast.journal import (
     BusyError,
     ConflictError,
+    Event,
     Fact,
     Journal,
     JournalError,
@@ -74,12 +75,6 @@ def _canonical_relative(name: str) -> bool:
 def _canonical_issue_archive(history: Path, issued_at: str) -> Path:
     normalized = datetime.fromisoformat(issued_at).astimezone(UTC).isoformat()
     return canonical_archive(history, normalized)
-
-
-def _has_unresolved_local(store: Journal) -> bool:
-    return any(
-        event.fact.kind != "dispatch" for event in unresolved(store, store.position())
-    )
 
 
 def _visible(target: Path) -> str | None:
@@ -159,7 +154,13 @@ def _activation_guard(policy: dict[str, object]) -> int:
     return raw
 
 
-def _supersede_unstarted(store: Journal) -> None:
+def _is_supersedeable_local(store: Journal, event: Event) -> bool:
+    return event.fact.kind == "prepared" and event.generation == store.generation
+
+
+def _supersede_unstarted(
+    store: Journal, pending_local: list[Event] | None = None
+) -> None:
     """Close this generation's intents that never started: no bytes were written.
 
     The start fact is committed before every write, so a prepared intent
@@ -168,8 +169,11 @@ def _supersede_unstarted(store: Journal) -> None:
     until an operator resolves it (2026-12-20 review of #263). Started,
     uncertain and older-generation attempts still require inspection.
     """
-    for event in unresolved(store, store.position()):
-        if event.fact.kind != "prepared" or event.generation != store.generation:
+    candidates = (
+        unresolved(store, store.position()) if pending_local is None else pending_local
+    )
+    for event in candidates:
+        if not _is_supersedeable_local(store, event):
             continue
         key = event.fact.stream
         result = Fact.json(
@@ -187,9 +191,14 @@ def _preflight_local(store: Journal) -> None:
     prior = _visible(_target(store))
     if prior != (head.data()["sha256"] if head else None):
         raise ConflictError("output differs from the confirmed head")
-    _supersede_unstarted(store)
-    if _has_unresolved_local(store):
+    pending_local = [
+        event
+        for event in unresolved(store, store.position())
+        if event.fact.kind != "dispatch"
+    ]
+    if any(not _is_supersedeable_local(store, event) for event in pending_local):
         raise ConflictError("unresolved local delivery requires inspection")
+    _supersede_unstarted(store, pending_local)
 
 
 def _prepare(

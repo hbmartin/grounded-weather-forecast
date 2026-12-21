@@ -600,3 +600,42 @@ def test_predict_records_local_output_releases_through_symlink(tmp_path, monkeyp
     active = json.loads((config.artifacts_dir / "active_release.json").read_text())
     assert active["release_ids"] == ["r1", "r2"]
     assert active["output_path"] == str(target)
+
+
+def test_recovery_options_preserves_explicit_empty_methods(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    assert cli_module._recovery_options(
+        Namespace(recovery_methods=None, recovery_window=None)
+    ) == ("all", "expanding")
+    assert cli_module._recovery_options(
+        Namespace(recovery_methods="", recovery_window="rolling")
+    ) == ("", "rolling")
+
+    config = write_config(tmp_path)
+    monkeypatch.setattr(
+        cli_module,
+        "_forecast_document",
+        lambda *_args, **_kwargs: forecast(status="degraded", reason="no release"),
+    )
+    scheduled: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        publish_module,
+        "schedule_recovery",
+        lambda *_args, **kwargs: scheduled.append(kwargs) or True,
+    )
+    destination = tmp_path / "forecast.json"
+    code = main(
+        [
+            "--config",
+            str(tmp_path / "config.toml"),
+            "publish",
+            "--out",
+            str(destination),
+            "--recovery-methods",
+            "",
+        ]
+    )
+    assert code == 0
+    assert scheduled and scheduled[-1]["methods"] == ""
+    assert (config.artifacts_dir / "latest_publish_attempt.json").exists()

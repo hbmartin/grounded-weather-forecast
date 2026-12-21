@@ -693,6 +693,45 @@ def test_later_request_supersedes_an_unstarted_intent(journal, monkeypatch):
     assert views(journal).local.height == 2
 
 
+def test_preflight_does_not_mutate_unstarted_intent_when_blocking_attempt_exists(
+    journal, monkeypatch
+):
+    """When a blocking unresolved attempt coexists with an unstarted intent,
+    preflight rejects without mutating the journal."""
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "_install", Mock(side_effect=OSError("killed")))
+        with pytest.raises(OSError, match="killed"):
+            delivery.deliver(journal, "old-gen", document(10.0))
+    # Advance generation so "old-gen" is a blocking older-generation prepared intent.
+    current = journal.advance()
+    # Record a same-generation unstarted intent directly on its own stream.
+    unstarted_key = delivery._key("curr-gen")
+    current.commit(
+        [
+            Fact.json(
+                unstarted_key + "/intent",
+                unstarted_key,
+                "prepared",
+                {
+                    "request": "curr-gen",
+                    "policy": None,
+                    "mode": "predict",
+                    "build": serving_identity(),
+                    "expected": 0,
+                    "prior": None,
+                    "document": document(11.0).to_json(),
+                    "target": str(current.path.parent / "forecast.json"),
+                },
+            )
+        ]
+    )
+    position_before = current.position()
+    with pytest.raises(ConflictError, match="unresolved local delivery"):
+        delivery.deliver(current, "next-req", document(12.0))
+    assert current.position() == position_before
+    assert current.get(unstarted_key + "/result") is None
+
+
 def test_started_candidate_absent_is_superseded_by_activation(journal, monkeypatch):
     """A start fact with the prior bytes still visible proves nothing installed.
 
