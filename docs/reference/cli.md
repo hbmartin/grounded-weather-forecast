@@ -2918,7 +2918,7 @@ file. See the [rollout review](../shadow-rollout.md) before activation.
 |---|---|---|---|
 | `--out` | path | *required* | published forecast JSON document |
 | `--semantics` | `auto` \| `inst` \| `mean` | `auto` | hourly truth semantics used when fitting |
-| `--recovery-methods` | comma-separated methods or `all` | `all` | methods passed to detached recovery backtest (rejected with `--managed-journal`) |
+| `--recovery-methods` | comma-separated methods or `all` | `all` | methods passed to detached recovery backtest; a value naming no method, such as an empty string, is a usage error (exit 2) before anything is published (rejected with `--managed-journal`) |
 | `--recovery-window` | `expanding` \| `rolling` | `expanding` | window passed to detached recovery backtest (rejected with `--managed-journal`) |
 | `--shadow-journal` | path | off | observe published file output in an isolated shadow Runtime journal ([shadow semantics](#runtime-shadow-observations)) |
 | `--managed-journal` | path | off | rehearse managed publication against an isolated Runtime journal; requires `--request-id` ([rehearsal semantics](#rehearsing-managed-local-output)) |
