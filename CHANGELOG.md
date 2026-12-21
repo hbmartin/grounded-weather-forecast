@@ -498,6 +498,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `publish` refuses a `--recovery-methods` value naming no method (empty,
+  blank or only commas) as a usage error, exit 2, before anything is
+  published. It used to report a detached recovery as scheduled and exit 0,
+  but that recovery's backtest refuses an empty list, so it failed on every
+  retry and the forecast stayed degraded. Omitting the flag still means
+  `all`.
 - `predict` no longer exits 1 when the history append or its archive write
   fails after the document was written and activated. The hourly wrapper
   publishes only after a zero exit, so the previous public forecast kept

@@ -602,17 +602,7 @@ def test_predict_records_local_output_releases_through_symlink(tmp_path, monkeyp
     assert active["output_path"] == str(target)
 
 
-def test_recovery_options_preserves_explicit_empty_methods(tmp_path, monkeypatch):
-    from argparse import Namespace
-
-    assert cli_module._recovery_options(
-        Namespace(recovery_methods=None, recovery_window=None)
-    ) == ("all", "expanding")
-    assert cli_module._recovery_options(
-        Namespace(recovery_methods="", recovery_window="rolling")
-    ) == ("", "rolling")
-
-    config = write_config(tmp_path)
+def _record_recovery_scheduling(monkeypatch):
     monkeypatch.setattr(
         cli_module,
         "_forecast_document",
@@ -624,18 +614,58 @@ def test_recovery_options_preserves_explicit_empty_methods(tmp_path, monkeypatch
         "schedule_recovery",
         lambda *_args, **kwargs: scheduled.append(kwargs) or True,
     )
+    return scheduled
+
+
+@pytest.mark.parametrize(
+    ("flags", "methods", "window"),
+    [
+        ([], "all", "expanding"),
+        (["--recovery-methods", "all"], "all", "expanding"),
+        (
+            [
+                "--recovery-methods",
+                "equal_weight,ridge",
+                "--recovery-window",
+                "rolling",
+            ],
+            "equal_weight,ridge",
+            "rolling",
+        ),
+    ],
+)
+def test_publish_passes_recovery_flags_to_the_detached_recovery(
+    tmp_path, monkeypatch, flags, methods, window
+):
+    write_config(tmp_path)
+    scheduled = _record_recovery_scheduling(monkeypatch)
+    argv = ["--config", str(tmp_path / "config.toml"), "publish"]
+    assert main([*argv, "--out", str(tmp_path / "forecast.json"), *flags]) == 0
+    assert [(call["methods"], call["window"]) for call in scheduled] == [
+        (methods, window)
+    ]
+
+
+@pytest.mark.parametrize("blank", ["", " ", ",", " , "])
+def test_publish_rejects_recovery_methods_naming_no_method(
+    tmp_path, monkeypatch, capsys, blank
+):
+    """The detached backtest refuses an empty list, once per cooldown.
+
+    `publish` reported that recovery as scheduled and exited 0, so the
+    forecast stayed degraded with the cause only in the recovery log
+    (2026-12-20 review of #265).
+    """
+    config = write_config(tmp_path)
+    scheduled = _record_recovery_scheduling(monkeypatch)
     destination = tmp_path / "forecast.json"
-    code = main(
-        [
-            "--config",
-            str(tmp_path / "config.toml"),
-            "publish",
-            "--out",
-            str(destination),
-            "--recovery-methods",
-            "",
-        ]
+    argv = ["--config", str(tmp_path / "config.toml"), "publish"]
+    with pytest.raises(SystemExit) as stopped:
+        main([*argv, "--out", str(destination), "--recovery-methods", blank])
+    assert stopped.value.code == 2
+    assert "--recovery-methods: must name at least one method" in (
+        capsys.readouterr().err
     )
-    assert code == 0
-    assert scheduled and scheduled[-1]["methods"] == ""
-    assert (config.artifacts_dir / "latest_publish_attempt.json").exists()
+    assert scheduled == []
+    assert not destination.exists()
+    assert not (config.artifacts_dir / "latest_publish_attempt.json").exists()

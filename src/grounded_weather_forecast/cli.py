@@ -80,6 +80,13 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _recovery_methods(value: str) -> str:
+    """Refuse a list naming no method, which the detached backtest rejects."""
+    if not _split_csv(value):
+        raise argparse.ArgumentTypeError("must name at least one method, or 'all'")
+    return value
+
+
 def _add_backtest_arguments(
     parser: argparse.ArgumentParser,
     *,
@@ -408,6 +415,7 @@ def build_parser() -> argparse.ArgumentParser:
     # rejects) from an omitted one; _recovery_options resolves them.
     publish.add_argument(
         "--recovery-methods",
+        type=_recovery_methods,
         default=None,
         help="methods to retrain during automatic recovery (default: all)",
     )
