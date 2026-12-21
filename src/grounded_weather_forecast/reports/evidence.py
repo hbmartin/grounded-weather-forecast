@@ -70,6 +70,9 @@ _LOCK_TIMEOUT_SECONDS = 5.0
 RECENT_WINDOW_DAYS = 14
 RETENTION_DAYS = 730
 _MIN_RECENT_QUANTILE_ROWS = 20
+# The quality delta ignores a method scored on less of a slice than serving
+# itself would require (the promotion gate's 0.8 coverage floor).
+_DELTA_COVERAGE_FLOOR = 0.8
 
 _RECORDER_ERRORS = (OSError, ValueError, Timeout, pl.exceptions.PolarsError)
 
@@ -1642,7 +1645,13 @@ def _winner_bias_note(config: Config, product: str) -> str:
 
 
 def quality_delta_line(config: Config) -> str | None:
-    """Compare shared verified slices from the product's two newest live runs with MAE."""
+    """Compare shared verified slices from the product's two newest live runs with MAE.
+
+    Each slice's best MAE comes from methods that scored at least
+    ``_DELTA_COVERAGE_FLOOR`` of the slice's largest case count. A method that
+    first fits partway through an evaluation is scored on a small, unrepresentative
+    set of cases, and one such minimum once moved this line by 10%.
+    """
     try:
         frame = load_ledger(ledger_path(config, QUALITY_LEDGER), QUALITY_SCHEMA).filter(
             pl.col("source_kind") == "live",
@@ -1664,9 +1673,14 @@ def quality_delta_line(config: Config) -> str | None:
         keys = ("variable", "truth_semantics", "lead_bucket")
         previous_id, current_id = evaluations["evaluation_id"].tail(2).to_list()
         best = (
-            without_recorded_overflow(rows)
+            without_recorded_overflow(
+                rows.with_columns(
+                    pl.col("n").max().over("evaluation_id", *keys).alias("cases")
+                )
+            )
             .filter(pl.col("evaluation_id").is_in([previous_id, current_id]))
             .drop_nulls(["mae", "n"])
+            .filter(pl.col("n") >= _DELTA_COVERAGE_FLOOR * pl.col("cases"))
             .group_by("evaluation_id", *keys)
             .agg(
                 pl.col("mae").min().alias("best_mae"),

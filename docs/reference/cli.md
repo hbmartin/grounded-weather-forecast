@@ -1755,7 +1755,8 @@ by unknown overflow counts as unverified and shows a marker when a series has
 only one value. Its amber trend uses verified points and requires the latest
 point for that series to be verified. The quality delta
 compares verified slices shared by the two newest live evaluations with
-recorded MAE for the selected product. Methods with recorded overflow cannot
+recorded MAE for the selected product. A slice's best MAE there comes only from
+methods scored on at least 80% of that slice's largest case count. Methods with recorded overflow cannot
 win automatic promotion on that evidence. A stored `NaN` or
 infinity in `y_pred` makes the file an invalid score board.
 In the quality history section, `dataset/` in a score path refers to

@@ -101,13 +101,36 @@ $$\gamma = \ln\frac{\text{RH}}{100} + \frac{aT}{b + T},
 T_d = \frac{b\gamma}{a - \gamma}$$
 
 **Sea-level pressure.** The station's `RelPress` is *not* sea-level reduced — it
-reads ≈ `AbsPress` at 1,400 m — so it is reduced explicitly with the
-international barometric formula:
+is `AbsPress` plus a console offset — so `AbsPress` is reduced explicitly with
+the international barometric formula:
 
-$$p_{\text{SL}} = p_{\text{station}}\left(1 - \frac{Lh}{T + Lh + 273.15}\right)^{-5.257},
+$$p_{\text{SL}} = p_{\text{station}}\left(1 - \frac{Lh}{\overline{T}_{24} + Lh + 273.15}\right)^{-5.257},
 \qquad L = 0.0065\ \text{K/m}$$
 
-so that it is comparable with what providers publish as `pressure_sea`. If your
+$h$ is `[station] elevation_m`. $\overline{T}_{24}$ is the mean of the QC-clean
+temperatures in the trailing 24 hours, ending with the current minute
+(`dataset/truth.py::_reduction_temperature`, `_PRESSURE_TEMPERATURE_WINDOW`). It
+looks back only, so an issue-time observation reduces exactly as the same minute
+does in truth. After an outage it averages what the window holds, and a flagged
+temperature no longer removes the pressure beside it.
+
+The window matters because the instantaneous temperature writes its own daily
+cycle into the result. A trailing 12-hour mean still passes $2/\pi$ of that
+cycle; a whole day passes none of it. Measured against five providers' analyses
+at 1,646 m (59 days to 2026-12-21, forecasts up to 6 h ahead):
+
+| Temperature | Daily range of station minus provider | Within-day sd |
+|---|---:|---:|
+| instantaneous | 4.2–4.8 hPa | 2.0–2.2 hPa |
+| 12 h mean | 3.6–4.3 hPa | 1.4–1.7 hPa |
+| mean of now and 12 h ago | 2.0–2.2 hPa | 0.9–1.0 hPa |
+| **24 h mean** | **1.0–1.3 hPa** | **0.7–0.8 hPa** |
+
+The lag costs little: in December the 24 h mean was within 0.13 hPa of the
+instantaneous reading's mean absolute gap. A wrong `elevation_m` costs far more,
+about 11 hPa per 100 m.
+
+The reduction exists so that it is comparable with what providers publish as `pressure_sea`. If your
 station *does* reduce properly, this is wrong for you and the column mapping
 should change.
 

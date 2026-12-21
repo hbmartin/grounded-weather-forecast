@@ -208,6 +208,47 @@ def model_confidence_set(
     return McsResult(survivors=survivors, p_values=p_values)
 
 
+def separated_from_references(
+    built: CollapsedLosses,
+    candidate_id: str,
+    reference_ids: tuple[str, ...],
+    alpha: float = 0.1,
+    n_bootstrap: int = _DEFAULT_BOOTSTRAP,
+    block_length: int | None = None,
+    *,
+    product: str | None = None,
+) -> bool:
+    """Whether the candidate alone survives a two-method MCS with each reference.
+
+    A joint MCS over the candidate and every reference asks a different
+    question. Its statistic is the largest loss above the *set* average, so
+    the references' disagreement among themselves becomes its noise, and a
+    candidate that beats all of them can leave every reference standing. A
+    pair has no third method to add that noise.
+
+    Beating every reference is an intersection-union test: a false promotion
+    needs a false rejection in the pair of the reference that is not worse,
+    so testing each pair at ``alpha`` needs no multiplicity correction. All
+    pairs read the same common cases, those every method in ``built`` scored.
+    """
+    if not reference_ids:
+        return False
+    column = {method_id: index for index, method_id in enumerate(built.method_ids)}
+    for reference_id in reference_ids:
+        pair = (candidate_id, reference_id)
+        result = model_confidence_set(
+            built.losses[:, [column[method_id] for method_id in pair]],
+            pair,
+            alpha=alpha,
+            n_bootstrap=n_bootstrap,
+            block_length=block_length,
+            product=product,
+        )
+        if result.survivors != (candidate_id,):
+            return False
+    return True
+
+
 def _slice_loss(slice_scores: pl.DataFrame) -> pl.Expr:
     """The slice variable's selection loss; absolute error without a label."""
     if "variable" not in slice_scores.columns:

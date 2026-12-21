@@ -55,6 +55,22 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The `mcs` promotion gate tests the candidate against each reference in its own
+  two-method confidence set, instead of all references in one set, where their
+  disagreement with each other could hide a clear winner. On the 2026-12-21
+  live scores this promotes 8 more hourly slices and 3 more daily ones. Gate
+  labels are unchanged.
+- Sea-level pressure is reduced with the trailing 24-hour mean temperature
+  instead of the instantaneous reading, which added a false daily wave of
+  3–4 hPa to the station's pressure. A flagged temperature sample no longer
+  removes the pressure beside it. This changes pressure truth, so rebuild the
+  dataset and rerun the backtests before serving.
+- `config.example.toml` uses the station's confirmed elevation, 1,646 m, and
+  grounded promotion references for humidity, temperature and the daily low.
+- The report's quality delta takes each slice's best MAE only from methods
+  scored on at least 80% of the slice's largest case count. A method that first
+  fitted partway through a run once set the previous best from a few dozen
+  cases and showed a false 10% regression.
 - The maintenance wrapper marks its backtest child as managed
   (`_GWF_MANAGED_BACKTEST`). When a full scratch volume leaves the child
   without an outcome file, it still writes its progress snapshot and probes

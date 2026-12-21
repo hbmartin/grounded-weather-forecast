@@ -44,7 +44,7 @@ approvals valid
 | `timezone` | IANA name | `UTC` | defines the **local day** for daily products and DST handling |
 | `latitude` | float | *required* | decimal degrees, north positive |
 | `longitude` | float | *required* | decimal degrees, east positive |
-| `elevation_m` | float | *required* | metres; used for pressure reduction and neighbour lapse adjustment |
+| `elevation_m` | float | *required* | metres; used for pressure reduction (about 11 hPa per 100 m) and neighbour lapse adjustment. Changing it moves the whole pressure truth series, so it needs a dataset rebuild and fresh backtests, and `[truth_qc] elevation_band_m` is measured from it |
 | `immutable` | bool | `false` | open the DB with `?immutable=1` |
 
 !!! warning "`immutable` must be `false` for a live database"
@@ -410,6 +410,20 @@ Per-variable overrides of the default reference set
 (`best_provider`, `equal_weight`, `damped_grounded_equal_weight`). The leaderboard
 computes columns for the *union* of defaults and overrides, so a pinned
 `skill_vs_equal_weight` column never silently changes meaning.
+
+The list is both the bar a candidate must clear and the pool a failed gate
+serves from. Where raw provider values carry a site bias, name grounded methods
+so the fallback is corrected for the station:
+
+```toml
+[promotion.references]
+humidity_pct = ["grounded_equal_weight"]
+temp_c = ["grounded_equal_weight"]
+temp_min_c = ["grounded_equal_weight"]
+```
+
+Under `mcs` the candidate meets each reference separately, so listing more
+references never hides its advantage; it only adds bars to clear.
 
 Each listed method must be one the engine scores for that variable in every
 product it gates (hourly and daily): registered, and not withheld by

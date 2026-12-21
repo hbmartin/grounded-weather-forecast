@@ -70,7 +70,7 @@ timezone = "America/Los_Angeles"  # YOUR local timezone. "Today's high" means
                                   # the max over the LOCAL calendar day.
 latitude  = 34.2768
 longitude = -117.1692
-elevation_m = 1400.0              # REQUIRED: reduces pressure to sea level and
+elevation_m = 1646.0              # REQUIRED: reduces pressure to sea level and
                                   # anchors the solar-geometry features
 immutable = true                  # true = a static snapshot file
                                   # false = a live database another process writes

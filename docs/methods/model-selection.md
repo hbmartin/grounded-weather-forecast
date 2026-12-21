@@ -98,12 +98,49 @@ averages absolute loss per valid time per method. Comparing methods on different
 case sets is not a comparison.
 
 !!! warning "Scope the matrix to the decision"
-    The MCS is computed over the candidate **plus its references only**, not the
+    The loss matrix covers the candidate **plus its references only**, not the
     whole method pool. This was a fix, and the failure it repaired is instructive:
     intersecting cases over the full pool let a *newly registered, abstaining*
     method shrink the common-case sample, which mechanically widened the
     max-statistic null and demoted four standing winners on 2026-08-04. Adding a
     method that forecasts nothing must not change the verdict on methods that do.
+
+### Candidate against references: one pair at a time
+
+*Implemented in: `reports/mcs.py::separated_from_references`*
+
+The gate does not ask which methods survive together. It runs a two-method MCS
+for the candidate and *each* reference, and promotes only when the candidate is
+the sole survivor of every pair.
+
+One joint set over the candidate and all its references asks a different
+question. $T_{\max}$ is the largest loss above the **set average**, so the
+references' disagreement with each other enters every
+$\widehat{\text{sd}}^\ast_j$, and a candidate far *below* the average
+contributes a negative $t_j$ that the maximum ignores. A clear winner can leave
+every reference standing. On the 2026-12-21 live scores,
+`anchored_inverse_mse` had 30% less humidity error at 1–3 h than the best of
+three references over 1,211 valid times, and the joint set kept all four.
+
+In a pair, $\text{rel}_{i1} = -\text{rel}_{i2}$, so $T_{\max}$ is the
+two-sided statistic of the loss differential and nothing else adds noise.
+Requiring every pair is an **intersection-union test** (Berger 1982): a false
+promotion needs a false rejection in the pair of the reference that is not
+worse, so each pair is tested at $\alpha$ with no multiplicity correction. The
+pairs share one common-case matrix, so all of them are judged on the same cases.
+
+| Simulated advantage (AR(0.9), references that disagree) | Joint set | Pairs |
+|---|---:|---:|
+| none | 0% | 1% |
+| 0.3 sd | 5% | 27% |
+| 0.6 sd | 32% | 75% |
+| 1.0 sd | 98% | 100% |
+
+Share of runs that promote (1,100 hourly times, three references, 60 runs per
+row and 150 for the first). With references that agree, no-advantage runs
+promoted 7% of the time at most. On the live scores the pairs promote 8 more of
+55 hourly slices and 3 more of 19 daily ones, each with 6–30% less backtest loss
+than the reference it replaces.
 
 ---
 
@@ -342,8 +379,8 @@ $$\text{coverage} \ge 0.8, \qquad n \ge 8, \qquad n_{\text{valid\_times}} \ge 8,
 The comparison uses every configured reference. An overflowing reference can
 still supply finite losses when it clears the coverage and sample floors and
 the comparison has at least eight paired valid times. Legacy DM and sequential
-tests pair the candidate with each reference. MCS uses shared cases across the
-full set. Incomplete sequential comparisons assess usable pairs on copies of
+tests pair the candidate with each reference. MCS also tests pairs, on the
+cases the candidate and all its references share. Incomplete sequential comparisons assess usable pairs on copies of
 their betting state. The store advances only when all required comparisons can run.
 
 Then one of three rules (`[promotion] rule`):
@@ -351,7 +388,7 @@ Then one of three rules (`[promotion] rule`):
 | Rule | Condition to promote |
 |---|---|
 | `legacy` | $\text{skill} > 0$ **and** $p_{\text{DM}} < 0.05$ against every reference |
-| `mcs` | candidate **in** the MCS and every reference **out** of it |
+| `mcs` | candidate alone survives a two-method MCS with **each** reference (§1) |
 | `seq_mcs` | e-process wealth $\ge \ln(1/\alpha)$ against every reference |
 
 `mcs` is the code default and the recommended rule; `alpha = 0.1`. A host's
@@ -366,8 +403,8 @@ Gate failures can fall back to the best eligible reference by selection loss, wi
 the flagged reference rows as available on their original issue and valid times
 and check whether that restores the applicable coverage and sample floors.
 This availability check supplies zero additional loss rows to the tests. An
-available pairwise rejection keeps its ordinary gate label. MCS evaluates the
-observed full-set matrix at eight or more shared valid times. A rejection keeps
+available pairwise rejection keeps its ordinary gate label. MCS evaluates its
+pairs on the observed shared matrix at eight or more valid times. A rejection keeps
 `mcs_not_separated`. A favorable result still needs each reference to meet its
 coverage and sample floors. If overflow is the remaining barrier, the decision
 uses `reference_overflow`, but only when the restored valid times also clear

@@ -950,6 +950,44 @@ class TestQualityDeltaLine:
         assert "2.000 -> 1.000" in line
         assert "-50.0%" in line
 
+    @pytest.mark.parametrize(("cases", "change"), [(79, "+0.0%"), (80, "+100.0%")])
+    def test_a_sparsely_scored_method_cannot_set_the_best_mae(
+        self, tmp_path, cases, change
+    ):
+        """A few easy cases once read as a 10% regression in the next run."""
+        config = write_config(tmp_path)
+        lucky = quality_row("evalA", "inverse_covariance") | {"n": cases, "mae": 0.75}
+        older = quality_frame([quality_row("evalA"), lucky]).with_columns(
+            pl.lit(NOW - timedelta(days=1)).alias("evaluation_created_at")
+        )
+        path = ledger_path(config, QUALITY_LEDGER)
+        append_ledger(older, path, QUALITY_LEDGER, now=NOW)
+        append_ledger(
+            quality_frame([quality_row("evalB")]), path, QUALITY_LEDGER, now=NOW
+        )
+        line = quality_delta_line(config)
+        assert line is not None
+        assert change in line
+
+    def test_an_overflowed_method_still_sets_the_case_count(self, tmp_path):
+        """Dropping it first would let a sparse method be its own yardstick."""
+        config = write_config(tmp_path)
+        path = ledger_path(config, QUALITY_LEDGER)
+        for age, evaluation_id in enumerate(("evalB", "evalA")):
+            rows = [
+                quality_row(evaluation_id) | {"n_overflow": 1},
+                quality_row(evaluation_id, "inverse_covariance") | {"n": 10},
+            ]
+            append_ledger(
+                quality_frame(rows).with_columns(
+                    pl.lit(NOW - timedelta(days=age)).alias("evaluation_created_at")
+                ),
+                path,
+                QUALITY_LEDGER,
+                now=NOW,
+            )
+        assert quality_delta_line(config) is None
+
     def test_single_evaluation_is_none(self, tmp_path):
         config = write_config(tmp_path)
         append_ledger(
