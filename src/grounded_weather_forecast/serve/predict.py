@@ -113,6 +113,7 @@ from grounded_weather_forecast.serve.score_pool import (
     FrozenPool,
     PoolContext,
     PoolKey,
+    fails_closed,
 )
 from grounded_weather_forecast.serve.selection import (
     DEGRADED_METHODS,
@@ -1974,9 +1975,9 @@ def _apply_calibration(
                 quantiles,
                 eligible_rows=eligible_rows,
             )
-        except (MixedProvenanceError, CalibrationIntegrityError):
-            raise
-        except (OSError, ValueError, pl.exceptions.PolarsError):
+        except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+            if fails_closed(getattr(dresser, "context", None), exc):
+                raise
             quantile_sources = None
     if recalibrator is not None:
         try:
@@ -1990,10 +1991,9 @@ def _apply_calibration(
                 quantile_sources,
                 eligible_rows=eligible_rows,
             )
-        except (MixedProvenanceError, CalibrationIntegrityError):
-            raise
-        except (OSError, ValueError, pl.exceptions.PolarsError):
-            pass
+        except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+            if fails_closed(getattr(recalibrator, "context", None), exc):
+                raise
     return quantile_sources
 
 

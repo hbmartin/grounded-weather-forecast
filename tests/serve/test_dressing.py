@@ -647,3 +647,69 @@ def test_fails_closed_only_for_managed_or_replayed_contexts():
         assert fails_closed(replace(base, sources={}), fault)
         assert fails_closed(replace(base, frozen={}), fault)
     assert not fails_closed(replace(base, sources={}), ValueError("ordinary"))
+
+
+@pytest.mark.parametrize("exc_type", [MixedProvenanceError, CalibrationIntegrityError])
+def test_apply_calibration_honors_fails_closed_contract(monkeypatch, exc_type):
+    import grounded_weather_forecast.serve.predict as predict_module
+
+    base = PoolContext("ds1", None, pl.DataFrame(), utc(2026, 8, 3), False)
+    chosen = [Selection("equal_weight", "approved", "r1", TruthSemantics.INSTANTANEOUS)]
+    point = np.array([15.0], dtype=np.float64)
+
+    class _Stub:
+        def __init__(self, context: PoolContext | None) -> None:
+            self.context = context
+
+    monkeypatch.setattr(
+        predict_module,
+        "dress_variable",
+        Mock(side_effect=exc_type("dress fault")),
+    )
+    monkeypatch.setattr(
+        predict_module,
+        "recalibrate_variable",
+        Mock(side_effect=exc_type("recal fault")),
+    )
+    # Ordinary contexts (None or plain PoolContext) fall back cleanly.
+    for ordinary in (None, base):
+        assert (
+            predict_module._apply_calibration(
+                _Stub(ordinary),  # type: ignore[arg-type]
+                _Stub(ordinary),  # type: ignore[arg-type]
+                HUMIDITY,
+                TruthSemantics.INSTANTANEOUS,
+                chosen,
+                ["1-3h"],
+                point,
+                [{}],
+                (True,),
+            )
+            is None
+        )
+    # Managed/replayed contexts (sources or frozen) fail closed for both stages.
+    for strict in (replace(base, sources={}), replace(base, frozen={})):
+        with pytest.raises(exc_type, match="dress fault"):
+            predict_module._apply_calibration(
+                _Stub(strict),  # type: ignore[arg-type]
+                None,
+                HUMIDITY,
+                TruthSemantics.INSTANTANEOUS,
+                chosen,
+                ["1-3h"],
+                point,
+                [{}],
+                (True,),
+            )
+        with pytest.raises(exc_type, match="recal fault"):
+            predict_module._apply_calibration(
+                None,
+                _Stub(strict),  # type: ignore[arg-type]
+                HUMIDITY,
+                TruthSemantics.INSTANTANEOUS,
+                chosen,
+                ["1-3h"],
+                point,
+                [{}],
+                (True,),
+            )
