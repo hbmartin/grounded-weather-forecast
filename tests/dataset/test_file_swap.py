@@ -1,12 +1,16 @@
 """Files replaced together: readers see the new set, the old set, or a refusal."""
 
 import json
+import os
+import re
+import stat
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from conftest import unblocked_pipe
 
 from grounded_weather_forecast.dataset import file_swap
 from grounded_weather_forecast.dataset.file_swap import (
@@ -281,8 +285,8 @@ STILL_UNFINISHED = (
 )
 PREVIOUS_MANIFEST_LANDS = ("manifest.json", 3, Landed(OSError("read-only")))
 UNVERIFIED = (
-    "the previous files are back, but whether their manifest is could not be "
-    "checked, so readers see either them or a refusal"
+    "the previous files are back, but their manifest could not be verified, so "
+    "readers see either them or a refusal"
 )
 
 
@@ -542,16 +546,19 @@ def test_a_removal_counts_only_once_the_file_is_gone(tmp_path, monkeypatch, remo
     manifest = tmp_path / "manifest.json"
     fail_renames(monkeypatch, SECOND_FAILS)
     unlink, lstat = Path.unlink, Path.lstat
+    attempted = []
 
     def removing(path, missing_ok=False):  # noqa: FBT002 -- Path.unlink's own
         if path.name != "first.txt":
             return unlink(path, missing_ok=missing_ok)
+        attempted.append(path)
         if removal == "lands":
             unlink(path)
         raise OSError("read-only")
 
     def checking(path, **kwargs):
-        if path.name == "first.txt" and removal == "cannot be checked":
+        """Only the check after the removal fails: the one before linking works."""
+        if path.name == "first.txt" and removal == "cannot be checked" and attempted:
             raise PermissionError("Operation not permitted")
         return lstat(path, **kwargs)
 
@@ -664,6 +671,123 @@ def test_a_failed_manifest_restore_that_cannot_be_identified_keeps_its_copy(
         "manifest.json": PLACEHOLDER,
         "second.txt": "old second.txt",
     }
+
+
+def test_a_manifest_that_cannot_go_back_keeps_its_copy(
+    tmp_path, generation, monkeypatch
+):
+    """The second look finds the placeholder still in place: a known refusal."""
+    files, manifest = generation
+    fail_renames(monkeypatch, SECOND_FAILS, ("manifest.json", 3, OSError("read-only")))
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    (copy,) = raised.value.rollback.copies
+    assert str(raised.value) == (
+        "disk vanished; manifest.json could not be put back, so readers refuse "
+        f"these files until the next publication; their previous copies are kept: {copy}"
+    )
+    assert not raised.value.rollback.manifest_unverified
+    assert copy.read_text() == "old manifest"
+    assert visible(tmp_path) == {
+        "first.txt": "old first.txt",
+        "manifest.json": PLACEHOLDER,
+        "second.txt": "old second.txt",
+    }
+
+
+@pytest.mark.parametrize("lands", [True, False], ids=["landed", "did not land"])
+def test_a_copy_that_cannot_be_checked_is_kept_as_one_that_may_remain(
+    generation, monkeypatch, lands
+):
+    files, manifest = generation
+    restore = PREVIOUS_MANIFEST_LANDS if lands else ("manifest.json", 3, OSError("ro"))
+    fail_renames(monkeypatch, SECOND_FAILS, restore)
+    unidentifiable(monkeypatch, manifest)
+    lstat = Path.lstat
+
+    def checking(path, **kwargs):
+        if path.name.startswith(".manifest.json.") and path.suffix == ".keep":
+            raise PermissionError("Operation not permitted")
+        return lstat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", checking)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    rollback = raised.value.rollback
+    (copy,) = rollback.unverified_copies
+    assert rollback.copies == ()
+    assert str(raised.value) == (
+        f"disk vanished; {UNVERIFIED}; these copies could not be verified and may "
+        f"remain: {copy}"
+    )
+    monkeypatch.undo()
+    if lands:
+        assert not copy.exists()
+        assert manifest.read_text() == "old manifest"
+    else:
+        assert copy.read_text() == "old manifest"
+        assert manifest.read_text() == PLACEHOLDER
+
+
+def a_dangling_link(path):
+    path.unlink()
+    path.symlink_to(path.with_name("missing-target"))
+
+
+def a_link_to_a_file(path):
+    target = path.with_name("elsewhere.txt")
+    target.write_text(path.read_text())
+    path.unlink()
+    path.symlink_to(target)
+
+
+def a_named_pipe(path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no named pipes on this platform")
+    path.unlink()
+    os.mkfifo(path)
+
+
+@pytest.mark.parametrize(
+    ("entry", "make"),
+    [
+        ("manifest.json", a_dangling_link),
+        ("first.txt", a_link_to_a_file),
+        ("manifest.json", a_named_pipe),
+    ],
+    ids=["dangling link at the manifest", "link at a file", "pipe at the manifest"],
+)
+def test_anything_but_a_regular_file_stops_the_swap_unchanged(
+    tmp_path, generation, entry, make
+):
+    """The entry is checked before its copy is linked, on every platform."""
+    files, manifest = generation
+    target = tmp_path / entry
+    make(target)
+    others = [path for path in (*files.values(), manifest) if path != target]
+    before = {path.name: path.read_text() for path in others}
+
+    swap = swap_for(files, manifest)
+    with (
+        unblocked_pipe(target) as opened,
+        pytest.raises(
+            OSError, match=f"expected a regular file at {re.escape(str(target))}"
+        ),
+    ):
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert not opened.is_set()
+    mode = target.lstat().st_mode
+    assert stat.S_ISFIFO(mode) if make is a_named_pipe else stat.S_ISLNK(mode)
+    assert {path.name: path.read_text() for path in others} == before
+    assert not list(tmp_path.glob(".*.keep"))
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 @pytest.fixture

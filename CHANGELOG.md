@@ -542,15 +542,20 @@ adheres to [Semantic Versioning](https://semver.org/).
   the rollback finish instead of leaving the outcome unknown. A retry over a
   publication that failed partway, failing once it has started replacing
   files, says synthetic evaluation still refuses the files, not that the
-  previous ones are back. The manifest in place is read without blocking on
-  it: one that is not a regular file, such as a named pipe, stops the swap
-  with nothing replaced instead of holding the dataset lock that live serving
-  waits on, and one too deeply nested to decode is no placeholder instead of
+  previous ones are back. Only regular files are replaced: every entry is
+  checked before its copy is linked, so one that is not a regular file, such
+  as a named pipe or a symbolic link, stops the swap with nothing replaced.
+  A named pipe used to hold the dataset lock that live serving waits on, and
+  on macOS a dangling symbolic link passed for a missing manifest, so the
+  swap replaced it and a rollback removed it, letting evaluation take the old
+  matrices for legacy ones. The manifest in place is read without blocking on
+  it, and one too deeply nested to decode is no placeholder instead of
   stopping `build-dataset` before `maintain`'s backtest. The previous manifest
   goes back last and is judged by the identity its copy had when linked: a
   rename that reports a failure is checked again, and if the manifest in place
   still cannot be identified, the warning says readers see the previous files
-  or a refusal, and lists the copy only if it is still there. A failure to
+  or a refusal. A copy is listed as kept only while it is still there; one
+  that cannot be checked is kept too and listed as one that may remain. A failure to
   release the lock after the commit is reported as published; before it, an
   ordinary release failure is a note on the swap's own error. An interruption
   always propagates, and one while releasing the lock carries an ordinary swap

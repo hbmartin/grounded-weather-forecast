@@ -490,6 +490,49 @@ class TestBuildDatasetRefreshesSynthetic:
         with dataset_lock(directory, timeout=0):
             pass
 
+    @pytest.mark.parametrize(
+        "later_failure", [False, True], ids=["alone", "with a later failure"]
+    )
+    def test_a_dangling_manifest_link_stops_the_refresh_unchanged(
+        self, tmp_path, config, capsys, monkeypatch, later_failure
+    ):
+        """It is never taken for a missing manifest, so no rollback removes it."""
+        self.backfill(config)
+        directory = config.dataset.dir
+        manifest = directory / "manifest_synthetic.json"
+        manifest.unlink()
+        manifest.symlink_to(directory / "missing.json")
+        matrices = {
+            path: path.read_bytes() for path in directory.glob("*_synthetic.parquet")
+        }
+        if later_failure:
+            replace = Path.replace
+
+            def failing(source, target):
+                if Path(target).name == "daily_matrix_synthetic.parquet":
+                    raise OSError("simulated rename failure")
+                return replace(source, target)
+
+            monkeypatch.setattr(Path, "replace", failing)
+        capsys.readouterr()
+
+        assert self.build(tmp_path) == 0
+
+        assert (
+            f"synthetic matrices not refreshed: expected a regular file at {manifest}; "
+            "the previous synthetic files are unchanged"
+        ) in capsys.readouterr().err
+        monkeypatch.undo()
+        assert manifest.is_symlink()
+        assert not manifest.exists()
+        assert {
+            path: path.read_bytes() for path in directory.glob("*_synthetic.parquet")
+        } == matrices
+        assert not self.copies(config)
+        for product in ("hourly", "daily"):
+            with pytest.raises(ValueError, match="dangling link"):
+                evaluation_snapshot(directory, product, "synthetic")
+
     def test_a_manifest_too_deeply_nested_to_decode_is_replaced(
         self, tmp_path, config, capsys
     ):
@@ -1134,6 +1177,25 @@ class TestBackfillCommand:
         assert not list(directory.glob(".*.keep"))
         for product in ("hourly", "daily"):
             assert evaluation_snapshot(directory, product, "synthetic") is not None
+
+    @pytest.mark.usefixtures("fetched")
+    def test_a_dangling_manifest_link_is_not_published(self, tmp_path, capsys):
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 0
+        directory = tmp_path / "data"
+        manifest = directory / "manifest_synthetic.json"
+        manifest.unlink()
+        manifest.symlink_to(directory / "missing.json")
+        capsys.readouterr()
+
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 1
+
+        assert capsys.readouterr().out.startswith(
+            f"backfill not published: expected a regular file at {manifest}; "
+            "the previous synthetic files are unchanged"
+        )
+        assert manifest.is_symlink()
+        assert not manifest.exists()
+        assert not list(directory.glob(".*.keep"))
 
     @pytest.mark.parametrize("retry", ["replaces nothing", "puts everything back"])
     def test_a_retry_over_an_unfinished_publication_says_readers_still_refuse(

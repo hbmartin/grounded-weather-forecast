@@ -134,20 +134,21 @@ def minute_series(start, count, step_seconds=60):
 
 @contextmanager
 def unblocked_pipe(pipe: Path, after: float = 10.0) -> Iterator[threading.Event]:
-    """Open ``pipe`` for writing once ``after`` seconds pass, freeing a stuck reader.
+    """From ``after`` seconds on, open ``pipe`` for writing to free a stuck reader.
 
     A test that must never block on a named pipe fails instead of hanging the
-    suite: the yielded event is set if the pipe had to be opened.
+    suite: the yielded event is set once a writer opened the pipe, which
+    without blocking succeeds only while a reader has it open.
     """
     done, opened = threading.Event(), threading.Event()
 
     def watch() -> None:
         if done.wait(after):
             return
-        opened.set()
         while not done.is_set():
-            with suppress(OSError):  # no reader yet, or the pipe is gone
+            with suppress(OSError):  # no reader, or the pipe is gone
                 os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+                opened.set()
             done.wait(0.1)
 
     watcher = threading.Thread(target=watch, daemon=True)
