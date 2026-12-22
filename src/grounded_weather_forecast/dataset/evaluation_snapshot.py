@@ -4,7 +4,11 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
-from grounded_weather_forecast.dataset.matrix import _file_digest, matrix_path
+from grounded_weather_forecast.dataset.matrix import (
+    INCOMPLETE_PUBLICATION,
+    _file_digest,
+    matrix_path,
+)
 
 
 def evaluation_snapshot(
@@ -13,7 +17,8 @@ def evaluation_snapshot(
     """Legacy matrices without metadata retain the historical outcome rules.
 
     Callers hold the pipeline lock while loading inputs and this metadata.
-    Invalid input integrity is an error. Missing or invalid maturity-only clocks
+    Invalid input integrity is an error, and so is the placeholder of a
+    publication that has not committed. Missing or invalid maturity-only clocks
     cannot grant awaiting_truth, but never prevent ordinary scoring.
     """
     path = directory / (
@@ -28,6 +33,10 @@ def evaluation_snapshot(
             return None
         raise ValueError(f"snapshot manifest is a dangling link: {path}") from None
     try:
+        if INCOMPLETE_PUBLICATION in raw:
+            started = raw[INCOMPLETE_PUBLICATION]
+            msg = f"the publication started at {started} has not committed"
+            raise ValueError(msg)
         inputs = {f"{product}_matrix": matrix_path(directory, product, source)}
         if truth_minute:
             inputs["truth_minute"] = directory / "truth_minute.parquet"

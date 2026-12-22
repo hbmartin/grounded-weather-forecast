@@ -515,13 +515,26 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - `build-dataset` rebuilds the synthetic matrices from the stored backfill
-  archive against the truth it just built, without fetching. They join station
-  truth, so a truth change such as the station elevation reached them only at
-  the next `backfill`: after the 1,646 m deploy their station pressure still
-  averaged about 985 hPa against 1,013–1,016 hPa from their forecast sources. A failed
-  rebuild, even one that fails partway through replacing the files, puts the
-  previous matrices back and warns on stderr; the command still exits 0, since
-  the live dataset is already written.
+  archive on the live build's own station read: its quarantined labels,
+  issue-time observation features and snapshot clock. It fetches nothing and
+  leaves the archive as it is; the new manifest records the archive's existing
+  rows and digest. The matrices join station truth, so a truth change such as
+  the station elevation reached them only at the next `backfill`: after the
+  1,646 m deploy their station pressure still averaged about 985 hPa against
+  1,013–1,016 hPa from their forecast sources. Every failure, from an
+  unreadable archive to a cleanup that leaves a file behind, is a warning on
+  stderr. The command still exits 0, since the live dataset is already written.
+- Synthetic matrices are published all together or not at all, by
+  `build-dataset` and `backfill` alike. A placeholder `manifest_synthetic.json`
+  goes in before the first replacement and synthetic evaluation refuses it, so
+  matrices left without their manifest are no longer scored as legacy data. A
+  failure partway, or an interruption, puts the previous files back under the
+  same lock. A file that cannot be put back keeps a `.keep` copy of its previous
+  bytes, and the placeholder stays until the next publication. `backfill` exits
+  1 when its publication fails.
+- `backfill` labels its synthetic matrices with the truth quarantine, as the
+  live build does, and fetches a model named twice in `--models` only once
+  instead of archiving each of its rows twice.
 - `publish` refuses a `--recovery-methods` value naming no method (empty,
   blank or only commas) as a usage error, exit 2, before anything is
   published. It used to report a detached recovery as scheduled and exit 0,

@@ -4,9 +4,7 @@ import argparse
 import errno
 import json
 import os
-import secrets
 import shutil
-import sqlite3
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -60,6 +58,10 @@ from grounded_weather_forecast.status import (
 if TYPE_CHECKING:
     from grounded_weather_forecast.backtest.score_storage import ScoreTempCleanup
     from grounded_weather_forecast.backtest.skip import SkipRecord, UndecidedEntry
+    from grounded_weather_forecast.dataset.matrix import (
+        StationTruth,
+        SyntheticMatrices,
+    )
     from grounded_weather_forecast.journal_pipeline import Scope
     from grounded_weather_forecast.reports.approval_report import ApprovalReport
     from grounded_weather_forecast.reports.eprocess import EProcessStore
@@ -520,98 +522,66 @@ def _reclaim_score_stages(config: Config) -> None:
 
 
 def _cmd_build_dataset(config: Config) -> int:
-    from grounded_weather_forecast.dataset.matrix import write_dataset  # noqa: PLC0415
+    from grounded_weather_forecast.dataset.matrix import (  # noqa: PLC0415
+        write_live_dataset,
+    )
 
     _reclaim_score_stages(config)
-    manifest = write_dataset(config)
+    live = write_live_dataset(config)
+    manifest = live.manifest
     print(f"dataset fingerprint: {manifest.fingerprint}")
     print(f"sources: {', '.join(manifest.sources) or '<none>'}")
     print(f"snapshots: {manifest.snapshots}")
     for name, info in manifest.files.items():
         print(f"  {name}: {info.rows} rows ({info.sha256_16})")
-    _refresh_synthetic_matrices(config)
+    _refresh_synthetic_matrices(config, live.truth)
     return 0
 
 
-_SYNTHETIC_ARCHIVE = "forecasts_long_synthetic.parquet"
-_SYNTHETIC_MANIFEST = "manifest_synthetic.json"
-
-# Each destination with a hard link to its previous bytes, or None if it had none.
-type _KeptGeneration = dict[Path, Path | None]
-
-
-def _refresh_synthetic_matrices(config: Config) -> None:
-    """Rebuild the synthetic matrices from the stored archive against current truth.
+def _refresh_synthetic_matrices(config: Config, truth: "StationTruth") -> None:
+    """Rebuild the stored synthetic matrices on the live build's truth.
 
     Only ``backfill`` adds forecasts to the archive, but the matrices also join
     station truth, so a change to truth (the station elevation, the pressure
     reduction, QC) left them on the old truth until the next backfill. Nothing
-    is fetched. The rebuild replaces its files one at a time, so a failure puts
-    the whole previous generation back, and the live build stands either way:
-    a scheduled backtest needs only the live dataset.
+    is fetched and the archive is only read. Every failure is a warning: the
+    live dataset is already published, and a scheduled backtest needs only it.
     """
+    from grounded_weather_forecast.dataset.file_swap import (  # noqa: PLC0415
+        FileSwapError,
+    )
     from grounded_weather_forecast.dataset.matrix import (  # noqa: PLC0415
-        write_synthetic_matrix,
+        refresh_synthetic_matrices,
     )
 
-    archive = config.dataset.dir / _SYNTHETIC_ARCHIVE
-    if not archive.exists():
-        return
-    kept: _KeptGeneration = {}
     try:
-        _keep_synthetic_generation(config.dataset.dir, kept)
-        no_new_rows = pl.scan_parquet(archive, glob=False).head(0).collect()
-        path, rows = write_synthetic_matrix(config, no_new_rows)
-    except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as exc:
-        restored = _restore_synthetic_generation(config.dataset.dir, kept)
-        print(f"synthetic matrices not refreshed: {exc}{restored}", file=sys.stderr)
+        written = refresh_synthetic_matrices(config, truth)
+    except (FileSwapError,) as exc:  # noqa: B013 -- says what was put back
+        print(f"synthetic matrices not refreshed: {_with_notes(exc)}", file=sys.stderr)
         return
-    finally:
-        for link in kept.values():
-            if link is not None:
-                link.unlink(missing_ok=True)
-    print(f"synthetic matrix: {rows} rows -> {path}")
-
-
-def _synthetic_generation(directory: Path) -> tuple[Path, ...]:
-    from grounded_weather_forecast.dataset.matrix import matrix_path  # noqa: PLC0415
-
-    return (
-        matrix_path(directory, "hourly", "synthetic"),
-        matrix_path(directory, "daily", "synthetic"),
-        directory / _SYNTHETIC_ARCHIVE,
-        directory / _SYNTHETIC_MANIFEST,
-    )
-
-
-def _keep_synthetic_generation(directory: Path, kept: _KeptGeneration) -> None:
-    """Hard-link each synthetic file, so a failed rebuild can put it back."""
-    for path in _synthetic_generation(directory):
-        if not path.exists():
-            kept[path] = None
-            continue
-        link = path.with_name(f".{path.name}.{secrets.token_hex(8)}.keep")
-        os.link(path, link)
-        kept[path] = link
-
-
-def _restore_synthetic_generation(directory: Path, kept: _KeptGeneration) -> str:
-    """Put the kept generation back; describe a restore that failed."""
-    from grounded_weather_forecast.storage import dataset_lock  # noqa: PLC0415
-
-    try:
-        with dataset_lock(directory):
-            for path, link in kept.items():
-                if link is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    link.replace(path)
-    except OSError as exc:
-        return (
-            f"; restoring the previous ones also failed ({exc}), so synthetic "
-            "evaluation refuses them until the next build-dataset or backfill"
+    except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+        print(
+            f"synthetic matrices not refreshed: {_with_notes(exc)}; "
+            "the previous synthetic files are unchanged",
+            file=sys.stderr,
         )
-    return ""
+        return
+    if written is not None:
+        _print_synthetic_matrices(written)
+
+
+def _print_synthetic_matrices(written: "SyntheticMatrices") -> None:
+    print(f"synthetic matrix: {written.rows} rows -> {written.path}")
+    if written.leftovers:
+        leftovers = ", ".join(map(str, written.leftovers))
+        print(
+            f"synthetic matrices published; could not remove {leftovers}",
+            file=sys.stderr,
+        )
+
+
+def _with_notes(error: BaseException) -> str:
+    return "; ".join((str(error), *getattr(error, "__notes__", ())))
 
 
 def _split_csv(raw: str) -> tuple[str, ...]:
@@ -755,6 +725,9 @@ def _cmd_backfill(config: Config, args: argparse.Namespace) -> int:
     from grounded_weather_forecast.dataset.backfill_dynamical import (  # noqa: PLC0415
         DynamicalBackfillError,
     )
+    from grounded_weather_forecast.dataset.file_swap import (  # noqa: PLC0415
+        FileSwapError,
+    )
     from grounded_weather_forecast.dataset.matrix import (  # noqa: PLC0415
         write_synthetic_matrix,
     )
@@ -767,7 +740,8 @@ def _cmd_backfill(config: Config, args: argparse.Namespace) -> int:
             case "dynamical":
                 long_frame = _dynamical_long(config, args, end)
             case _:
-                models = _split_csv(args.models)
+                # A repeated model would fetch, and archive, every row twice.
+                models = tuple(dict.fromkeys(_split_csv(args.models)))
                 long_frame = backfill_long(
                     config,
                     end,
@@ -778,10 +752,14 @@ def _cmd_backfill(config: Config, args: argparse.Namespace) -> int:
     except (BackfillError, DynamicalBackfillError, OSError, ValueError) as exc:
         print(f"backfill failed: {exc}")
         return 1
-    path, rows = write_synthetic_matrix(config, long_frame)
+    try:
+        written = write_synthetic_matrix(config, long_frame)
+    except (FileSwapError,) as exc:  # noqa: B013 -- says what was put back
+        print(f"backfill not published: {_with_notes(exc)}")
+        return 1
     print(f"backfilled {long_frame.height} forecast points")
     print(f"sources: {', '.join(sorted(long_frame['source'].unique().to_list()))}")
-    print(f"synthetic matrix: {rows} rows -> {path}")
+    _print_synthetic_matrices(written)
     return 0
 
 

@@ -858,7 +858,7 @@ def test_a_dataset_build_reclaims_abandoned_stages_before_it_writes(
     def full(_config):
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(matrix, "write_dataset", full)
+    monkeypatch.setattr(matrix, "write_live_dataset", full)
     try:
         with pytest.raises(OSError, match="No space left"):
             cli.main(["--config", str(tmp_path / "config.toml"), "build-dataset"])
@@ -874,7 +874,7 @@ def _build_on_a_full_volume(tmp_path, monkeypatch):
     def full(_config):
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(matrix, "write_dataset", full)
+    monkeypatch.setattr(matrix, "write_live_dataset", full)
     with pytest.raises(OSError, match="No space left"):
         cli.main(["--config", str(tmp_path / "config.toml"), "build-dataset"])
 

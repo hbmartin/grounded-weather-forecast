@@ -9,11 +9,14 @@ aggregates (``ewagg__*``).
 """
 
 import hashlib
+import io
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
+from typing import Final
 
 import numpy as np
 import polars as pl
@@ -50,6 +53,7 @@ from grounded_weather_forecast.dataset.ensembles import (
     load_ensembles,
     load_ensembles_daily,
 )
+from grounded_weather_forecast.dataset.file_swap import FileSwap
 from grounded_weather_forecast.dataset.neighbor_obs import (
     active_neighbor_obs,
     neighbor_features,
@@ -750,8 +754,20 @@ class DatasetPaths:
         )
 
 
+SYNTHETIC_ARCHIVE: Final = "forecasts_long_synthetic.parquet"
+SYNTHETIC_MANIFEST: Final = "manifest_synthetic.json"
+# The key of the placeholder manifest a synthetic publication puts in place
+# before its first replacement. It vouches for no file, so evaluation refuses
+# the synthetic matrices until the publication commits or is rolled back.
+INCOMPLETE_PUBLICATION: Final = "incomplete_publication"
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
 def _file_digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    return _digest(path.read_bytes())
 
 
 @dataclass(frozen=True, slots=True)
@@ -786,6 +802,30 @@ class DatasetManifest:
         )
 
 
+def _dataset_manifest(
+    files: dict[str, FileInfo],
+    *,
+    sources: tuple[str, ...],
+    snapshots: int,
+    truth_snapshot_at: datetime | None,
+) -> DatasetManifest:
+    """The manifest of ``files``; its fingerprint covers their rows and digests."""
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {name: [info.rows, info.sha256_16] for name, info in files.items()},
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()[:16]
+    return DatasetManifest(
+        created_at=datetime.now(tz=timezone.utc).isoformat(),
+        sources=sources,
+        snapshots=snapshots,
+        files=files,
+        fingerprint=fingerprint,
+        truth_snapshot_at=truth_snapshot_at.isoformat() if truth_snapshot_at else None,
+    )
+
+
 def _publish_dataset(
     frames: Mapping[str, tuple[Path, pl.DataFrame]],
     manifest_path: Path,
@@ -806,21 +846,11 @@ def _publish_dataset(
                 rows=frame.height,
                 sha256_16=_file_digest(temporary),
             )
-        fingerprint = hashlib.sha256(
-            json.dumps(
-                {name: [info.rows, info.sha256_16] for name, info in files.items()},
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()[:16]
-        manifest = DatasetManifest(
-            created_at=datetime.now(tz=timezone.utc).isoformat(),
+        manifest = _dataset_manifest(
+            files,
             sources=sources,
             snapshots=snapshots,
-            files=files,
-            fingerprint=fingerprint,
-            truth_snapshot_at=truth_snapshot_at.isoformat()
-            if truth_snapshot_at
-            else None,
+            truth_snapshot_at=truth_snapshot_at,
         )
         staged_manifest = stage_text(manifest.to_json(), manifest_path)
         with dataset_lock(manifest_path.parent, timeout=-1):
@@ -870,29 +900,65 @@ def active_ensembles_daily(config: Config) -> pl.DataFrame | None:
     ).with_columns(_compatible_exceedance(config))
 
 
-def write_dataset(config: Config) -> DatasetManifest:
-    """Run the full dataset build and persist parquet artifacts + manifest."""
-    paths = DatasetPaths.in_dir(config.dataset.dir)
-    config.dataset.dir.mkdir(parents=True, exist_ok=True)
+@dataclass(frozen=True, slots=True)
+class StationTruth:
+    """One read of the station database, labelled as every matrix of a build uses it.
 
+    ``hourly`` and ``daily`` carry the truth quarantine. ``causal_minute`` is
+    the past-only QC'd series that issue-time observation features come from,
+    and ``snapshot_at`` is when the read began.
+    """
+
+    minute: pl.DataFrame
+    hourly: pl.DataFrame
+    daily: pl.DataFrame
+    causal_minute: pl.DataFrame
+    snapshot_at: datetime
+
+
+def read_station_truth(config: Config) -> StationTruth:
+    """Read the station once: QC, aggregate, then quarantine temperature labels."""
     channels = sorted(set(config.station.columns.values()))
-    truth_snapshot_at = datetime.now(tz=timezone.utc)
+    snapshot_at = datetime.now(tz=timezone.utc)
     observations = read_observations(config.station)
     flagged = apply_qc(observations, config.qc, channels)
     causal_flagged = apply_causal_qc(observations, config.qc, channels)
     minute = truth_minute(flagged, config)
     causal_minute = truth_minute(causal_flagged, config)
-    hourly_truth = truth_hourly(minute, config)
-    daily_truth = truth_daily(minute, config)
     hourly_truth, daily_truth, quarantined_days = apply_truth_quarantine(
-        hourly_truth, daily_truth, config
+        truth_hourly(minute, config), truth_daily(minute, config), config
     )
     if quarantined_days:
         print(
             f"truth quarantine: temperature labels nulled on {quarantined_days} "
             "day(s) under a latched station-drift verdict (truth_qc.json)"
         )
+    return StationTruth(
+        minute=minute,
+        hourly=hourly_truth,
+        daily=daily_truth,
+        causal_minute=causal_minute,
+        snapshot_at=snapshot_at,
+    )
 
+
+@dataclass(frozen=True, slots=True)
+class LiveDataset:
+    manifest: DatasetManifest
+    truth: StationTruth
+
+
+def write_dataset(config: Config) -> DatasetManifest:
+    """Run the full dataset build and persist parquet artifacts + manifest."""
+    return write_live_dataset(config).manifest
+
+
+def write_live_dataset(config: Config) -> LiveDataset:
+    """Build and publish the live dataset; keep the station truth it labelled."""
+    paths = DatasetPaths.in_dir(config.dataset.dir)
+    config.dataset.dir.mkdir(parents=True, exist_ok=True)
+
+    truth = read_station_truth(config)
     archive = read_forecast_archive(config.forecasts)
     hourly_long = archive.hourly
     daily_long_frame = archive.daily
@@ -903,8 +969,8 @@ def write_dataset(config: Config) -> DatasetManifest:
     hourly_matrix = build_hourly_matrix(
         hourly_long,
         snapshots,
-        hourly_truth,
-        causal_minute,
+        truth.hourly,
+        truth.causal_minute,
         config,
         ensembles=ensembles,
         neighbors=active_neighbor_obs(config),
@@ -913,22 +979,22 @@ def write_dataset(config: Config) -> DatasetManifest:
         daily_long_frame,
         snapshots,
         hourly_matrix,
-        daily_truth,
+        truth.daily,
         config,
         ensembles_daily=active_ensembles_daily(config),
     )
 
     frames: dict[str, tuple[Path, pl.DataFrame]] = {
-        "truth_minute": (paths.truth_minute, minute),
-        "truth_hourly": (paths.truth_hourly, hourly_truth),
-        "truth_daily": (paths.truth_daily, daily_truth),
+        "truth_minute": (paths.truth_minute, truth.minute),
+        "truth_hourly": (paths.truth_hourly, truth.hourly),
+        "truth_daily": (paths.truth_daily, truth.daily),
         "forecasts_long": (paths.forecasts_long, hourly_long),
         "daily_long": (paths.daily_long, daily_long_frame),
         "minutely_long": (paths.minutely_long, minutely_long),
         "hourly_matrix": (paths.hourly_matrix, hourly_matrix),
         "daily_matrix": (paths.daily_matrix, daily_matrix),
     }
-    return _publish_dataset(
+    manifest = _publish_dataset(
         frames,
         paths.manifest,
         sources=(
@@ -937,8 +1003,9 @@ def write_dataset(config: Config) -> DatasetManifest:
             else ()
         ),
         snapshots=snapshots.height,
-        truth_snapshot_at=truth_snapshot_at,
+        truth_snapshot_at=truth.snapshot_at,
     )
+    return LiveDataset(manifest=manifest, truth=truth)
 
 
 def build_truth(
@@ -1008,7 +1075,7 @@ def merged_synthetic_long(config: Config, synthetic_long: pl.DataFrame) -> pl.Da
     idempotent. The provenance wall is untouched — everything here is
     ``synthetic``.
     """
-    existing_path = config.dataset.dir / "forecasts_long_synthetic.parquet"
+    existing_path = config.dataset.dir / SYNTHETIC_ARCHIVE
     if not existing_path.exists():
         return synthetic_long
     existing = pl.read_parquet(existing_path, glob=False)
@@ -1019,49 +1086,145 @@ def merged_synthetic_long(config: Config, synthetic_long: pl.DataFrame) -> pl.Da
     )
 
 
+@dataclass(frozen=True, slots=True)
+class SyntheticMatrices:
+    """A published synthetic generation: the hourly matrix and its row count.
+
+    ``leftovers`` lists staged files or recovery copies cleanup could not
+    remove; the publication itself succeeded.
+    """
+
+    path: Path
+    rows: int
+    leftovers: tuple[Path, ...] = ()
+
+
 def write_synthetic_matrix(
     config: Config, synthetic_long: pl.DataFrame
-) -> tuple[Path, int]:
+) -> SyntheticMatrices:
     """Build and persist the synthetic hourly matrix from a backfill long frame.
 
     Snapshot times come from the backfill's own synthetic fetch times, since a
     backfilled archive has no ``forecast_runs`` rows to anchor to. New rows
-    merge with any previously stored synthetic archive.
+    merge with any previously stored synthetic archive, and the labels carry
+    the same truth quarantine as the live build's.
     """
     synthetic_long = merged_synthetic_long(config, synthetic_long)
-    truth_snapshot_at = datetime.now(tz=timezone.utc)
-    observations = read_observations(config.station)
-    _, hourly_truth, daily_truth = build_truth(config, observations=observations)
-    causal_minute = build_observation_features(config, observations=observations)
+    return _write_synthetic(
+        config, synthetic_long, read_station_truth(config), archive=None
+    )
+
+
+def refresh_synthetic_matrices(
+    config: Config, truth: StationTruth
+) -> SyntheticMatrices | None:
+    """Rebuild the synthetic matrices from the stored archive against ``truth``.
+
+    ``build-dataset`` passes the live build's own station truth, so both
+    provenances share its quarantined labels, observation features and read
+    clock. The archive is only read: the new manifest records its existing
+    rows and digest. ``None`` when there is no archive.
+    """
+    archive = config.dataset.dir / SYNTHETIC_ARCHIVE
+    try:
+        data = archive.read_bytes()
+    except (FileNotFoundError,):  # noqa: B013 -- no backfill, nothing to refresh
+        return None
+    synthetic_long = pl.read_parquet(io.BytesIO(data))
+    recorded = FileInfo(rows=synthetic_long.height, sha256_16=_digest(data))
+    return _write_synthetic(config, synthetic_long, truth, archive=(archive, recorded))
+
+
+def _write_synthetic(
+    config: Config,
+    synthetic_long: pl.DataFrame,
+    truth: StationTruth,
+    *,
+    archive: tuple[Path, FileInfo] | None,
+) -> SyntheticMatrices:
+    """Publish matrices built from ``synthetic_long``.
+
+    ``archive`` names an archive left as it is; without one ``synthetic_long``
+    is published as the archive.
+    """
     snapshots = (
         synthetic_long.select(pl.col("fetched_at").alias("issue_time"))
         .unique()
         .sort("issue_time")
     )
     matrix = build_hourly_matrix(
-        synthetic_long, snapshots, hourly_truth, causal_minute, config
+        synthetic_long, snapshots, truth.hourly, truth.causal_minute, config
     )
-    config.dataset.dir.mkdir(parents=True, exist_ok=True)
-    path = matrix_path(config.dataset.dir, "hourly", SourceKind.SYNTHETIC.value)
-    daily_matrix = _synthetic_daily_matrix(matrix, daily_truth, config)
-    _publish_dataset(
-        {
-            "hourly_matrix": (path, matrix),
-            "daily_matrix": (
-                matrix_path(config.dataset.dir, "daily", SourceKind.SYNTHETIC.value),
-                daily_matrix,
-            ),
-            "forecasts_long": (
-                config.dataset.dir / "forecasts_long_synthetic.parquet",
-                synthetic_long,
-            ),
-        },
-        config.dataset.dir / "manifest_synthetic.json",
+    directory = config.dataset.dir
+    directory.mkdir(parents=True, exist_ok=True)
+    path = matrix_path(directory, "hourly", SourceKind.SYNTHETIC.value)
+    frames: dict[str, tuple[Path, pl.DataFrame]] = {
+        "hourly_matrix": (path, matrix),
+        "daily_matrix": (
+            matrix_path(directory, "daily", SourceKind.SYNTHETIC.value),
+            _synthetic_daily_matrix(matrix, truth.daily, config),
+        ),
+    }
+    unchanged: dict[str, tuple[Path, FileInfo]] = {}
+    if archive is None:
+        frames["forecasts_long"] = (directory / SYNTHETIC_ARCHIVE, synthetic_long)
+    else:
+        unchanged["forecasts_long"] = archive
+    leftovers = _publish_synthetic(
+        frames,
+        unchanged,
+        directory / SYNTHETIC_MANIFEST,
         sources=matrix_sources(matrix),
         snapshots=snapshots.height,
-        truth_snapshot_at=truth_snapshot_at,
+        truth_snapshot_at=truth.snapshot_at,
     )
-    return path, matrix.height
+    return SyntheticMatrices(path=path, rows=matrix.height, leftovers=leftovers)
+
+
+def _publish_synthetic(
+    frames: Mapping[str, tuple[Path, pl.DataFrame]],
+    unchanged: Mapping[str, tuple[Path, FileInfo]],
+    manifest_path: Path,
+    *,
+    sources: tuple[str, ...],
+    snapshots: int,
+    truth_snapshot_at: datetime,
+) -> tuple[Path, ...]:
+    """Publish the synthetic files all together or not at all.
+
+    ``unchanged`` files are recorded in the manifest as they are and checked,
+    under the lock, to still have the recorded bytes. A placeholder manifest
+    keeps evaluation away from a publication that fails partway (see
+    ``file_swap``). Returns what cleanup could not remove.
+    """
+    swap = FileSwap(manifest_path)
+    try:
+        files: dict[str, FileInfo] = {}
+        for name, (path, frame) in frames.items():
+            temporary = swap.add(path, stage_parquet(frame, path))
+            files[name] = FileInfo(rows=frame.height, sha256_16=_file_digest(temporary))
+        files |= {name: info for name, (_, info) in unchanged.items()}
+        manifest = _dataset_manifest(
+            files,
+            sources=sources,
+            snapshots=snapshots,
+            truth_snapshot_at=truth_snapshot_at,
+        )
+    except BaseException as exc:
+        if leftovers := swap.discard():
+            exc.add_note(f"could not remove {', '.join(map(str, leftovers))}")
+        raise
+    placeholder = json.dumps({INCOMPLETE_PUBLICATION: manifest.created_at})
+    return swap.commit(
+        manifest.to_json(), placeholder, check=partial(_require_unchanged, unchanged)
+    )
+
+
+def _require_unchanged(unchanged: Mapping[str, tuple[Path, FileInfo]]) -> None:
+    for name, (path, info) in unchanged.items():
+        if _file_digest(path) != info.sha256_16:
+            msg = f"{name} changed while the synthetic matrices were rebuilt"
+            raise ValueError(msg)
 
 
 def matrix_sources(frame: pl.DataFrame) -> tuple[str, ...]:
