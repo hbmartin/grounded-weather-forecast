@@ -58,6 +58,7 @@ from grounded_weather_forecast.status import (
 if TYPE_CHECKING:
     from grounded_weather_forecast.backtest.score_storage import ScoreTempCleanup
     from grounded_weather_forecast.backtest.skip import SkipRecord, UndecidedEntry
+    from grounded_weather_forecast.dataset.file_swap import FileSwapError
     from grounded_weather_forecast.dataset.matrix import (
         StationTruth,
         SyntheticMatrices,
@@ -557,7 +558,7 @@ def _refresh_synthetic_matrices(config: Config, truth: "StationTruth") -> None:
     try:
         written = refresh_synthetic_matrices(config, truth)
     except (FileSwapError,) as exc:  # noqa: B013 -- says what was put back
-        print(f"synthetic matrices not refreshed: {_with_notes(exc)}", file=sys.stderr)
+        print(_swap_failure("synthetic matrices not refreshed", exc), file=sys.stderr)
         return
     except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
         print(
@@ -568,6 +569,12 @@ def _refresh_synthetic_matrices(config: Config, truth: "StationTruth") -> None:
         return
     if written is not None:
         _print_synthetic_matrices(written)
+
+
+def _swap_failure(failed: str, error: "FileSwapError") -> str:
+    """A failed swap's message, led by ``failed`` only when its outcome is known."""
+    known = error.rollback.outcome_known
+    return f"{failed if known else 'synthetic publication outcome unknown'}: {_with_notes(error)}"
 
 
 def _print_synthetic_matrices(written: "SyntheticMatrices") -> None:
@@ -760,7 +767,7 @@ def _cmd_backfill(config: Config, args: argparse.Namespace) -> int:
     try:
         written = write_synthetic_matrix(config, long_frame)
     except (FileSwapError,) as exc:  # noqa: B013 -- says what was put back
-        print(f"backfill not published: {_with_notes(exc)}")
+        print(_swap_failure("backfill not published", exc))
         return 1
     except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as exc:
         print(

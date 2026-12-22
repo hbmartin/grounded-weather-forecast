@@ -1073,8 +1073,23 @@ _FORECAST_KEY: Final = ("source", "fetched_at", "valid_time")
 
 
 def _unique_forecasts(frame: pl.DataFrame) -> pl.DataFrame:
-    """One row per forecast key, the last stored winning, in key order."""
+    """One row per forecast key, the last stored winning, in key order.
+
+    The key leaves out ``source_kind``, so a live row could replace a
+    synthetic one and hide the mix from the provenance check that follows:
+    every row must be synthetic before any is dropped.
+    """
+    _require_synthetic(frame)
     return frame.unique(subset=list(_FORECAST_KEY), keep="last").sort(*_FORECAST_KEY)
+
+
+def _require_synthetic(frame: pl.DataFrame) -> None:
+    if (
+        frame.height
+        and (kind := assert_single_kind(frame)) != SourceKind.SYNTHETIC.value
+    ):
+        msg = f"synthetic forecasts include {kind} rows"
+        raise MixedProvenanceError(msg)
 
 
 def merged_synthetic_long(config: Config, synthetic_long: pl.DataFrame) -> pl.DataFrame:
