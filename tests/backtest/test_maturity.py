@@ -21,6 +21,7 @@ from grounded_weather_forecast.backtest.splits import (
     hourly_truth_known_at,
 )
 from grounded_weather_forecast.dataset.evaluation_snapshot import evaluation_snapshot
+from grounded_weather_forecast.dataset.matrix import INCOMPLETE_PUBLICATION
 from grounded_weather_forecast.serve import selection
 
 
@@ -329,6 +330,33 @@ def test_virtual_synthetic_issues_do_not_invalidate_scored_inputs(tmp_path):
         config, matrix["issue_time"].min() + timedelta(days=2), source="synthetic"
     )
     assert cli._cmd_backtest(config, request(source="synthetic")).exit_code == 0
+
+
+@pytest.mark.parametrize("manifest", ["placeholder", "absent"])
+def test_an_uncommitted_synthetic_publication_is_never_scored(
+    tmp_path, capsys, manifest
+):
+    """Matrices published without their manifest were scored as legacy data."""
+    config = write_config(tmp_path)
+    config = replace(config, backtest=replace(config.backtest, initial_train_days=1))
+    config.dataset.dir.mkdir()
+    matrix = synthetic_hourly_matrix(days=4, max_lead=3, source_kind="synthetic")
+    matrix.write_parquet(config.dataset.dir / "hourly_matrix_synthetic.parquet")
+    if manifest == "placeholder":
+        (config.dataset.dir / "manifest_synthetic.json").write_text(
+            json.dumps({INCOMPLETE_PUBLICATION: "2026-03-01T00:00:00+00:00"})
+        )
+
+    result = cli._cmd_backtest(config, request(source="synthetic"))
+
+    scores = sorted((config.dataset.dir / "scores").glob("scores_*.parquet"))
+    if manifest == "absent":  # genuine legacy matrices keep scoring
+        assert result.exit_code == 0
+        assert scores
+        return
+    assert result.exit_code == 1
+    assert "has not committed" in capsys.readouterr().err
+    assert not scores
 
 
 def test_unavailable_sensor_does_not_veto_eligible_pending_slice(tmp_path):

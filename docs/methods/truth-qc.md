@@ -221,7 +221,10 @@ verdict before quarantining. One noisy day is not a broken station.
 
 Quarantine (`apply_truth_quarantine`) nulls temperature labels under a latched
 drift verdict, and only when `[truth_qc] gate_fitting = true`. It is off by
-default: a wrong quarantine silently deletes truth.
+default: a wrong quarantine silently deletes truth. It labels every matrix a
+build writes: `dataset/matrix.py::read_station_truth` reads the station once
+and quarantines that read, the live matrices and `build-dataset`'s synthetic
+rebuild share it, and `backfill` labels its synthetic matrices the same way.
 
 ---
 

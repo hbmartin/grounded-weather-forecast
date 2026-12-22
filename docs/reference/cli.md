@@ -885,20 +885,42 @@ other reclamation error prints `score stage reclamation skipped: …` on stderr.
 `build-dataset` never fetches archived forecasts; only `backfill` adds them, to
 `forecasts_long_synthetic.parquet`. When that archive exists, `build-dataset`
 then rebuilds `hourly_matrix_synthetic.parquet`, `daily_matrix_synthetic.parquet`
-and `manifest_synthetic.json` from it against the truth it just built, and prints
+and `manifest_synthetic.json` from it, and prints
 `synthetic matrix: <rows> rows -> <path>`. The synthetic matrices join station
 truth, so without this a change to truth (the station elevation, the pressure
-reduction, QC) reached them only at the next backfill. The archive itself is
-unchanged, and the two provenances still never share a matrix. The rebuild
-replaces its files one at a time, so it first hard-links each one beside
-itself. If the rebuild fails, including partway through those replacements or
-on a station database error, it puts every file back, prints
-`synthetic matrices not refreshed: <error>` on stderr and still exits 0: the
-live dataset is already written, and a scheduled synthetic backtest then scores
-the previous matrices. If putting them back fails too, the message adds that
-synthetic evaluation refuses them until the next `build-dataset` or `backfill`,
-because the matrices no longer match `manifest_synthetic.json`. Without an
-archive it writes no synthetic files.
+reduction, QC) reached them only at the next backfill. The rebuild uses the live
+build's own station read: the same quarantined labels, issue-time observation
+features and `truth_snapshot_at`. The archive is only read. The new manifest
+records the archive's existing row count and digest, and if the archive changes
+before the rebuild publishes, the rebuild stops without changing anything. The
+two provenances still never share a matrix. Without an archive it writes no
+synthetic files.
+
+Synthetic files are published all together or not at all. Under the dataset
+lock, a placeholder `manifest_synthetic.json` that vouches for no file goes in
+first, then each matrix, then the manifest that commits them, so until the
+commit synthetic evaluation refuses the matrices (see [`backtest`](#backtest)).
+Each replaced file is first hard-linked beside itself as
+`.<name>.<token>.keep`. A failure in between, an interruption included, puts the
+previous files back before it propagates, and the previous manifest only once
+every file is back. A rebuild failure is a warning on stderr and the command
+still exits 0: the live dataset is already published, and a scheduled backtest
+needs only it. The warnings are:
+
+- `synthetic matrices not refreshed: <error>; the previous synthetic files are unchanged`:
+  the rebuild failed before it replaced anything, on an unreadable archive for
+  example.
+- `synthetic matrices not refreshed: <error>; the previous files are back in place`:
+  a replacement failed and the previous generation is restored.
+- `synthetic matrices not refreshed: <error>; <files> could not be put back, so readers refuse these files until the next publication; their previous copies are kept: <paths>`:
+  the placeholder manifest stays, so synthetic evaluation refuses the synthetic
+  matrices until the next `build-dataset` or `backfill` publishes. Each listed
+  copy holds the previous bytes of a file that could not be put back.
+- `synthetic matrices published; could not remove <paths>`: the publication
+  succeeded but left staged files or copies behind, which are safe to delete.
+
+An interruption still stops the command once the rollback ends; a note on it
+names any file that could not be put back.
 
 ---
 
@@ -957,6 +979,10 @@ The cutoff comes from the selected inputs' hash-validated manifest: `manifest.js
 for live matrices, `manifest_synthetic.json` for new synthetic builds. Outcomes do
 not change merely because wall time passes. Legacy matrices remain scoreable;
 without trustworthy metadata, only the short-history exemption is available.
+A placeholder `manifest_synthetic.json` left by an unfinished publication (see
+[`build-dataset`](#build-dataset)) is refused like a mismatched one: the product
+fails with `invalid evaluation snapshot <path>: the publication started at <time> has not committed`
+and writes no scores.
 Rebuild the dataset/backfill to establish truth maturity. No file modification
 time is used as a scientific clock.
 
@@ -1952,7 +1978,7 @@ Tuesday, but a few open-data archives publish their own history.
 | Flag | Choices / type | Default | Meaning |
 |---|---|---|---|
 | `--provider` | `open_meteo` \| `dynamical` \| `open_meteo_ensemble` | `open_meteo` | which archive to read |
-| `--models` | CSV | the provider's config list | models to fetch |
+| `--models` | CSV | the provider's config list | models to fetch; a model named twice is fetched once |
 | `--start` | `YYYY-MM-DD` | the provider's config `start_date` | first valid date (`open_meteo`) or first initialization date (`dynamical`) |
 | `--end` | `YYYY-MM-DD` | yesterday | last valid / initialization date |
 | `--chunk-days` | int | `90` | days per request (`open_meteo` only) |
@@ -1972,6 +1998,13 @@ Providers differ in what they can give you:
   checks shared column types in the existing store before downloading.
   Incompatible types and interrupted HTTP responses return exit 1 and preserve
   the existing ensemble store.
+
+The `open_meteo` and `dynamical` providers merge the new rows into
+`forecasts_long_synthetic.parquet` and publish it with both synthetic matrices
+and `manifest_synthetic.json`, all together as [`build-dataset`](#build-dataset)
+does. Their labels carry the same truth quarantine as the live build's. A
+publication that fails prints `backfill not published: <error>; …`, with the
+same endings as the `build-dataset` warnings, and exits 1.
 
 Everything written here is tagged `synthetic` and can never be pooled with live
 data. Read [Limitations §3](../limitations.md#3-what-the-synthetic-backfill-can-and-cannot-tell-you)

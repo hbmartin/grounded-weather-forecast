@@ -1,11 +1,18 @@
-import sqlite3
+import errno
+import hashlib
+import json
 from datetime import date, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import polars as pl
 import pytest
-from conftest import make_station_db, minute_series, utc, write_config
+from conftest import (
+    make_forecast_db,
+    make_station_db,
+    minute_series,
+    utc,
+    write_config,
+)
 
 from grounded_weather_forecast.cli import main
 from grounded_weather_forecast.contracts import (
@@ -21,8 +28,11 @@ from grounded_weather_forecast.dataset.backfill import (
     build_url,
     parse_previous_runs,
 )
+from grounded_weather_forecast.dataset import backfill as backfill_module
 from grounded_weather_forecast.dataset import matrix as matrix_module
+from grounded_weather_forecast.dataset.evaluation_snapshot import evaluation_snapshot
 from grounded_weather_forecast.dataset.matrix import (
+    INCOMPLETE_PUBLICATION,
     assert_single_kind,
     matrix_path,
     to_supervised_slice,
@@ -187,7 +197,8 @@ class TestSyntheticMatrix:
         make_station_db(tmp_path / "station.db", rows)
 
         long_frame = parse_previous_runs(fake_payload(), "gfs_seamless")
-        path, count = write_synthetic_matrix(config, long_frame)
+        written = write_synthetic_matrix(config, long_frame)
+        path, count = written.path, written.rows
         assert path == matrix_path(config.dataset.dir, "hourly", "synthetic")
         assert path.exists()
         assert count > 0
@@ -242,7 +253,7 @@ class TestSyntheticMatrix:
             [(START.strftime("%Y-%m-%d %H:%M:%S"), {"outTemp": 50.0})],
         )
         long_frame = parse_previous_runs(fake_payload(), "gfs_seamless")
-        path, _ = write_synthetic_matrix(config, long_frame)
+        path = write_synthetic_matrix(config, long_frame).path
         synthetic = pl.read_parquet(path)
         live = synthetic.with_columns(pl.lit("live").alias("source_kind"))
         with pytest.raises(MixedProvenanceError):
@@ -260,13 +271,34 @@ def write_station_truth(tmp_path, offset_f=0.0):
     make_station_db(path, rows)
 
 
+QUARANTINED = date(2026, 3, 2)
+
+
+def latch_station_drift(config):
+    """A latched station-drift verdict that quarantines one local day."""
+    config.artifacts_dir.mkdir(parents=True, exist_ok=True)
+    verdict = {
+        "latched": True,
+        "attribution": "station_drift",
+        "break_date": QUARANTINED.isoformat(),
+        "as_of_date": QUARANTINED.isoformat(),
+    }
+    (config.artifacts_dir / "truth_qc.json").write_text(
+        json.dumps({"drift_verdict": verdict})
+    )
+
+
+def local_date(column):
+    return pl.col(column).dt.convert_time_zone("America/Los_Angeles").dt.date()
+
+
 class TestBuildDatasetRefreshesSynthetic:
-    """build-dataset rebuilds stored synthetic matrices against current truth."""
+    """build-dataset rebuilds stored synthetic matrices on the live build's truth."""
 
     @pytest.fixture
-    def config(self, tmp_path, monkeypatch):
-        manifest = SimpleNamespace(fingerprint="f", sources=(), snapshots=0, files={})
-        monkeypatch.setattr(matrix_module, "write_dataset", lambda _config: manifest)
+    def config(self, tmp_path):
+        # An empty forecast store: the real live writer runs, without forecasts.
+        make_forecast_db(tmp_path / "fx.sqlite", [])
         write_station_truth(tmp_path)
         return write_config(tmp_path, min_hour_coverage=0.05)
 
@@ -277,22 +309,31 @@ class TestBuildDatasetRefreshesSynthetic:
     @staticmethod
     def backfill(config):
         long_frame = parse_previous_runs(fake_payload(), "gfs_seamless")
-        path, _ = write_synthetic_matrix(config, long_frame)
-        return path
+        return write_synthetic_matrix(config, long_frame).path
+
+    @staticmethod
+    def generation(config):
+        directory = config.dataset.dir
+        paths = [
+            *directory.glob("*_synthetic.parquet"),
+            directory / "manifest_synthetic.json",
+        ]
+        return {path: path.read_bytes() for path in sorted(paths)}
+
+    @staticmethod
+    def copies(config):
+        return sorted(config.dataset.dir.glob(".*.keep"))
 
     def test_truth_change_reaches_the_synthetic_matrices(
         self, tmp_path, config, capsys
     ):
         path = self.backfill(config)
-        archive = config.dataset.dir / "forecasts_long_synthetic.parquet"
-        archive_bytes = archive.read_bytes()
         before = pl.read_parquet(path)
         write_station_truth(tmp_path, offset_f=9.0)
 
         assert self.build(tmp_path) == 0
 
         assert "synthetic matrix:" in capsys.readouterr().out
-        assert archive.read_bytes() == archive_bytes
         truth = "t__temp_c__inst"
         shifts = (
             before.select("issue_time", "valid_time", truth)
@@ -306,6 +347,84 @@ class TestBuildDatasetRefreshesSynthetic:
         )
         assert shifts.height > 0
         assert shifts["shift"].to_list() == pytest.approx([5.0] * shifts.height)
+        assert not self.copies(config)
+
+    def test_the_archive_is_only_read(self, tmp_path, config):
+        self.backfill(config)
+        archive = config.dataset.dir / "forecasts_long_synthetic.parquet"
+        stored = pl.read_parquet(archive)
+        # Bytes the current writer would not produce, holding each row twice,
+        # as a repeated --models value used to store them.
+        pl.concat([stored, stored]).write_parquet(archive, compression="uncompressed")
+        data, inode = archive.read_bytes(), archive.stat().st_ino
+
+        assert self.build(tmp_path) == 0
+
+        assert (archive.read_bytes(), archive.stat().st_ino) == (data, inode)
+        manifest = json.loads(
+            (config.dataset.dir / "manifest_synthetic.json").read_text()
+        )
+        assert manifest["files"]["forecasts_long"] == {
+            "rows": 2 * stored.height,
+            "sha256_16": hashlib.sha256(data).hexdigest()[:16],
+        }
+
+    def test_quarantined_labels_reach_the_synthetic_matrices(self, tmp_path, capsys):
+        make_forecast_db(tmp_path / "fx.sqlite", [])
+        write_station_truth(tmp_path)
+        # Five-minute readings cover a fifth of each day: enough for daily truth.
+        config = write_config(
+            tmp_path,
+            min_hour_coverage=0.05,
+            min_day_coverage=0.1,
+            extra_toml="\n[truth_qc]\ngate_fitting = true\n",
+        )
+        latch_station_drift(config)
+        self.backfill(config)
+        capsys.readouterr()
+
+        assert self.build(tmp_path) == 0
+
+        # One station read labels both provenances.
+        assert capsys.readouterr().out.count("truth quarantine:") == 1
+        directory = config.dataset.dir
+        truth = "t__temp_c__inst"
+        live = pl.read_parquet(directory / "truth_hourly.parquet")
+        hourly = pl.read_parquet(matrix_path(directory, "hourly", "synthetic"))
+        labels = hourly.select("valid_time", truth).join(
+            live.select(pl.col("valid_hour").alias("valid_time"), truth),
+            on="valid_time",
+            suffix="_live",
+            nulls_equal=True,
+        )
+        assert labels.height == hourly.height
+        assert labels.filter(
+            pl.col(truth).ne_missing(pl.col(f"{truth}_live"))
+        ).is_empty()
+        on_quarantined = local_date("valid_time") == QUARANTINED
+        assert hourly.filter(on_quarantined)[truth].null_count() > 0
+        assert hourly.filter(on_quarantined)[truth].drop_nulls().is_empty()
+        assert hourly.filter(~on_quarantined)[truth].drop_nulls().len() > 0
+        daily = pl.read_parquet(matrix_path(directory, "daily", "synthetic"))
+        day = pl.col("forecast_date") == QUARANTINED
+        assert daily.filter(day).height > 0
+        assert daily.filter(day)["t__temp_max_c"].drop_nulls().is_empty()
+        assert daily.filter(~day)["t__temp_max_c"].drop_nulls().len() > 0
+
+    def test_backfill_labels_carry_the_quarantine(self, tmp_path):
+        write_station_truth(tmp_path)
+        config = write_config(
+            tmp_path,
+            min_hour_coverage=0.05,
+            extra_toml="\n[truth_qc]\ngate_fitting = true\n",
+        )
+        latch_station_drift(config)
+
+        hourly = pl.read_parquet(self.backfill(config))
+
+        quarantined = hourly.filter(local_date("valid_time") == QUARANTINED)
+        assert quarantined.height > 0
+        assert quarantined["t__temp_c__inst"].drop_nulls().is_empty()
 
     def test_without_an_archive_writes_no_synthetic_matrix(
         self, tmp_path, config, capsys
@@ -316,36 +435,61 @@ class TestBuildDatasetRefreshesSynthetic:
         assert not matrix_path(config.dataset.dir, "hourly", "synthetic").exists()
         assert not matrix_path(config.dataset.dir, "daily", "synthetic").exists()
 
-    def test_failed_refresh_keeps_previous_matrices(
+    def test_failure_before_publication_changes_nothing(
         self, tmp_path, config, capsys, monkeypatch
     ):
-        path = self.backfill(config)
-        matrix_bytes = path.read_bytes()
+        self.backfill(config)
+        before = self.generation(config)
 
-        def refuse(_config, _long):
+        def refuse(*_args):
             raise OSError("no space left on device")
 
-        monkeypatch.setattr(matrix_module, "write_synthetic_matrix", refuse)
+        monkeypatch.setattr(matrix_module, "_synthetic_daily_matrix", refuse)
 
         assert self.build(tmp_path) == 0
 
         captured = capsys.readouterr()
-        assert "synthetic matrices not refreshed: no space left" in captured.err
+        assert (
+            "synthetic matrices not refreshed: no space left on device; "
+            "the previous synthetic files are unchanged"
+        ) in captured.err
         assert "synthetic matrix:" not in captured.out
-        assert path.read_bytes() == matrix_bytes
-        assert not list(config.dataset.dir.glob(".*.keep"))
+        assert self.generation(config) == before
+        assert not self.copies(config)
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            OSError(errno.EIO, "Input/output error"),
+            PermissionError(errno.EPERM, "Operation not permitted"),
+        ],
+    )
+    def test_an_unreadable_archive_only_warns(
+        self, tmp_path, config, capsys, monkeypatch, error
+    ):
+        self.backfill(config)
+        before = self.generation(config)
+        archive = config.dataset.dir / "forecasts_long_synthetic.parquet"
+        read_bytes = Path.read_bytes
+
+        def unreadable(path):
+            if path == archive:
+                raise error
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", unreadable)
+
+        assert self.build(tmp_path) == 0
+
+        assert error.strerror in capsys.readouterr().err
+        monkeypatch.undo()
+        assert self.generation(config) == before
 
     def test_publication_failing_partway_restores_the_whole_generation(
         self, tmp_path, config, capsys, monkeypatch
     ):
         self.backfill(config)
-        generation = sorted(
-            [
-                *config.dataset.dir.glob("*_synthetic.parquet"),
-                config.dataset.dir / "manifest_synthetic.json",
-            ]
-        )
-        before = {path: path.read_bytes() for path in generation}
+        before = self.generation(config)
         write_station_truth(tmp_path, offset_f=9.0)
         daily = matrix_path(config.dataset.dir, "daily", "synthetic")
         replace = Path.replace
@@ -360,45 +504,191 @@ class TestBuildDatasetRefreshesSynthetic:
 
         assert self.build(tmp_path) == 0
 
-        assert "simulated rename failure" in capsys.readouterr().err
-        assert {path: path.read_bytes() for path in generation} == before
-        assert not list(config.dataset.dir.glob(".*.keep"))
+        assert (
+            "simulated rename failure; the previous files are back in place"
+            in capsys.readouterr().err
+        )
+        assert self.generation(config) == before
+        assert not self.copies(config)
 
-    def test_locked_station_database_only_warns(
-        self, tmp_path, config, capsys, monkeypatch
+    def test_cancellation_puts_the_generation_back_first(
+        self, tmp_path, config, monkeypatch
     ):
-        path = self.backfill(config)
-        matrix_bytes = path.read_bytes()
-
-        def locked(_station):
-            raise sqlite3.OperationalError("database is locked")
-
-        monkeypatch.setattr(matrix_module, "read_observations", locked)
-
-        assert self.build(tmp_path) == 0
-
-        assert "not refreshed: database is locked" in capsys.readouterr().err
-        assert path.read_bytes() == matrix_bytes
-
-    def test_failed_restore_says_synthetic_evaluation_refuses_them(
-        self, tmp_path, config, capsys, monkeypatch
-    ):
-        from grounded_weather_forecast import storage
-
         self.backfill(config)
+        before = self.generation(config)
+        write_station_truth(tmp_path, offset_f=9.0)
+        daily = matrix_path(config.dataset.dir, "daily", "synthetic")
+        replace = Path.replace
 
-        def refuse(_config, _long):
-            raise OSError("no space left on device")
+        def interrupt(source, target):
+            if Path(target) == daily and source.name.endswith(".tmp"):
+                raise KeyboardInterrupt
+            return replace(source, target)
 
-        def unavailable(_directory, timeout=None):
-            raise OSError("lock unavailable")
+        monkeypatch.setattr(Path, "replace", interrupt)
 
-        monkeypatch.setattr(matrix_module, "write_synthetic_matrix", refuse)
-        monkeypatch.setattr(storage, "dataset_lock", unavailable)
+        with pytest.raises(KeyboardInterrupt):
+            self.build(tmp_path)
+
+        assert self.generation(config) == before
+        assert not self.copies(config)
+
+    def test_a_file_that_cannot_be_put_back_keeps_its_copy(
+        self, tmp_path, config, capsys, monkeypatch
+    ):
+        self.backfill(config)
+        before = self.generation(config)
+        write_station_truth(tmp_path, offset_f=9.0)
+        directory = config.dataset.dir
+        manifest = directory / "manifest_synthetic.json"
+        hourly = matrix_path(directory, "hourly", "synthetic")
+        replace = Path.replace
+        manifest_replacements = []
+
+        def fail(source, target):
+            if Path(target) == manifest:
+                manifest_replacements.append(source)
+                if len(manifest_replacements) == 2:  # the placeholder went in
+                    raise OSError("simulated commit failure")
+            if Path(target) == hourly and source.name.endswith(".keep"):
+                raise OSError("simulated restore failure")
+            return replace(source, target)
+
+        monkeypatch.setattr(Path, "replace", fail)
 
         assert self.build(tmp_path) == 0
 
         err = capsys.readouterr().err
-        assert "restoring the previous ones also failed (lock unavailable)" in err
-        assert "synthetic evaluation refuses them" in err
-        assert not list(config.dataset.dir.glob(".*.keep"))
+        assert "simulated commit failure" in err
+        assert (
+            f"{hourly.name}, {manifest.name} could not be put back, "
+            "so readers refuse these files"
+        ) in err
+        copies = {path.name.split(".")[1]: path for path in self.copies(config)}
+        assert set(copies) == {"hourly_matrix_synthetic", "manifest_synthetic"}
+        assert all(str(path) in err for path in copies.values())
+        assert copies["hourly_matrix_synthetic"].read_bytes() == before[hourly]
+        assert copies["manifest_synthetic"].read_bytes() == before[manifest]
+        daily = matrix_path(directory, "daily", "synthetic")
+        assert daily.read_bytes() == before[daily]
+        assert INCOMPLETE_PUBLICATION in json.loads(manifest.read_text())
+        with pytest.raises(ValueError, match="has not committed"):
+            evaluation_snapshot(directory, "daily", "synthetic")
+
+    def test_a_publication_that_cannot_be_undone_is_refused(
+        self, tmp_path, config, capsys, monkeypatch
+    ):
+        self.backfill(config)
+        directory = config.dataset.dir
+        manifest = directory / "manifest_synthetic.json"
+        hourly = matrix_path(directory, "hourly", "synthetic")
+        daily = matrix_path(directory, "daily", "synthetic")
+        for path in (hourly, daily, manifest):
+            path.unlink()  # only the retained archive is left
+        replace, unlink = Path.replace, Path.unlink
+        manifest_replacements = []
+
+        def fail_commit(source, target):
+            if Path(target) == manifest:
+                manifest_replacements.append(source)
+                if len(manifest_replacements) == 2:  # the placeholder went in
+                    raise OSError("simulated commit failure")
+            return replace(source, target)
+
+        def fail_rollback(path, missing_ok=False):
+            if path == hourly:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "replace", fail_commit)
+        monkeypatch.setattr(Path, "unlink", fail_rollback)
+
+        assert self.build(tmp_path) == 0
+
+        monkeypatch.undo()
+        assert "readers refuse these files" in capsys.readouterr().err
+        assert hourly.exists()
+        assert INCOMPLETE_PUBLICATION in json.loads(manifest.read_text())
+        for product in ("hourly", "daily"):
+            with pytest.raises(ValueError, match="has not committed"):
+                evaluation_snapshot(directory, product, "synthetic")
+        # The next build replaces the placeholder with a committed generation.
+        assert self.build(tmp_path) == 0
+        assert evaluation_snapshot(directory, "hourly", "synthetic") is not None
+
+    def test_cleanup_failure_after_publication_only_warns(
+        self, tmp_path, config, capsys, monkeypatch
+    ):
+        self.backfill(config)
+        unlink = Path.unlink
+
+        def stuck(path, missing_ok=False):
+            if path.name.endswith(".keep"):
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", stuck)
+
+        assert self.build(tmp_path) == 0
+
+        monkeypatch.undo()
+        captured = capsys.readouterr()
+        assert "synthetic matrix:" in captured.out
+        assert "synthetic matrices published; could not remove" in captured.err
+        assert all(str(path) in captured.err for path in self.copies(config))
+        assert evaluation_snapshot(config.dataset.dir, "hourly", "synthetic")
+
+
+class TestBackfillCommand:
+    @staticmethod
+    def run(tmp_path, *extra):
+        return main(
+            [
+                "--config",
+                str(tmp_path / "config.toml"),
+                "backfill",
+                "--provider",
+                "open_meteo",
+                "--end",
+                "2026-03-04",
+                *extra,
+            ]
+        )
+
+    @pytest.fixture
+    def fetched(self, tmp_path, monkeypatch):
+        write_station_truth(tmp_path)
+        write_config(tmp_path, min_hour_coverage=0.05)
+        calls = []
+
+        def fetch(_config, _end, *, models, **_kwargs):
+            calls.append(models)
+            return parse_previous_runs(fake_payload(), "gfs_seamless")
+
+        monkeypatch.setattr(backfill_module, "backfill_long", fetch)
+        return calls
+
+    def test_a_repeated_model_is_fetched_once(self, tmp_path, fetched):
+        assert self.run(tmp_path, "--models", "gfs_seamless,gfs_seamless") == 0
+
+        assert fetched == [("gfs_seamless",)]
+
+    def test_a_failed_publication_exits_nonzero_and_says_what_was_put_back(
+        self, tmp_path, fetched, capsys, monkeypatch
+    ):
+        replace = Path.replace
+
+        def fail_daily(source, target):
+            if Path(target).name == "daily_matrix_synthetic.parquet":
+                raise OSError("simulated rename failure")
+            return replace(source, target)
+
+        monkeypatch.setattr(Path, "replace", fail_daily)
+
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 1
+
+        assert (
+            "backfill not published: simulated rename failure; "
+            "the previous files are back in place"
+        ) in capsys.readouterr().out
+        assert not (tmp_path / "data" / "hourly_matrix_synthetic.parquet").exists()
