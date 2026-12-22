@@ -207,7 +207,8 @@ def backfill_dynamical_long(
     opener: DatasetOpener = open_catalog_dataset,
 ) -> pl.DataFrame:
     """Extract full forecast cycles at the station point as a synthetic long frame."""
-    selected = tuple(models) if models else config.backfill.dynamical_models
+    # A model named twice would be opened, and archived, twice.
+    selected = tuple(dict.fromkeys(models or config.backfill.dynamical_models))
     unknown = sorted(set(selected) - set(DYNAMICAL_DATASETS))
     if unknown:
         msg = f"unknown dynamical models {unknown}; known: {sorted(DYNAMICAL_DATASETS)}"

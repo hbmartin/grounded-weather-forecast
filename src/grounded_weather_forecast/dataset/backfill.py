@@ -223,7 +223,8 @@ def backfill_long(
     if start is None:
         msg = "set [backfill.open_meteo].start_date to backfill"
         raise BackfillError(msg)
-    selected = tuple(models) if models else config.backfill.models
+    # A model named twice would be fetched, and archived, twice.
+    selected = tuple(dict.fromkeys(models or config.backfill.models))
     if not selected:
         msg = "set [backfill.open_meteo].models to backfill"
         raise BackfillError(msg)

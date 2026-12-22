@@ -1,6 +1,7 @@
 import errno
 import hashlib
 import json
+from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -20,6 +21,9 @@ from grounded_weather_forecast.contracts import (
     SourceKind,
     hourly_variable,
 )
+from grounded_weather_forecast.dataset import backfill as backfill_module
+from grounded_weather_forecast.dataset import file_swap as file_swap_module
+from grounded_weather_forecast.dataset import matrix as matrix_module
 from grounded_weather_forecast.dataset.backfill import (
     BACKFILL_VARIABLES,
     MAX_PREVIOUS_DAYS,
@@ -28,8 +32,6 @@ from grounded_weather_forecast.dataset.backfill import (
     build_url,
     parse_previous_runs,
 )
-from grounded_weather_forecast.dataset import backfill as backfill_module
-from grounded_weather_forecast.dataset import matrix as matrix_module
 from grounded_weather_forecast.dataset.evaluation_snapshot import evaluation_snapshot
 from grounded_weather_forecast.dataset.matrix import (
     INCOMPLETE_PUBLICATION,
@@ -163,6 +165,29 @@ class TestBackfillLong:
         assert len(calls) == 1
         assert "start_date=2026-02-01" in calls[0]
 
+    @pytest.mark.parametrize("where", ["flag", "config"])
+    def test_a_model_named_twice_is_fetched_once(self, tmp_path, where):
+        models = (
+            '["gfs_seamless", "gfs_seamless"]'
+            if where == "config"
+            else '["gfs_seamless"]'
+        )
+        config = write_config(
+            tmp_path,
+            extra_toml=(
+                f"\n[backfill.open_meteo]\nmodels = {models}\nstart_date = 2026-02-01\n"
+            ),
+        )
+        fetch, calls = fetcher_for(fake_payload())
+        repeated = ("gfs_seamless", "gfs_seamless") if where == "flag" else None
+
+        frame = backfill_long(config, date(2026, 3, 1), fetcher=fetch, models=repeated)
+
+        assert len(calls) == 1
+        assert (
+            frame.height == parse_previous_runs(fake_payload(), "gfs_seamless").height
+        )
+
     def test_requires_models(self, tmp_path):
         config = write_config(
             tmp_path,
@@ -258,6 +283,19 @@ class TestSyntheticMatrix:
         live = synthetic.with_columns(pl.lit("live").alias("source_kind"))
         with pytest.raises(MixedProvenanceError):
             assert_single_kind(pl.concat([synthetic, live]))
+
+    def test_a_first_archive_keeps_one_row_per_forecast(self, tmp_path):
+        config = write_config(tmp_path, min_hour_coverage=0.05)
+        write_station_truth(tmp_path)
+        long_frame = parse_previous_runs(fake_payload(), "gfs_seamless")
+
+        write_synthetic_matrix(config, pl.concat([long_frame, long_frame]))
+
+        directory = config.dataset.dir
+        archive = pl.read_parquet(directory / "forecasts_long_synthetic.parquet")
+        assert archive.height == long_frame.height
+        manifest = json.loads((directory / "manifest_synthetic.json").read_text())
+        assert manifest["files"]["forecasts_long"]["rows"] == long_frame.height
 
 
 def write_station_truth(tmp_path, offset_f=0.0):
@@ -638,6 +676,96 @@ class TestBuildDatasetRefreshesSynthetic:
         assert all(str(path) in captured.err for path in self.copies(config))
         assert evaluation_snapshot(config.dataset.dir, "hourly", "synthetic")
 
+    def test_duplicate_archive_rows_do_not_change_other_providers(
+        self, tmp_path, config
+    ):
+        """A repeated row counted as a fourth source and let QC null an outlier."""
+        long = parse_previous_runs(fake_payload(), "gfs_seamless")
+        providers = [
+            long.with_columns(
+                pl.lit(name).alias("source"),
+                pl.when(pl.col("temp_c").is_not_null())
+                .then(pl.lit(temp))
+                .otherwise(None)
+                .alias("temp_c"),
+            )
+            for name, temp in (("alpha", 10.0), ("beta", 10.0), ("gamma", 30.0))
+        ]
+        write_synthetic_matrix(config, pl.concat(providers))
+        hourly = matrix_path(config.dataset.dir, "hourly", "synthetic")
+        unique = pl.read_parquet(hourly)
+        assert unique["fx__gamma__temp_c"].drop_nulls().len() > 0
+        archive = config.dataset.dir / "forecasts_long_synthetic.parquet"
+        pl.concat([*providers, providers[0]]).write_parquet(archive)
+
+        assert self.build(tmp_path) == 0
+
+        assert pl.read_parquet(hourly).equals(unique)
+        recorded = json.loads(
+            (config.dataset.dir / "manifest_synthetic.json").read_text()
+        )["files"]["forecasts_long"]
+        assert recorded["rows"] == 4 * long.height
+
+    def test_an_interrupt_after_the_commit_refuses_what_it_cannot_put_back(
+        self, tmp_path, config, monkeypatch
+    ):
+        self.backfill(config)
+        write_station_truth(tmp_path, offset_f=9.0)
+        directory = config.dataset.dir
+        manifest = directory / "manifest_synthetic.json"
+        hourly = matrix_path(directory, "hourly", "synthetic")
+        replace = Path.replace
+        manifest_replacements = []
+
+        def interrupt_after_commit(source, target):
+            if Path(target) == hourly and source.name.endswith(".keep"):
+                raise OSError("simulated restore failure")
+            result = replace(source, target)
+            if Path(target) == manifest:
+                manifest_replacements.append(source)
+                if len(manifest_replacements) == 2:  # the commit took effect
+                    raise KeyboardInterrupt
+            return result
+
+        monkeypatch.setattr(Path, "replace", interrupt_after_commit)
+
+        with pytest.raises(KeyboardInterrupt):
+            self.build(tmp_path)
+
+        monkeypatch.undo()
+        assert INCOMPLETE_PUBLICATION in json.loads(manifest.read_text())
+        for product in ("hourly", "daily"):
+            with pytest.raises(ValueError, match="has not committed"):
+                evaluation_snapshot(directory, product, "synthetic")
+
+    def test_a_lock_release_error_after_publication_says_it_published(
+        self, tmp_path, config, capsys, monkeypatch
+    ):
+        path = self.backfill(config)
+        before = path.read_bytes()
+        write_station_truth(tmp_path, offset_f=9.0)
+
+        @contextmanager
+        def failing_release(_directory, timeout=None):
+            try:
+                yield
+            finally:
+                raise OSError("lock release failed")
+
+        monkeypatch.setattr(file_swap_module, "dataset_lock", failing_release)
+
+        assert self.build(tmp_path) == 0
+
+        captured = capsys.readouterr()
+        assert "synthetic matrix:" in captured.out
+        assert (
+            "synthetic matrices published, but releasing the dataset lock "
+            "failed: lock release failed"
+        ) in captured.err
+        assert "unchanged" not in captured.err
+        assert path.read_bytes() != before
+        assert evaluation_snapshot(config.dataset.dir, "hourly", "synthetic")
+
 
 class TestBackfillCommand:
     @staticmethod
@@ -668,11 +796,6 @@ class TestBackfillCommand:
         monkeypatch.setattr(backfill_module, "backfill_long", fetch)
         return calls
 
-    def test_a_repeated_model_is_fetched_once(self, tmp_path, fetched):
-        assert self.run(tmp_path, "--models", "gfs_seamless,gfs_seamless") == 0
-
-        assert fetched == [("gfs_seamless",)]
-
     def test_a_failed_publication_exits_nonzero_and_says_what_was_put_back(
         self, tmp_path, fetched, capsys, monkeypatch
     ):
@@ -692,3 +815,36 @@ class TestBackfillCommand:
             "the previous files are back in place"
         ) in capsys.readouterr().out
         assert not (tmp_path / "data" / "hourly_matrix_synthetic.parquet").exists()
+
+    @pytest.mark.parametrize("failure", ["staging", "station"])
+    def test_a_failure_before_publication_exits_nonzero_and_changes_nothing(
+        self, tmp_path, fetched, capsys, monkeypatch, failure
+    ):
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 0
+        directory = tmp_path / "data"
+        generation = sorted(
+            [
+                *directory.glob("*_synthetic.parquet"),
+                directory / "manifest_synthetic.json",
+            ]
+        )
+        before = {path: path.read_bytes() for path in generation}
+        capsys.readouterr()
+        if failure == "staging":
+
+            def full(_frame, _path):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            monkeypatch.setattr(matrix_module, "stage_parquet", full)
+            expected = "No space left on device"
+        else:
+            (tmp_path / "station.db").unlink()
+            expected = "cannot open station database"
+
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 1
+
+        out = capsys.readouterr().out
+        assert out.startswith("backfill not published: ")
+        assert expected in out
+        assert "; the previous synthetic files are unchanged" in out
+        assert {path: path.read_bytes() for path in generation} == before

@@ -72,6 +72,24 @@ class TestBackfillDynamicalLong:
             opener=lambda _id: dataset if dataset is not None else fake_dataset(),
         )
 
+    def test_a_model_named_twice_is_opened_once(self, config):
+        opened = []
+
+        def open_once(dataset_id):
+            opened.append(dataset_id)
+            return fake_dataset()
+
+        frame = backfill_dynamical_long(
+            config,
+            date(2026, 6, 1),
+            date(2026, 6, 2),
+            models=("gefs", "gefs"),
+            opener=open_once,
+        )
+
+        assert len(opened) == 1
+        assert frame.height == self.run(config).height
+
     def test_publication_lag_shapes_leads(self, config):
         frame = self.run(config)
         # step 0h -> lead -6h (dropped); step 6h -> lead 0h; step 12h -> lead 6h

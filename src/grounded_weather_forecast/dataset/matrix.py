@@ -53,7 +53,7 @@ from grounded_weather_forecast.dataset.ensembles import (
     load_ensembles,
     load_ensembles_daily,
 )
-from grounded_weather_forecast.dataset.file_swap import FileSwap
+from grounded_weather_forecast.dataset.file_swap import FileSwap, SwapResult
 from grounded_weather_forecast.dataset.neighbor_obs import (
     active_neighbor_obs,
     neighbor_features,
@@ -1067,6 +1067,16 @@ def _synthetic_daily_matrix(
     )
 
 
+# One synthetic forecast per key: provider QC counts rows, so a repeated row
+# would count as another source and move the median.
+_FORECAST_KEY: Final = ("source", "fetched_at", "valid_time")
+
+
+def _unique_forecasts(frame: pl.DataFrame) -> pl.DataFrame:
+    """One row per forecast key, the last stored winning, in key order."""
+    return frame.unique(subset=list(_FORECAST_KEY), keep="last").sort(*_FORECAST_KEY)
+
+
 def merged_synthetic_long(config: Config, synthetic_long: pl.DataFrame) -> pl.DataFrame:
     """New backfill rows merged with the stored synthetic long frame.
 
@@ -1079,10 +1089,8 @@ def merged_synthetic_long(config: Config, synthetic_long: pl.DataFrame) -> pl.Da
     if not existing_path.exists():
         return synthetic_long
     existing = pl.read_parquet(existing_path, glob=False)
-    return (
+    return _unique_forecasts(
         pl.concat([existing, synthetic_long], how="diagonal_relaxed")
-        .unique(subset=["source", "fetched_at", "valid_time"], keep="last")
-        .sort("source", "fetched_at", "valid_time")
     )
 
 
@@ -1091,12 +1099,14 @@ class SyntheticMatrices:
     """A published synthetic generation: the hourly matrix and its row count.
 
     ``leftovers`` lists staged files or recovery copies cleanup could not
-    remove; the publication itself succeeded.
+    remove, and ``after_commit`` an error raised once the publication had
+    committed; the publication itself succeeded either way.
     """
 
     path: Path
     rows: int
     leftovers: tuple[Path, ...] = ()
+    after_commit: str | None = None
 
 
 def write_synthetic_matrix(
@@ -1142,18 +1152,19 @@ def _write_synthetic(
     *,
     archive: tuple[Path, FileInfo] | None,
 ) -> SyntheticMatrices:
-    """Publish matrices built from ``synthetic_long``.
+    """Publish matrices built from ``synthetic_long``, one row per forecast key.
 
-    ``archive`` names an archive left as it is; without one ``synthetic_long``
-    is published as the archive.
+    ``archive`` names an archive left as it is; without one the forecasts are
+    published as the archive, one row per key as every later merge keeps it.
     """
+    forecasts = _unique_forecasts(synthetic_long)
     snapshots = (
-        synthetic_long.select(pl.col("fetched_at").alias("issue_time"))
+        forecasts.select(pl.col("fetched_at").alias("issue_time"))
         .unique()
         .sort("issue_time")
     )
     matrix = build_hourly_matrix(
-        synthetic_long, snapshots, truth.hourly, truth.causal_minute, config
+        forecasts, snapshots, truth.hourly, truth.causal_minute, config
     )
     directory = config.dataset.dir
     directory.mkdir(parents=True, exist_ok=True)
@@ -1167,10 +1178,10 @@ def _write_synthetic(
     }
     unchanged: dict[str, tuple[Path, FileInfo]] = {}
     if archive is None:
-        frames["forecasts_long"] = (directory / SYNTHETIC_ARCHIVE, synthetic_long)
+        frames["forecasts_long"] = (directory / SYNTHETIC_ARCHIVE, forecasts)
     else:
         unchanged["forecasts_long"] = archive
-    leftovers = _publish_synthetic(
+    published = _publish_synthetic(
         frames,
         unchanged,
         directory / SYNTHETIC_MANIFEST,
@@ -1178,7 +1189,12 @@ def _write_synthetic(
         snapshots=snapshots.height,
         truth_snapshot_at=truth.snapshot_at,
     )
-    return SyntheticMatrices(path=path, rows=matrix.height, leftovers=leftovers)
+    return SyntheticMatrices(
+        path=path,
+        rows=matrix.height,
+        leftovers=published.leftovers,
+        after_commit=published.after_commit,
+    )
 
 
 def _publish_synthetic(
@@ -1189,13 +1205,13 @@ def _publish_synthetic(
     sources: tuple[str, ...],
     snapshots: int,
     truth_snapshot_at: datetime,
-) -> tuple[Path, ...]:
+) -> SwapResult:
     """Publish the synthetic files all together or not at all.
 
     ``unchanged`` files are recorded in the manifest as they are and checked,
     under the lock, to still have the recorded bytes. A placeholder manifest
     keeps evaluation away from a publication that fails partway (see
-    ``file_swap``). Returns what cleanup could not remove.
+    ``file_swap``).
     """
     swap = FileSwap(manifest_path)
     try:

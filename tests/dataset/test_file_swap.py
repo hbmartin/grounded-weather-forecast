@@ -1,11 +1,17 @@
 """Files replaced together: readers see the new set, the old set, or a refusal."""
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-from grounded_weather_forecast.dataset.file_swap import FileSwap, FileSwapError
+from grounded_weather_forecast.dataset import file_swap
+from grounded_weather_forecast.dataset.file_swap import (
+    FileSwap,
+    FileSwapError,
+    SwapResult,
+)
 from grounded_weather_forecast.storage import stage_text
 
 PLACEHOLDER = json.dumps({"incomplete": True})
@@ -51,7 +57,7 @@ def fail_replacing(monkeypatch, target, error):
 def test_commit_publishes_every_file_and_leaves_nothing_behind(tmp_path, generation):
     files, manifest = generation
 
-    assert swap_for(files, manifest).commit("new manifest", PLACEHOLDER) == ()
+    assert swap_for(files, manifest).commit("new manifest", PLACEHOLDER) == SwapResult()
 
     assert contents(tmp_path) == {
         "first.txt": "new first.txt",
@@ -81,7 +87,7 @@ def test_a_failure_puts_every_replaced_file_back(tmp_path, generation, monkeypat
     with pytest.raises(FileSwapError) as raised:
         swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
 
-    assert raised.value.unrestored == ()
+    assert raised.value.rollback.unrestored == ()
     assert str(raised.value) == "disk full; the previous files are back in place"
     assert contents(tmp_path) == before
 
@@ -158,8 +164,109 @@ def test_cleanup_failures_are_returned_not_raised(generation, monkeypatch):
 
     monkeypatch.setattr(Path, "unlink", stuck)
 
-    leftovers = swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
+    leftovers = swap_for(files, manifest).commit("new manifest", PLACEHOLDER).leftovers
 
     assert len(leftovers) == 3
     assert all(path.name.endswith(".keep") for path in leftovers)
     assert manifest.read_text() == "new manifest"
+
+
+@contextmanager
+def failing_release(_directory, timeout=None):
+    """A dataset lock whose release always fails."""
+    try:
+        yield
+    finally:
+        raise OSError("lock release failed")
+
+
+def commit_then(monkeypatch, error, *, restore_fails=(), spare_fails=False):
+    """The committing rename takes effect, then ``error`` is raised."""
+    replace = Path.replace
+
+    def renamed(source, destination):
+        is_text = source.name.endswith(".tmp") and source.exists()
+        text = source.read_text() if is_text else None
+        if source.name.endswith(".keep") and Path(destination).name in restore_fails:
+            raise OSError("read-only")
+        if spare_fails and text == PLACEHOLDER and renamed.committed:
+            raise OSError("read-only")
+        result = replace(source, destination)
+        if text == "new manifest":
+            renamed.committed = True
+            raise error
+        return result
+
+    renamed.committed = False
+    monkeypatch.setattr(Path, "replace", renamed)
+
+
+def test_an_interrupt_after_the_commit_still_refuses_a_mix(generation, monkeypatch):
+    """The committed manifest vouched for a file the rollback left new."""
+    files, manifest = generation
+    commit_then(monkeypatch, KeyboardInterrupt(), restore_fails=("first.txt",))
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
+
+    assert manifest.read_text() == PLACEHOLDER
+    assert files["first.txt"].read_text() == "new first.txt"
+    assert files["second.txt"].read_text() == "old second.txt"
+    (note,) = raised.value.__notes__
+    assert "so readers refuse these files" in note
+
+
+def test_a_rollback_that_cannot_refuse_touches_nothing(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    commit_then(monkeypatch, OSError("disk vanished"), spare_fails=True)
+
+    with pytest.raises(FileSwapError) as raised:
+        swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
+
+    # The committed manifest and every new file: a complete generation.
+    visible = {k: v for k, v in contents(tmp_path).items() if not k.startswith(".")}
+    assert visible == {
+        "first.txt": "new first.txt",
+        "manifest.json": "new manifest",
+        "second.txt": "new second.txt",
+    }
+    assert raised.value.rollback.refused is False
+    assert "nothing was put back" in str(raised.value)
+    copies = sorted(path.read_text() for path in tmp_path.glob(".*.keep"))
+    assert copies == ["old first.txt", "old manifest", "old second.txt"]
+
+
+def test_a_lock_release_error_after_the_commit_is_reported(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    monkeypatch.setattr(file_swap, "dataset_lock", failing_release)
+
+    result = swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
+
+    assert (
+        result.after_commit == "releasing the dataset lock failed: lock release failed"
+    )
+    assert manifest.read_text() == "new manifest"
+    assert not list(tmp_path.glob(".*.keep"))
+
+
+def test_a_lock_release_error_before_the_commit_still_raises(
+    tmp_path, generation, monkeypatch
+):
+    """Nothing was replaced, so the release error stands for the whole swap."""
+    files, manifest = generation
+    before = contents(tmp_path)
+
+    def changed():
+        raise ValueError("archive changed")
+
+    monkeypatch.setattr(file_swap, "dataset_lock", failing_release)
+
+    with pytest.raises(OSError, match="lock release failed") as raised:
+        swap_for(files, manifest).commit("new manifest", PLACEHOLDER, check=changed)
+
+    assert isinstance(raised.value.__context__, ValueError)
+    assert contents(tmp_path) == before

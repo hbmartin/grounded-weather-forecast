@@ -456,7 +456,8 @@ def backfill_ensembles(
     models: tuple[str, ...] | None = None,
 ) -> pl.DataFrame:
     """Archived ensemble mean/spread over a valid-date range, all models."""
-    selected = models or config.ensembles.models
+    # A model named twice would be fetched, and stored, twice.
+    selected = tuple(dict.fromkeys(models or config.ensembles.models))
     if not selected:
         msg = "set [ensembles].models to backfill ensemble statistics"
         raise EnsembleError(msg)

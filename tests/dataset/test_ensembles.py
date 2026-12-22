@@ -262,6 +262,28 @@ class TestEnsembleMeanBackfill:
         other = backfill.with_columns(pl.lit("other_model").alias("model"))
         assert trim_backfill_to_live(other, live).height == other.height
 
+    def test_backfill_fetches_a_model_named_twice_once(self, tmp_path):
+        config = replace(
+            write_config(tmp_path),
+            ensembles=EnsemblesConfig(models=("ncep_gefs025",), variables=("temp_c",)),
+        )
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            return mean_runs_payload()
+
+        frame = backfill_ensembles(
+            config,
+            FETCHED.date(),
+            FETCHED.date(),
+            fetcher=fetch,
+            models=("ncep_gefs025", "ncep_gefs025"),
+        )
+
+        assert len(calls) == 1
+        assert frame.height == 4
+
     def test_backfill_appends_into_the_live_store(self, tmp_path):
         config = replace(
             write_config(tmp_path),
