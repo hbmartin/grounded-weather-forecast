@@ -1,6 +1,8 @@
 import errno
 import hashlib
 import json
+import os
+import stat
 from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
@@ -11,6 +13,7 @@ from conftest import (
     make_forecast_db,
     make_station_db,
     minute_series,
+    unblocked_pipe,
     utc,
     write_config,
 )
@@ -40,6 +43,7 @@ from grounded_weather_forecast.dataset.matrix import (
     to_supervised_slice,
     write_synthetic_matrix,
 )
+from grounded_weather_forecast.storage import dataset_lock
 
 START = utc(2026, 3, 1)
 HOURS = 96
@@ -459,6 +463,50 @@ class TestBuildDatasetRefreshesSynthetic:
             "synthetic publication outcome unknown: simulated rename failure; "
         )
         assert "is unknown; their previous copies are kept: " in err
+
+    def test_a_manifest_that_is_not_a_regular_file_never_holds_the_lock(
+        self, tmp_path, config, capsys
+    ):
+        """A named pipe is refused, never opened, so live serving never waits on it."""
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("no named pipes on this platform")
+        self.backfill(config)
+        directory = config.dataset.dir
+        manifest = directory / "manifest_synthetic.json"
+        manifest.unlink()
+        os.mkfifo(manifest)
+        capsys.readouterr()
+
+        with unblocked_pipe(manifest) as opened:
+            assert self.build(tmp_path) == 0
+
+        assert not opened.is_set()
+        assert (
+            f"synthetic matrices not refreshed: expected a regular file at {manifest}; "
+            "the previous synthetic files are unchanged"
+        ) in capsys.readouterr().err
+        assert stat.S_ISFIFO(manifest.lstat().st_mode)
+        assert not self.copies(config)
+        with dataset_lock(directory, timeout=0):
+            pass
+
+    def test_a_manifest_too_deeply_nested_to_decode_is_replaced(
+        self, tmp_path, config, capsys
+    ):
+        self.backfill(config)
+        directory = config.dataset.dir
+        nested = b"[" * 100_000 + b"]" * 100_000
+        (directory / "manifest_synthetic.json").write_bytes(nested)
+        capsys.readouterr()
+
+        assert self.build(tmp_path) == 0
+
+        captured = capsys.readouterr()
+        assert "synthetic matrix:" in captured.out
+        assert "synthetic" not in captured.err
+        for product in ("hourly", "daily"):
+            assert evaluation_snapshot(directory, product, "synthetic") is not None
+        assert not self.copies(config)
 
     def test_truth_change_reaches_the_synthetic_matrices(
         self, tmp_path, config, capsys
@@ -1035,17 +1083,24 @@ class TestBackfillCommand:
         ]
         return {path: path.read_bytes() for path in sorted(paths)}
 
-    def test_a_spare_placeholder_that_lands_before_its_error_finishes_the_rollback(
-        self, tmp_path, fetched, capsys, monkeypatch
+    @pytest.mark.parametrize(
+        ("landing", "failed_checks"),
+        [(2, 0), (3, 1)],
+        ids=["spare placeholder", "previous manifest, first check failing"],
+    )
+    def test_a_manifest_rename_that_lands_before_its_error_finishes_the_rollback(
+        self, tmp_path, fetched, capsys, monkeypatch, landing, failed_checks
     ):
+        """Renames onto the manifest: 1 placeholder, 2 spare, 3 previous manifest."""
         assert self.run(tmp_path, "--models", "gfs_seamless") == 0
         directory = tmp_path / "data"
         before = self.published(directory)
         manifest = directory / "manifest_synthetic.json"
         replace = Path.replace
-        onto_manifest = []
+        identify = file_swap_module._file_id
+        onto_manifest, checks = [], []
 
-        def spare_lands_then_fails(source, target):
+        def lands_then_fails(source, target):
             if Path(target).name == "daily_matrix_synthetic.parquet" and (
                 source.name.endswith(".tmp")
             ):
@@ -1053,11 +1108,19 @@ class TestBackfillCommand:
             result = replace(source, target)
             if Path(target) == manifest:
                 onto_manifest.append(source)
-                if len(onto_manifest) == 2:  # the spare placeholder went in
+                if len(onto_manifest) == landing:
                     raise OSError("simulated failure after the rename")
             return result
 
-        monkeypatch.setattr(Path, "replace", spare_lands_then_fails)
+        def flaky(path):
+            if path == manifest:
+                checks.append(path)
+                if len(checks) <= failed_checks:
+                    raise OSError("stale file handle")
+            return identify(path)
+
+        monkeypatch.setattr(Path, "replace", lands_then_fails)
+        monkeypatch.setattr(file_swap_module, "_file_id", flaky)
         capsys.readouterr()
 
         assert self.run(tmp_path, "--models", "gfs_seamless") == 1

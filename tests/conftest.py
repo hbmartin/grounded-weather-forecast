@@ -2,7 +2,7 @@ import os
 import sqlite3
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import timedelta
 from http.client import IncompleteRead
 from io import BytesIO
@@ -130,6 +130,33 @@ def la_config(tmp_path):
 
 def minute_series(start, count, step_seconds=60):
     return [start + timedelta(seconds=step_seconds * i) for i in range(count)]
+
+
+@contextmanager
+def unblocked_pipe(pipe: Path, after: float = 10.0) -> Iterator[threading.Event]:
+    """Open ``pipe`` for writing once ``after`` seconds pass, freeing a stuck reader.
+
+    A test that must never block on a named pipe fails instead of hanging the
+    suite: the yielded event is set if the pipe had to be opened.
+    """
+    done, opened = threading.Event(), threading.Event()
+
+    def watch() -> None:
+        if done.wait(after):
+            return
+        opened.set()
+        while not done.is_set():
+            with suppress(OSError):  # no reader yet, or the pipe is gone
+                os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+            done.wait(0.1)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        yield opened
+    finally:
+        done.set()
+        watcher.join()
 
 
 def canonical_minute_frame(ts, **channels):
