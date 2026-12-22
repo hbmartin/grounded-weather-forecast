@@ -527,7 +527,36 @@ def _cmd_build_dataset(config: Config) -> int:
     print(f"snapshots: {manifest.snapshots}")
     for name, info in manifest.files.items():
         print(f"  {name}: {info.rows} rows ({info.sha256_16})")
+    _refresh_synthetic_matrices(config)
     return 0
+
+
+_SYNTHETIC_ARCHIVE = "forecasts_long_synthetic.parquet"
+
+
+def _refresh_synthetic_matrices(config: Config) -> None:
+    """Rebuild the synthetic matrices from the stored archive against current truth.
+
+    Only ``backfill`` adds forecasts to the archive, but the matrices also join
+    station truth, so a change to truth (the station elevation, the pressure
+    reduction, QC) left them on the old truth until the next backfill. Nothing
+    is fetched. A failure keeps the previous matrices and leaves the live build
+    standing, since a scheduled backtest needs only the live one.
+    """
+    from grounded_weather_forecast.dataset.matrix import (  # noqa: PLC0415
+        write_synthetic_matrix,
+    )
+
+    archive = config.dataset.dir / _SYNTHETIC_ARCHIVE
+    if not archive.exists():
+        return
+    try:
+        no_new_rows = pl.scan_parquet(archive, glob=False).head(0).collect()
+        path, rows = write_synthetic_matrix(config, no_new_rows)
+    except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+        print(f"synthetic matrices not refreshed: {exc}", file=sys.stderr)
+        return
+    print(f"synthetic matrix: {rows} rows -> {path}")
 
 
 def _split_csv(raw: str) -> tuple[str, ...]:
