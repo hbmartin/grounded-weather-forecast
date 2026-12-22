@@ -890,10 +890,13 @@ and `manifest_synthetic.json` from it, and prints
 truth, so without this a change to truth (the station elevation, the pressure
 reduction, QC) reached them only at the next backfill. The rebuild uses the live
 build's own station read: the same quarantined labels, issue-time observation
-features and `truth_snapshot_at`. The archive is only read. The new manifest
-records the archive's existing row count and digest, and if the archive changes
-before the rebuild publishes, the rebuild stops without changing anything. The
-two provenances still never share a matrix. Without an archive it writes no
+features and `truth_snapshot_at`. The archive is only read. The matrices are
+built from one row per forecast (source, fetch time, valid time), the last
+stored row winning, as `backfill` builds them, since provider QC counts rows
+toward its `min_sources`. The new manifest records the archive's existing row
+count and digest, duplicates included, and if the archive changes before the
+rebuild publishes, the rebuild stops without changing anything. The two
+provenances still never share a matrix. Without an archive it writes no
 synthetic files.
 
 Synthetic files are published all together or not at all. Under the dataset
@@ -901,9 +904,11 @@ lock, a placeholder `manifest_synthetic.json` that vouches for no file goes in
 first, then each matrix, then the manifest that commits them, so until the
 commit synthetic evaluation refuses the matrices (see [`backtest`](#backtest)).
 Each replaced file is first hard-linked beside itself as
-`.<name>.<token>.keep`. A failure in between, an interruption included, puts the
-previous files back before it propagates, and the previous manifest only once
-every file is back. A rebuild failure is a warning on stderr and the command
+`.<name>.<token>.keep`. A failure in between, an interruption included, rolls
+back before it propagates. A second copy of the placeholder goes back over the
+manifest first, since the committing rename may already have happened, then the
+previous files, and the previous manifest only once every file is back. Once the
+committing rename has returned, the new files stand. A rebuild failure is a warning on stderr and the command
 still exits 0: the live dataset is already published, and a scheduled backtest
 needs only it. The warnings are:
 
@@ -916,6 +921,12 @@ needs only it. The warnings are:
   the placeholder manifest stays, so synthetic evaluation refuses the synthetic
   matrices until the next `build-dataset` or `backfill` publishes. Each listed
   copy holds the previous bytes of a file that could not be put back.
+- `synthetic matrices not refreshed: <error>; nothing was put back, since the placeholder manifest could not go back first, so the manifest still vouches for the previous files, for none, or for the complete new set; their previous copies are kept: <paths>`:
+  the rollback could not reset the manifest, so it touched nothing. Each step
+  of a publication leaves a consistent state, so readers see the previous
+  generation, a refusal or the new generation, never a mix.
+- `synthetic matrices published, but releasing the dataset lock failed: <error>`:
+  the new files are published and evaluation accepts them.
 - `synthetic matrices published; could not remove <paths>`: the publication
   succeeded but left staged files or copies behind, which are safe to delete.
 
@@ -1978,7 +1989,7 @@ Tuesday, but a few open-data archives publish their own history.
 | Flag | Choices / type | Default | Meaning |
 |---|---|---|---|
 | `--provider` | `open_meteo` \| `dynamical` \| `open_meteo_ensemble` | `open_meteo` | which archive to read |
-| `--models` | CSV | the provider's config list | models to fetch; a model named twice is fetched once |
+| `--models` | CSV | the provider's config list | models to fetch; a model named twice, here or in the config, is fetched once |
 | `--start` | `YYYY-MM-DD` | the provider's config `start_date` | first valid date (`open_meteo`) or first initialization date (`dynamical`) |
 | `--end` | `YYYY-MM-DD` | yesterday | last valid / initialization date |
 | `--chunk-days` | int | `90` | days per request (`open_meteo` only) |
@@ -2004,7 +2015,10 @@ The `open_meteo` and `dynamical` providers merge the new rows into
 and `manifest_synthetic.json`, all together as [`build-dataset`](#build-dataset)
 does. Their labels carry the same truth quarantine as the live build's. A
 publication that fails prints `backfill not published: <error>; …`, with the
-same endings as the `build-dataset` warnings, and exits 1.
+same endings as the `build-dataset` warnings, and exits 1. That includes a
+failure before anything is replaced, while reading the archive or the station
+database or staging a file, which ends in `the previous synthetic files are
+unchanged`.
 
 Everything written here is tagged `synthetic` and can never be pooled with live
 data. Read [Limitations §3](../limitations.md#3-what-the-synthetic-backfill-can-and-cannot-tell-you)

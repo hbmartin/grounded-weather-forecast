@@ -518,7 +518,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   archive on the live build's own station read: its quarantined labels,
   issue-time observation features and snapshot clock. It fetches nothing and
   leaves the archive as it is; the new manifest records the archive's existing
-  rows and digest. The matrices join station truth, so a truth change such as
+  rows and digest. The matrices are still built from one row per forecast, so
+  a duplicated archive row cannot count as another source in provider QC. The matrices join station truth, so a truth change such as
   the station elevation reached them only at the next `backfill`: after the
   1,646 m deploy their station pressure still averaged about 985 hPa against
   1,013–1,016 hPa from their forecast sources. Every failure, from an
@@ -528,13 +529,18 @@ adheres to [Semantic Versioning](https://semver.org/).
   `build-dataset` and `backfill` alike. A placeholder `manifest_synthetic.json`
   goes in before the first replacement and synthetic evaluation refuses it, so
   matrices left without their manifest are no longer scored as legacy data. A
-  failure partway, or an interruption, puts the previous files back under the
-  same lock. A file that cannot be put back keeps a `.keep` copy of its previous
-  bytes, and the placeholder stays until the next publication. `backfill` exits
-  1 when its publication fails.
+  failure partway, or an interruption, puts the placeholder back first (the
+  committing rename may already have happened) and then the previous files,
+  under the same lock. A file that cannot be put back keeps a `.keep` copy of
+  its previous bytes, and the placeholder stays until the next publication. A
+  failure to release the lock after the commit is reported as published.
+  `backfill` exits 1 with `backfill not published: …` when its publication
+  fails, including before anything is replaced.
 - `backfill` labels its synthetic matrices with the truth quarantine, as the
-  live build does, and fetches a model named twice in `--models` only once
-  instead of archiving each of its rows twice.
+  live build does. Every provider fetches a model named twice, in `--models` or
+  in its config list, only once instead of storing each of its rows twice. A
+  first synthetic archive keeps one row per forecast, as every later merge
+  already did.
 - `publish` refuses a `--recovery-methods` value naming no method (empty,
   blank or only commas) as a usage error, exit 2, before anything is
   published. It used to report a detached recovery as scheduled and exit 0,

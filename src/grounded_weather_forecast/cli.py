@@ -572,6 +572,10 @@ def _refresh_synthetic_matrices(config: Config, truth: "StationTruth") -> None:
 
 def _print_synthetic_matrices(written: "SyntheticMatrices") -> None:
     print(f"synthetic matrix: {written.rows} rows -> {written.path}")
+    if written.after_commit:
+        print(
+            f"synthetic matrices published, but {written.after_commit}", file=sys.stderr
+        )
     if written.leftovers:
         leftovers = ", ".join(map(str, written.leftovers))
         print(
@@ -718,6 +722,8 @@ def _cmd_backfill_ensembles(config: Config, args: argparse.Namespace, end: date)
 
 
 def _cmd_backfill(config: Config, args: argparse.Namespace) -> int:
+    import sqlite3  # noqa: PLC0415
+
     from grounded_weather_forecast.dataset.backfill import (  # noqa: PLC0415
         BackfillError,
         backfill_long,
@@ -740,8 +746,7 @@ def _cmd_backfill(config: Config, args: argparse.Namespace) -> int:
             case "dynamical":
                 long_frame = _dynamical_long(config, args, end)
             case _:
-                # A repeated model would fetch, and archive, every row twice.
-                models = tuple(dict.fromkeys(_split_csv(args.models)))
+                models = _split_csv(args.models)
                 long_frame = backfill_long(
                     config,
                     end,
@@ -756,6 +761,12 @@ def _cmd_backfill(config: Config, args: argparse.Namespace) -> int:
         written = write_synthetic_matrix(config, long_frame)
     except (FileSwapError,) as exc:  # noqa: B013 -- says what was put back
         print(f"backfill not published: {_with_notes(exc)}")
+        return 1
+    except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as exc:
+        print(
+            f"backfill not published: {_with_notes(exc)}; "
+            "the previous synthetic files are unchanged"
+        )
         return 1
     print(f"backfilled {long_frame.height} forecast points")
     print(f"sources: {', '.join(sorted(long_frame['source'].unique().to_list()))}")
