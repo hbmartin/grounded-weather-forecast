@@ -762,6 +762,18 @@ SYNTHETIC_MANIFEST: Final = "manifest_synthetic.json"
 INCOMPLETE_PUBLICATION: Final = "incomplete_publication"
 
 
+def is_placeholder(manifest: Path) -> bool:
+    """Whether ``manifest`` is the placeholder of a publication that never committed.
+
+    Anything that is not JSON is not a placeholder; a read error propagates.
+    """
+    try:
+        raw = json.loads(manifest.read_bytes())
+    except (ValueError,):  # noqa: B013 -- anything but JSON is no placeholder
+        return False
+    return isinstance(raw, dict) and INCOMPLETE_PUBLICATION in raw
+
+
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
@@ -1073,8 +1085,23 @@ _FORECAST_KEY: Final = ("source", "fetched_at", "valid_time")
 
 
 def _unique_forecasts(frame: pl.DataFrame) -> pl.DataFrame:
-    """One row per forecast key, the last stored winning, in key order."""
+    """One row per forecast key, the last stored winning, in key order.
+
+    The key leaves out ``source_kind``, so a live row could replace a
+    synthetic one and hide the mix from the provenance check that follows:
+    every row must be synthetic before any is dropped.
+    """
+    _require_synthetic(frame)
     return frame.unique(subset=list(_FORECAST_KEY), keep="last").sort(*_FORECAST_KEY)
+
+
+def _require_synthetic(frame: pl.DataFrame) -> None:
+    if (
+        frame.height
+        and (kind := assert_single_kind(frame)) != SourceKind.SYNTHETIC.value
+    ):
+        msg = f"synthetic forecasts include {kind} rows"
+        raise MixedProvenanceError(msg)
 
 
 def merged_synthetic_long(config: Config, synthetic_long: pl.DataFrame) -> pl.DataFrame:
@@ -1213,7 +1240,7 @@ def _publish_synthetic(
     keeps evaluation away from a publication that fails partway (see
     ``file_swap``).
     """
-    swap = FileSwap(manifest_path)
+    swap = FileSwap(manifest_path, is_placeholder=is_placeholder)
     try:
         files: dict[str, FileInfo] = {}
         for name, (path, frame) in frames.items():

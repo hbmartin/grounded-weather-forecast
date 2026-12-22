@@ -284,6 +284,30 @@ class TestSyntheticMatrix:
         with pytest.raises(MixedProvenanceError):
             assert_single_kind(pl.concat([synthetic, live]))
 
+    def test_live_rows_are_refused_before_deduplication(self, tmp_path):
+        config = write_config(tmp_path, min_hour_coverage=0.05)
+        write_station_truth(tmp_path)
+        long_frame = parse_previous_runs(fake_payload(), "gfs_seamless")
+        live = long_frame.with_columns(pl.lit("live").alias("source_kind"))
+
+        with pytest.raises(MixedProvenanceError, match="include live rows"):
+            write_synthetic_matrix(config, live)
+        assert not config.dataset.dir.exists() or not list(config.dataset.dir.iterdir())
+
+    def test_a_merge_refuses_an_archive_holding_live_rows(self, tmp_path):
+        """The new rows win every key, which would hide the archive's live rows."""
+        config = write_config(tmp_path, min_hour_coverage=0.05)
+        write_station_truth(tmp_path)
+        long_frame = parse_previous_runs(fake_payload(), "gfs_seamless")
+        write_synthetic_matrix(config, long_frame)
+        archive = config.dataset.dir / "forecasts_long_synthetic.parquet"
+        long_frame.with_columns(pl.lit("live").alias("source_kind")).write_parquet(
+            archive
+        )
+
+        with pytest.raises(MixedProvenanceError, match="mixes source kinds"):
+            write_synthetic_matrix(config, long_frame)
+
     def test_a_first_archive_keeps_one_row_per_forecast(self, tmp_path):
         config = write_config(tmp_path, min_hour_coverage=0.05)
         write_station_truth(tmp_path)
@@ -310,6 +334,15 @@ def write_station_truth(tmp_path, offset_f=0.0):
 
 
 QUARANTINED = date(2026, 3, 2)
+
+
+@contextmanager
+def failing_release(_directory, timeout=None):
+    """A dataset lock whose release always fails."""
+    try:
+        yield
+    finally:
+        raise OSError("lock release failed")
 
 
 def latch_station_drift(config):
@@ -361,6 +394,71 @@ class TestBuildDatasetRefreshesSynthetic:
     @staticmethod
     def copies(config):
         return sorted(config.dataset.dir.glob(".*.keep"))
+
+    @pytest.mark.parametrize("order", ["live last", "live first", "live only"])
+    def test_an_archive_holding_live_rows_is_never_refreshed(
+        self, tmp_path, config, capsys, order
+    ):
+        """Deduplication must not hide live rows behind synthetic ones, or the reverse."""
+        self.backfill(config)
+        archive = config.dataset.dir / "forecasts_long_synthetic.parquet"
+        synthetic = pl.read_parquet(archive)
+        live = synthetic.with_columns(pl.lit("live").alias("source_kind"))
+        frames = {
+            "live last": [synthetic, live],
+            "live first": [live, synthetic],
+            "live only": [live],
+        }[order]
+        pl.concat(frames).write_parquet(archive)
+        before = self.generation(config)
+        capsys.readouterr()
+
+        assert self.build(tmp_path) == 0
+
+        err = capsys.readouterr().err
+        assert err.startswith("synthetic matrices not refreshed: ")
+        assert "the previous synthetic files are unchanged" in err
+        assert self.generation(config) == before
+
+    def test_an_unverifiable_rollback_says_the_outcome_is_unknown(
+        self, tmp_path, config, capsys, monkeypatch
+    ):
+        self.backfill(config)
+        write_station_truth(tmp_path, offset_f=9.0)
+        directory = config.dataset.dir
+        manifest = directory / "manifest_synthetic.json"
+        replace = Path.replace
+        onto_manifest = []
+
+        def failing(source, target):
+            if Path(target).name == "daily_matrix_synthetic.parquet" and (
+                source.name.endswith(".tmp")
+            ):
+                raise OSError("simulated rename failure")
+            if Path(target) == manifest:
+                onto_manifest.append(source)
+                if len(onto_manifest) == 2:  # the spare placeholder
+                    raise OSError("read-only")
+            return replace(source, target)
+
+        identify = file_swap_module._file_id
+
+        def unreadable(path):
+            if path == manifest:
+                raise PermissionError("Operation not permitted")
+            return identify(path)
+
+        monkeypatch.setattr(Path, "replace", failing)
+        monkeypatch.setattr(file_swap_module, "_file_id", unreadable)
+        capsys.readouterr()
+
+        assert self.build(tmp_path) == 0
+
+        err = capsys.readouterr().err
+        assert err.startswith(
+            "synthetic publication outcome unknown: simulated rename failure; "
+        )
+        assert "is unknown; their previous copies are kept: " in err
 
     def test_truth_change_reaches_the_synthetic_matrices(
         self, tmp_path, config, capsys
@@ -744,14 +842,6 @@ class TestBuildDatasetRefreshesSynthetic:
         path = self.backfill(config)
         before = path.read_bytes()
         write_station_truth(tmp_path, offset_f=9.0)
-
-        @contextmanager
-        def failing_release(_directory, timeout=None):
-            try:
-                yield
-            finally:
-                raise OSError("lock release failed")
-
         monkeypatch.setattr(file_swap_module, "dataset_lock", failing_release)
 
         assert self.build(tmp_path) == 0
@@ -848,3 +938,189 @@ class TestBackfillCommand:
         assert expected in out
         assert "; the previous synthetic files are unchanged" in out
         assert {path: path.read_bytes() for path in generation} == before
+
+    @staticmethod
+    def fail_daily_and_hourly_restore(monkeypatch, tmp_path, error):
+        """The daily rename fails, then putting the hourly matrix back fails."""
+        hourly = tmp_path / "data" / "hourly_matrix_synthetic.parquet"
+        replace = Path.replace
+
+        def failing(source, target):
+            if Path(target).name == "daily_matrix_synthetic.parquet" and (
+                source.name.endswith(".tmp")
+            ):
+                raise error
+            if Path(target) == hourly and source.name.endswith(".keep"):
+                raise OSError("simulated restore failure")
+            return replace(source, target)
+
+        monkeypatch.setattr(Path, "replace", failing)
+        monkeypatch.setattr(file_swap_module, "dataset_lock", failing_release)
+
+    def test_a_lock_release_error_never_hides_a_failed_rollback(
+        self, tmp_path, fetched, capsys, monkeypatch
+    ):
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 0
+        capsys.readouterr()
+        self.fail_daily_and_hourly_restore(
+            monkeypatch, tmp_path, OSError("simulated rename failure")
+        )
+
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 1
+
+        out = capsys.readouterr().out
+        assert out.startswith(
+            "backfill not published: simulated rename failure; "
+            "hourly_matrix_synthetic.parquet, manifest_synthetic.json could not be "
+            "put back, so readers refuse these files until the next publication; "
+            "their previous copies are kept: "
+        )
+        assert "; releasing the dataset lock also failed: lock release failed" in out
+        assert "unchanged" not in out
+        monkeypatch.undo()
+        for product in ("hourly", "daily"):
+            with pytest.raises(ValueError, match="has not committed"):
+                evaluation_snapshot(tmp_path / "data", product, "synthetic")
+
+    def test_a_lock_release_error_never_swallows_an_interruption(
+        self, tmp_path, fetched, capsys, monkeypatch
+    ):
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 0
+        self.fail_daily_and_hourly_restore(monkeypatch, tmp_path, KeyboardInterrupt())
+
+        with pytest.raises(KeyboardInterrupt) as raised:
+            self.run(tmp_path, "--models", "gfs_seamless")
+
+        notes = raised.value.__notes__
+        assert "could not be put back, so readers refuse" in notes[0]
+        assert notes[1] == "releasing the dataset lock also failed: lock release failed"
+
+    def test_a_commit_that_cannot_be_undone_is_reported_as_published(
+        self, tmp_path, fetched, capsys, monkeypatch
+    ):
+        manifest = tmp_path / "data" / "manifest_synthetic.json"
+        replace = Path.replace
+        onto_manifest = []
+
+        def commit_then_fail(source, target):
+            if Path(target) != manifest:
+                return replace(source, target)
+            onto_manifest.append(source)
+            if len(onto_manifest) == 3:  # the spare placeholder
+                raise OSError("read-only")
+            result = replace(source, target)
+            if len(onto_manifest) == 2:  # the committing rename took effect
+                raise OSError("simulated failure after the commit")
+            return result
+
+        monkeypatch.setattr(Path, "replace", commit_then_fail)
+
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 0
+
+        captured = capsys.readouterr()
+        assert "synthetic matrix: " in captured.out
+        assert (
+            "synthetic matrices published, but simulated failure after the commit; "
+            "the placeholder manifest could not go back, so the new files stand"
+        ) in captured.err
+        monkeypatch.undo()
+        for product in ("hourly", "daily"):
+            assert evaluation_snapshot(tmp_path / "data", product, "synthetic")
+
+    @staticmethod
+    def published(directory):
+        paths = [
+            *directory.glob("*_synthetic.parquet"),
+            directory / "manifest_synthetic.json",
+        ]
+        return {path: path.read_bytes() for path in sorted(paths)}
+
+    def test_a_spare_placeholder_that_lands_before_its_error_finishes_the_rollback(
+        self, tmp_path, fetched, capsys, monkeypatch
+    ):
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 0
+        directory = tmp_path / "data"
+        before = self.published(directory)
+        manifest = directory / "manifest_synthetic.json"
+        replace = Path.replace
+        onto_manifest = []
+
+        def spare_lands_then_fails(source, target):
+            if Path(target).name == "daily_matrix_synthetic.parquet" and (
+                source.name.endswith(".tmp")
+            ):
+                raise OSError("simulated rename failure")
+            result = replace(source, target)
+            if Path(target) == manifest:
+                onto_manifest.append(source)
+                if len(onto_manifest) == 2:  # the spare placeholder went in
+                    raise OSError("simulated failure after the rename")
+            return result
+
+        monkeypatch.setattr(Path, "replace", spare_lands_then_fails)
+        capsys.readouterr()
+
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 1
+
+        assert capsys.readouterr().out.startswith(
+            "backfill not published: simulated rename failure; "
+            "the previous files are back in place"
+        )
+        monkeypatch.undo()
+        assert self.published(directory) == before
+        assert not list(directory.glob(".*.keep"))
+        for product in ("hourly", "daily"):
+            assert evaluation_snapshot(directory, product, "synthetic") is not None
+
+    @pytest.mark.parametrize("retry", ["replaces nothing", "puts everything back"])
+    def test_a_retry_over_an_unfinished_publication_says_readers_still_refuse(
+        self, tmp_path, fetched, capsys, monkeypatch, retry
+    ):
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 0
+        directory = tmp_path / "data"
+        manifest = directory / "manifest_synthetic.json"
+        hourly = directory / "hourly_matrix_synthetic.parquet"
+        replace = Path.replace
+
+        def fails_daily(source, target):
+            return Path(target).name == "daily_matrix_synthetic.parquet" and (
+                source.name.endswith(".tmp")
+            )
+
+        def leave_unfinished(source, target):
+            if fails_daily(source, target):
+                raise OSError("simulated rename failure")
+            if Path(target) == hourly and source.name.endswith(".keep"):
+                raise OSError("simulated restore failure")
+            return replace(source, target)
+
+        def retry_fails(source, target):
+            """Both placeholders fail, or the daily matrix does and all goes back."""
+            match retry:
+                case "replaces nothing":
+                    failing = Path(target) == manifest
+                case _:
+                    failing = fails_daily(source, target)
+            if failing:
+                raise OSError("simulated rename failure")
+            return replace(source, target)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(Path, "replace", leave_unfinished)
+            assert self.run(tmp_path, "--models", "gfs_seamless") == 1
+        assert "could not be put back" in capsys.readouterr().out
+        placeholder = manifest.read_bytes()
+
+        with monkeypatch.context() as patched:
+            patched.setattr(Path, "replace", retry_fails)
+            assert self.run(tmp_path, "--models", "gfs_seamless") == 1
+
+        assert capsys.readouterr().out.startswith(
+            "backfill not published: simulated rename failure; the files are still "
+            "as an earlier publication that never committed left them, so readers "
+            "refuse them until the next publication"
+        )
+        assert manifest.read_bytes() == placeholder
+        for product in ("hourly", "daily"):
+            with pytest.raises(ValueError, match="has not committed"):
+                evaluation_snapshot(directory, product, "synthetic")

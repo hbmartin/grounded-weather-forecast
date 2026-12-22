@@ -519,7 +519,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   issue-time observation features and snapshot clock. It fetches nothing and
   leaves the archive as it is; the new manifest records the archive's existing
   rows and digest. The matrices are still built from one row per forecast, so
-  a duplicated archive row cannot count as another source in provider QC. The matrices join station truth, so a truth change such as
+  a duplicated archive row cannot count as another source in provider QC.
+  Every row must be synthetic before duplicates are dropped, so a live row can
+  never hide behind a synthetic one, or replace it. The matrices join station truth, so a truth change such as
   the station elevation reached them only at the next `backfill`: after the
   1,646 m deploy their station pressure still averaged about 985 hPa against
   1,013–1,016 hPa from their forecast sources. Every failure, from an
@@ -532,8 +534,17 @@ adheres to [Semantic Versioning](https://semver.org/).
   failure partway, or an interruption, puts the placeholder back first (the
   committing rename may already have happened) and then the previous files,
   under the same lock. A file that cannot be put back keeps a `.keep` copy of
-  its previous bytes, and the placeholder stays until the next publication. A
-  failure to release the lock after the commit is reported as published.
+  its previous bytes, and the placeholder stays until the next publication. If
+  even the placeholder cannot go back, the swap reports the state it finds
+  (the previous files, a refusal, or a publication that stands), or says the
+  outcome is unknown. A rename or removal that reports a failure after taking
+  effect counts by the file in place, so a spare placeholder that went in lets
+  the rollback finish instead of leaving the outcome unknown. A retry over a
+  publication that failed partway says readers still refuse the files, not
+  that the previous ones are back. A failure to release the lock after the commit is
+  reported as published; before it, an ordinary release failure is a note on
+  the swap's own error. An interruption always propagates, and one while
+  releasing the lock carries an ordinary swap failure as a note.
   `backfill` exits 1 with `backfill not published: …` when its publication
   fails, including before anything is replaced.
 - `backfill` labels its synthetic matrices with the truth quarantine, as the

@@ -781,3 +781,28 @@ def test_build_records_observation_read_clock_once(
     assert raw["truth_snapshot_at"] == read_clock.isoformat()
     assert raw["created_at"] == published_clock.isoformat()
     assert reads == [True]
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b'{"incomplete_publication": "2026-03-01T00:00:00+00:00"}', True),
+        (b'{"created_at": "2026-03-01T00:00:00+00:00", "files": {}}', False),
+        (b'["incomplete_publication"]', False),
+        (b"not json", False),
+        (b"\x80\x81", False),
+    ],
+    ids=["placeholder", "committed", "not an object", "not json", "not text"],
+)
+def test_is_placeholder_recognises_only_an_unfinished_publication(
+    tmp_path, data, expected
+):
+    manifest = tmp_path / "manifest_synthetic.json"
+    manifest.write_bytes(data)
+
+    assert matrix_module.is_placeholder(manifest) is expected
+
+
+def test_is_placeholder_lets_a_read_error_through(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        matrix_module.is_placeholder(tmp_path / "manifest_synthetic.json")

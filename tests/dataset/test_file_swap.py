@@ -1,13 +1,16 @@
 """Files replaced together: readers see the new set, the old set, or a refusal."""
 
 import json
+from collections import Counter
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from grounded_weather_forecast.dataset import file_swap
 from grounded_weather_forecast.dataset.file_swap import (
+    PUBLISHED_NOTE,
     FileSwap,
     FileSwapError,
     SwapResult,
@@ -28,8 +31,13 @@ def generation(tmp_path):
     return files, manifest
 
 
-def swap_for(files, manifest):
-    swap = FileSwap(manifest)
+def left_unfinished(manifest):
+    """The test's placeholder, as an earlier publication that failed left it."""
+    return manifest.read_text() == PLACEHOLDER
+
+
+def swap_for(files, manifest, *, is_placeholder=left_unfinished):
+    swap = FileSwap(manifest, is_placeholder=is_placeholder)
     for name, path in files.items():
         swap.add(path, stage_text(f"new {name}", path))
     return swap
@@ -73,8 +81,9 @@ def test_a_failed_check_changes_nothing(tmp_path, generation):
     def changed():
         raise ValueError("archive changed")
 
+    swap = swap_for(files, manifest)
     with pytest.raises(ValueError, match="archive changed"):
-        swap_for(files, manifest).commit("new manifest", PLACEHOLDER, check=changed)
+        swap.commit("new manifest", PLACEHOLDER, check=changed)
 
     assert contents(tmp_path) == before
 
@@ -84,8 +93,9 @@ def test_a_failure_puts_every_replaced_file_back(tmp_path, generation, monkeypat
     before = contents(tmp_path)
     fail_replacing(monkeypatch, files["second.txt"], OSError("disk full"))
 
+    swap = swap_for(files, manifest)
     with pytest.raises(FileSwapError) as raised:
-        swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
+        swap.commit("new manifest", PLACEHOLDER)
 
     assert raised.value.rollback.unrestored == ()
     assert str(raised.value) == "disk full; the previous files are back in place"
@@ -97,8 +107,9 @@ def test_files_without_a_previous_version_are_removed_again(tmp_path, monkeypatc
     manifest = tmp_path / "manifest.json"
     fail_replacing(monkeypatch, files["second.txt"], OSError("disk full"))
 
+    swap = swap_for(files, manifest)
     with pytest.raises(FileSwapError):
-        swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
+        swap.commit("new manifest", PLACEHOLDER)
 
     assert contents(tmp_path) == {}
 
@@ -118,8 +129,9 @@ def test_an_interrupted_rollback_keeps_every_previous_copy(
 
     monkeypatch.setattr(Path, "replace", interrupt_rollback)
 
+    swap = swap_for(files, manifest)
     with pytest.raises(KeyboardInterrupt):
-        swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
+        swap.commit("new manifest", PLACEHOLDER)
 
     copies = sorted(path.read_text() for path in tmp_path.glob(".*.keep"))
     assert copies == ["old first.txt", "old manifest", "old second.txt"]
@@ -141,8 +153,9 @@ def test_an_interruption_names_the_files_it_could_not_put_back(
 
     monkeypatch.setattr(Path, "replace", interrupt)
 
+    swap = swap_for(files, manifest)
     with pytest.raises(KeyboardInterrupt) as raised:
-        swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
+        swap.commit("new manifest", PLACEHOLDER)
 
     (note,) = raised.value.__notes__
     assert "first.txt, manifest.json could not be put back" in note
@@ -206,8 +219,9 @@ def test_an_interrupt_after_the_commit_still_refuses_a_mix(generation, monkeypat
     files, manifest = generation
     commit_then(monkeypatch, KeyboardInterrupt(), restore_fails=("first.txt",))
 
+    swap = swap_for(files, manifest)
     with pytest.raises(KeyboardInterrupt) as raised:
-        swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
+        swap.commit("new manifest", PLACEHOLDER)
 
     assert manifest.read_text() == PLACEHOLDER
     assert files["first.txt"].read_text() == "new first.txt"
@@ -216,26 +230,143 @@ def test_an_interrupt_after_the_commit_still_refuses_a_mix(generation, monkeypat
     assert "so readers refuse these files" in note
 
 
-def test_a_rollback_that_cannot_refuse_touches_nothing(
-    tmp_path, generation, monkeypatch
-):
+@dataclass(frozen=True)
+class Landed:
+    """A rename or removal that takes effect, then reports ``error``."""
+
+    error: BaseException
+
+
+def fail_renames(monkeypatch, *failures):
+    """Raise ``error`` on the ``nth`` rename onto ``name`` (counted from 1).
+
+    A ``Landed`` error is raised after the rename has taken effect.
+    """
+    replace = Path.replace
+    rules = {(name, nth): error for name, nth, error in failures}
+    seen: Counter[str] = Counter()
+
+    def renaming(source, destination):
+        name = Path(destination).name
+        seen[name] += 1
+        match rules.get((name, seen[name])):
+            case Landed(error):
+                replace(source, destination)
+                raise error
+            case BaseException() as error:
+                raise error
+        return replace(source, destination)
+
+    monkeypatch.setattr(Path, "replace", renaming)
+
+
+def visible(tmp_path):
+    return {k: v for k, v in contents(tmp_path).items() if not k.startswith(".")}
+
+
+NEW_GENERATION = {
+    "first.txt": "new first.txt",
+    "manifest.json": "new manifest",
+    "second.txt": "new second.txt",
+}
+# Renames onto the manifest: 1 the placeholder, 2 the commit, or the spare
+# placeholder when the swap fails before it commits, then 3 the previous
+# manifest once every file is back.
+SPARE_FAILS = ("manifest.json", 2, OSError("read-only"))
+SPARE_LANDS = ("manifest.json", 2, Landed(OSError("read-only")))
+SECOND_FAILS = ("second.txt", 1, OSError("disk vanished"))
+STILL_UNFINISHED = (
+    "the files are still as an earlier publication that never committed left "
+    "them, so readers refuse them until the next publication"
+)
+
+
+def test_a_commit_that_cannot_be_undone_stands(tmp_path, generation, monkeypatch):
     files, manifest = generation
     commit_then(monkeypatch, OSError("disk vanished"), spare_fails=True)
 
-    with pytest.raises(FileSwapError) as raised:
-        swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
+    result = swap_for(files, manifest).commit("new manifest", PLACEHOLDER)
 
-    # The committed manifest and every new file: a complete generation.
-    visible = {k: v for k, v in contents(tmp_path).items() if not k.startswith(".")}
-    assert visible == {
+    assert result.after_commit == (
+        "disk vanished; the placeholder manifest could not go back, so the new "
+        "files stand"
+    )
+    assert contents(tmp_path) == NEW_GENERATION
+
+
+def test_an_interrupted_commit_that_cannot_be_undone_says_it_published(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    commit_then(monkeypatch, KeyboardInterrupt(), spare_fails=True)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert raised.value.__notes__ == [PUBLISHED_NOTE]
+    assert contents(tmp_path) == NEW_GENERATION
+
+
+def test_a_rollback_that_cannot_refuse_reports_the_placeholder_in_place(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    fail_renames(monkeypatch, SECOND_FAILS, SPARE_FAILS)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert visible(tmp_path) == {
         "first.txt": "new first.txt",
-        "manifest.json": "new manifest",
-        "second.txt": "new second.txt",
+        "manifest.json": PLACEHOLDER,
+        "second.txt": "old second.txt",
     }
-    assert raised.value.rollback.refused is False
-    assert "nothing was put back" in str(raised.value)
+    assert raised.value.rollback.outcome_known
+    assert "so readers refuse these files" in str(raised.value)
     copies = sorted(path.read_text() for path in tmp_path.glob(".*.keep"))
     assert copies == ["old first.txt", "old manifest", "old second.txt"]
+
+
+def test_a_rollback_that_cannot_refuse_reports_the_previous_manifest(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    before = contents(tmp_path)
+    fail_renames(
+        monkeypatch, ("manifest.json", 1, OSError("disk vanished")), SPARE_FAILS
+    )
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert str(raised.value) == "disk vanished; the previous files are back in place"
+    assert contents(tmp_path) == before
+
+
+def test_an_unidentifiable_manifest_makes_the_outcome_unknown(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    fail_renames(monkeypatch, SECOND_FAILS, SPARE_FAILS)
+    identify = file_swap._file_id
+
+    def unreadable(path):
+        if path == manifest:
+            raise PermissionError("Operation not permitted")
+        return identify(path)
+
+    monkeypatch.setattr(file_swap, "_file_id", unreadable)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert not raised.value.rollback.outcome_known
+    assert "is unknown" in str(raised.value)
+    assert len(list(tmp_path.glob(".*.keep"))) == 3
 
 
 def test_a_lock_release_error_after_the_commit_is_reported(
@@ -249,14 +380,73 @@ def test_a_lock_release_error_after_the_commit_is_reported(
     assert (
         result.after_commit == "releasing the dataset lock failed: lock release failed"
     )
-    assert manifest.read_text() == "new manifest"
-    assert not list(tmp_path.glob(".*.keep"))
+    assert contents(tmp_path) == NEW_GENERATION
 
 
-def test_a_lock_release_error_before_the_commit_still_raises(
+def test_a_lock_release_error_never_replaces_the_failure(
     tmp_path, generation, monkeypatch
 ):
-    """Nothing was replaced, so the release error stands for the whole swap."""
+    """A failed rollback must not be reported as a plain, harmless OSError."""
+    files, manifest = generation
+    fail_renames(monkeypatch, SECOND_FAILS, ("first.txt", 2, OSError("read-only")))
+    monkeypatch.setattr(file_swap, "dataset_lock", failing_release)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert "first.txt, manifest.json could not be put back" in str(raised.value)
+    assert raised.value.__notes__ == [
+        "releasing the dataset lock also failed: lock release failed"
+    ]
+    assert visible(tmp_path)["manifest.json"] == PLACEHOLDER
+
+
+def test_a_lock_release_error_never_swallows_an_interruption(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    before = contents(tmp_path)
+    fail_renames(monkeypatch, ("second.txt", 1, KeyboardInterrupt()))
+    monkeypatch.setattr(file_swap, "dataset_lock", failing_release)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert raised.value.__notes__ == [
+        "releasing the dataset lock also failed: lock release failed"
+    ]
+    assert contents(tmp_path) == before
+
+
+def test_an_interrupted_release_still_propagates(tmp_path, generation, monkeypatch):
+    files, manifest = generation
+    before = contents(tmp_path)
+
+    @contextmanager
+    def interrupted_release(_directory, timeout=None):
+        try:
+            yield
+        finally:
+            raise KeyboardInterrupt
+
+    def changed():
+        raise ValueError("archive changed")
+
+    monkeypatch.setattr(file_swap, "dataset_lock", interrupted_release)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        swap.commit("new manifest", PLACEHOLDER, check=changed)
+
+    assert raised.value.__notes__ == ["the swap had already failed: archive changed"]
+    assert contents(tmp_path) == before
+
+
+def test_a_lock_release_error_before_the_commit_keeps_the_failure(
+    tmp_path, generation, monkeypatch
+):
     files, manifest = generation
     before = contents(tmp_path)
 
@@ -265,8 +455,209 @@ def test_a_lock_release_error_before_the_commit_still_raises(
 
     monkeypatch.setattr(file_swap, "dataset_lock", failing_release)
 
-    with pytest.raises(OSError, match="lock release failed") as raised:
-        swap_for(files, manifest).commit("new manifest", PLACEHOLDER, check=changed)
+    swap = swap_for(files, manifest)
+    with pytest.raises(ValueError, match="archive changed") as raised:
+        swap.commit("new manifest", PLACEHOLDER, check=changed)
 
-    assert isinstance(raised.value.__context__, ValueError)
+    assert raised.value.__notes__ == [
+        "releasing the dataset lock also failed: lock release failed"
+    ]
+    assert contents(tmp_path) == before
+
+
+def test_a_lock_that_cannot_be_taken_changes_nothing(tmp_path, generation, monkeypatch):
+    files, manifest = generation
+    before = contents(tmp_path)
+
+    @contextmanager
+    def unavailable(_directory, timeout=None):
+        raise OSError("lock unavailable")
+        yield
+
+    monkeypatch.setattr(file_swap, "dataset_lock", unavailable)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(OSError, match="lock unavailable"):
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert contents(tmp_path) == before
+
+
+def test_an_interrupt_during_cleanup_says_it_published(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    unlink = Path.unlink
+    interrupted = []
+
+    def interrupt_once(path, missing_ok=False):  # noqa: FBT002 -- Path.unlink's own
+        if path.name.endswith(".keep") and not interrupted:
+            interrupted.append(path)
+            raise KeyboardInterrupt
+        return unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", interrupt_once)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert raised.value.__notes__ == [PUBLISHED_NOTE]
+    assert contents(tmp_path) == NEW_GENERATION
+
+
+@pytest.mark.parametrize(
+    "landed",
+    [
+        SPARE_LANDS,
+        ("first.txt", 2, Landed(OSError("read-only"))),
+        ("manifest.json", 3, Landed(OSError("read-only"))),
+    ],
+    ids=["spare placeholder", "previous file", "previous manifest"],
+)
+def test_a_put_back_that_lands_before_its_error_counts(
+    tmp_path, generation, monkeypatch, landed
+):
+    """What is in place, not the rename's error, says whether it went back."""
+    files, manifest = generation
+    before = contents(tmp_path)
+    fail_renames(monkeypatch, SECOND_FAILS, landed)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert str(raised.value) == "disk vanished; the previous files are back in place"
+    assert contents(tmp_path) == before
+
+
+@pytest.mark.parametrize("removal", ["lands", "fails", "cannot be checked"])
+def test_a_removal_counts_only_once_the_file_is_gone(tmp_path, monkeypatch, removal):
+    files = {"first.txt": tmp_path / "first.txt", "second.txt": tmp_path / "second.txt"}
+    manifest = tmp_path / "manifest.json"
+    fail_renames(monkeypatch, SECOND_FAILS)
+    unlink, lstat = Path.unlink, Path.lstat
+
+    def removing(path, missing_ok=False):  # noqa: FBT002 -- Path.unlink's own
+        if path.name != "first.txt":
+            return unlink(path, missing_ok=missing_ok)
+        if removal == "lands":
+            unlink(path)
+        raise OSError("read-only")
+
+    def checking(path, **kwargs):
+        if path.name == "first.txt" and removal == "cannot be checked":
+            raise PermissionError("Operation not permitted")
+        return lstat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", removing)
+    monkeypatch.setattr(Path, "lstat", checking)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    if removal == "lands":
+        assert (
+            str(raised.value) == "disk vanished; the previous files are back in place"
+        )
+        assert contents(tmp_path) == {}
+    else:
+        assert "first.txt, manifest.json could not be put back" in str(raised.value)
+        assert visible(tmp_path) == {
+            "first.txt": "new first.txt",
+            "manifest.json": PLACEHOLDER,
+        }
+
+
+def test_a_landed_spare_is_known_even_when_its_first_check_fails(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    fail_renames(monkeypatch, SECOND_FAILS, SPARE_LANDS)
+    identify = file_swap._file_id
+    checks = []
+
+    def flaky(path):
+        if path == manifest:
+            checks.append(path)
+            if len(checks) == 1:
+                raise OSError("stale file handle")
+        return identify(path)
+
+    monkeypatch.setattr(file_swap, "_file_id", flaky)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert raised.value.rollback.outcome_known
+    assert "so readers refuse these files" in str(raised.value)
+    assert manifest.read_text() == PLACEHOLDER
+
+
+@pytest.fixture
+def unfinished(generation):
+    """An earlier publication failed partway and left its placeholder."""
+    files, manifest = generation
+    manifest.write_text(PLACEHOLDER)
+    return files, manifest
+
+
+@pytest.mark.parametrize("retry", ["puts everything back", "replaces nothing"])
+def test_a_retry_over_an_unfinished_publication_says_readers_still_refuse(
+    tmp_path, unfinished, monkeypatch, retry
+):
+    files, manifest = unfinished
+    before = contents(tmp_path)
+    if retry == "puts everything back":
+        fail_renames(monkeypatch, SECOND_FAILS)
+    else:
+        fail_renames(
+            monkeypatch, ("manifest.json", 1, OSError("disk vanished")), SPARE_FAILS
+        )
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert str(raised.value) == f"disk vanished; {STILL_UNFINISHED}"
+    assert raised.value.rollback.previous_incomplete
+    assert contents(tmp_path) == before
+
+
+def test_an_interrupted_retry_over_an_unfinished_publication_says_so(
+    unfinished, monkeypatch
+):
+    files, manifest = unfinished
+    fail_renames(monkeypatch, ("second.txt", 1, KeyboardInterrupt()))
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    (note,) = raised.value.__notes__
+    assert note.endswith(STILL_UNFINISHED)
+    assert manifest.read_text() == PLACEHOLDER
+
+
+def test_a_commit_replaces_an_unfinished_publication(tmp_path, unfinished):
+    files, manifest = unfinished
+
+    assert swap_for(files, manifest).commit("new manifest", PLACEHOLDER) == SwapResult()
+
+    assert contents(tmp_path) == NEW_GENERATION
+
+
+def test_a_manifest_that_cannot_be_read_stops_the_swap_unchanged(tmp_path, generation):
+    files, manifest = generation
+    before = contents(tmp_path)
+
+    def unreadable(_manifest):
+        raise PermissionError("Operation not permitted")
+
+    swap = swap_for(files, manifest, is_placeholder=unreadable)
+    with pytest.raises(PermissionError, match="Operation not permitted"):
+        swap.commit("new manifest", PLACEHOLDER)
+
     assert contents(tmp_path) == before
