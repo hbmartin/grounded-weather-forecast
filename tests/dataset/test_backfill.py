@@ -1,4 +1,6 @@
+import sqlite3
 from datetime import date, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import polars as pl
@@ -331,3 +333,72 @@ class TestBuildDatasetRefreshesSynthetic:
         assert "synthetic matrices not refreshed: no space left" in captured.err
         assert "synthetic matrix:" not in captured.out
         assert path.read_bytes() == matrix_bytes
+        assert not list(config.dataset.dir.glob(".*.keep"))
+
+    def test_publication_failing_partway_restores_the_whole_generation(
+        self, tmp_path, config, capsys, monkeypatch
+    ):
+        self.backfill(config)
+        generation = sorted(
+            [
+                *config.dataset.dir.glob("*_synthetic.parquet"),
+                config.dataset.dir / "manifest_synthetic.json",
+            ]
+        )
+        before = {path: path.read_bytes() for path in generation}
+        write_station_truth(tmp_path, offset_f=9.0)
+        daily = matrix_path(config.dataset.dir, "daily", "synthetic")
+        replace = Path.replace
+
+        def fail_daily_publication(source, target):
+            # The hourly matrix is already in place when the daily one fails.
+            if Path(target) == daily and source.name.endswith(".tmp"):
+                raise OSError("simulated rename failure")
+            return replace(source, target)
+
+        monkeypatch.setattr(Path, "replace", fail_daily_publication)
+
+        assert self.build(tmp_path) == 0
+
+        assert "simulated rename failure" in capsys.readouterr().err
+        assert {path: path.read_bytes() for path in generation} == before
+        assert not list(config.dataset.dir.glob(".*.keep"))
+
+    def test_locked_station_database_only_warns(
+        self, tmp_path, config, capsys, monkeypatch
+    ):
+        path = self.backfill(config)
+        matrix_bytes = path.read_bytes()
+
+        def locked(_station):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(matrix_module, "read_observations", locked)
+
+        assert self.build(tmp_path) == 0
+
+        assert "not refreshed: database is locked" in capsys.readouterr().err
+        assert path.read_bytes() == matrix_bytes
+
+    def test_failed_restore_says_synthetic_evaluation_refuses_them(
+        self, tmp_path, config, capsys, monkeypatch
+    ):
+        from grounded_weather_forecast import storage
+
+        self.backfill(config)
+
+        def refuse(_config, _long):
+            raise OSError("no space left on device")
+
+        def unavailable(_directory, timeout=None):
+            raise OSError("lock unavailable")
+
+        monkeypatch.setattr(matrix_module, "write_synthetic_matrix", refuse)
+        monkeypatch.setattr(storage, "dataset_lock", unavailable)
+
+        assert self.build(tmp_path) == 0
+
+        err = capsys.readouterr().err
+        assert "restoring the previous ones also failed (lock unavailable)" in err
+        assert "synthetic evaluation refuses them" in err
+        assert not list(config.dataset.dir.glob(".*.keep"))

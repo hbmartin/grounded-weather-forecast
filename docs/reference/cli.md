@@ -889,11 +889,16 @@ and `manifest_synthetic.json` from it against the truth it just built, and print
 `synthetic matrix: <rows> rows -> <path>`. The synthetic matrices join station
 truth, so without this a change to truth (the station elevation, the pressure
 reduction, QC) reached them only at the next backfill. The archive itself is
-unchanged, and the two provenances still never share a matrix. If the rebuild
-fails, it prints `synthetic matrices not refreshed: <error>` on stderr, keeps
-the previous synthetic matrices and still exits 0: the live dataset is already
-written, and a scheduled synthetic backtest then scores the previous matrices.
-Without an archive it writes no synthetic files.
+unchanged, and the two provenances still never share a matrix. The rebuild
+replaces its files one at a time, so it first hard-links each one beside
+itself. If the rebuild fails, including partway through those replacements or
+on a station database error, it puts every file back, prints
+`synthetic matrices not refreshed: <error>` on stderr and still exits 0: the
+live dataset is already written, and a scheduled synthetic backtest then scores
+the previous matrices. If putting them back fails too, the message adds that
+synthetic evaluation refuses them until the next `build-dataset` or `backfill`,
+because the matrices no longer match `manifest_synthetic.json`. Without an
+archive it writes no synthetic files.
 
 ---
 

@@ -519,8 +519,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   truth, so a truth change such as the station elevation reached them only at
   the next `backfill`: after the 1,646 m deploy their station pressure still
   averaged about 985 hPa against 1,013–1,016 hPa from their forecast sources. A failed
-  rebuild warns on stderr and keeps the previous matrices; the command still
-  exits 0, since the live dataset is already written.
+  rebuild, even one that fails partway through replacing the files, puts the
+  previous matrices back and warns on stderr; the command still exits 0, since
+  the live dataset is already written.
 - `publish` refuses a `--recovery-methods` value naming no method (empty,
   blank or only commas) as a usage error, exit 2, before anything is
   published. It used to report a detached recovery as scheduled and exit 0,

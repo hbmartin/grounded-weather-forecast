@@ -4,7 +4,9 @@ import argparse
 import errno
 import json
 import os
+import secrets
 import shutil
+import sqlite3
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -532,6 +534,10 @@ def _cmd_build_dataset(config: Config) -> int:
 
 
 _SYNTHETIC_ARCHIVE = "forecasts_long_synthetic.parquet"
+_SYNTHETIC_MANIFEST = "manifest_synthetic.json"
+
+# Each destination with a hard link to its previous bytes, or None if it had none.
+type _KeptGeneration = dict[Path, Path | None]
 
 
 def _refresh_synthetic_matrices(config: Config) -> None:
@@ -540,8 +546,9 @@ def _refresh_synthetic_matrices(config: Config) -> None:
     Only ``backfill`` adds forecasts to the archive, but the matrices also join
     station truth, so a change to truth (the station elevation, the pressure
     reduction, QC) left them on the old truth until the next backfill. Nothing
-    is fetched. A failure keeps the previous matrices and leaves the live build
-    standing, since a scheduled backtest needs only the live one.
+    is fetched. The rebuild replaces its files one at a time, so a failure puts
+    the whole previous generation back, and the live build stands either way:
+    a scheduled backtest needs only the live dataset.
     """
     from grounded_weather_forecast.dataset.matrix import (  # noqa: PLC0415
         write_synthetic_matrix,
@@ -550,13 +557,61 @@ def _refresh_synthetic_matrices(config: Config) -> None:
     archive = config.dataset.dir / _SYNTHETIC_ARCHIVE
     if not archive.exists():
         return
+    kept: _KeptGeneration = {}
     try:
+        _keep_synthetic_generation(config.dataset.dir, kept)
         no_new_rows = pl.scan_parquet(archive, glob=False).head(0).collect()
         path, rows = write_synthetic_matrix(config, no_new_rows)
-    except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
-        print(f"synthetic matrices not refreshed: {exc}", file=sys.stderr)
+    except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as exc:
+        restored = _restore_synthetic_generation(config.dataset.dir, kept)
+        print(f"synthetic matrices not refreshed: {exc}{restored}", file=sys.stderr)
         return
+    finally:
+        for link in kept.values():
+            if link is not None:
+                link.unlink(missing_ok=True)
     print(f"synthetic matrix: {rows} rows -> {path}")
+
+
+def _synthetic_generation(directory: Path) -> tuple[Path, ...]:
+    from grounded_weather_forecast.dataset.matrix import matrix_path  # noqa: PLC0415
+
+    return (
+        matrix_path(directory, "hourly", "synthetic"),
+        matrix_path(directory, "daily", "synthetic"),
+        directory / _SYNTHETIC_ARCHIVE,
+        directory / _SYNTHETIC_MANIFEST,
+    )
+
+
+def _keep_synthetic_generation(directory: Path, kept: _KeptGeneration) -> None:
+    """Hard-link each synthetic file, so a failed rebuild can put it back."""
+    for path in _synthetic_generation(directory):
+        if not path.exists():
+            kept[path] = None
+            continue
+        link = path.with_name(f".{path.name}.{secrets.token_hex(8)}.keep")
+        os.link(path, link)
+        kept[path] = link
+
+
+def _restore_synthetic_generation(directory: Path, kept: _KeptGeneration) -> str:
+    """Put the kept generation back; describe a restore that failed."""
+    from grounded_weather_forecast.storage import dataset_lock  # noqa: PLC0415
+
+    try:
+        with dataset_lock(directory):
+            for path, link in kept.items():
+                if link is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    link.replace(path)
+    except OSError as exc:
+        return (
+            f"; restoring the previous ones also failed ({exc}), so synthetic "
+            "evaluation refuses them until the next build-dataset or backfill"
+        )
+    return ""
 
 
 def _split_csv(raw: str) -> tuple[str, ...]:
