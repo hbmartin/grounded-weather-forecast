@@ -9,7 +9,12 @@ file is put back, and the previous manifest only once every file is back, since
 removing the placeholder over a mix would let a reader take the mix for an
 older generation. A file that cannot be put back keeps a hard-linked copy of
 its previous bytes, and so does the manifest, which then stays the placeholder
-until the next publication.
+until the next publication. Whether a rename or removal took effect is judged
+by the file in place, not by the call's error, since a call can report a
+failure after it has happened. The manifest in place is read before anything is
+replaced: if it is the placeholder of an earlier publication that never
+committed, putting everything back restores that refusal, and the failure says
+so rather than claiming a generation is back.
 
 If even the placeholder cannot go back, the rollback touches nothing and
 checks which manifest is in place, by file identity: every forward step leaves
@@ -50,12 +55,15 @@ class Rollback:
     """What a rollback could not put back, and whether its outcome is known.
 
     ``outcome_known`` is false only when the placeholder could not go back and
-    the manifest in place could not be identified either.
+    the manifest in place could not be identified either. ``previous_incomplete``
+    is true when the manifest before this swap was itself the placeholder of a
+    publication that never committed, so restoring it restores a refusal.
     """
 
     unrestored: tuple[Path, ...]
     copies: tuple[Path, ...]
     outcome_known: bool = True
+    previous_incomplete: bool = False
 
 
 class FileSwapError(Exception):
@@ -78,6 +86,12 @@ def describe_rollback(cause: BaseException, rollback: Rollback) -> str:
             f"files, a refusal or the complete new set is unknown{kept}"
         )
     if not rollback.unrestored:
+        if rollback.previous_incomplete:
+            return (
+                f"{cause}; the files are still as an earlier publication that never "
+                "committed left them, so readers refuse them until the next "
+                "publication"
+            )
         return f"{cause}; the previous files are back in place"
     names = ", ".join(path.name for path in rollback.unrestored)
     return (
@@ -96,11 +110,16 @@ def _file_id(path: Path) -> FileId:
     return status.st_dev, status.st_ino
 
 
-def _is_file(path: Path, file_id: FileId) -> bool:
+def _identity(path: Path) -> FileId | None:
+    """The file's identity, or ``None`` if it cannot be read."""
     try:
-        return _file_id(path) == file_id
-    except (OSError,):  # noqa: B013 -- unidentifiable, so not a match
-        return False
+        return _file_id(path)
+    except (OSError,):  # noqa: B013 -- unidentifiable, so it matches nothing
+        return None
+
+
+def _is_file(path: Path, file_id: FileId) -> bool:
+    return _identity(path) == file_id
 
 
 def _link_previous(path: Path) -> Path | None:
@@ -114,15 +133,38 @@ def _link_previous(path: Path) -> Path | None:
 
 
 def _put_back(path: Path, previous: Path | None) -> bool:
-    """Restore the previous bytes, or remove a file that had none."""
+    """Restore the previous bytes, or remove a file that had none.
+
+    A rename that reports a failure after taking effect still counts: the file
+    in place, not the error, says whether the previous bytes are back.
+    """
+    if previous is None:
+        return _remove(path)
+    previous_id = _identity(previous)
     try:
-        if previous is None:
-            path.unlink(missing_ok=True)
-        else:
-            previous.replace(path)
-    except (OSError,):  # noqa: B013 -- the caller keeps the copy instead
-        return False
+        previous.replace(path)
+    except (OSError,):  # noqa: B013 -- the caller keeps the copy unless it landed
+        return previous_id is not None and _is_file(path, previous_id)
     return True
+
+
+def _remove(path: Path) -> bool:
+    """Remove a file that had no previous version; true once it is gone."""
+    try:
+        path.unlink(missing_ok=True)
+    except (OSError,):  # noqa: B013 -- removed only if it is no longer there
+        return _is_gone(path)
+    return True
+
+
+def _is_gone(path: Path) -> bool:
+    try:
+        path.lstat()
+    except (FileNotFoundError,):  # noqa: B013 -- the removal took effect
+        return True
+    except (OSError,):  # noqa: B013 -- unverifiable, so it is still there
+        return False
+    return False
 
 
 def _no_check() -> None:
@@ -138,16 +180,26 @@ class _Manifests:
     spare: Path
     placeholder_id: FileId
     commit_id: FileId
+    spare_id: FileId
 
 
 class FileSwap:
     """Files staged beside their destinations, replaced together by ``commit``."""
 
-    def __init__(self, manifest: Path) -> None:
+    def __init__(
+        self, manifest: Path, *, is_placeholder: Callable[[Path], bool]
+    ) -> None:
+        """``is_placeholder`` tells a manifest an unfinished publication left.
+
+        It reads the manifest in place under the lock before anything is
+        replaced; an error from it stops the swap with nothing changed.
+        """
         self._manifest = manifest
+        self._is_placeholder = is_placeholder
         self._staged: dict[Path, Path] = {}
         self._temporaries: list[Path] = []
         self._previous: dict[Path, Path | None] = {}
+        self._previous_incomplete = False
         self._kept: frozenset[Path] = frozenset()
         self._committed = False
         self._after_commit: list[str] = []
@@ -206,12 +258,14 @@ class FileSwap:
     def _stage_manifests(self, manifest_text: str, placeholder_text: str) -> _Manifests:
         placeholder = self._stage_text(placeholder_text)
         commit = self._stage_text(manifest_text)
+        spare = self._stage_text(placeholder_text)
         return _Manifests(
             placeholder=placeholder,
             commit=commit,
-            spare=self._stage_text(placeholder_text),
+            spare=spare,
             placeholder_id=_file_id(placeholder),
             commit_id=_file_id(commit),
+            spare_id=_file_id(spare),
         )
 
     def _commit_locked(
@@ -259,6 +313,10 @@ class FileSwap:
     def _link_previous(self) -> None:
         for path in (*self._staged, self._manifest):
             self._previous[path] = _link_previous(path)
+        previous = self._previous[self._manifest]
+        self._previous_incomplete = previous is not None and self._is_placeholder(
+            previous
+        )
 
     def _replace(self, manifests: _Manifests) -> None:
         # Until the outcome is known every copy stays, so an interruption of
@@ -297,7 +355,7 @@ class FileSwap:
         self._kept = frozenset(rollback.unrestored)
         if isinstance(exc, Exception):
             raise FileSwapError(exc, rollback) from exc
-        if rollback.unrestored:
+        if rollback.unrestored or rollback.previous_incomplete:
             exc.add_note(describe_rollback(exc, rollback))
         raise exc
 
@@ -341,7 +399,7 @@ class FileSwap:
             return "unknown"
         if current == manifests.commit_id:
             return "committed"
-        if current == manifests.placeholder_id:
+        if current in (manifests.placeholder_id, manifests.spare_id):
             return "placeholder"
         if previous is not None and _is_file(previous, current):
             return "previous"
@@ -353,4 +411,9 @@ class FileSwap:
         copies = tuple(
             link for path in unrestored if (link := self._previous[path]) is not None
         )
-        return Rollback(unrestored, copies, outcome_known=outcome_known)
+        return Rollback(
+            unrestored,
+            copies,
+            outcome_known=outcome_known,
+            previous_incomplete=self._previous_incomplete,
+        )

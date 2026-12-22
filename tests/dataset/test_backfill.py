@@ -1026,3 +1026,101 @@ class TestBackfillCommand:
         monkeypatch.undo()
         for product in ("hourly", "daily"):
             assert evaluation_snapshot(tmp_path / "data", product, "synthetic")
+
+    @staticmethod
+    def published(directory):
+        paths = [
+            *directory.glob("*_synthetic.parquet"),
+            directory / "manifest_synthetic.json",
+        ]
+        return {path: path.read_bytes() for path in sorted(paths)}
+
+    def test_a_spare_placeholder_that_lands_before_its_error_finishes_the_rollback(
+        self, tmp_path, fetched, capsys, monkeypatch
+    ):
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 0
+        directory = tmp_path / "data"
+        before = self.published(directory)
+        manifest = directory / "manifest_synthetic.json"
+        replace = Path.replace
+        onto_manifest = []
+
+        def spare_lands_then_fails(source, target):
+            if Path(target).name == "daily_matrix_synthetic.parquet" and (
+                source.name.endswith(".tmp")
+            ):
+                raise OSError("simulated rename failure")
+            result = replace(source, target)
+            if Path(target) == manifest:
+                onto_manifest.append(source)
+                if len(onto_manifest) == 2:  # the spare placeholder went in
+                    raise OSError("simulated failure after the rename")
+            return result
+
+        monkeypatch.setattr(Path, "replace", spare_lands_then_fails)
+        capsys.readouterr()
+
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 1
+
+        assert capsys.readouterr().out.startswith(
+            "backfill not published: simulated rename failure; "
+            "the previous files are back in place"
+        )
+        monkeypatch.undo()
+        assert self.published(directory) == before
+        assert not list(directory.glob(".*.keep"))
+        for product in ("hourly", "daily"):
+            assert evaluation_snapshot(directory, product, "synthetic") is not None
+
+    @pytest.mark.parametrize("retry", ["replaces nothing", "puts everything back"])
+    def test_a_retry_over_an_unfinished_publication_says_readers_still_refuse(
+        self, tmp_path, fetched, capsys, monkeypatch, retry
+    ):
+        assert self.run(tmp_path, "--models", "gfs_seamless") == 0
+        directory = tmp_path / "data"
+        manifest = directory / "manifest_synthetic.json"
+        hourly = directory / "hourly_matrix_synthetic.parquet"
+        replace = Path.replace
+
+        def fails_daily(source, target):
+            return Path(target).name == "daily_matrix_synthetic.parquet" and (
+                source.name.endswith(".tmp")
+            )
+
+        def leave_unfinished(source, target):
+            if fails_daily(source, target):
+                raise OSError("simulated rename failure")
+            if Path(target) == hourly and source.name.endswith(".keep"):
+                raise OSError("simulated restore failure")
+            return replace(source, target)
+
+        def retry_fails(source, target):
+            """Both placeholders fail, or the daily matrix does and all goes back."""
+            match retry:
+                case "replaces nothing":
+                    failing = Path(target) == manifest
+                case _:
+                    failing = fails_daily(source, target)
+            if failing:
+                raise OSError("simulated rename failure")
+            return replace(source, target)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(Path, "replace", leave_unfinished)
+            assert self.run(tmp_path, "--models", "gfs_seamless") == 1
+        assert "could not be put back" in capsys.readouterr().out
+        placeholder = manifest.read_bytes()
+
+        with monkeypatch.context() as patched:
+            patched.setattr(Path, "replace", retry_fails)
+            assert self.run(tmp_path, "--models", "gfs_seamless") == 1
+
+        assert capsys.readouterr().out.startswith(
+            "backfill not published: simulated rename failure; the files are still "
+            "as an earlier publication that never committed left them, so readers "
+            "refuse them until the next publication"
+        )
+        assert manifest.read_bytes() == placeholder
+        for product in ("hourly", "daily"):
+            with pytest.raises(ValueError, match="has not committed"):
+                evaluation_snapshot(directory, product, "synthetic")

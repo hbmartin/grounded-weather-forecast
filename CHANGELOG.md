@@ -537,7 +537,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   its previous bytes, and the placeholder stays until the next publication. If
   even the placeholder cannot go back, the swap reports the state it finds
   (the previous files, a refusal, or a publication that stands), or says the
-  outcome is unknown. A failure to release the lock after the commit is
+  outcome is unknown. A rename or removal that reports a failure after taking
+  effect counts by the file in place, so a spare placeholder that went in lets
+  the rollback finish instead of leaving the outcome unknown. A retry over a
+  publication that failed partway says readers still refuse the files, not
+  that the previous ones are back. A failure to release the lock after the commit is
   reported as published; before it, the failure is a note on the swap's own
   error, and an interruption always propagates.
   `backfill` exits 1 with `backfill not published: …` when its publication

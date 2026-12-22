@@ -762,6 +762,18 @@ SYNTHETIC_MANIFEST: Final = "manifest_synthetic.json"
 INCOMPLETE_PUBLICATION: Final = "incomplete_publication"
 
 
+def is_placeholder(manifest: Path) -> bool:
+    """Whether ``manifest`` is the placeholder of a publication that never committed.
+
+    Anything that is not JSON is not a placeholder; a read error propagates.
+    """
+    try:
+        raw = json.loads(manifest.read_bytes())
+    except (ValueError,):  # noqa: B013 -- not JSON, so not a placeholder
+        return False
+    return isinstance(raw, dict) and INCOMPLETE_PUBLICATION in raw
+
+
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
@@ -1228,7 +1240,7 @@ def _publish_synthetic(
     keeps evaluation away from a publication that fails partway (see
     ``file_swap``).
     """
-    swap = FileSwap(manifest_path)
+    swap = FileSwap(manifest_path, is_placeholder=is_placeholder)
     try:
         files: dict[str, FileInfo] = {}
         for name, (path, frame) in frames.items():
