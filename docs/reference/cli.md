@@ -920,9 +920,11 @@ the placeholder cannot go back, the rollback touches nothing and identifies the
 manifest in place by device and inode, which a rename keeps. Each forward step
 leaves a consistent state, so that manifest says what readers see: the previous
 files, a refusal, or the complete new set, in which case the publication
-stands. Once the committing rename has returned, the new files stand. An error
-releasing the dataset lock never replaces the swap's own failure; it is added
-to the message as `; releasing the dataset lock also failed: <error>`. A rebuild
+stands. Once the committing rename has returned, the new files stand. An
+ordinary error releasing the dataset lock never replaces the swap's own
+failure; it is added to the message as
+`; releasing the dataset lock also failed: <error>`. An interruption while
+releasing it takes precedence (see below). A rebuild
 failure is a warning on stderr and the command still exits 0: the live dataset
 is already published, and a scheduled backtest needs only it. The warnings
 are:
@@ -954,10 +956,13 @@ are:
   succeeded but left staged files or copies behind, which are safe to delete.
 
 An interruption still stops the command once the rollback ends; a note on it
-names any file that could not be put back. Once the publication has committed,
-an interruption, even during cleanup, carries the note `the new files were
-published before this interruption`. A failure to release the lock never
-swallows an interruption.
+names any file that could not be put back, or says that the files are still
+as an earlier publication that never committed left them. Once the
+publication has committed, an interruption, even during cleanup, carries the
+note `the new files were published before this interruption`. A failure to
+release the lock never swallows an interruption. An interruption while
+releasing the lock after an ordinary failure stops the command too, and
+carries that failure as the note `the swap had already failed: <error>`.
 
 ---
 

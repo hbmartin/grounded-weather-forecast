@@ -769,7 +769,7 @@ def is_placeholder(manifest: Path) -> bool:
     """
     try:
         raw = json.loads(manifest.read_bytes())
-    except (ValueError,):  # noqa: B013 -- not JSON, so not a placeholder
+    except (ValueError,):  # noqa: B013 -- anything but JSON is no placeholder
         return False
     return isinstance(raw, dict) and INCOMPLETE_PUBLICATION in raw
 

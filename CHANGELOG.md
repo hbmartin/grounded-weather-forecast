@@ -542,8 +542,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   the rollback finish instead of leaving the outcome unknown. A retry over a
   publication that failed partway says readers still refuse the files, not
   that the previous ones are back. A failure to release the lock after the commit is
-  reported as published; before it, the failure is a note on the swap's own
-  error, and an interruption always propagates.
+  reported as published; before it, an ordinary release failure is a note on
+  the swap's own error. An interruption always propagates, and one while
+  releasing the lock carries an ordinary swap failure as a note.
   `backfill` exits 1 with `backfill not published: …` when its publication
   fails, including before anything is replaced.
 - `backfill` labels its synthetic matrices with the truth quarantine, as the

@@ -22,9 +22,10 @@ a consistent state, so that manifest says whether readers see the previous
 files, a refusal or the complete new set. A committed manifest means the
 publication stands. Once the committing rename has returned, a later error,
 from releasing the lock, is reported rather than raised; before it, the swap's
-own failure is kept and a release error becomes a note on it. An interruption
-always propagates. Cleanup never raises: what it cannot remove is reported
-instead.
+own failure is kept and an ordinary release error becomes a note on it. An
+interruption always propagates: one while releasing takes precedence over an
+ordinary failure, which becomes a note on it. Cleanup never raises: what it
+cannot remove is reported instead.
 """
 
 import os
@@ -114,7 +115,7 @@ def _identity(path: Path) -> FileId | None:
     """The file's identity, or ``None`` if it cannot be read."""
     try:
         return _file_id(path)
-    except (OSError,):  # noqa: B013 -- unidentifiable, so it matches nothing
+    except (OSError,):  # noqa: B013 -- an unidentifiable file matches nothing
         return None
 
 
@@ -162,7 +163,7 @@ def _is_gone(path: Path) -> bool:
         path.lstat()
     except (FileNotFoundError,):  # noqa: B013 -- the removal took effect
         return True
-    except (OSError,):  # noqa: B013 -- unverifiable, so it is still there
+    except (OSError,):  # noqa: B013 -- an unverifiable file is still there
         return False
     return False
 
