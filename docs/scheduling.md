@@ -205,9 +205,9 @@ implementation-change diagnosis required by the wrapper's restore check.
 Rain interval-alignment changes also require rebuilding live and synthetic
 matrices before regenerating their score evidence. Existing synthetic forecast
 and ensemble archives retain their native interval-end timestamps and need no
-rewrite; normalization occurs when they are consumed. Rebuild synthetic
-matrices with a backfill invocation (which merges the retained archive), then
-regenerate synthetic evidence where used. Run `build-dataset`, a fresh
+rewrite; normalization occurs when they are consumed. `build-dataset` rebuilds
+the synthetic matrices from the retained archive, then regenerate synthetic
+evidence where used. Run `build-dataset`, a fresh
 `backtest --source live`, and `report` under the updated code before rollout.
 Source implementation and PR delivery do not install the deployment.
 

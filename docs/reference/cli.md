@@ -882,9 +882,23 @@ releasing the directory guard fails, the stages deleted before that are still
 printed, followed by `score stage reclamation incomplete: …` on stderr; any
 other reclamation error prints `score stage reclamation skipped: …` on stderr.
 
-`build-dataset` does not write synthetic matrices. `backfill` writes
-`hourly_matrix_synthetic.parquet` and `daily_matrix_synthetic.parquet` from
-archive providers, keeping that provenance separate from live observations.
+`build-dataset` never fetches archived forecasts; only `backfill` adds them, to
+`forecasts_long_synthetic.parquet`. When that archive exists, `build-dataset`
+then rebuilds `hourly_matrix_synthetic.parquet`, `daily_matrix_synthetic.parquet`
+and `manifest_synthetic.json` from it against the truth it just built, and prints
+`synthetic matrix: <rows> rows -> <path>`. The synthetic matrices join station
+truth, so without this a change to truth (the station elevation, the pressure
+reduction, QC) reached them only at the next backfill. The archive itself is
+unchanged, and the two provenances still never share a matrix. The rebuild
+replaces its files one at a time, so it first hard-links each one beside
+itself. If the rebuild fails, including partway through those replacements or
+on a station database error, it puts every file back, prints
+`synthetic matrices not refreshed: <error>` on stderr and still exits 0: the
+live dataset is already written, and a scheduled synthetic backtest then scores
+the previous matrices. If putting them back fails too, the message adds that
+synthetic evaluation refuses them until the next `build-dataset` or `backfill`,
+because the matrices no longer match `manifest_synthetic.json`. Without an
+archive it writes no synthetic files.
 
 ---
 
