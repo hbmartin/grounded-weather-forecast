@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 from contextlib import contextmanager
 from datetime import timedelta
@@ -11,6 +12,7 @@ from conftest import (
     make_forecast_db,
     make_station_db,
     minute_series,
+    unblocked_pipe,
     utc,
     write_config,
 )
@@ -791,8 +793,16 @@ def test_build_records_observation_read_clock_once(
         (b'["incomplete_publication"]', False),
         (b"not json", False),
         (b"\x80\x81", False),
+        (b"[" * 100_000 + b"]" * 100_000, False),
     ],
-    ids=["placeholder", "committed", "not an object", "not json", "not text"],
+    ids=[
+        "placeholder",
+        "committed",
+        "not an object",
+        "not json",
+        "not text",
+        "too deeply nested",
+    ],
 )
 def test_is_placeholder_recognises_only_an_unfinished_publication(
     tmp_path, data, expected
@@ -806,3 +816,39 @@ def test_is_placeholder_recognises_only_an_unfinished_publication(
 def test_is_placeholder_lets_a_read_error_through(tmp_path):
     with pytest.raises(FileNotFoundError):
         matrix_module.is_placeholder(tmp_path / "manifest_synthetic.json")
+
+
+def a_named_pipe(path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no named pipes on this platform")
+    os.mkfifo(path)
+
+
+def a_directory(path):
+    path.mkdir()
+
+
+def a_symbolic_link(path):
+    target = path.with_name("target.json")
+    target.write_text(json.dumps({matrix_module.INCOMPLETE_PUBLICATION: "now"}))
+    try:
+        path.symlink_to(target)
+    except (NotImplementedError, OSError) as error:
+        pytest.skip(f"no symbolic links here: {error}")
+
+
+@pytest.mark.parametrize(
+    "make", [a_named_pipe, a_directory, a_symbolic_link], ids=lambda make: make.__name__
+)
+def test_is_placeholder_refuses_anything_but_a_regular_file(tmp_path, make):
+    """Nothing blocks the lock-holder: a named pipe is refused, never opened."""
+    manifest = tmp_path / "manifest_synthetic.json"
+    make(manifest)
+
+    with (
+        unblocked_pipe(manifest) as opened,
+        pytest.raises(OSError, match="expected a regular file at"),
+    ):
+        matrix_module.is_placeholder(manifest)
+
+    assert not opened.is_set()

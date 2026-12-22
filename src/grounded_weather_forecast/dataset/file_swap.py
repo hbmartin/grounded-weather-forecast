@@ -11,10 +11,15 @@ older generation. A file that cannot be put back keeps a hard-linked copy of
 its previous bytes, and so does the manifest, which then stays the placeholder
 until the next publication. Whether a rename or removal took effect is judged
 by the file in place, not by the call's error, since a call can report a
-failure after it has happened. The manifest in place is read before anything is
-replaced: if it is the placeholder of an earlier publication that never
-committed, putting everything back restores that refusal, and the failure says
-so rather than claiming a generation is back.
+failure after it has happened: against the identity each copy had when it was
+linked, because a rename that lands takes the copy's name with it. The previous
+manifest goes back last; if its rename reports a failure and the manifest in
+place cannot be identified, it is looked at again, and if that fails too, the
+failure says readers see the previous files or a refusal. The manifest in place
+is read before anything is replaced, by a predicate that must not block: if it
+is the placeholder of an earlier publication that never committed, putting
+everything back restores that refusal, and the failure says so rather than
+claiming a generation is back.
 
 If even the placeholder cannot go back, the rollback touches nothing and
 checks which manifest is in place, by file identity: every forward step leaves
@@ -59,12 +64,17 @@ class Rollback:
     the manifest in place could not be identified either. ``previous_incomplete``
     is true when the manifest before this swap was itself the placeholder of a
     publication that never committed, so restoring it restores a refusal.
+    ``manifest_unverified`` is true when every file is back but the previous
+    manifest's rename failed and the manifest in place could not be identified:
+    it is the previous manifest or the placeholder, so readers see the previous
+    files or a refusal.
     """
 
     unrestored: tuple[Path, ...]
     copies: tuple[Path, ...]
     outcome_known: bool = True
     previous_incomplete: bool = False
+    manifest_unverified: bool = False
 
 
 class FileSwapError(Exception):
@@ -86,13 +96,20 @@ def describe_rollback(cause: BaseException, rollback: Rollback) -> str:
             "in place could not be identified, so whether readers see the previous "
             f"files, a refusal or the complete new set is unknown{kept}"
         )
+    if rollback.previous_incomplete and (
+        rollback.manifest_unverified or not rollback.unrestored
+    ):
+        return (
+            f"{cause}; the files are still as an earlier publication that never "
+            "committed left them, so readers refuse them until the next "
+            f"publication{kept}"
+        )
+    if rollback.manifest_unverified:
+        return (
+            f"{cause}; the previous files are back, but whether their manifest is "
+            f"could not be checked, so readers see either them or a refusal{kept}"
+        )
     if not rollback.unrestored:
-        if rollback.previous_incomplete:
-            return (
-                f"{cause}; the files are still as an earlier publication that never "
-                "committed left them, so readers refuse them until the next "
-                "publication"
-            )
         return f"{cause}; the previous files are back in place"
     names = ", ".join(path.name for path in rollback.unrestored)
     return (
@@ -133,15 +150,15 @@ def _link_previous(path: Path) -> Path | None:
     return link
 
 
-def _put_back(path: Path, previous: Path | None) -> bool:
+def _put_back(path: Path, previous: Path | None, previous_id: FileId | None) -> bool:
     """Restore the previous bytes, or remove a file that had none.
 
     A rename that reports a failure after taking effect still counts: the file
-    in place, not the error, says whether the previous bytes are back.
+    in place, not the error, says whether the previous bytes are back, by the
+    identity ``previous_id`` the copy had before the rename.
     """
     if previous is None:
         return _remove(path)
-    previous_id = _identity(previous)
     try:
         previous.replace(path)
     except (OSError,):  # noqa: B013 -- the caller keeps the copy unless it landed
@@ -200,6 +217,9 @@ class FileSwap:
         self._staged: dict[Path, Path] = {}
         self._temporaries: list[Path] = []
         self._previous: dict[Path, Path | None] = {}
+        # Each copy's identity, taken when it is linked: a rename that puts it
+        # back takes the copy's name away, but the identity stays with the file.
+        self._previous_ids: dict[Path, FileId] = {}
         self._previous_incomplete = False
         self._kept: frozenset[Path] = frozenset()
         self._committed = False
@@ -313,11 +333,11 @@ class FileSwap:
 
     def _link_previous(self) -> None:
         for path in (*self._staged, self._manifest):
-            self._previous[path] = _link_previous(path)
-        previous = self._previous[self._manifest]
-        self._previous_incomplete = previous is not None and self._is_placeholder(
-            previous
-        )
+            link = self._previous[path] = _link_previous(path)
+            if link is not None:
+                self._previous_ids[path] = _file_id(link)
+        if self._previous[self._manifest] is not None:
+            self._previous_incomplete = self._is_placeholder(self._manifest)
 
     def _replace(self, manifests: _Manifests) -> None:
         # Until the outcome is known every copy stays, so an interruption of
@@ -366,15 +386,30 @@ class FileSwap:
         ``None`` means the committing rename took effect and nothing could
         refuse readers, so the publication stands.
         """
-        if not _put_back(self._manifest, manifests.spare):
+        if not _put_back(self._manifest, manifests.spare, manifests.spare_id):
             return self._untouched(files, manifests)
-        unrestored: list[Path] = []
-        for path in reversed(files):
-            if not _put_back(path, self._previous[path]):
-                unrestored.append(path)
-        if unrestored or not _put_back(self._manifest, self._previous[self._manifest]):
-            unrestored.append(self._manifest)
-        return self._rollback(tuple(unrestored))
+        unrestored = [
+            path
+            for path in reversed(files)
+            if not _put_back(path, self._previous[path], self._previous_ids.get(path))
+        ]
+        if unrestored:
+            return self._rollback((*unrestored, self._manifest))
+        return self._restore_manifest(manifests)
+
+    def _restore_manifest(self, manifests: _Manifests) -> Rollback:
+        """Put the previous manifest back, then look again if that seemed to fail."""
+        manifest = self._manifest
+        previous_id = self._previous_ids.get(manifest)
+        if _put_back(manifest, self._previous[manifest], previous_id):
+            return self._rollback(())
+        match self._manifest_state(manifests):
+            case "previous":
+                return self._rollback(())
+            case "placeholder":
+                return self._rollback((manifest,))
+            case _:  # the previous manifest or the spare, but which is unknown
+                return self._rollback((manifest,), manifest_unverified=True)
 
     def _untouched(self, files: list[Path], manifests: _Manifests) -> Rollback | None:
         """A rollback that could not refuse readers: what the manifest in place says."""
@@ -402,19 +437,27 @@ class FileSwap:
             return "committed"
         if current in (manifests.placeholder_id, manifests.spare_id):
             return "placeholder"
-        if previous is not None and _is_file(previous, current):
+        if current == self._previous_ids.get(self._manifest):
             return "previous"
         return "unknown"
 
     def _rollback(
-        self, unrestored: tuple[Path, ...], *, outcome_known: bool = True
+        self,
+        unrestored: tuple[Path, ...],
+        *,
+        outcome_known: bool = True,
+        manifest_unverified: bool = False,
     ) -> Rollback:
+        # A rename that went through before reporting its error took the copy.
         copies = tuple(
-            link for path in unrestored if (link := self._previous[path]) is not None
+            link
+            for path in unrestored
+            if (link := self._previous[path]) is not None and not _is_gone(link)
         )
         return Rollback(
             unrestored,
             copies,
             outcome_known=outcome_known,
             previous_incomplete=self._previous_incomplete,
+            manifest_unverified=manifest_unverified,
         )

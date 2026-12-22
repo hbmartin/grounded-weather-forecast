@@ -279,6 +279,11 @@ STILL_UNFINISHED = (
     "the files are still as an earlier publication that never committed left "
     "them, so readers refuse them until the next publication"
 )
+PREVIOUS_MANIFEST_LANDS = ("manifest.json", 3, Landed(OSError("read-only")))
+UNVERIFIED = (
+    "the previous files are back, but whether their manifest is could not be "
+    "checked, so readers see either them or a refusal"
+)
 
 
 def test_a_commit_that_cannot_be_undone_stands(tmp_path, generation, monkeypatch):
@@ -570,22 +575,27 @@ def test_a_removal_counts_only_once_the_file_is_gone(tmp_path, monkeypatch, remo
         }
 
 
-def test_a_landed_spare_is_known_even_when_its_first_check_fails(
-    tmp_path, generation, monkeypatch
-):
-    files, manifest = generation
-    fail_renames(monkeypatch, SECOND_FAILS, SPARE_LANDS)
+def unidentifiable(monkeypatch, manifest, failures=None):
+    """The first ``failures`` identity checks of ``manifest`` fail; all if ``None``."""
     identify = file_swap._file_id
     checks = []
 
     def flaky(path):
         if path == manifest:
             checks.append(path)
-            if len(checks) == 1:
+            if failures is None or len(checks) <= failures:
                 raise OSError("stale file handle")
         return identify(path)
 
     monkeypatch.setattr(file_swap, "_file_id", flaky)
+
+
+def test_a_landed_spare_is_known_even_when_its_first_check_fails(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    fail_renames(monkeypatch, SECOND_FAILS, SPARE_LANDS)
+    unidentifiable(monkeypatch, manifest, failures=1)
 
     swap = swap_for(files, manifest)
     with pytest.raises(FileSwapError) as raised:
@@ -594,6 +604,66 @@ def test_a_landed_spare_is_known_even_when_its_first_check_fails(
     assert raised.value.rollback.outcome_known
     assert "so readers refuse these files" in str(raised.value)
     assert manifest.read_text() == PLACEHOLDER
+
+
+def test_a_restored_manifest_is_checked_again_before_it_counts_as_unrestored(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    before = contents(tmp_path)
+    fail_renames(monkeypatch, SECOND_FAILS, PREVIOUS_MANIFEST_LANDS)
+    unidentifiable(monkeypatch, manifest, failures=1)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert str(raised.value) == "disk vanished; the previous files are back in place"
+    assert contents(tmp_path) == before
+
+
+def test_a_landed_manifest_that_cannot_be_identified_is_unverified(
+    tmp_path, generation, monkeypatch
+):
+    """Its copy went with the rename, so none is listed as kept."""
+    files, manifest = generation
+    before = contents(tmp_path)
+    fail_renames(monkeypatch, SECOND_FAILS, PREVIOUS_MANIFEST_LANDS)
+    unidentifiable(monkeypatch, manifest)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert str(raised.value) == f"disk vanished; {UNVERIFIED}"
+    rollback = raised.value.rollback
+    assert rollback.outcome_known
+    assert rollback.manifest_unverified
+    assert rollback.copies == ()
+    assert contents(tmp_path) == before
+
+
+def test_a_failed_manifest_restore_that_cannot_be_identified_keeps_its_copy(
+    tmp_path, generation, monkeypatch
+):
+    files, manifest = generation
+    fail_renames(monkeypatch, SECOND_FAILS, ("manifest.json", 3, OSError("read-only")))
+    unidentifiable(monkeypatch, manifest)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    (copy,) = raised.value.rollback.copies
+    assert str(raised.value) == (
+        f"disk vanished; {UNVERIFIED}; their previous copies are kept: {copy}"
+    )
+    assert copy.read_text() == "old manifest"
+    assert visible(tmp_path) == {
+        "first.txt": "old first.txt",
+        "manifest.json": PLACEHOLDER,
+        "second.txt": "old second.txt",
+    }
 
 
 @pytest.fixture
@@ -623,6 +693,24 @@ def test_a_retry_over_an_unfinished_publication_says_readers_still_refuse(
 
     assert str(raised.value) == f"disk vanished; {STILL_UNFINISHED}"
     assert raised.value.rollback.previous_incomplete
+    assert contents(tmp_path) == before
+
+
+def test_an_unverified_retry_over_an_unfinished_publication_still_refuses(
+    tmp_path, unfinished, monkeypatch
+):
+    """Either manifest it can be is a placeholder, so readers refuse either way."""
+    files, manifest = unfinished
+    before = contents(tmp_path)
+    fail_renames(monkeypatch, SECOND_FAILS, PREVIOUS_MANIFEST_LANDS)
+    unidentifiable(monkeypatch, manifest)
+
+    swap = swap_for(files, manifest)
+    with pytest.raises(FileSwapError) as raised:
+        swap.commit("new manifest", PLACEHOLDER)
+
+    assert str(raised.value) == f"disk vanished; {STILL_UNFINISHED}"
+    assert raised.value.rollback.manifest_unverified
     assert contents(tmp_path) == before
 
 

@@ -912,10 +912,20 @@ back before it propagates. A second copy of the placeholder goes back over the
 manifest first, since the committing rename may already have happened, then the
 previous files, and the previous manifest only once every file is back. A
 rename or removal can report a failure after it has taken effect, so each step
-of the rollback counts by the file then in place, not by its error. Before
-replacing anything, the swap reads the manifest in place: if it is the
-placeholder of an earlier publication that never committed, putting everything
-back restores that refusal, and the warning says so. If even
+of the rollback counts by the file then in place, not by its error, against the
+identity each copy had when it was linked. The previous manifest goes back
+last: if its rename reports a failure and the manifest in place cannot be
+identified, it is looked at again, and if that fails too, the warning says
+readers see the previous files or a refusal. Before replacing anything, the
+swap reads the manifest in place without blocking on it, so a manifest that is
+not a regular file, a named pipe or a symbolic link for example, stops the
+swap with nothing replaced, and one whose bytes do not decode as JSON, however
+deeply nested, is no placeholder. If it is the placeholder of an earlier
+publication that never committed, putting everything back restores that
+refusal, and the warning of a failure from then on says so. A failure before
+it, while reading station truth or the archive, staging a file or reading the
+manifest, says only that the previous synthetic files are unchanged, which
+holds whether or not they are such a refusal. If even
 the placeholder cannot go back, the rollback touches nothing and identifies the
 manifest in place by device and inode, which a rename keeps. Each forward step
 leaves a consistent state, so that manifest says what readers see: the previous
@@ -926,24 +936,36 @@ failure; it is added to the message as
 `; releasing the dataset lock also failed: <error>`. An interruption while
 releasing it takes precedence (see below). A rebuild
 failure is a warning on stderr and the command still exits 0: the live dataset
-is already published, and a scheduled backtest needs only it. The warnings
-are:
+is already published, and a scheduled backtest needs only it. In the warnings,
+readers means synthetic evaluation, which checks the manifest. The dashboard's
+data-trust and readiness panels read the hourly synthetic matrix directly and
+show whatever is in place. The warnings are:
 
 - `synthetic matrices not refreshed: <error>; the previous synthetic files are unchanged`:
-  the rebuild failed before it replaced anything, on an unreadable archive for
-  example.
+  the rebuild failed before it replaced anything, on an unreadable archive or
+  a manifest that is not a regular file for example. If an earlier publication
+  never committed, its placeholder is still in place, and synthetic evaluation
+  still refuses the synthetic matrices.
 - `synthetic matrices not refreshed: <error>; the previous files are back in place`:
   a replacement failed and the previous generation is restored, or nothing had
   been replaced yet.
 - `synthetic matrices not refreshed: <error>; the files are still as an earlier publication that never committed left them, so readers refuse them until the next publication`:
   the rollback finished, but what it restored, or never replaced, is the
-  placeholder an earlier failed publication left. Synthetic evaluation still
+  placeholder an earlier failed publication left, or the manifest in place
+  could not be identified but both manifests it can be are placeholders.
+  Synthetic evaluation still
   refuses the synthetic matrices until the next `build-dataset` or `backfill`
   publishes.
 - `synthetic matrices not refreshed: <error>; <files> could not be put back, so readers refuse these files until the next publication; their previous copies are kept: <paths>`:
   the placeholder manifest stays, so synthetic evaluation refuses the synthetic
   matrices until the next `build-dataset` or `backfill` publishes. Each listed
   copy holds the previous bytes of a file that could not be put back.
+- `synthetic matrices not refreshed: <error>; the previous files are back, but whether their manifest is could not be checked, so readers see either them or a refusal; their previous copies are kept: <paths>`:
+  every file is back, but the previous manifest's rename reported a failure
+  and neither look could identify the manifest in place, so it is either the
+  previous manifest or the placeholder. A copy is listed only while it is still
+  there, which means the rename did not take effect. The next `build-dataset`
+  or `backfill` publishes a known generation.
 - `synthetic publication outcome unknown: <error>; the placeholder manifest could not go back and the manifest in place could not be identified, so whether readers see the previous files, a refusal or the complete new set is unknown; their previous copies are kept: <paths>`:
   the rollback touched nothing, so readers see one consistent generation or a
   refusal, never a mix, but the command cannot tell which. The next
@@ -956,8 +978,9 @@ are:
   succeeded but left staged files or copies behind, which are safe to delete.
 
 An interruption still stops the command once the rollback ends; a note on it
-names any file that could not be put back, or says that the files are still
-as an earlier publication that never committed left them. Once the
+names any file that could not be put back, says that the files are still as
+an earlier publication that never committed left them, or that the previous
+manifest could not be checked. Once the
 publication has committed, an interruption, even during cleanup, carries the
 note `the new files were published before this interruption`. A failure to
 release the lock never swallows an interruption. An interruption while
@@ -2049,9 +2072,11 @@ publication that fails prints `backfill not published: <error>; …`, with the
 same endings as the `build-dataset` warnings, and exits 1. That includes a
 failure before anything is replaced, while reading the archive or the station
 database or staging a file, which ends in `the previous synthetic files are
-unchanged`. After a publication that failed partway, a retry that fails too
-ends in `the files are still as an earlier publication that never committed
-left them, …`. A failure whose outcome cannot be checked prints `synthetic
+unchanged`. After a publication that failed partway, a retry that fails once
+it has started replacing files ends in `the files are still as an earlier
+publication that never committed left them, …`; one that fails before that
+ends in `the previous synthetic files are unchanged`, and synthetic evaluation
+still refuses those files. A failure whose outcome cannot be checked prints `synthetic
 publication outcome unknown: …` instead, also with exit 1. A publication that
 stands despite a late error prints the `synthetic matrices published, but …`
 warning and exits 0.

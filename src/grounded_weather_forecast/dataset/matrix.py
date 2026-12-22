@@ -11,6 +11,7 @@ aggregates (``ewagg__*``).
 import hashlib
 import io
 import json
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -77,7 +78,13 @@ from grounded_weather_forecast.dataset.truth import (
 from grounded_weather_forecast.dataset.truth_qc import apply_truth_quarantine
 from grounded_weather_forecast.leads import daily_bucket_expr, hourly_bucket_expr
 from grounded_weather_forecast.solar import solar_elevation_deg, toa_irradiance_wm2
-from grounded_weather_forecast.storage import dataset_lock, stage_parquet, stage_text
+from grounded_weather_forecast.storage import (
+    dataset_lock,
+    file_signature,
+    read_regular_bytes,
+    stage_parquet,
+    stage_text,
+)
 from grounded_weather_forecast.timeutil import local_date_expr, local_day_minutes
 
 _SECONDS_PER_HOUR = 3600.0
@@ -765,11 +772,17 @@ INCOMPLETE_PUBLICATION: Final = "incomplete_publication"
 def is_placeholder(manifest: Path) -> bool:
     """Whether ``manifest`` is the placeholder of a publication that never committed.
 
-    Anything that is not JSON is not a placeholder; a read error propagates.
+    It is read without blocking on it, so anything but a regular file is an
+    error, as is a read error. Bytes that do not decode as JSON, too deeply
+    nested ones included, are no placeholder.
     """
+    info = manifest.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"expected a regular file at {manifest}")
+    data = read_regular_bytes(manifest, file_signature(info))
     try:
-        raw = json.loads(manifest.read_bytes())
-    except (ValueError,):  # noqa: B013 -- anything but JSON is no placeholder
+        raw = json.loads(data)
+    except (ValueError, RecursionError):  # undecodable bytes are no placeholder
         return False
     return isinstance(raw, dict) and INCOMPLETE_PUBLICATION in raw
 
