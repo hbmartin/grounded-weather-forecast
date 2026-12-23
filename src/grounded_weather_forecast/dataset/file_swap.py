@@ -1,7 +1,9 @@
 """Replace a set of files under one lock so readers see all of them or none.
 
-A placeholder manifest that vouches for no file goes in first, then each staged
-file, then the manifest that commits them. Any failure in between, an
+Only regular files are replaced: every entry is checked before its copy is
+linked, and anything else, a dangling symbolic link included, stops the swap
+with nothing replaced. A placeholder manifest that vouches for no file goes in
+first, then each staged file, then the manifest that commits them. Any failure in between, an
 interruption included, rolls back while the lock is still held. A second copy
 of the placeholder goes back over the manifest before any file is touched,
 because the committing rename may already have happened. Then each replaced
@@ -9,7 +11,8 @@ file is put back, and the previous manifest only once every file is back, since
 removing the placeholder over a mix would let a reader take the mix for an
 older generation. A file that cannot be put back keeps a hard-linked copy of
 its previous bytes, and so does the manifest, which then stays the placeholder
-until the next publication. Whether a rename or removal took effect is judged
+until the next publication; a copy that cannot be checked is kept too, and
+reported as one that may remain. Whether a rename or removal took effect is judged
 by the file in place, not by the call's error, since a call can report a
 failure after it has happened: against the identity each copy had when it was
 linked, because a rename that lands takes the copy's name with it. The previous
@@ -35,6 +38,7 @@ cannot remove is reported instead.
 
 import os
 import secrets
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,7 +71,9 @@ class Rollback:
     ``manifest_unverified`` is true when every file is back but the previous
     manifest's rename failed and the manifest in place could not be identified:
     it is the previous manifest or the placeholder, so readers see the previous
-    files or a refusal.
+    files or a refusal. ``copies`` are the unrestored files' previous copies
+    still in place; ``unverified_copies`` are those that could not be checked,
+    kept as well since they may remain.
     """
 
     unrestored: tuple[Path, ...]
@@ -75,6 +81,7 @@ class Rollback:
     outcome_known: bool = True
     previous_incomplete: bool = False
     manifest_unverified: bool = False
+    unverified_copies: tuple[Path, ...] = ()
 
 
 class FileSwapError(Exception):
@@ -88,8 +95,7 @@ class FileSwapError(Exception):
 
 def describe_rollback(cause: BaseException, rollback: Rollback) -> str:
     """What a failed swap left behind, for a warning or an exception note."""
-    copies = ", ".join(map(str, rollback.copies))
-    kept = f"; their previous copies are kept: {copies}" if copies else ""
+    kept = _copies_note(rollback)
     if not rollback.outcome_known:
         return (
             f"{cause}; the placeholder manifest could not go back and the manifest "
@@ -106,8 +112,8 @@ def describe_rollback(cause: BaseException, rollback: Rollback) -> str:
         )
     if rollback.manifest_unverified:
         return (
-            f"{cause}; the previous files are back, but whether their manifest is "
-            f"could not be checked, so readers see either them or a refusal{kept}"
+            f"{cause}; the previous files are back, but their manifest could not "
+            f"be verified, so readers see either them or a refusal{kept}"
         )
     if not rollback.unrestored:
         return f"{cause}; the previous files are back in place"
@@ -116,6 +122,16 @@ def describe_rollback(cause: BaseException, rollback: Rollback) -> str:
         f"{cause}; {names} could not be put back, so readers refuse these files "
         f"until the next publication{kept}"
     )
+
+
+def _copies_note(rollback: Rollback) -> str:
+    """The copies a failed swap leaves, confirmed ones apart from unchecked ones."""
+    note = ""
+    if kept := ", ".join(map(str, rollback.copies)):
+        note += f"; their previous copies are kept: {kept}"
+    if unverified := ", ".join(map(str, rollback.unverified_copies)):
+        note += f"; these copies could not be verified and may remain: {unverified}"
+    return note
 
 
 def _describe(error: BaseException) -> str:
@@ -141,12 +157,19 @@ def _is_file(path: Path, file_id: FileId) -> bool:
 
 
 def _link_previous(path: Path) -> Path | None:
-    """A hard link to the file's current bytes, or ``None`` if there is none."""
-    link = path.with_name(f".{path.name}.{secrets.token_hex(8)}.keep")
+    """A hard link to the file's current bytes, or ``None`` if there is none.
+
+    The entry is checked first, since ``os.link`` follows a symbolic link on
+    some platforms: a dangling one would pass for no file at all.
+    """
     try:
-        os.link(path, link)
+        info = path.lstat()
     except (FileNotFoundError,):  # noqa: B013 -- no previous file to keep
         return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"expected a regular file at {path}")
+    link = path.with_name(f".{path.name}.{secrets.token_hex(8)}.keep")
+    os.link(path, link)
     return link
 
 
@@ -183,6 +206,17 @@ def _is_gone(path: Path) -> bool:
     except (OSError,):  # noqa: B013 -- an unverifiable file is still there
         return False
     return False
+
+
+def _still_there(path: Path) -> bool | None:
+    """Whether ``path`` exists; ``None`` when that cannot be checked."""
+    try:
+        path.lstat()
+    except (FileNotFoundError,):  # noqa: B013 -- a landed rename took it
+        return False
+    except (OSError,):  # noqa: B013 -- it may still be there
+        return None
+    return True
 
 
 def _no_check() -> None:
@@ -448,16 +482,18 @@ class FileSwap:
         outcome_known: bool = True,
         manifest_unverified: bool = False,
     ) -> Rollback:
-        # A rename that went through before reporting its error took the copy.
-        copies = tuple(
-            link
+        # A rename that went through before reporting its error took the copy;
+        # one that cannot be checked is listed apart, as one that may remain.
+        checked = [
+            (link, _still_there(link))
             for path in unrestored
-            if (link := self._previous[path]) is not None and not _is_gone(link)
-        )
+            if (link := self._previous[path]) is not None
+        ]
         return Rollback(
             unrestored,
-            copies,
+            tuple(link for link, there in checked if there),
             outcome_known=outcome_known,
             previous_incomplete=self._previous_incomplete,
             manifest_unverified=manifest_unverified,
+            unverified_copies=tuple(link for link, there in checked if there is None),
         )
